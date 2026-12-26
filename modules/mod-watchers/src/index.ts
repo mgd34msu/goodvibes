@@ -333,6 +333,8 @@ export class WatcherRegistry {
   private closed = false;
   private liveWatchesSuspended = false;
   private liveWatchEpoch = 0;
+  /** Called when a watcher comes, goes, has another state or has found something. */
+  onListChanged: (() => void) | undefined;
 
   constructor(db?: Database, options?: WatcherRegistryOptions) {
     this.db = db;
@@ -373,6 +375,7 @@ export class WatcherRegistry {
     if (this.recentEvents.length > MAX_RETAINED_WATCHER_EVENTS) {
       this.recentEvents.splice(0, this.recentEvents.length - MAX_RETAINED_WATCHER_EVENTS);
     }
+    this.onListChanged?.();
     if (!this.isOn()) return;
     if (this.onChanges) {
       const cb = this.onChanges;
@@ -496,6 +499,7 @@ export class WatcherRegistry {
     };
     this.watchers.set(id, next);
     this.persistRecord(next);
+    if (next.state !== existing.state || next.lastError !== existing.lastError || next.projectId !== existing.projectId) this.onListChanged?.();
     return next;
   }
 
@@ -780,6 +784,7 @@ export class WatcherRegistry {
     if (this.enableLiveWatch && !this.closed) {
       this.attachLiveWatches(record);
     }
+    this.onListChanged?.();
     return this.watchers.get(id) ?? record;
   }
 
@@ -833,6 +838,7 @@ export class WatcherRegistry {
     this.compiledGlobs.delete(id);
     const removedMem = this.watchers.delete(id);
     const removedDb = this.db ? this.db.query('DELETE FROM mod_watchers WHERE id = ?').run(id).changes > 0 : false;
+    if (removedMem || removedDb) this.onListChanged?.();
     return removedMem || removedDb;
   }
 
@@ -1991,6 +1997,7 @@ export function createWatchersModule(
       if (unsubscribeEvents) { unsubscribeEvents(); unsubscribeEvents = null; }
       reconciling = false;
       const reg = getRegistry();
+      reg.onListChanged = () => ctx.listChanged?.('watchers');
       if (injectedRegistry) {
         injectedRegistry.reattachAllLiveWatches();
       }

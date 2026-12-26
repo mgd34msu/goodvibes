@@ -1,7 +1,7 @@
 /** The usage history on disk: every request once, and how far each file of the programs was read. */
 import { Database } from 'bun:sqlite';
 import { chmodSync } from 'node:fs';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { UsageEntry } from './entry.ts';
 
 /**
@@ -90,7 +90,7 @@ const V1 = `
 
 export const USAGE_HISTORY_MIGRATIONS_NAMESPACE = 'usage-history';
 export const USAGE_HISTORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
-  { version: 1, name: 'usage_history_v1', checksumSource: V1, up: (db) => { db.exec(V1); } },
+  { version: 1, name: 'usage_history_v1', checksumSource: V1, up: (db) => { runStatements(db, V1); } },
 ];
 
 /** Opens the database, made anew or brought up to date. */

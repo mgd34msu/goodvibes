@@ -4,6 +4,7 @@ import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
+  connectionStateLine,
   isMcpServerConnected,
   isSigningIn,
   isSignInOver,
@@ -538,11 +539,13 @@ function connectionLines(connection: Connection | 'new', entry: ProviderModalEnt
     ];
   }
   const said = (text: string): string => sanitizeDisplayText(text);
+  const state = connectionStateLine(connection);
   return [
     { text: said(connection.name), style: { fg: tokens.text, bold: true } },
     { text: said(connection.address), style: { fg: tokens.brand } },
     { text: said(`${CONNECTION_FORMAT_NAMES[connection.format]} · ${connectionKeyLine(connection)}`), style: { fg: entry.configured && !connection.hold ? tokens.textMuted : tokens.warning } },
     ...(connection.problem ? [{ text: said(`Not used: ${connection.problem}`), style: { fg: tokens.warning } }] : []),
+    ...(state ? [{ text: said(state.text), style: { fg: state.isProblem ? tokens.warning : tokens.textMuted } }] : []),
     { text: '' },
     { text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } },
   ];
@@ -644,7 +647,9 @@ export function buildProvidersModal(input: {
             ? ACCOUNT_STATE_LABELS[p.program.status.state]
             : p.subscriptionProvider
               ? (p.configured ? 'sub · on' : 'OAuth sub')
-              : modelCount ?? (p.configured ? 'ready' : 'off'),
+              : p.connection?.check === 'running'
+                ? 'checking…'
+                : modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
       rightFg: hold ? tokens.warning : p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
       muted: !p.configured && !hasOwnSignIn(p),
     };

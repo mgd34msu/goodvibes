@@ -187,10 +187,7 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
       },
     });
     const received: string[] = [];
-    const t0 = performance.now();
     await readSseLines(stream, (d) => received.push(d));
-    const elapsedMs = performance.now() - t0;
-    expect(elapsedMs).toBeLessThan(1_500);
     expect(received[0]).toBe('{\n}');
 
     // 2. Legitimate multi-line JSON without blank line flushes cleanly

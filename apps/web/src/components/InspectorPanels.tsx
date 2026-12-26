@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppWindow,
   ExternalLink,
@@ -25,13 +25,14 @@ import {
   type GoodVibesClient,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { DRIVER_IDS, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
@@ -47,10 +48,12 @@ import {
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeListRows } from './ForgeListRows.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -402,6 +405,7 @@ export function InspectorPanels(props: {
         mode,
         diff: typeof d?.diff === 'string' ? d.diff : '',
         ...(Array.isArray(d?.counts) ? { counts: d.counts } : {}),
+        ...(Array.isArray(d?.unreadable) ? { unreadable: d.unreadable } : {}),
         status: Array.isArray(status?.files) ? status.files : [],
       });
       setGitChangesError('');
@@ -472,6 +476,8 @@ export function InspectorPanels(props: {
   changedFilesRef.current = changedFiles;
   const gitChangesRef = useRef(gitChanges);
   gitChangesRef.current = gitChanges;
+  const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
+  useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
   /** Files of `of` that did not fit in with the others and were asked for by themselves. */
   const [loadedFiles, setLoadedFiles] = useState<{ readonly of: GitChangesView | null; readonly files: ReadonlyMap<string, ChangedFile> }>({ of: null, files: new Map() });
   const refreshGitRef = useRef(refreshGit);
@@ -531,7 +537,9 @@ export function InspectorPanels(props: {
     const of = gitChangesRef.current;
     const file = changedFilesRef.current.find((f) => f.path === filePath);
     if (!of || !file) return;
-    void reqClient.call<GitChanges>('git.diff', { cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath })
+    void reqClient.call<GitChanges>('git.diff', {
+      cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath, ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+    })
       .then((changes) => {
         if (!isCurrentHost(reqClient, reqHostGen) || gitChangesRef.current !== of) return;
         setLoadedFiles((prev) => ({
@@ -1240,7 +1248,7 @@ export function InspectorPanels(props: {
                     : gitChanges.mode === 'staged' ? 'No staged changes.' : gitChanges.mode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
                 </div>
               ) : (
-                changedFiles.map((changed) => {
+                changedFiles.slice(0, drawnFiles).map((changed) => {
                   const file = (loadedFiles.of === gitChanges ? loadedFiles.files.get(changed.path) : undefined) ?? changed;
                   return (
                     <DiffFileCard
@@ -1268,6 +1276,7 @@ export function InspectorPanels(props: {
                   );
                 })
               )}
+              <ListEnd shown={drawnFiles} hasMore={drawnFiles < changedFiles.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
             </div>
 
             {/* Worktrees */}
@@ -1319,10 +1328,10 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={creatingWorktree || !newBranch.trim() || !activeCwd}
+                  disabled={creatingWorktree || !isBranchName(toBranchName(newBranch)) || !activeCwd}
                   onClick={async () => {
-                    if (!newBranch.trim() || !activeCwd || creatingWorktreeRef.current) return;
-                    const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
+                    const safe = toBranchName(newBranch);
+                    if (!isBranchName(safe) || !activeCwd || creatingWorktreeRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
                     const reqCwd = activeCwd;
@@ -1605,7 +1614,7 @@ export function InspectorPanels(props: {
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
-                  {t.label} {t.isNativePty ? '(PTY)' : ''}
+                  {t.label}
                 </button>
               ))}
             </div>
@@ -2055,8 +2064,8 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmKillPty !== null}
-        title="Kill Terminal Session?"
-        message={`Terminate terminal "${confirmKillPty?.label ?? ''}"? Any running process inside this PTY session will be terminated.`}
+        title="Kill Terminal?"
+        message={`Everything that runs in "${confirmKillPty?.label ?? ''}" ends with it.`}
         confirmLabel="Kill Terminal"
         danger
         onCancel={() => setConfirmKillPty(null)}

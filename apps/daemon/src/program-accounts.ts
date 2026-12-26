@@ -57,7 +57,13 @@ interface StoredVariable extends AccountVariable {
   readonly storedAt?: number | undefined;
 }
 
-type SecretChange = { readonly name: string; readonly value: string | undefined };
+interface AccountSecret {
+  readonly kind: 'field' | 'variable';
+  /** The field or the variable. */
+  readonly of: string;
+}
+
+type SecretChange = AccountSecret & { readonly value: string | undefined };
 
 export interface ProgramAccountsDeps {
   readonly sink: EventSink;
@@ -337,7 +343,7 @@ export class ProgramAccounts {
   }
 
   private forget(program: ProgramRef, left?: StoredAccount): void {
-    this.save(program, left, accountSecretNames(program, this.stored(program)).map((name) => ({ name, value: undefined })));
+    this.save(program, left, secretsIn(this.stored(program)).map((secret) => ({ ...secret, value: undefined })));
   }
 
   private write(program: ProgramRef, change: AccountChange): void {
@@ -358,7 +364,7 @@ export class ProgramAccounts {
       ...(project ? { projects } : {}),
       ...(models ? { models: { ...before.models, ...models } } : {}),
       ...(change.fields ? this.withFields(program, before, change.fields, secrets) : {}),
-      ...(change.variables ? { variables: this.withVariables(program, before.variables ?? [], change.variables, secrets) } : {}),
+      ...(change.variables ? { variables: this.withVariables(before.variables ?? [], change.variables, secrets) } : {}),
     }, secrets);
   }
 
@@ -372,7 +378,7 @@ export class ProgramAccounts {
     const fields: Record<string, string> = { ...before.fields };
     const storedFields: Record<string, number> = { ...before.storedFields };
     const forgetSecret = (id: string): void => {
-      if (storedFields[id] !== undefined) secrets.push({ name: accountSecretName(program, 'field', id), value: undefined });
+      if (storedFields[id] !== undefined) secrets.push({ kind: 'field', of: id, value: undefined });
       delete storedFields[id];
     };
     const known = accountFields(driverId);
@@ -387,7 +393,7 @@ export class ProgramAccounts {
       if (field.kind === 'secret') forgetSecret(id);
       if (!value?.trim()) continue;
       if (field.kind === 'secret' && !this.isReference(value)) {
-        secrets.push({ name: accountSecretName(program, 'field', id), value: value.trim() });
+        secrets.push({ kind: 'field', of: id, value: value.trim() });
         storedFields[id] = Date.now();
       } else {
         fields[id] = value;
@@ -403,7 +409,6 @@ export class ProgramAccounts {
   }
 
   private withVariables(
-    program: ProgramRef,
     before: readonly StoredVariable[],
     changes: readonly VariableChange[],
     secrets: SecretChange[],
@@ -417,12 +422,12 @@ export class ProgramAccounts {
       if (value === undefined && known?.isStored && !isSecret) throw new Error(`Type the value of ${name} again to show it from now on.`);
       if (value !== undefined && value !== null && value.length > MAX_ACCOUNT_VALUE_CHARS) throw new Error(`The value of ${name} is too long.`);
       if (value === undefined && known?.isStored) continue;
-      if (known?.isStored) secrets.push({ name: accountSecretName(program, 'variable', name), value: undefined });
+      if (known?.isStored) secrets.push({ kind: 'variable', of: name, value: undefined });
       const next = value === undefined ? known?.value : value;
       if (!next) {
         all.delete(name);
       } else if (isSecret && !this.isReference(next)) {
-        secrets.push({ name: accountSecretName(program, 'variable', name), value: next });
+        secrets.push({ kind: 'variable', of: name, value: next });
         all.set(name, { name, isSecret, isStored: true, storedAt: Date.now() });
       } else {
         all.set(name, { name, isSecret, value: next });
@@ -436,16 +441,28 @@ export class ProgramAccounts {
     return this.deps.secrets.get(`drivers.account.${name}`);
   }
 
+  /** What this account was called in the version before, while that can come back: it looks for the secrets under that name. */
+  private formerIds({ driverId, acpAgentId = '' }: ProgramRef): readonly string[] {
+    return this.deps.sink.db
+      .query<{ account_id: string }, [string, string]>(`SELECT account_id FROM daemon_former_accounts
+        WHERE driver_id = ? AND acp_agent_id = ? AND json_valid(account_json) AND json_extract(account_json, '$.profile') IS NOT NULL`)
+      .all(driverId, acpAgentId)
+      .map(({ account_id: id }) => id);
+  }
+
   /** The secrets and the row change together or not at all. */
   private save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): void {
     const { secrets, sink } = this.deps;
-    const before = changes.map(({ name }) => ({ name, value: this.secret(name) }));
-    const put = ({ name, value }: SecretChange): void => {
+    const formerIds = changes.length > 0 ? this.formerIds(program) : [];
+    const all = changes.flatMap(({ kind, of, value }) =>
+      [undefined, ...formerIds].map((id) => ({ name: accountSecretName(program, kind, of, id), value })));
+    const before = all.map(({ name }) => ({ name, value: this.secret(name) }));
+    const put = ({ name, value }: (typeof before)[number]): void => {
       if (value) secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
       else secrets.delete(`drivers.account.${name}`);
     };
     try {
-      changes.forEach(put);
+      all.forEach(put);
       const { driverId, acpAgentId = '' } = program;
       if (stored) {
         sink.db.query(
@@ -482,12 +499,17 @@ function accountSecretName({ driverId, acpAgentId }: ProgramRef, kind: 'field' |
   return name.length <= 112 ? name : createHash('sha256').update(name).digest('hex');
 }
 
-/** All secrets stored for an account. */
-export function accountSecretNames(program: ProgramRef, { variables = [], storedFields = {} }: StoredAccount, accountId?: string): readonly string[] {
+/** What an account has in the store. */
+function secretsIn({ variables = [], storedFields = {} }: StoredAccount): readonly AccountSecret[] {
   return [
-    ...variables.filter(({ isStored }) => isStored).map(({ name }) => accountSecretName(program, 'variable', name, accountId)),
-    ...Object.keys(storedFields).map((field) => accountSecretName(program, 'field', field, accountId)),
+    ...variables.filter(({ isStored }) => isStored).map(({ name }) => ({ kind: 'variable' as const, of: name })),
+    ...Object.keys(storedFields).map((field) => ({ kind: 'field' as const, of: field })),
   ];
+}
+
+/** The names of all secrets stored for an account. */
+export function accountSecretNames(program: ProgramRef, stored: StoredAccount, accountId?: string): readonly string[] {
+  return secretsIn(stored).map(({ kind, of }) => accountSecretName(program, kind, of, accountId));
 }
 
 function unreadable(name: string, reference: string | undefined): string {

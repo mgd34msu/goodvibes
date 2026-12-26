@@ -122,8 +122,8 @@ export function resolveProvenanceMemoryIds(options: {
 
 export function formatViaEdgeBadge(viaEdge: KnowledgeEdgeProvenanceView): string {
   const arrow = viaEdge.direction === 'incoming' ? '←' : '→';
-  const relation = viaEdge.relation.trim() || 'related';
-  return `1-hop ${arrow} ${relation}`;
+  const relation = viaEdge.relation.trim().replaceAll('_', ' ') || 'related';
+  return `${arrow} ${relation}`;
 }
 
 export function resolveTurnProvenance(options: {
@@ -248,7 +248,6 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
   readonly tools?: readonly ToolActivitySummary[] | undefined;
   readonly toolDetails?: readonly string[] | undefined;
   readonly defaultOpen?: boolean | undefined;
-  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const {
     client,
@@ -261,12 +260,12 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
     tools,
     toolDetails,
     defaultOpen,
-    onNotify,
   } = props;
   const [open, setOpen] = useState(Boolean(defaultOpen));
   const [loading, setLoading] = useState(false);
   const [detailsById, setDetailsById] = useState<Record<string, MemoryDetail>>({});
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string>();
 
   const provenance = useMemo(
     () =>
@@ -313,32 +312,20 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
       setLoading(false);
       return undefined;
     }
-    const idsToFetch = memoryIdsKey.split(',').filter(Boolean).slice(0, 8);
-    if (idsToFetch.length === 0) {
-      setLoading(false);
-      return undefined;
-    }
     let cancelled = false;
     setLoading(true);
-    void Promise.all(
-      idsToFetch.map((id) =>
-        client
-          .call<{ record?: MemoryDetail | undefined }>('memory.get', { id })
-          .then((r) => r.record ?? null)
-          .catch(() => null),
-      ),
-    )
+    setProblem(undefined);
+    void Promise.all(memoryIdsKey.split(',').map((id) => client.call<{ record?: MemoryDetail | undefined }>('memory.get', { id })))
       .then((results) => {
         if (cancelled) return;
-        const next: Record<string, MemoryDetail> = {};
-        for (const record of results) {
-          if (record) next[record.id] = record;
-        }
-        setDetailsById(next);
+        setDetailsById(Object.fromEntries(results.flatMap(({ record }) => (record ? [[record.id, record]] : []))));
         setLoadedKey(memoryIdsKey);
       })
-      .catch((err) => {
-        if (!cancelled && !isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        // Opening it again reads them again
+        if (isStepUpCancelledError(err)) setOpen(false);
+        else setProblem(errMsg(err));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -347,7 +334,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
       cancelled = true;
       setLoading(false);
     };
-  }, [open, enabled, client, memoryIdsKey, loadedKey, onNotify]);
+  }, [open, enabled, client, memoryIdsKey, loadedKey]);
 
   // Honest-absence contract: never render an empty/dead chip when no memories or knowledge nodes were injected/cited
   if (!enabled || provenance.mode === 'empty') return null;
@@ -359,12 +346,10 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
 
   const memoryCount = provenance.memories.length + provenance.fallbackMemoryIds.length;
   const nodeCount = provenance.nodes.length;
-  const buttonLabel =
-    provenance.mode === 'structured' && nodeCount > 0
-      ? memoryCount > 0
-        ? `Provenance (${memoryCount} mem · ${nodeCount} knowledge)`
-        : `Knowledge provenance (${nodeCount} ${nodeCount === 1 ? 'node' : 'nodes'})`
-      : `Memory provenance (${provenance.totalCount} ${provenance.totalCount === 1 ? 'record' : 'records'})`;
+  const buttonLabel = `Used ${[
+    ...(memoryCount > 0 ? [`${memoryCount} ${memoryCount === 1 ? 'memory' : 'memories'}`] : []),
+    ...(nodeCount > 0 ? [`${nodeCount} knowledge ${nodeCount === 1 ? 'entry' : 'entries'}`] : []),
+  ].join(' and ')}`;
 
   const inlineChips: Array<
     | { readonly kind: 'memory'; readonly mem: InjectedMemoryProvenanceView }
@@ -407,11 +392,10 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                 className="gv-pill gv-provenance-item-chip"
                 data-provenance-kind="memory"
                 data-provenance-id={mem.id}
-                title={`${mem.title} (${mem.scope} · ${mem.id})`}
+                title={`Memory ${mem.id}`}
               >
                 <Brain size={10} />
-                {mem.title && <span>{mem.title}</span>}
-                <code style={{ fontSize: 10, opacity: 0.78 }}>{mem.id}</code>
+                <span>{mem.title || mem.id}</span>
               </span>
             );
           }
@@ -427,15 +411,10 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                 className="gv-pill gv-provenance-item-chip"
                 data-provenance-kind="knowledge"
                 data-provenance-id={node.id}
-                title={
-                  node.viaEdge && edgeBadge
-                    ? `${node.title} (${node.space}/${node.slug} · ${node.id}) · ${edgeBadge} via ${seedLabel}`
-                    : `${node.title} (${node.space}/${node.slug} · ${node.id})`
-                }
+                title={seedLabel === undefined ? `Knowledge entry ${node.id}` : `Knowledge entry ${node.id}, linked with ${seedLabel}`}
               >
                 <BookOpen size={10} />
                 <span>{node.title}</span>
-                <code style={{ fontSize: 10, opacity: 0.78 }}>{node.id}</code>
                 {node.viaEdge && edgeBadge && (
                   <span
                     className="gv-pill gv-provenance-edge-badge"
@@ -470,6 +449,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
 
       {open && (
         <div className="gv-provenance-popover">
+          {problem && <div className="gv-text-danger">{problem}</div>}
           {provenance.mode === 'structured' ? (
             <>
               {turnInjection && (
@@ -477,12 +457,11 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                   className="gv-row-wrap"
                   style={{ gap: 6, paddingBottom: 6, marginBottom: 6, borderBottom: '1px solid var(--border)', fontSize: 11 }}
                 >
-                  <span className="gv-pill">scope: {turnInjection.scopeSelected}</span>
-                  <span className="gv-pill">~{turnInjection.estimatedTokens}/{turnInjection.budgetTokens} tok</span>
-                  {turnInjection.truncated && <span className="gv-pill gv-pill-warn">truncated</span>}
+                  <span className="gv-pill">about {turnInjection.estimatedTokens.toLocaleString()} of at most {turnInjection.budgetTokens.toLocaleString()} tokens</span>
+                  {turnInjection.truncated && <span className="gv-pill gv-pill-warn">not everything fit</span>}
                   {turnInjection.untrustedOrigins.length > 0 && (
                     <span className="gv-pill gv-pill-warn">
-                      external: {turnInjection.untrustedOrigins.join(', ')}
+                      from outside: {turnInjection.untrustedOrigins.join(', ')}
                     </span>
                   )}
                 </div>
@@ -499,11 +478,10 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                       <div className="gv-row-wrap" style={{ gap: 6 }}>
                         <Brain size={11} />
                         <strong>{detail?.title ?? mem.title}</strong>
-                        <code style={{ fontSize: 11, opacity: 0.78 }}>{mem.id}</code>
                       </div>
                       <div className="gv-row-wrap" style={{ gap: 4 }}>
                         <span className="gv-pill">{mem.scope}</span>
-                        <span className="gv-pill">{Math.round(mem.relevance * 100)}%</span>
+                        <span className="gv-pill">fits {Math.round(mem.relevance * 100)}%</span>
                         {mem.trustTier === 'external-agent' && (
                           <span className="gv-pill gv-pill-warn">{mem.writtenBy ?? 'external'}</span>
                         )}
@@ -512,7 +490,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                     {detail?.content ? (
                       <div className="gv-muted" style={{ marginTop: 4 }}>{detail.content}</div>
                     ) : loading ? (
-                      <div className="gv-muted" style={{ marginTop: 4 }}>Loading memory content…</div>
+                      <div className="gv-muted" style={{ marginTop: 4 }}>Loading…</div>
                     ) : (
                       <div className="gv-muted" style={{ marginTop: 4 }}>
                         {mem.cls} · {mem.reviewState}
@@ -534,12 +512,11 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                       <div className="gv-row-wrap" style={{ gap: 6 }}>
                         <BookOpen size={11} />
                         <strong>{node.title}</strong>
-                        <code style={{ fontSize: 11, opacity: 0.78 }}>{node.id}</code>
                       </div>
                       <div className="gv-row-wrap" style={{ gap: 4 }}>
                         <span className="gv-pill">{node.space}/{node.slug}</span>
-                        <span className="gv-pill">rev {node.revision}</span>
-                        <span className="gv-pill">{Math.round(node.relevance * 100)}%</span>
+                        <span className="gv-pill">version {node.revision}</span>
+                        <span className="gv-pill">fits {Math.round(node.relevance * 100)}%</span>
                         {node.trustTier === 'external-agent' && (
                           <span className="gv-pill gv-pill-warn">{node.writtenBy ?? 'external'}</span>
                         )}
@@ -556,7 +533,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                           {edgeBadge}
                         </span>
                         <span className="gv-muted">
-                          via {seedTitle ? `${seedTitle} (${node.viaEdge.seedNodeId})` : node.viaEdge.seedNodeId}
+                          linked with {seedTitle ?? node.viaEdge.seedNodeId}
                         </span>
                       </div>
                     )}
@@ -576,18 +553,16 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
                       {detail && <span className="gv-pill">{detail.scope}</span>}
                     </div>
                     <div className="gv-muted">
-                      {detail?.content ?? (loading ? 'Loading memory content…' : `Referenced memory ${id}`)}
+                      {detail?.content ?? (loading ? 'Loading…' : loadedKey === memoryIdsKey && 'It is not stored any more.')}
                     </div>
                   </div>
                 );
               })}
             </>
           ) : loading ? (
-            <span className="gv-muted">Loading memory records…</span>
+            <span className="gv-muted">Loading…</span>
           ) : legacyItems.length === 0 ? (
-            <span className="gv-muted">
-              Referenced memory IDs ({provenance.fallbackMemoryIds.join(', ')}) were not found in local memory store.
-            </span>
+            loadedKey === memoryIdsKey && <span className="gv-muted">Not stored any more: {provenance.fallbackMemoryIds.join(', ')}</span>
           ) : (
             legacyItems.map((mem) => (
               <div key={mem.id} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 6 }}>

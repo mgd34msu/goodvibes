@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { runStatements } from '@goodvibes/kernel';
 
 /**
  * Durable Telegram update offset store + delegated third-party message review queue
@@ -88,7 +89,7 @@ const MAX_DELEGATED_CONTENT_CHARS = 32_768;
 
 export class DelegatedTelegramReviewQueue {
   constructor(private readonly db: Database) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_channel_delegated_reviews (
         id TEXT PRIMARY KEY,
         channel_id TEXT NOT NULL,

@@ -251,22 +251,8 @@ export function clipboardWritePrograms(
   return progs;
 }
 
-export const MAX_OSC52_PAYLOAD_BYTES = 256 * 1024;
-
-function truncateUtf8Bytes(text: string, maxBytes: number): string {
-  const raw = Buffer.from(text, 'utf8');
-  if (raw.byteLength <= maxBytes) return text;
-  let end = maxBytes;
-  // Walk back past UTF-8 continuation bytes (10xxxxxx) so we never cut mid-character
-  while (end > 0 && (raw[end]! & 0b1100_0000) === 0b1000_0000) {
-    end -= 1;
-  }
-  return raw.subarray(0, end).toString('utf8');
-}
-
-export function encodeOsc52Copy(text: string, maxBytes = MAX_OSC52_PAYLOAD_BYTES): string {
-  const bounded = truncateUtf8Bytes(text, maxBytes);
-  return `\x1b]52;c;${Buffer.from(bounded, 'utf8').toString('base64')}\x07`;
+export function encodeOsc52Copy(text: string): string {
+  return `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
 }
 
 /**
@@ -324,7 +310,7 @@ export async function copyToClipboard(
 
   if (options?.writeTerminal) {
     try {
-      options.writeTerminal(encodeOsc52Copy(text, MAX_OSC52_PAYLOAD_BYTES));
+      options.writeTerminal(encodeOsc52Copy(text));
       return 'sent';
     } catch {
       return 'failed';
@@ -502,7 +488,7 @@ export class BookmarkStore {
   ) {}
 
   private load(): BookmarkFileShape {
-    const raw = readRegularPrivateFile(this.indexFilePath, 1024 * 1024);
+    const raw = readRegularPrivateFile(this.indexFilePath);
     if (raw === null) return { version: 1, items: [] };
     try {
       const parsed = JSON.parse(raw) as BookmarkFileShape;

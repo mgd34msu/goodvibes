@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
-import { hasRoom, KeptInMemory, sizeText, TooLargeError } from '@goodvibes/sandbox';
+import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -149,6 +149,7 @@ export async function readBedrockEventStream(
   let buf = new Uint8Array(0);
   let bufStart = 0;
   let bufEnd = 0;
+  const pace = new Pace();
   let finished = false;
   try {
     while (true) {
@@ -239,6 +240,7 @@ export async function readBedrockEventStream(
           }
         }
         bufStart += totalLength;
+        if (pace.isDue()) await pace.rest();
       }
       if (bufStart === bufEnd) {
         bufStart = 0;

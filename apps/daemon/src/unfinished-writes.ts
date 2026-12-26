@@ -1,0 +1,37 @@
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { Pace, removeUnfinishedFiles, WrittenFolders } from '@goodvibes/sandbox';
+
+/** Where the terminal app, the commands and the threads of the service write, none of which note anything. */
+const WRITTEN_BY_OTHERS = [
+  'archives', 'cache', join('cache', 'provider-models'), 'compaction-snapshots', 'ecosystem', join('ecosystem', 'installed'), 'saved-blocks',
+  'unsent-images', join('runtime', 'programs'),
+] as const;
+/** With a folder in it for each file. */
+const OPENED_FILES = 'opened-files';
+
+/** Notes where the service writes from now on. The name is one of those that no backup holds. */
+export const noteWrittenFolders = (dataDir: string): WrittenFolders => new WrittenFolders(join(dataDir, 'owner.folders'));
+
+/** Deletes the files, in projects as well, that were being written when a service or another program was ended by force. */
+export async function clearUnfinishedWrites(dataDir: string, written: WrittenFolders): Promise<void> {
+  const pace = new Pace();
+  const clear = async (folder: string): Promise<void> => {
+    try {
+      removeUnfinishedFiles(folder);
+    } catch {
+      // Nobody has written there yet.
+    }
+    if (pace.isDue()) await pace.rest();
+  };
+  for (const name of WRITTEN_BY_OTHERS) await clear(join(dataDir, name));
+  const opened = join(dataDir, OPENED_FILES);
+  let names: readonly string[] = [];
+  try {
+    names = readdirSync(opened);
+  } catch {
+    // The same.
+  }
+  for (const name of names) await clear(join(opened, name));
+  await written.clear();
+}

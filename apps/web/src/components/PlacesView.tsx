@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import {
   deletedKeyNote,
@@ -11,6 +11,7 @@ import {
   mcpServerStateLabel,
   splitCommandLine,
   toolCountText,
+  typedSecret,
   variableChanges,
   type DeletedKey,
   type McpServerStanding,
@@ -21,6 +22,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
 import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
@@ -42,6 +44,7 @@ import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 const DaemonOpsPanel = lazy(() =>
   import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
@@ -1207,7 +1210,7 @@ export function PlacesView(props: {
               <div className="gv-card">
                 <strong>Store Encrypted Secret (AES-256-GCM)</strong>
                 <input className="gv-input" placeholder="Key (e.g. OPENAI_API_KEY, GITHUB_TOKEN)" value={secKey} onChange={(e) => setSecKey(e.target.value)} />
-                <input className="gv-input" type="password" placeholder="Secret value (never displayed again)" value={secVal} onChange={(e) => setSecVal(e.target.value)} />
+                <SecretInput className="gv-input" placeholder="Secret value (never displayed again)" value={secVal} onText={setSecVal} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1217,7 +1220,7 @@ export function PlacesView(props: {
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
                     try {
-                      await callWithStepUp('secrets.set', { key: secKey.trim(), value: secVal.trim() });
+                      await callWithStepUp('secrets.set', { key: secKey.trim(), value: typedSecret(secVal) });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setSecKey('');
                       setSecVal('');

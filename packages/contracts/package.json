@@ -20,6 +20,10 @@
       "types": "./src/decision-model.ts",
       "default": "./src/decision-model.ts"
     },
+    "./failed-modules": {
+      "types": "./src/failed-modules.ts",
+      "default": "./src/failed-modules.ts"
+    },
     "./hook-runs": {
       "types": "./src/hook-runs.ts",
       "default": "./src/hook-runs.ts"
@@ -51,6 +55,10 @@
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
+    },
+    "./recordings": {
+      "types": "./src/recordings.ts",
+      "default": "./src/recordings.ts"
     },
     "./rpc-parts": {
       "types": "./src/rpc-parts.ts",

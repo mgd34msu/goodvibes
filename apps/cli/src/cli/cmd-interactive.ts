@@ -30,11 +30,12 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
-import { shellContext, ShellOutputs, type OutputReader } from '../shell-outputs.ts';
+import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
   SshToolShimClient,
+  type RemoteCommandResult,
 } from '../ssh-remote.ts';
 import {
   folderOfSession,
@@ -268,39 +269,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     return (await answerSoon(activeClient, asked))?.contextWindow;
   };
 
-  /** What the agent of a chat has access to of the outputs that lie here. */
-  const readerOf = (sessionId: string): OutputReader => {
-    if (sshClient || !isOnThisComputer(activeClient)) return 'elsewhere';
-    return activeClient.getState().sessions.find((s) => s.id === sessionId)?.driverId === 'native' ? 'own-agent' : 'program';
-  };
+  /** Whether the agents work on the computer the files of the outputs are on. */
+  const canReadHere = (): boolean => !sshClient && isOnThisComputer(activeClient);
 
-  let lastOverSsh: Promise<unknown> = Promise.resolve();
-  /** The pieces of an output don't say which command they are of, so those that are typed run one after the other. */
-  const startOverSsh = (ssh: SshToolShimClient, command: string): CommandStarter => async (onPiece, signal) => {
-    const run = async (): Promise<{ readonly exitCode: number }> => {
-      let hasPieces = false;
-      let taken = Promise.resolve();
-      const stopListening = ssh.onNotification(({ method, params }) => {
-        if (method !== 'exec/chunk' || typeof params['data'] !== 'string') return;
-        hasPieces = true;
-        taken = onPiece(Buffer.from(params['data']), params['stream'] === 'stderr' ? 1 : 0);
-      });
-      try {
-        const res = await ssh.invokeTool('exec', { command, stream: true }, signal) as { stdout?: string; stderr?: string; exitCode?: number };
-        if (!hasPieces) {
-          if (typeof res?.stdout === 'string') taken = onPiece(Buffer.from(res.stdout), 0);
-          if (typeof res?.stderr === 'string') taken = onPiece(Buffer.from(res.stderr), 1);
-        }
-        await taken;
-        return { exitCode: typeof res?.exitCode === 'number' ? res.exitCode : 0 };
-      } finally {
-        stopListening();
-      }
-    };
-    const ended = lastOverSsh.then(run);
-    lastOverSsh = ended.catch(() => {});
-    return ended;
-  };
+  const startOverSsh = (ssh: SshToolShimClient, command: string): CommandStarter => (onPiece, signal) =>
+    ssh.invokeTool('exec', { command }, signal, onPiece) as Promise<RemoteCommandResult>;
 
   const executeSharedInteractiveLine = async (
     line: string,
@@ -527,10 +500,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const reader = readerOf(curSid);
-    const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, reader, () =>
+    const canRead = canReadHere();
+    const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
       (activeClient.getState().messagesBySession[curSid] ?? []).flatMap(({ role, content }) => (role === 'user' ? [content] : [])));
-    const content = [...outputs.map((output) => shellContext(output, reader)), contentToSend].join('\n\n');
+    const content = [...outputs.map((output) => shellContext(output, canRead)), contentToSend].join('\n\n');
     hooks.onSend?.(content);
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
@@ -673,6 +646,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 noteAfterExit = note;
                 io.exitTui();
               },
+              untilClosed: io.untilClosed,
             }),
           });
         } catch (err) {

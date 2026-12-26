@@ -14,7 +14,7 @@ const LAYER_PRIORITY: Record<ModalLayer, number> = {
 /** The notices lie above every dialog and stay in reach while one is open: their controls come after its last one. */
 export const NOTICES_ID = 'gv-notices';
 
-const FOCUSABLE_SELECTOR = [
+export const FOCUSABLE_SELECTOR = [
   'a[href]',
   'area[href]',
   'button:not([disabled])',
@@ -113,7 +113,31 @@ function restoreModalFocus(prev: HTMLElement | null): void {
       // Fall through to focusing the topmost remaining modal
     }
   }
-  focusModalEntry(top);
+  stayInModal(top);
+}
+
+export const canTakeFocus = (el: HTMLElement): boolean => canRestoreFocusTo(el, null);
+
+/** The dialog that lies on top of the others, if one is open. */
+export const openDialog = (): HTMLElement | null => getTopmostEntry()?.getDialog() ?? null;
+
+function focusDialog(dialog: HTMLElement): void {
+  if (!dialog.hasAttribute('tabindex')) {
+    dialog.setAttribute('tabindex', '-1');
+  }
+  dialog.focus();
+}
+
+/** For a dialog that was open before: none of its controls stands under a key that is pressed now. */
+function stayInModal(entry: ModalStackEntry): void {
+  const dialog = entry.getDialog();
+  if (dialog?.isConnected && !dialog.contains(document.activeElement)) focusDialog(dialog);
+}
+
+/** Puts the focus on that dialog; its first control is one Tab away. */
+export function enterOpenDialog(): void {
+  const top = getTopmostEntry();
+  if (top) stayInModal(top);
 }
 
 function isElementFocusable(el: HTMLElement, dialog: HTMLElement): boolean {
@@ -137,6 +161,11 @@ function focusModalEntry(entry: ModalStackEntry): void {
   if (active && dialog.contains(active) && !isElementHiddenOrInert(active, dialog)) {
     return;
   }
+  // One that opens by itself may open under a key meant for something else.
+  if (dialog.hasAttribute('data-modal-initial-focus')) {
+    focusDialog(dialog);
+    return;
+  }
   const preferred = dialog.querySelector<HTMLElement>('[data-modal-initial-focus]');
   if (preferred && isElementFocusable(preferred, dialog)) {
     preferred.focus();
@@ -147,10 +176,7 @@ function focusModalEntry(entry: ModalStackEntry): void {
     focusables[0]!.focus();
     return;
   }
-  if (!dialog.hasAttribute('tabindex')) {
-    dialog.setAttribute('tabindex', '-1');
-  }
-  dialog.focus();
+  focusDialog(dialog);
 }
 
 function syncModalInertState(): void {
@@ -327,7 +353,7 @@ export function registerModalFocusEntry(options: {
     maybeDetachGlobalModalListeners();
     const nextTop = getTopmostEntry();
     if (nextTop) {
-      focusModalEntry(nextTop);
+      stayInModal(nextTop);
     }
   };
 }

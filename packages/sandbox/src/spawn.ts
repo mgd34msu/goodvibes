@@ -21,7 +21,8 @@ import {
 import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
-import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
+import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -294,11 +295,13 @@ export async function runContained(
   options: ContainedRunOptions,
 ): Promise<ContainedRunResult> {
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
-  const cwd = options.workspaceRoot
-    ? (options.additionalWorkspaceRoots && options.additionalWorkspaceRoots.length > 0
-        ? assertWithinAnyWorkspace([options.workspaceRoot, ...options.additionalWorkspaceRoots], options.cwd).resolvedPath
-        : assertWithinWorkspace(assertSafeWorkspaceDir(options.workspaceRoot, 'workspace root'), options.cwd))
-    : assertSafeWorkspaceDir(options.cwd, 'command working directory');
+  const { workspaceRoot, additionalWorkspaceRoots = [] } = options;
+  if (workspaceRoot) assertSafeWorkspaceDir(workspaceRoot, 'workspace root');
+  const cwd = !workspaceRoot
+    ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
+    : additionalWorkspaceRoots.length > 0
+      ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
+      : assertWithinWorkspace(workspaceRoot, options.cwd);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
@@ -333,6 +336,7 @@ export async function runContained(
 
     const wrapped = wrapContainedCommand(argv, {
       cwd,
+      isCheckedCwd: true,
       withoutSystemGitSettings: isWithoutSystemGitSettings(env),
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
@@ -358,14 +362,14 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const proc = Bun.spawn(cmd, {
+    const proc = startIn(cwd, () => Bun.spawn(cmd, {
       cwd,
       env,
       stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
-    });
+    }));
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -552,6 +556,7 @@ export function spawnContainedProcess(
   const safeCwd = assertSafeWorkspaceDir(options.cwd, 'harness working directory');
   const policy: SpawnSandboxPolicy = options.sandboxPolicy ?? 'contain';
   const useSandbox = policy === 'contain';
+  assertLeadsWhereAdded(options.cwd, safeCwd, useSandbox);
   if (!useSandbox && (options.boundary === 'required' || options.isolateNetwork === true)) {
     throw new ContainmentUnavailableError(
       'Cannot satisfy boundary="required" or isolateNetwork=true when sandboxPolicy="host".',
@@ -604,6 +609,7 @@ export function spawnContainedProcess(
     const wrapped = useSandbox
       ? wrapContainedCommand(argv, {
           cwd: safeCwd,
+          isCheckedCwd: true,
           withoutSystemGitSettings: isWithoutSystemGitSettings(cleanEnv),
           useBubblewrap: true,
           boundary: options.boundary ?? 'host-allowed',
@@ -639,7 +645,7 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const proc = launcher
+    const proc = startIn(safeCwd, () => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
@@ -653,7 +659,7 @@ export function spawnContainedProcess(
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
           detached: true,
-        });
+        })));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;

@@ -2,6 +2,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
+import { runStatements } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 
 /** In a database that a version which was undone has left: the list of the rows that no older version has a place for. */
@@ -24,7 +25,7 @@ export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_peer_links', 'mod_share_links', 'daemon_phone_commands', 'mod_ci_continuations',
   'mod_cloudflare_tunnels', 'mod_cloudflare_state',
   'mod_cluster_nodes', 'mod_cluster_meta', 'mod_cluster_authority',
-  'mod_cluster_job_leases', 'mod_cluster_fencing_tokens',
+  'mod_cluster_job_leases', 'mod_cluster_job_claims', 'mod_cluster_fencing_tokens',
   'mod_cluster_config_replica', 'mod_cluster_config_held', 'mod_cluster_secret_revisions',
   'daemon_shared_chats',
   ...CHAT_QUEUE_TABLES,
@@ -292,7 +293,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
 
   const rebuiltFtsTables: string[] = [];
   if (sqlTableExists(db, 'messages')) {
-    db.exec(`
+    runStatements(db, `
       DROP TRIGGER IF EXISTS trg_messages_fts_ai;
       DROP TRIGGER IF EXISTS trg_messages_fts_au;
       DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
@@ -304,7 +305,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
       "content, session_id UNINDEXED, message_id UNINDEXED, tokenize='unicode61'",
       existingFtsDdlByName,
     );
-    db.exec(`
+    runStatements(db, `
       CREATE TRIGGER trg_messages_fts_ai AFTER INSERT ON messages WHEN new.delivery_state != 'streaming' BEGIN
         INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id) VALUES (new.rowid, new.content, new.session_id, new.id);
       END;
@@ -339,7 +340,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
     const colList = spec.cols.join(', ');
     const newVals = spec.cols.map((c) => `new.${c}`).join(', ');
     const oldVals = spec.cols.map((c) => `old.${c}`).join(', ');
-    db.exec(`
+    runStatements(db, `
       DROP TRIGGER IF EXISTS ${spec.prefix}_ai;
       DROP TRIGGER IF EXISTS ${spec.prefix}_ad;
       DROP TRIGGER IF EXISTS ${spec.prefix}_au;
@@ -350,7 +351,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
       `${colList}, content='${spec.baseTable}', content_rowid='rowid'`,
       existingFtsDdlByName,
     );
-    db.exec(`
+    runStatements(db, `
       CREATE TRIGGER ${spec.prefix}_ai AFTER INSERT ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals}); END;
       CREATE TRIGGER ${spec.prefix}_ad AFTER DELETE ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(${spec.ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals}); END;
       CREATE TRIGGER ${spec.prefix}_au AFTER UPDATE OF ${colList} ON ${spec.baseTable} BEGIN
@@ -405,7 +406,7 @@ export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snaps
   const db = new Database(target);
   try {
     // It is only there until it is in the backup.
-    db.exec('PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;');
+    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;');
     let quarantined = 0;
     if (isMain) {
       db.transaction(() => {
@@ -426,7 +427,7 @@ export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snaps
 export function checkDatabaseIsWhole(path: string, name: string): void {
   const db = new Database(path);
   try {
-    db.exec('PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
+    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
     verifySqliteIntegrity(db, name);
   } finally {
     db.close();
@@ -455,7 +456,7 @@ function forgetTheHost(db: Database, nodeId: string): { readonly isRotated: bool
 export function prepareMainDatabase(path: string, isClone: boolean, now: number): PreparedMainDatabase {
   const db = new Database(path);
   try {
-    db.exec('PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
+    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
     verifySqliteIntegrity(db, 'goodvibes.db');
     const newRuntimeEpoch = bumpRuntimeEpochInDb(db, now);
     const outboxQuarantined = quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR);
@@ -482,7 +483,7 @@ export function prepareMainDatabase(path: string, isClone: boolean, now: number)
 export function prepareKeptMainDatabase(path: string, isClone: boolean, now: number): void {
   const db = new Database(path);
   try {
-    db.exec('PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
+    runStatements(db, 'PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE;');
     // Every row that is listed has to stay.
     quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR, false);
     settleInFlightStateInDb(db, now);

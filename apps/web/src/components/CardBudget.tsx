@@ -21,14 +21,16 @@ interface BudgetPage {
   readonly total?: number | undefined;
 }
 
-export function CardBudget({ client, profileId, label, onClose }: {
+export function CardBudget({ client, changes, profileId, label, onClose }: {
   readonly client: GoodVibesClient | null;
+  /** Another number whenever something was bought or a purchase changed. */
+  readonly changes: number;
   readonly profileId: string;
   readonly label: string;
   readonly onClose: () => void;
 }) {
   const [spent, setSpent] = useState<BudgetPage>();
-  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, undefined, async (call, { limit, offset }) => {
+  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, changes, async (call, { limit, offset }) => {
     const page = await call('payments.budgetStatus', { profileId, limit, offset }) as BudgetPage;
     setSpent(page);
     return { items: page.recent, total: page.total ?? page.recent.length };
@@ -37,17 +39,17 @@ export function CardBudget({ client, profileId, label, onClose }: {
   return (
     <div className="gv-card">
       <div className="gv-row-between">
-        <strong>Budget Status: {label}</strong>
+        <strong>Budget of {label}</strong>
         <button type="button" className="gv-btn" onClick={onClose}>Close</button>
       </div>
       <ReadingLine reading={reading} what="The purchases with this card" onLoad={load} />
       {spent && (
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Daily spent: ${spent.dailySpentUsd.toFixed(2)} · Monthly spent: ${spent.monthlySpentUsd.toFixed(2)}
+          Spent today: ${spent.dailySpentUsd.toFixed(2)} · this month: ${spent.monthlySpentUsd.toFixed(2)}
           {purchases.total > 0 && ` · ${purchases.total === 1 ? '1 purchase' : `${purchases.total} purchases`}`}
         </div>
       )}
-      {spent && purchases.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No recorded purchases yet.</div>}
+      {spent && purchases.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing was bought with it yet.</div>}
       <div className="gv-long-list" style={{ maxHeight: 300 }}>
         {purchases.items.map((r) => (
           <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>

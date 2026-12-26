@@ -8,53 +8,63 @@ import { writeFileAtomic } from '@goodvibes/sandbox';
 export type ServiceManager = 'systemd' | 'launchd';
 
 export const SYSTEMD_UNIT = 'goodvibes-daemon.service';
+export const LAUNCHD_LABEL = 'dev.goodvibes.daemon';
 
-interface EndLine {
-  readonly line: string;
+interface LifeLine {
   /** In an entry where something about it is said already, that stays as it is. */
-  readonly unless: RegExp;
+  readonly isSet: RegExp;
+  readonly line: string;
   /** Not for 4.4.0 and earlier, which leave it to systemd to tell programs that they are to end. */
   readonly endsItsPrograms?: true;
 }
 
-/** What an entry says about the end of the service, and after which line. */
-const END_OF_SERVICE: Readonly<Record<ServiceManager, { readonly after: string; readonly lines: readonly EndLine[] }>> = {
+interface Life {
+  /** The line that says when the service is started again. */
+  readonly restart: string;
+  readonly rest: readonly LifeLine[];
+}
+
+const LIFE: Readonly<Record<ServiceManager, Life>> = {
   systemd: {
-    after: 'RestartSec=3',
-    lines: [
-      // One that still stores what it has is not ended by force.
-      { line: 'TimeoutStopSec=infinity', unless: /^\s*Timeout(?:Stop)?Sec\s*=/m },
+    restart: 'RestartSec=3',
+    rest: [
+      // A service that still stores what it has is not ended by force.
+      { isSet: /^\s*Timeout(?:Stop)?Sec\s*=/m, line: 'TimeoutStopSec=infinity' },
       // It ends what it has started itself. What doesn't let itself be ended is killed once the service has ended.
-      { line: 'KillMode=mixed', unless: /^\s*KillMode\s*=/m, endsItsPrograms: true },
+      { isSet: /^\s*KillMode\s*=/m, line: 'KillMode=mixed', endsItsPrograms: true },
     ],
   },
   launchd: {
-    after: '  <key>KeepAlive</key><true/>',
-    // The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
-    lines: [{ line: '  <key>ExitTimeOut</key><integer>600</integer>', unless: /ExitTimeOut/ }],
+    restart: '  <key>KeepAlive</key><true/>',
+    rest: [
+      // The same as `TimeoutStopSec`. The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
+      { isSet: /ExitTimeOut/, line: '  <key>ExitTimeOut</key><integer>600</integer>' },
+      // Otherwise macOS slows down the service, and with it everything the agent runs.
+      { isSet: /ProcessType/, line: '  <key>ProcessType</key><string>Interactive</string>' },
+    ],
   },
 };
 
-/** The part of an entry that says when the service is started again, and how it ends. */
+/** The part of an entry that says how the service is kept running, and how it ends. */
 export function lifeOfService(kind: ServiceManager): readonly string[] {
-  const { after, lines } = END_OF_SERVICE[kind];
-  return [after, ...lines.map(({ line }) => line)];
+  const { restart, rest } = LIFE[kind];
+  return [restart, ...rest.map(({ line }) => line)];
 }
 
 export function resolveServiceFilePath(kind: ServiceManager): string {
   return kind === 'launchd'
-    ? join(homedir(), 'Library', 'LaunchAgents', 'dev.goodvibes.daemon.plist')
+    ? join(homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`)
     : join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
 }
 
 /**
- * Entries that GoodVibes 4.4.0 and earlier wrote, and those written by hand, do not say how the service ends. While the
- * version before still runs, only what is right for its end, too.
+ * Entries that GoodVibes 4.4.0 and earlier wrote, and those written by hand, lack some of it. While the version before
+ * still runs, only what is right for its end, too, is added.
  */
 export async function completeServiceEntry(running: 'this version' | 'version before'): Promise<void> {
   const kind = process.platform === 'darwin' ? 'launchd' : 'systemd';
   const path = resolveServiceFilePath(kind);
-  const { after, lines: endLines } = END_OF_SERVICE[kind];
+  const { restart, rest } = LIFE[kind];
   let text: string;
   try {
     // A link belongs to somebody who keeps the file elsewhere.
@@ -64,11 +74,11 @@ export async function completeServiceEntry(running: 'this version' | 'version be
     return;
   }
   const lines = text.split('\n');
-  const missing = endLines
-    .filter(({ unless, endsItsPrograms }) => !unless.test(text) && (running === 'this version' || !endsItsPrograms))
+  const missing = rest
+    .filter(({ isSet, endsItsPrograms }) => !isSet.test(text) && (running === 'this version' || !endsItsPrograms))
     .map(({ line }) => line);
   // Written by hand, an entry of systemd may lack that line, but not the heading of this part.
-  const at = lines.includes(after) ? lines.indexOf(after) : lines.findIndex((line) => line.trim() === '[Service]');
+  const at = lines.includes(restart) ? lines.indexOf(restart) : lines.findIndex((line) => line.trim() === '[Service]');
   if (at === -1 || missing.length === 0) return;
   lines.splice(at + 1, 0, ...missing);
   writeFileAtomic(path, lines.join('\n'), { mode: 0o600, ensurePrivateParent: false });

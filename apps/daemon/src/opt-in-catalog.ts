@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { hostname } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   isSwitchOn,
@@ -9,6 +9,7 @@ import {
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type HookRunWatcher,
+  type KeptRecording,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -46,6 +47,7 @@ import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { Recordings } from '@goodvibes/mod-voice';
 import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
 import type {
   WorkflowEngine,
@@ -62,6 +64,7 @@ import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDe
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
+import { passkeyHolder } from './passkey-gate.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -484,6 +487,8 @@ export function createSecretBackedEnv(
  */
 export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
+  /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
+  readonly writeLarge?: ((write: () => void) => void) | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -545,6 +550,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
+  /** What was dictated and is kept, each time that changes. */
+  readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+  readonly onRecordingsReady?: ((recordings: Recordings) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1112,11 +1120,13 @@ export function createDefaultOptInCatalog(deps: {
             toolRunner: deps.workflowToolRunner,
             remoteExecutor: deps.workflowRemoteStepExecutor,
             resolveParentRunId: deps.resolveWorkflowParentRunId,
+            writeLarge: deps.writeLarge,
           })
         : deps.db;
       return wrapModuleWithWarmSecrets(createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
         isNonOwnerSession: deps.isNonOwnerSession,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
+        writeLarge: deps.writeLarge,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
@@ -1308,8 +1318,8 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-voice', async () => {
       const { createVoiceModule, VoiceService } = await import('@goodvibes/mod-voice');
-      return wrapModuleWithWarmSecrets(createVoiceModule(
-        () => new VoiceService(
+      return wrapModuleWithWarmSecrets(createVoiceModule(() => {
+        const service = new VoiceService(
           fetch,
           process.env,
           deps.getExtraSecrets,
@@ -1320,8 +1330,16 @@ export function createDefaultOptInCatalog(deps: {
           vaultSecretResolverAsync,
           hasVaultKey,
           () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
-        ),
-      ));
+          undefined,
+          {
+            dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
+            onChange: deps.onRecordings,
+            device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+          },
+        );
+        deps.onRecordingsReady?.(service.recordings);
+        return service;
+      }));
     }),
     entry('mod-payments', async () => {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');

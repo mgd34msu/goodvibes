@@ -1,3 +1,4 @@
+import { microphoneProblem } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
@@ -23,12 +24,20 @@ export {
 /** Written without spaces between the words, so a word can begin and end next to any other letter. */
 const UNSPACED_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
 
-/** One word each, in the spellings speech recognition writes it in, in all of its languages. Spaces inside don't matter. */
-const SPELLINGS: readonly (readonly string[])[] = [
-  'goodvibes goodvibez goodvibe グッドバイブス グッドヴァイブス グッドバイブ 굿바이브스 굿바이브즈 굿바이브 гудвайбс гудвайбз गुडवाइब्स गुडवाइब جودفايبس جودفايبز גודוייבס กู๊ดไวบ์',
-  'hey heey hei hej ehi ey hé ヘイ へい 헤이 хей хэй эй हे हेय هاي היי เฮ้ 嘿',
-  'okay ok okey okej oké オーケー オッケー オーケイ オッケイ 오케이 окей ок ओके اوكي أوكي אוקיי אוקי โอเค',
-].map((line) => line.normalize('NFC').split(' '));
+/** A word in the spellings speech recognition writes it in, in all of its languages, the longest first. Spaces inside don't matter. */
+const spelled = (line: string): readonly string[] => line.normalize('NFC').split(' ').sort((a, b) => b.length - a.length);
+
+// The two halves of the name by themselves, as often only one is in the letters of another language: "гуд vibes". Or it is
+// in that language's word for "good", as "god vibes" in Danish, or ends as hard as words do there: "got vibes" in Finnish.
+const GOOD = spelled('good got goot god gut gott グッド グット 굿 굳 гуд гут गुड جود قود گود گڈ גוד กู๊ด գուդ գուտ գոտ');
+const VIBES = spelled(
+  'vibes vibez vibe バイブス バイブズ バイブ ヴァイブス ヴァイブズ ヴァイブ 바이브스 바이브즈 바이브 вайбс вайбз ваибс վայբս वाइब्स वाईब्स वाएब्स वाइब्ज़ वाइब ' +
+  'فايبس فايبز وایبز وایبس ویبز فایبز فیبز وائبز وائبس فائبز וייבס וייבז ויבס ไวบส์ ไวบส ไวบ์ ไวบ',
+);
+const GREETINGS = [
+  spelled('hey heey hei hej ehi ey hé ヘイ へい 헤이 хей хэй эй हे हेय هاي هی های ہی היי հեյ เฮ้ย เฮ้ 嘿'),
+  spelled('okay ok okey okej okei oké オーケー オッケー オーケイ オッケイ 오케이 окей ок ओके اوكي أوكي اوکی اوکے אוקיי אוקי օքեյ օկեյ โอเค οκ'),
+];
 
 export function normalizeWakeText(text: string): string {
   return text
@@ -49,10 +58,16 @@ interface HeardSign {
 function heardSigns(spoken: string): HeardSign[] {
   const signs: HeardSign[] = [];
   let before: HeardSign['before'] = 'stop';
-  for (const { 0: part, index } of spoken.matchAll(/[\p{L}\p{M}\p{N}]|[^\p{L}\p{M}\p{N}]+/gu)) {
-    const end = index + part.length;
-    if (/^[^\p{L}\p{M}\p{N}]/u.test(part)) before = /^(?:[\s\p{Pd}'’·・]+|\.)$/u.test(part) ? 'space' : 'stop';
-    else for (const sign of part.toLowerCase()) { signs.push({ sign, end, before }); before = 'letter'; }
+  for (const { 0: part, 1: word, index } of spoken.matchAll(/([\p{L}\p{M}\p{N}]+)|[^\p{L}\p{M}\p{N}]+/gu)) {
+    if (word === undefined) {
+      before = /^(?:[\s\p{Pd}'’·・]+|\.)$/u.test(part) ? 'space' : 'stop';
+      continue;
+    }
+    let end = index;
+    for (const letter of word) {
+      end += letter.length;
+      for (const sign of letter.toLowerCase()) { signs.push({ sign, end, before }); before = 'letter'; }
+    }
   }
   return signs;
 }
@@ -64,25 +79,44 @@ function isWordEdge(heard: readonly HeardSign[], at: number): boolean {
   return heard[at]?.before !== 'letter' || isUnspaced(heard[at]) || isUnspaced(heard[at - 1]);
 }
 
+interface PhraseWord {
+  readonly spellings: readonly string[];
+  /** Belongs to the word before it: "hey good, vibes are nice" does not hold the name. */
+  readonly isSecondHalf?: boolean;
+}
+
+const NAME: readonly PhraseWord[] = [{ spellings: GOOD }, { spellings: VIBES, isSecondHalf: true }];
+
+/** A word that is written in several ways, or the name. */
+function knownWord(written: string): readonly PhraseWord[] | undefined {
+  const spellings = GREETINGS.find((greeting) => greeting.includes(written));
+  if (spellings) return [{ spellings }];
+  return GOOD.some((good) => written.startsWith(good) && VIBES.includes(written.slice(good.length))) ? NAME : undefined;
+}
+
 /** The words of a phrase, each with its spellings. */
-function phraseWords(phrase: string): (readonly string[])[] {
-  const words: string[] = [];
-  const spellingsOf = (word: string): readonly string[] | undefined => SPELLINGS.find((spellings) => spellings.includes(word));
-  for (const word of phrase.split(' ')) {
-    if (words.length > 0 && spellingsOf(`${words.at(-1)}${word}`)) words.push(`${words.pop()}${word}`);
-    else words.push(word);
+function phraseWords(phrase: string): PhraseWord[] {
+  const written = phrase.split(' ');
+  const words: PhraseWord[] = [];
+  for (let i = 0; i < written.length; i += 1) {
+    const word = written[i]!;
+    const next = written[i + 1];
+    const ofBoth = next === undefined ? undefined : knownWord(`${word}${next}`);
+    if (ofBoth) i += 1;
+    words.push(...(ofBoth ?? knownWord(word) ?? [{ spellings: [word] }]));
   }
-  return words.map((word) => spellingsOf(word) ?? [word]);
+  return words;
 }
 
 /**
  * Where the phrase ends that begins at `at`. Each of its words may be heard as several ("good vibes"), and words that
  * follow each other as one ("heygoodvibes"), but not both at the same place: "hi there" is not in "hit here".
  */
-function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly (readonly string[])[]): number | undefined {
+function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly PhraseWord[]): number | undefined {
   const [word, ...following] = words;
   if (!word) return isWordEdge(heard, at) ? at : undefined;
-  for (const spelling of word) {
+  if (word.isSecondHalf && heard[at]?.before === 'stop') return undefined;
+  for (const spelling of word.spellings) {
     const signs = [...spelling];
     const end = at + signs.length;
     if (!signs.every((sign, i) => heard[at + i]?.sign === sign)) continue;
@@ -108,8 +142,10 @@ export function matchWakePhrase(
     const phrase = normalizeWakeText(rawPhrase);
     if (!phrase) continue;
     const words = phraseWords(phrase);
+    const firstSigns = new Set(words[0]?.spellings.map((spelling) => String.fromCodePoint(spelling.codePointAt(0)!)));
     for (let at = 0; at < heard.length; at += 1) {
-      const end = isWordEdge(heard, at) ? phraseEnd(heard, at, words) : undefined;
+      if (!firstSigns.has(heard[at]!.sign) || !isWordEdge(heard, at)) continue;
+      const end = phraseEnd(heard, at, words);
       if (end === undefined) continue;
       const rest = spoken.slice(heard[end - 1]!.end).replace(/^[\s\p{Pd}\p{Pe}\p{Pf},.:;!?…،、。，．：；！？]+/u, '').trim();
       return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '' };
@@ -191,7 +227,10 @@ export interface WakeControllerOptions {
   readonly language?: string | undefined;
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
   readonly onTranscript: (text: string) => void;
-  readonly transcribeAudio?: (audioBase64: string, mimeType: string) => Promise<string>;
+  /** Records a command until nothing more is said, says when that is, and puts it where it belongs. Done when all of that is. */
+  readonly takeCommand?: ((stream: MediaStream, onRecorded: () => void) => Promise<void>) | undefined;
+  /** Ends a command that is being recorded. */
+  readonly stopCommand?: (() => void) | undefined;
   readonly speechRecognitionCtor?: SpeechRecognitionCtor | null | undefined;
   readonly locks?: WebLocksLike | null | undefined;
   readonly getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined;
@@ -226,7 +265,7 @@ function getProviderLockMap(locks: WebLocksLike): Map<string, PendingWakeLockEnt
 
 /**
  * Coordinates single-tab wake-word detection using `navigator.locks` and the Web Speech API,
- * exponential restart backoff + tab-visibility gating, Web Audio chime + RMS VAD capture, and `voice.transcribe`.
+ * exponential restart backoff + tab-visibility gating, and a Web Audio chime before a spoken command is taken.
  */
 export class WakeWordController {
   private running = false;
@@ -235,10 +274,6 @@ export class WakeWordController {
   private recognition: SpeechRecognitionLike | null = null;
   private lockRelease: (() => void) | null = null;
   private activeLockEntry: PendingWakeLockEntry | null = null;
-  private activeStream: MediaStream | null = null;
-  private activeRecorder: MediaRecorder | null = null;
-  private activeAudioCtx: AudioContext | null = null;
-  private vadTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private visibilityListener: (() => void) | null = null;
   private consecutiveRestarts = 0;
@@ -251,7 +286,7 @@ export class WakeWordController {
       ? this.options.isSecureContext
       : (typeof window === 'undefined' || Boolean(window.isSecureContext));
     if (!secure) {
-      this.options.onStateChange('unsupported', 'Wake word requires HTTPS or localhost');
+      this.options.onStateChange('unsupported', 'This browser listens for the wake word only when you open GoodVibes over https');
       return;
     }
 
@@ -293,7 +328,7 @@ export class WakeWordController {
           if (!lock) {
             if (this.runGen === gen) {
               this.running = false;
-              this.options.onStateChange('blocked-other-tab', 'Wake word active in another tab');
+              this.options.onStateChange('blocked-other-tab', 'GoodVibes already listens for the wake word in another tab');
             }
             return;
           }
@@ -308,7 +343,7 @@ export class WakeWordController {
         })
         .catch((err: unknown) => {
           if (this.running && this.runGen === gen) {
-            this.failFatally(err instanceof Error ? err.message : 'Wake lock failed');
+            this.failFatally(err instanceof Error ? err.message : String(err));
           }
         })
         .finally(() => {
@@ -404,18 +439,18 @@ export class WakeWordController {
         if (!this.running || this.runGen !== gen) return;
         sessionError = ev.error ?? 'unknown';
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          this.failFatally('Microphone permission denied');
+          this.failFatally('The browser doesn\'t let GoodVibes use the microphone');
           return;
         }
         if (ev.error === 'audio-capture') {
-          this.failFatally('No microphone available for wake word');
+          this.failFatally('No microphone was found');
           return;
         }
         // Transient errors are accounted for once in `onend` (never double-counted here).
       };
 
       rec.onend = () => {
-        if (!this.running || this.capturing || this.activeRecorder || this.runGen !== gen) return;
+        if (!this.running || this.capturing || this.runGen !== gen) return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
           this.beginRecognition(Ctor, gen);
           return;
@@ -434,7 +469,7 @@ export class WakeWordController {
           const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
           this.consecutiveRestarts += 1;
           if (this.consecutiveRestarts > maxRestarts) {
-            this.failFatally('Wake recognition stopped after repeated restarts');
+            this.failFatally('The speech recognition of this browser keeps stopping, so GoodVibes no longer listens for the wake word');
             return;
           }
           delayMs = Math.min(
@@ -445,7 +480,7 @@ export class WakeWordController {
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
-          if (this.running && !this.capturing && !this.activeRecorder && this.runGen === gen) {
+          if (this.running && !this.capturing && this.runGen === gen) {
             this.beginRecognition(Ctor, gen);
           }
         }, delayMs);
@@ -454,13 +489,14 @@ export class WakeWordController {
       rec.start();
     } catch (err) {
       if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : 'Wake start failed');
+        this.failFatally(err instanceof Error ? err.message : String(err));
       }
     }
   }
 
   private async captureVoiceCommand(Ctor: SpeechRecognitionCtor, gen: number): Promise<void> {
-    if (!this.running || this.capturing || this.runGen !== gen || !this.options.transcribeAudio) return;
+    const { takeCommand } = this.options;
+    if (!this.running || this.capturing || this.runGen !== gen || !takeCommand) return;
     this.capturing = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -468,7 +504,7 @@ export class WakeWordController {
     }
     this.detachRecognition();
     playWakeChime();
-    this.options.onStateChange('capturing', 'Listening for command…');
+    this.options.onStateChange('capturing');
 
     const resumeListening = (): void => {
       if (this.runGen !== gen) return;
@@ -480,159 +516,30 @@ export class WakeWordController {
       const getUserMedia =
         this.options.getUserMedia ??
         ((c: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(c));
-      const stream = await getUserMedia({ audio: true });
+      const stream = await getUserMedia({ audio: true }).catch((err: unknown) => {
+        throw new Error(microphoneProblem(err), { cause: err });
+      });
       if (!this.running || this.runGen !== gen) {
         if (this.runGen === gen) this.capturing = false;
         for (const t of stream.getTracks()) t.stop();
         return;
       }
-      this.activeStream = stream;
-      const chunks: BlobPart[] = [];
-      const negotiatedMime = selectSupportedAudioMimeType();
-      const recorder = negotiatedMime
-        ? new MediaRecorder(stream, { mimeType: negotiatedMime })
-        : new MediaRecorder(stream);
-      this.activeRecorder = recorder;
-
-      // Web Audio AnalyserNode VAD: stop after ~1.3s of silence (or 8s max)
-      let silenceMs = 0;
-      let elapsedMs = 0;
-      const AudioCtx = getAudioContextCtor();
-      if (AudioCtx) {
-        const ctx = new AudioCtx();
-        this.activeAudioCtx = ctx;
-        if (typeof ctx.resume === 'function' && ctx.state !== 'running') {
-          void ctx.resume().catch(() => {});
-        }
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        source.connect(analyser);
-        const samples = new Uint8Array(analyser.fftSize);
-        this.vadTimer = setInterval(() => {
-          elapsedMs += 150;
-          const ctxRunning = ctx.state === undefined || ctx.state === 'running';
-          if (!ctxRunning) {
-            // Do not treat suspended AudioContext flatline samples (128 -> rms 0) as silence.
-            silenceMs = 0;
-            if (typeof ctx.resume === 'function') {
-              void ctx.resume().catch(() => {});
-            }
-            if (elapsedMs >= 8000 && recorder.state !== 'inactive') {
-              recorder.stop();
-            }
-            return;
-          }
-          analyser.getByteTimeDomainData(samples);
-          let sumSq = 0;
-          for (let i = 0; i < samples.length; i += 1) {
-            const norm = ((samples[i] ?? 128) - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / samples.length);
-          if (rms < 0.015) silenceMs += 150;
-          else silenceMs = 0;
-          if ((elapsedMs > 1200 && silenceMs >= 1300) || elapsedMs >= 8000) {
-            if (recorder.state !== 'inactive') recorder.stop();
-          }
-        }, 150);
-      } else {
-        this.vadTimer = setInterval(() => {
-          elapsedMs += 200;
-          if (elapsedMs >= 5000 && recorder.state !== 'inactive') recorder.stop();
-        }, 200);
-      }
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onerror = () => {
-        if (this.runGen !== gen) return;
-        this.cleanupCapture();
-        if (this.running) {
-          this.options.onStateChange('error', 'Audio capture error');
-          resumeListening();
-        } else {
-          this.capturing = false;
-        }
-      };
-
-      recorder.onstop = () => {
-        if (this.runGen !== gen) return;
-        const effectiveMime = negotiatedMime || recorder.mimeType || 'audio/webm';
-        this.cleanupCapture();
-        if (!this.running) {
-          this.capturing = false;
-          return;
-        }
-        const blob = new Blob(chunks, { type: effectiveMime });
-        this.options.onStateChange('transcribing', 'Transcribing…');
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          if (!this.running || this.runGen !== gen) {
-            if (this.runGen === gen) this.capturing = false;
-            return;
-          }
-          const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-          const base64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : '';
-          if (base64 && this.options.transcribeAudio) {
-            void this.options
-              .transcribeAudio(base64, effectiveMime)
-              .then((text) => {
-                if (this.running && this.runGen === gen && text.trim()) this.options.onTranscript(text.trim());
-              })
-              .catch(() => {})
-              .finally(() => {
-                resumeListening();
-              });
-          } else {
-            resumeListening();
-          }
-        };
-        reader.readAsDataURL(blob);
-      };
-
-      recorder.start();
+      await takeCommand(stream, () => {
+        if (this.running && this.runGen === gen) this.options.onStateChange('transcribing');
+      });
+      resumeListening();
     } catch (err) {
       if (this.runGen !== gen) return;
       this.capturing = false;
-      this.cleanupCapture();
       // Always release the Web Lock on fatal capture errors so wake-word is never permanently wedged across tabs
-      const msg = err instanceof Error ? err.message : 'Capture failed';
-      if (this.running) {
-        this.failFatally(msg);
-      }
-    }
-  }
-
-  private cleanupCapture(): void {
-    if (this.vadTimer) {
-      clearInterval(this.vadTimer);
-      this.vadTimer = null;
-    }
-    if (this.activeRecorder) {
-      this.activeRecorder.ondataavailable = null;
-      this.activeRecorder.onstop = null;
-      this.activeRecorder.onerror = null;
-      try { if (this.activeRecorder.state !== 'inactive') this.activeRecorder.stop(); } catch { /* ignore */ }
-      this.activeRecorder = null;
-    }
-    if (this.activeStream) {
-      for (const t of this.activeStream.getTracks()) {
-        try { t.stop(); } catch { /* ignore */ }
-      }
-      this.activeStream = null;
-    }
-    if (this.activeAudioCtx) {
-      void this.activeAudioCtx.close().catch(() => {});
-      this.activeAudioCtx = null;
+      if (this.running) this.failFatally(err instanceof Error ? err.message : String(err));
     }
   }
 
   private teardown(emitOff: boolean): void {
     this.runGen += 1;
     this.running = false;
+    if (this.capturing) this.options.stopCommand?.();
     this.capturing = false;
     this.consecutiveRestarts = 0;
     if (this.restartTimer) {
@@ -640,7 +547,6 @@ export class WakeWordController {
       this.restartTimer = null;
     }
     this.clearVisibilityListener();
-    this.cleanupCapture();
     this.detachRecognition();
     if (this.activeLockEntry) {
       this.activeLockEntry.releasing = true;

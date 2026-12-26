@@ -8,7 +8,6 @@ import {
   MESH_EXECUTION_CHUNK_KIND,
   MESH_EXECUTION_MAX_REASSEMBLED_BYTES,
   MeshFrameChunkAssembler,
-  sendMeshExecutionFrame,
   type MeshEnvelopeSenderPort,
   type SessionDeltaFrame,
 } from './job-lease.ts';
@@ -638,9 +637,10 @@ export class SessionReplicationManager {
   }
 
   /**
-   * Build an outbound `session.delta` mesh frame for a session owned by this node.
+   * Build an outbound `session.delta` mesh frame for a session owned by this node. For a machine that doesn't take one of
+   * any length, the oldest texts are left out.
    */
-  exportDeltaFrame(sessionId: string): SessionDeltaFrame {
+  exportDeltaFrame(sessionId: string, isAnyLength = false): SessionDeltaFrame {
     const snap = this.assertWritable(sessionId);
     const sentAt = this.nowFn();
     const build = (exposure: ReplicatedExposureState, taintLedger: ReplicatedTaintState): SessionDeltaFrame => {
@@ -666,6 +666,7 @@ export class SessionReplicationManager {
     };
     const byteLength = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
     const frame = build(snap.exposure, snap.taintLedger);
+    if (isAnyLength) return frame;
     let excess = byteLength(frame) - MESH_EXECUTION_MAX_REASSEMBLED_BYTES;
     if (excess <= 0) return frame;
     // Having read a lot must never stop the work itself from moving: the oldest texts stay behind first.
@@ -683,15 +684,6 @@ export class SessionReplicationManager {
       { entries: snap.exposure.entries.slice(entriesLeft), incomplete: snap.exposure.incomplete || entriesLeft > 0 },
       { sources: snap.taintLedger.sources.slice(textsLeft), incomplete: true },
     );
-  }
-
-  publishDelta(
-    group: Pick<MeshEnvelopeSenderPort, 'nodeId' | 'sendEnvelope'>,
-    sessionId: string,
-    targetPeer: string | '*' = '*',
-  ): { readonly chunked: boolean; readonly envelopesSent: number } {
-    const frame = this.exportDeltaFrame(sessionId);
-    return sendMeshExecutionFrame(group, frame, targetPeer);
   }
 
   /**

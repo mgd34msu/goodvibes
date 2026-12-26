@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_SKILLS_DDL } from '@goodvibes/contracts';
-import { rebuildTableSafely, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { rebuildTableSafely, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { projectOfSkillsFolder } from './skill-project.ts';
 
 const MOD_SKILLS_V1_DDL = `
@@ -108,7 +108,7 @@ export const MOD_SKILLS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_skills_v2_skill_proposals',
     checksumSource: MOD_SKILLS_V2_PROPOSALS_DDL,
     up(db: Database): void {
-      db.exec(MOD_SKILLS_V2_PROPOSALS_DDL);
+      runStatements(db, MOD_SKILLS_V2_PROPOSALS_DDL);
     },
   },
   {

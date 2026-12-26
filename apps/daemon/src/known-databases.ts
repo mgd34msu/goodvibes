@@ -11,6 +11,7 @@ import {
   type SchemaMigrationSpec,
 } from '@goodvibes/kernel';
 import { openUsageDatabase, USAGE_HISTORY_MIGRATIONS, USAGE_HISTORY_MIGRATIONS_NAMESPACE } from '@goodvibes/usage-history';
+import { giveAccountsBack } from './accounts-back.ts';
 import { DAEMON_MIGRATIONS, DAEMON_MIGRATIONS_NAMESPACE } from './daemon-migrations.ts';
 
 /** A database whose structure can differ from one version of GoodVibes to the next. */
@@ -20,6 +21,11 @@ export interface KnownDatabase {
   structureOf(db: Database): 'older' | 'same' | 'newer';
   /** Opens one, made anew or brought up to date. */
   open(path: string): Database;
+  /**
+   * For what an update has moved elsewhere. Called with the older database as `main`, the same with the updates as `base`
+   * and the newer one as `newer`, before what was done since is taken over. What it returns is called after that.
+   */
+  readonly giveBack?: ((db: Database) => () => void) | undefined;
 }
 
 type Updates = readonly [namespace: string, updates: readonly SchemaMigrationSpec[], options?: RunSchemaMigrationsOptions];
@@ -41,6 +47,7 @@ export function mainDatabase(path: string): KnownDatabase {
   return {
     path,
     structureOf: (db) => structureAfter(db, MAIN_UPDATES),
+    giveBack: giveAccountsBack,
     open(at) {
       const db = new Database(at);
       try {

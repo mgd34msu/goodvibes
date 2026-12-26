@@ -26,17 +26,17 @@ describe('commands typed with !', () => {
     await ranAs('long', long);
     for (let i = 1; i <= 6; i += 1) await ranAs(`command ${i}`, `output ${i}\n`);
 
-    expect(outputs.take('another chat', 'own-agent', () => [])).toEqual([]);
+    expect(outputs.take('another chat', true, () => [])).toEqual([]);
     // The message that takes them fails, and GoodVibes is closed before it is sent again.
-    outputs.putBack('chat', outputs.take('chat', 'own-agent', () => []));
-    const taken = new ShellOutputs(dataDir).take('chat', 'own-agent', () => []);
+    outputs.putBack('chat', outputs.take('chat', true, () => []));
+    const taken = new ShellOutputs(dataDir).take('chat', true, () => []);
     expect(taken.map(({ command }) => command)).toEqual(['long', ...[1, 2, 3, 4, 5, 6].map((i) => `command ${i}`)]);
     const [first] = taken;
     expect(first?.text.startsWith('first line\n')).toBe(true);
     expect(first?.text.endsWith('the error\n')).toBe(true);
     expect(first?.text.length).toBeLessThan(SHOWN_TO_MODEL + 1024);
     expect(readFileSync(first?.file ?? '', 'utf8')).toBe(long);
-    expect(outputs.take('chat', 'own-agent', () => [])).toEqual([]);
+    expect(outputs.take('chat', true, () => [])).toEqual([]);
   });
 
   it('sends a message to the chat it was written in, after the command that runs there', async () => {

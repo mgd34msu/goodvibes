@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -33,6 +33,7 @@ import {
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
 import type { doneNotice } from '../modals/notice.ts';
+import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
@@ -84,7 +85,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
   }
 }
 
@@ -323,7 +324,7 @@ export interface ResourceInspectorList {
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
   const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
-    problem = err instanceof Error ? err.message : String(err);
+    problem = whyNotLoaded(err);
     return value;
   });
   return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };
@@ -345,7 +346,7 @@ async function readResourceInspector(
         return { items: res.memories, total: res.total ?? 0 };
       }).catch(otherwise([]));
       return {
-        title: 'Persistent Memory',
+        title: 'Memories',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
         deleteHint: 'delete',
         items: list.map(memoryItem),
@@ -395,14 +396,13 @@ async function readResourceInspector(
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
-          sourceTier?: string;
         }>;
       }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
-        title: 'Workspace Skills',
-        emptyMessage: 'No SKILL.md packages discovered. Press Ctrl+R to discover or run /skills discover.',
-        primaryHint: 'read skill',
+        title: 'Skills',
+        emptyMessage: 'There are no skills yet. A skill is a folder with a SKILL.md file. Press Ctrl+R to look for them.',
+        primaryHint: 'read',
         items: list.map((s) => {
           const reviewState = s.reviewState ?? 'approved';
           const enabled = s.enabled !== false;
@@ -420,10 +420,10 @@ async function readResourceInspector(
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [
-              s.description || 'Workspace SKILL.md package',
+              s.description || 'It has no description.',
               '',
               `ID: ${s.id}`,
-              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}${s.sourceTier ? ` · ${s.sourceTier}` : ''}`,
+              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}`,
               'Enter: read · Ctrl+T: toggle on/off · Ctrl+A: approve · Ctrl+X: reject',
             ],
           };
@@ -433,8 +433,8 @@ async function readResourceInspector(
     case 'hooks': {
       const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
-        title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered.',
+        title: 'Hooks',
+        emptyMessage: 'There are no hooks yet.',
         primaryHint: 'when it ends and more',
         deleteHint: 'remove',
         items: rules.map((h) => ({
@@ -464,16 +464,16 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
-        title: 'DAG Workflows',
-        emptyMessage: 'No workflows defined yet.',
-        primaryHint: 'run workflow',
+        title: 'Workflows',
+        emptyMessage: 'There are no workflows yet.',
+        primaryHint: 'run',
         items: list.map((w) => ({
           id: w.id,
           label: w.name,
           desc: w.id,
           right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Workflow ID: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to execute this workflow now.'],
+          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now.'],
         })),
       };
     }
@@ -523,8 +523,8 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
       const list = Array.isArray(res?.templates) ? res.templates : [];
       return {
-        title: 'Prompt Templates',
-        emptyMessage: 'No prompt templates saved.',
+        title: 'Templates',
+        emptyMessage: 'There are no templates yet.',
         deleteHint: 'delete',
         items: list.map((t) => {
           const vars = Array.isArray(t.variables) ? t.variables : [];
@@ -532,13 +532,13 @@ async function readResourceInspector(
             id: t.id,
             label: t.name,
             desc: t.id,
-            right: vars.length > 0 ? `${vars.length} vars` : 'static',
+            right: vars.length > 0 ? `${vars.length} to fill in` : '',
             status: 'ok' as const,
             detailLines: [
-              `Variables: ${vars.length > 0 ? vars.join(', ') : 'none'}`,
+              vars.length > 0 ? `To fill in: ${vars.join(', ')}` : 'There is nothing to fill in.',
               `ID: ${t.id}`,
               '',
-              'Use /templates render <name> [k=v...] to render, or Ctrl+D to delete.',
+              '/templates render <name> [name=value ...] fills it in. Ctrl+D deletes it.',
             ],
           };
         }),
@@ -772,14 +772,17 @@ export function setModalInFlight(wm: ActiveWorkspaceModal, opKey: string, active
   else set.delete(opKey);
 }
 
-export function checkOrArmModalConfirm(wm: ActiveWorkspaceModal, key: string): boolean {
+/** The first press asks, the second one confirms. A key that is held down does only the first. */
+export function checkOrArmModalConfirm(tui: Pick<TuiSessionState, 'onePress'>, wm: ActiveWorkspaceModal, key: string): boolean {
   const now = Date.now();
   const cur = modalConfirmMap.get(wm);
   if (cur && cur.key === key && now <= cur.expiresAt) {
     modalConfirmMap.delete(wm);
+    tui.onePress.spend();
     return true;
   }
   modalConfirmMap.set(wm, { key, expiresAt: now + DESTRUCTIVE_CONFIRM_MS });
+  tui.onePress.spend(PRESS_AGAIN_MS);
   return false;
 }
 

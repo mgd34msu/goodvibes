@@ -581,10 +581,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     if (cookieId && !isAllowedForRequest(true)) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
-    if (cookieId) {
-      daemon.auth.browserSessions.delete(cookieId);
-      daemon.auth.revokeCookieConnections(cookieId);
-    }
+    if (cookieId) daemon.auth.endBrowserSession(cookieId);
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
     headers.append('set-cookie', `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`);

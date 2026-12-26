@@ -1,12 +1,16 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
+import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { noteNewPlace } from '../lib/one-press.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
   foundText,
+  fromService,
+  NOT_REACHED,
   relayBase64UrlDecode,
   type GoodVibesClient,
   type ParsedRelayPairingPayload,
@@ -25,12 +29,13 @@ import {
   isTauriDesktop,
   parseSafeDaemonUrl,
   subscribeDesktopDaemonEvents,
-  triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { useServiceStart } from '../lib/service-start.ts';
+import { isSharePage } from '../lib/share-page.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
 import {
   encodeWebAuthnStepUpAssertion,
@@ -482,6 +487,7 @@ export function StepUpVerificationModal(props: {
         <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
           {prompt.reason ?? 'This relayed action requires hardware passkey confirmation (WebAuthn STEP_UP_REQUIRED).'}
         </p>
+        {prompt.machine && <p style={{ margin: '0 0 10px', fontSize: 13 }}>For the machine <strong>{prompt.machine}</strong></p>}
         <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 10, fontSize: 11 }}>
           <span className="gv-pill"><code>{prompt.method}</code></span>
           <span className="gv-pill"><code>{prompt.path}</code></span>
@@ -533,7 +539,7 @@ export function ConnectionGate(props: {
   readonly crossOriginWarning?: boolean | undefined;
   readonly blockedExternalNotice?: { readonly wsUrl: string; readonly token?: string | undefined; readonly reason: string } | undefined;
   readonly stepUpPrompt?: StepUpChallengePrompt | null | undefined;
-  readonly client?: StepUpRpcClient | null | undefined;
+  readonly client?: StepUpRpcClient & Partial<Pick<GoodVibesClient, 'resume'>> | null | undefined;
   readonly onStepUpVerified?: ((assertion: string, prompt?: StepUpChallengePrompt) => void | Promise<void>) | undefined;
   readonly onDismissStepUp?: (() => void) | undefined;
   readonly onDismissPair?: (() => void) | undefined;
@@ -757,6 +763,12 @@ export function ConnectionGate(props: {
     if (res.ok) await reconnectDiscoveredLocal(res.wsUrl ?? res.url);
   }, [reconnectDiscoveredLocal, refreshBootDiagnostics]);
 
+  const route = props.client?.getActiveRoute?.();
+  const isOwnService = !route || (route.kind !== 'relay' && URL.canParse(route.url) && new URL(route.url).host === globalThis.location?.host);
+  const doing = useServiceStart(!isDesktop && isOwnService && props.connection !== 'connected', () => {
+    void props.client?.resume?.().catch(() => {});
+  });
+
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
   const connectDirect = (): void => {
@@ -801,7 +813,7 @@ export function ConnectionGate(props: {
     const normalizedWsUrl = validated.wsUrl;
     setConnectBusy(true);
     try {
-      const resp = await fetch(`${redeemBaseUrl}/api/pair/redeem`, {
+      const resp = await fromService(fetch(`${redeemBaseUrl}/api/pair/redeem`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -809,7 +821,7 @@ export function ConnectionGate(props: {
           deviceName: deviceName.trim() || 'GoodVibes Client',
           principalId: `client-${Date.now().toString(36)}`,
         }),
-      });
+      }));
       const data = (await resp.json()) as {
         ok?: boolean;
         bearerToken?: string;
@@ -845,8 +857,9 @@ export function ConnectionGate(props: {
 
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
   const isPairingRefused = isAuthError && props.client?.getActiveRoute?.()?.kind === 'relay';
+  const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
-  const waiting = isDesktop && props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? bootDiagnostics?.waiting : undefined;
+  const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
   const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'
@@ -946,8 +959,12 @@ export function ConnectionGate(props: {
                 ? waiting
               : isPairingRefused
                 ? 'This browser is not paired any more'
+              : isShareOver
+                ? 'This share link is not valid any more'
               : isAuthError
                 ? 'Disconnected from local daemon'
+              : props.lastError === NOT_REACHED
+                ? NOT_REACHED
                 : `Daemon: ${props.connection}`}
           </strong>
           {props.connection === 'connected' && hasPendingPair
@@ -956,9 +973,11 @@ export function ConnectionGate(props: {
               ? ''
             : isPairingRefused
               ? <> — pair it again to connect over the relay</>
+            : isShareOver
+              ? <> — open a new one, or connect another way</>
             : isAuthError
               ? <> — reconnect locally or sign in with a pairing code</>
-              : props.lastError
+              : props.lastError && props.lastError !== NOT_REACHED
                 ? ` — ${props.lastError}`
                 : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
@@ -997,11 +1016,8 @@ export function ConnectionGate(props: {
                   if (res.ok) {
                     setBootStatus('');
                     props.onReconnect(defaultBrowserWsUrl(), '');
-                  } else if (res.status === 'stale-nonce') {
-                    setBootStatus('Refreshing local session…');
-                    if (!triggerGuardedLocalReauthReload({ force: true })) {
-                      setBootStatus('Local daemon restarted — reload this page to refresh your local session.');
-                    }
+                  } else if (res.status === 'refused') {
+                    setBootStatus('GoodVibes wants a pairing code or a token here');
                   } else {
                     setBootStatus('Could not reach local daemon — make sure goodvibes daemon is running');
                   }
@@ -1347,6 +1363,9 @@ export function PluginPromptModal(props: {
     setInputValue('');
     setSelectedChoice(props.prompt?.kind === 'select' ? (props.prompt.choices?.[0] ?? '') : '');
     setSubmitting(false);
+    // The next question stands where the last one was answered.
+    if (props.prompt?.kind !== 'input') dialogRef.current?.focus();
+    noteNewPlace();
   }, [props.prompt]);
 
   const submitForPrompt = async (
@@ -1390,6 +1409,7 @@ export function PluginPromptModal(props: {
         className="gv-modal"
         role="dialog"
         aria-modal="true"
+        data-modal-initial-focus="true"
         aria-label={`Plugin prompt from ${active.pluginId}`}
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}

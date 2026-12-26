@@ -18,6 +18,7 @@ import {
 } from '@goodvibes/vcs-git';
 import { isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { folderInWorktree } from './project-places.ts';
 import { projectOfFolder } from './work-project.ts';
 
 const MAX_FIRST_COMMITS = 8;
@@ -562,9 +563,8 @@ export async function arriveHandoffFolders(
       const path = join(here.path, here.inside, place.inside);
       const worktree = place.worktree && here.repoRoot ? made.get(madeKey(place.worktree, here.repoRoot)) : undefined;
       if (worktree) {
-        const worktreePath = join(worktree.worktreePath, place.inWorktree ?? '');
         // Git keeps no empty folders, and the project's may be one.
-        if (!existsSync(worktreePath)) mkdirSync(worktreePath, { recursive: true });
+        const worktreePath = place.inWorktree ? folderInWorktree(worktree.worktreePath, place.inWorktree) : worktree.worktreePath;
         return { ...project, path, worktreePath, branchName: worktree.branchName };
       }
       return { ...project, path, ...(path !== resolve(here.path) && existsSync(path) ? { worktreePath: path } : {}) };

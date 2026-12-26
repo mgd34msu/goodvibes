@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
 import { projectOfSkillsFolder } from './skill-project.ts';
@@ -651,7 +651,7 @@ export class SkillLedger {
   constructor(db?: Database) {
     this.db = db;
     if (db) {
-      db.exec(`
+      runStatements(db, `
         CREATE TABLE IF NOT EXISTS mod_skill_blobs (
           sha256 TEXT PRIMARY KEY,
           content TEXT NOT NULL,
@@ -1305,6 +1305,8 @@ export class SkillRegistry {
   private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   private readonly getProjectRoots: () => readonly string[];
   readonly ledger: SkillLedger;
+  /** Called when a skill comes, changes or goes. Not when a look through the folders finds what is known. */
+  onListChanged: (() => void) | undefined;
   get database(): Database | undefined { return this.db; }
 
   constructor(
@@ -1351,6 +1353,7 @@ export class SkillRegistry {
     this.skills.set(skillKey(skill.id, skill.project), { ...skill, reviewState });
     this.db?.query('UPDATE mod_skills SET review_state = ?, updated_at = ? WHERE project = ? AND id = ?')
       .run(reviewState, Date.now(), skill.project ?? '', skill.id);
+    this.onListChanged?.();
   }
 
   /**
@@ -1782,6 +1785,7 @@ export class SkillRegistry {
           sourcePath: safePath,
         });
       }
+      if (!existing || bodyChanged || existing.reviewState !== skill.reviewState) this.onListChanged?.();
       found.push(skill);
     }
     return found;
@@ -2082,6 +2086,7 @@ export class SkillRegistry {
       sourceTier: 'db',
       sourcePath: skill.path,
     });
+    this.onListChanged?.();
     return this.stripInlineContent(skill);
   }
 
@@ -2101,6 +2106,7 @@ export class SkillRegistry {
     this.skills.set(skillKey(id, existing.project), updated);
     this.db?.query('UPDATE mod_skills SET enabled = ?, review_state = ?, updated_at = ? WHERE project = ? AND id = ?')
       .run(updated.enabled ? 1 : 0, updated.reviewState, Date.now(), existing.project ?? '', id);
+    this.onListChanged?.();
     return this.stripInlineContent(updated);
   }
 
@@ -2127,6 +2133,7 @@ export class SkillRegistry {
         sourceTier: existing?.sourceTier ?? 'db',
         sourcePath: existing?.path ?? `db://mod_skills/${id}`,
       });
+      this.onListChanged?.();
     }
     return deleted;
   }
@@ -2257,6 +2264,7 @@ export class SkillRegistry {
       ...(reason ? { reason } : {}),
       rollbackOfEntryId: entry.entryId,
     });
+    this.onListChanged?.();
 
     return {
       rolledBackEntryId: entry.entryId,
@@ -2458,6 +2466,7 @@ export function createSkillsModule(
     setup(ctx) {
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_SKILLS_OWNED_TABLES);
       const reg = getRegistry();
+      reg.onListChanged = () => ctx.listChanged?.('skills');
       reg.registerTrustedUserDataDir(options?.dataDir);
       const emitCatalog = (action: string): void => { publishSkillsCatalogEvent(ctx, action, reg.list({ onlyEnabled: true }).length); };
       disposeCurator?.();

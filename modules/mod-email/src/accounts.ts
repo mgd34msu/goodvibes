@@ -4,14 +4,16 @@ import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   readBoundedJsonStrict,
+  runStatements,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { AccountRequest } from './api-attachments.ts';
 import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './former-accounts.ts';
 import { parseRecipients } from './headers-and-attachments.ts';
+import { sendWithOutlook, type MailLine, type Sending } from './mail-handover.ts';
 import { dropWalks, MAIL_WALKS_DDL, openGap } from './mail-walks.ts';
-import { sanitizeMimeContentType, sanitizeMimeFilename, type MimeAttachmentSpec } from './mime.ts';
-import { buildContainedUrl, pinnedEmailHttpsFetch } from './pinned-transport.ts';
+import type { OutgoingFile } from './mime.ts';
+import { buildContainedUrl, orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
@@ -54,10 +56,6 @@ const SIGN_IN_AT = { 'gmail-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as 
 export class SignInOverError extends Error {}
 
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-const MAX_GRAPH_ATTACHMENTS_PER_EMAIL = 10;
-const MAX_GRAPH_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function assertSafeTenantId(raw: string): string {
   const trimmed = raw.trim();
@@ -229,7 +227,7 @@ export class EmailAccountRegistry {
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
-    this.db.exec(EMAIL_ACCOUNTS_DDL);
+    runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
   }
 
@@ -720,11 +718,11 @@ export class EmailAccountRegistry {
     accountId: string,
     provider: 'gmail-oauth' | 'msgraph-oauth',
     signal?: AbortSignal,
-  ): Promise<(url: string, init: { readonly method?: string | undefined; readonly headers?: Record<string, string>; readonly body?: string; readonly signal?: AbortSignal | undefined }) => Promise<Response>> {
+  ): Promise<(url: string, init: MailRequestInit) => Promise<Response>> {
     let token = await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal);
     return async (url, init) => {
       const askWith = async (accessToken: string): Promise<Response | null> => {
-        const resp = await this.publicHttpsRequest(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${accessToken}` } });
+        const resp = await orLost(this.publicHttpsRequest(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${accessToken}` } }));
         if (resp.status !== 401) return resp;
         await resp.body?.cancel().catch(() => {});
         return null;
@@ -739,15 +737,7 @@ export class EmailAccountRegistry {
     };
   }
 
-  private publicHttpsRequest(
-    rawUrl: string,
-    init: {
-      readonly method?: string | undefined;
-      readonly headers?: Record<string, string> | undefined;
-      readonly body?: string | undefined;
-      readonly signal?: AbortSignal | undefined;
-    },
-  ): Promise<Response> {
+  private publicHttpsRequest(rawUrl: string, init: MailRequestInit): Promise<Response> {
     const signals = [this.disposeSignal, init.signal].filter((s) => s !== undefined);
     return pinnedEmailHttpsFetch(rawUrl, this.fetchImpl, this.dnsLookupFn, {
       ...init,
@@ -908,22 +898,25 @@ export class EmailAccountRegistry {
     return (url, within, method) => request(url, { method, signal: within });
   }
 
-  /** Hands a mail to Gmail. */
-  async postToGmail(accountId: string, url: string, body: string, signal: AbortSignal): Promise<Response> {
-    const request = await this.signedIn(accountId, 'gmail-oauth', signal);
-    return request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal });
+  /** For handing a mail to the service of an account. */
+  async mailLine(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', { signal, onLastStep }: Sending): Promise<MailLine> {
+    return {
+      ask: await this.signedIn(accountId, provider, signal),
+      askOpenly: (url, init) => orLost(this.publicHttpsRequest(url, init)),
+      signal,
+      onLastStep,
+    };
   }
 
-  /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
-  async sendViaMicrosoftGraph(accountId: string, params: {
+  /** Sends a mail with Outlook from a registered `msgraph-oauth` account. */
+  async sendViaMicrosoftGraph(accountId: string, params: Sending & {
     /** One or several addresses, with or without names. */
     readonly to: string;
     readonly subject: string;
     readonly body: string;
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
-    readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-    readonly signal?: AbortSignal | undefined;
+    readonly files?: readonly OutgoingFile[] | undefined;
   }): Promise<{ readonly messageId: string }> {
     const assertNoControlChars = (value: string, label: string): string => {
       if (/[\r\n\0]/.test(value)) {
@@ -943,41 +936,7 @@ export class EmailAccountRegistry {
     const safeReferences = params.references !== undefined
       ? params.references.map((r) => assertNoControlChars(r, 'references')).filter(Boolean)
       : undefined;
-    const rawAttachments = params.attachments ?? [];
-    if (rawAttachments.length > MAX_GRAPH_ATTACHMENTS_PER_EMAIL) {
-      throw new Error(`Too many email attachments (${rawAttachments.length}; maximum allowed is ${MAX_GRAPH_ATTACHMENTS_PER_EMAIL})`);
-    }
-    let totalAttachmentBytes = 0;
-    const maxBase64Chars = Math.ceil((MAX_GRAPH_ATTACHMENT_BYTES * 4) / 3) + 4;
-    const attachments = rawAttachments.map((att) => {
-      const safeFilename = sanitizeMimeFilename(assertNoControlChars(att.filename, 'attachment filename'));
-      const safeContentType = sanitizeMimeContentType(assertNoControlChars(att.contentType || 'application/octet-stream', 'attachment content-type'));
-      if (/\0/.test(att.contentBase64)) {
-        throw new Error(`Email attachment "${safeFilename}" contains invalid control characters in base64 content`);
-      }
-      const cleanB64 = att.contentBase64.replace(/\s+/g, '');
-      if (cleanB64.length > 0 && (cleanB64.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleanB64))) {
-        throw new Error(`Email attachment "${safeFilename}" contains invalid base64 content`);
-      }
-      if (cleanB64.length > maxBase64Chars) {
-        throw new Error(`Email attachment "${safeFilename}" exceeds maximum allowed size (${MAX_GRAPH_ATTACHMENT_BYTES} bytes)`);
-      }
-      const sizeBytes = Buffer.from(cleanB64, 'base64').byteLength;
-      if (sizeBytes > MAX_GRAPH_ATTACHMENT_BYTES) {
-        throw new Error(`Email attachment "${safeFilename}" exceeds maximum allowed size (${MAX_GRAPH_ATTACHMENT_BYTES} bytes)`);
-      }
-      totalAttachmentBytes += sizeBytes;
-      if (totalAttachmentBytes > MAX_GRAPH_TOTAL_ATTACHMENT_BYTES) {
-        throw new Error(`Aggregate email attachments exceed maximum allowed total size (${MAX_GRAPH_TOTAL_ATTACHMENT_BYTES} bytes)`);
-      }
-      return {
-        '@odata.type': '#microsoft.graph.fileAttachment',
-        name: safeFilename,
-        contentType: safeContentType,
-        contentBytes: cleanB64,
-      };
-    });
-    const request = await this.signedIn(accountId, 'msgraph-oauth', params.signal);
+    const line = await this.mailLine(accountId, 'msgraph-oauth', params);
     // Microsoft Graph `/v1.0/me/sendMail` restricts `internetMessageHeaders` strictly to `x-`/`X-` headers;
     // standard RFC 5322 threading headers (`In-Reply-To`, `References`) must use MAPI `singleValueExtendedProperties`.
     const singleValueExtendedProperties: Array<{ readonly id: string; readonly value: string }> = [];
@@ -987,23 +946,12 @@ export class EmailAccountRegistry {
     if (safeReferences && safeReferences.length > 0) {
       singleValueExtendedProperties.push({ id: 'String 0x1039', value: safeReferences.join(' ') });
     }
-    const resp = await request('https://graph.microsoft.com/v1.0/me/sendMail', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      signal: params.signal,
-      body: JSON.stringify({
-        message: {
-          subject: safeSubject,
-          body: { contentType: 'Text', content: params.body },
-          toRecipients,
-          ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
-          ...(attachments.length > 0 ? { attachments } : {}),
-        },
-        saveToSentItems: true,
-      }),
-    });
-    await resp.body?.cancel().catch(() => {});
-    if (!resp.ok) throw new Error(`Microsoft Graph sendMail failed: HTTP ${resp.status}`);
+    await sendWithOutlook(line, this.getAccount(accountId)?.emailAddress, {
+      subject: safeSubject,
+      body: { contentType: 'Text', content: params.body },
+      toRecipients,
+      ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
+    }, params.files ?? []);
     return { messageId: `msgraph-${randomUUID().slice(0, 12)}` };
   }
 }

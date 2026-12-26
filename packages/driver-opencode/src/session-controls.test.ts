@@ -1,8 +1,37 @@
 import { describe, expect, test } from 'bun:test';
 import { OpenCodeAgentDriver } from './index.ts';
+import type { OpenCodeServer } from './session-controls.ts';
+import { takeBack } from './take-back.ts';
 
 describe('OpenCodeAgentDriver steer and rewind', () => {
-  test('steers through prompt_async and rewinds by forking at the message', async () => {
+  test('takes back a message and what came after it, the newest first, and nothing when the message is unknown', async () => {
+    const stored = Array.from({ length: 25 }, (_, at) => `msg_${at}`);
+    const server: OpenCodeServer = {
+      baseClean: 'http://127.0.0.1:41904',
+      headers: {},
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input));
+        if (init?.method === 'DELETE') {
+          const id = url.pathname.split('/').at(-1);
+          expect(id).toBe(stored.at(-1));
+          stored.pop();
+          return Response.json(true);
+        }
+        const end = Number(url.searchParams.get('before') ?? stored.length);
+        const begin = Math.max(0, end - Number(url.searchParams.get('limit')));
+        const messages = stored.slice(begin, end).map((id) => ({ info: { id }, parts: [] }));
+        return Response.json(messages, begin > 0 ? { headers: { 'x-next-cursor': String(begin) } } : {});
+      },
+    };
+    const from = (messageId: string) => takeBack(server, { remoteSessionId: 'oc_1', messageId, permission: [] });
+
+    expect(await from('msg_other')).toBeUndefined();
+    expect(stored).toHaveLength(25);
+    expect((await from('msg_3'))?.sessionId).toBe('oc_1');
+    expect(stored).toEqual(['msg_0', 'msg_1', 'msg_2']);
+  });
+
+  test('steers through prompt_async, and rewinds by forking at the message where OpenCode cannot delete one', async () => {
     const calls: Array<{ readonly method: string; readonly path: string; readonly body?: string | undefined }> = [];
     let releaseMessage!: () => void;
     const messageHeld = new Promise<void>((r) => {

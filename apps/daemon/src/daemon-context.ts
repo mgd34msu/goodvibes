@@ -46,6 +46,7 @@ import type {
 } from '@goodvibes/mod-remote-access';
 import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { Recordings } from '@goodvibes/mod-voice';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import type { WorkflowEngine } from '@goodvibes/mod-workflows';
 import type {
@@ -95,6 +96,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
@@ -430,6 +432,8 @@ export interface DaemonLiveServices {
   powerManager: PowerManager | null;
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
+  /** The dictations that are kept, while the voice module is on. */
+  recordings: Recordings | null;
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;
@@ -579,6 +583,7 @@ export interface DaemonContext {
   readonly hasOsContainment: () => boolean;
   /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
   readonly isSandboxOff: () => boolean;
+  readonly projectPlaces: ProjectPlaces;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;

@@ -16,7 +16,7 @@ import {
   HOST_ROUTE_TIERS,
   type HostModalEntry,
 } from '../modals/hosts.ts';
-import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
@@ -171,7 +171,7 @@ function refreshHostsIntoModal(
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = failure(err, 'Refresh failed');
+      wm.statusNotice = listNotLoaded(err);
       actions.renderNow();
     });
 }
@@ -234,6 +234,7 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
   actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.followCommits();
   actions.renderNow();
 }
 
@@ -348,6 +349,8 @@ export function handleHostsModalKey(
     const removeId = wm.confirmRemoveId;
     if (nav === 'choose' || ev.name === 'y' || ev.char === 'y' || ev.char === 'Y') {
       wm.confirmRemoveId = undefined;
+      // The next computer stands in its place then, and Enter would connect to it.
+      const spendAgain = tui.onePress.spend();
       const hostGen = tui.hostGen;
       const removePromise = tui.deps.removeHostProfile
         ? Promise.resolve(tui.deps.removeHostProfile(removeId))
@@ -355,6 +358,7 @@ export function handleHostsModalKey(
       void removePromise
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+          spendAgain();
           refreshHostsIntoModal(tui, actions, wm, `Removed saved profile "${sanitizeDisplayText(removeId)}"`);
         })
         .catch((err) => {

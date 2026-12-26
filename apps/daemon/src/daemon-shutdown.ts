@@ -6,7 +6,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, HeldHomeLock, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { RelayReachabilityController } from '@goodvibes/mod-remote-access';
-import { commandsEnded } from '@goodvibes/sandbox';
+import { commandsEnded, type WrittenFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   stopAllBackgroundProcesses,
@@ -29,6 +29,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { ProjectPlaces } from './project-places.ts';
 import { SYSTEMD_UNIT } from './service-entry.ts';
 import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
@@ -38,7 +39,9 @@ const MODULES_END_WITHIN_MS = 60_000;
 
 export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
+  writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
+  projectPlaces: ProjectPlaces | null;
   secrets: EncryptedSecretsStore | null;
   decisionLog: SqliteDecisionLog | null;
   engine: SessionEngine | null;
@@ -73,7 +76,9 @@ export interface DaemonCleanupRefs {
 export function createEmptyCleanupRefs(): DaemonCleanupRefs {
   return {
     homeLock: null,
+    writtenFolders: null,
     sink: null,
+    projectPlaces: null,
     secrets: null,
     decisionLog: null,
     engine: null,
@@ -267,7 +272,7 @@ export function createDaemonStopper(deps: {
             deviceId: pending.deviceId,
             command: pending.command,
             ok: false,
-            error: 'Daemon shutting down before device result was received',
+            error: 'GoodVibes was closed before an answer came from the phone.',
             completedAt: shutdownAt,
           });
         } catch { /* ignore */ }
@@ -334,6 +339,7 @@ export function createDaemonStopper(deps: {
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
       try { await sink.closeAsync(); } catch { /* ignore */ }
+      cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
       // Last, because everything is stored now, however long this takes.
@@ -347,6 +353,7 @@ export function createDaemonStopper(deps: {
           }
         } catch { /* ignore */ }
       }
+      try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
       try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
     })();
     return stopPromise;
@@ -420,7 +427,7 @@ export async function cleanupFailedStartup(deps: {
           deviceId: pending.deviceId,
           command: pending.command,
           ok: false,
-          error: 'Daemon startup failed before device result was received',
+          error: 'GoodVibes was closed before an answer came from the phone.',
           completedAt: abortAt,
         });
       } catch { /* ignore */ }
@@ -481,8 +488,10 @@ export async function cleanupFailedStartup(deps: {
   try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
+  cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
+  try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
   await endRestOfUnit(SYSTEMD_UNIT).catch(() => {});
   try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
 }

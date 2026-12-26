@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_KNOWLEDGE_EDGES_DDL, MOD_KNOWLEDGE_NODES_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { normalizeAlias } from './alias.ts';
 
 const MOD_KNOWLEDGE_V1_DDL = `
@@ -81,6 +81,15 @@ const MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL = `
   UPDATE mod_knowledge_work_plan_tasks SET written_by = 'owner' WHERE written_by GLOB 'device:*';
 `;
 
+function giveOwnersTheirNotes(db: Database): void {
+  // SQLite refuses to change a note that an empty search index does not know.
+  const counts = db.query<{ notes: number; indexed: number }, []>(
+    'SELECT (SELECT COUNT(*) FROM mod_knowledge_nodes) AS notes, (SELECT COUNT(*) FROM mod_knowledge_fts_docsize) AS indexed',
+  ).get()!;
+  if (counts.notes !== counts.indexed) db.exec("INSERT INTO mod_knowledge_fts(mod_knowledge_fts) VALUES ('rebuild')");
+  runStatements(db, MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL);
+}
+
 const ALIAS_ROWS_SQL = 'SELECT alias_norm, space, alias_display FROM mod_knowledge_aliases ORDER BY created_at, rowid';
 const RENAME_ALIAS_SQL = 'UPDATE OR REPLACE mod_knowledge_aliases SET alias_norm = ? WHERE space = ? AND alias_norm = ?';
 
@@ -99,7 +108,7 @@ export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
     name: 'mod_knowledge_v1_baseline',
     checksumSource: `${MOD_KNOWLEDGE_V1_DDL}\n-- additive-v1:written_by\n${MOD_KNOWLEDGE_V1_INDEXES}`,
     up(db: Database): void {
-      db.exec(MOD_KNOWLEDGE_V1_DDL);
+      runStatements(db, MOD_KNOWLEDGE_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_knowledge_nodes)').all().map((c) => c.name));
       if (!cols.has('written_by')) {
         db.exec('ALTER TABLE mod_knowledge_nodes ADD COLUMN written_by TEXT');
@@ -110,16 +119,14 @@ export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
       if (!wpCols.has('written_by')) {
         db.exec('ALTER TABLE mod_knowledge_work_plan_tasks ADD COLUMN written_by TEXT');
       }
-      db.exec(MOD_KNOWLEDGE_V1_INDEXES);
+      runStatements(db, MOD_KNOWLEDGE_V1_INDEXES);
     },
   },
   {
     version: 2,
     name: 'mod_knowledge_v2_own_device_writers',
     checksumSource: MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL,
-    up(db: Database): void {
-      db.exec(MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL);
-    },
+    up: giveOwnersTheirNotes,
   },
   {
     // Up to 4.4.0 only a to z and the digits 0 to 9 of an alias counted: "Café Müller" was stored as "caf m ller".
@@ -134,5 +141,12 @@ export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
     name: 'mod_knowledge_v4_signs_in_aliases',
     checksumSource: `alias_norm := the words of alias_display with their signs; newest wins\n${ALIAS_ROWS_SQL}\n${RENAME_ALIAS_SQL}`,
     up: findAliasesByTheirName,
+  },
+  {
+    // 4.4.0 took the second update for done when a statement of it had failed.
+    version: 5,
+    name: 'mod_knowledge_v5_own_device_writers_again',
+    checksumSource: MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL,
+    up: giveOwnersTheirNotes,
   },
 ];

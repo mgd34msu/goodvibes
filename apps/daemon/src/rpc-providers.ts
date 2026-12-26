@@ -1099,7 +1099,7 @@ export function registerProviderRpcs(
     method: 'plugins.listPanels',
     riskClass: 'read',
     exposure: 'ui',
-    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden', stepUp: 'never' },
+    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden' },
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {

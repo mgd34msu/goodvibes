@@ -444,12 +444,15 @@ export interface OwnerProfileStoreOptions {
 }
 
 export class OwnerProfileStore {
+  /** Called when the profile or a note changes. */
+  onListChanged: (() => void) | undefined;
+
   constructor(
     private readonly db: Database,
     private readonly options?: OwnerProfileStoreOptions,
   ) {
+    this.db.exec(MOD_OWNER_PROFILE_DDL);
     this.db.exec(`
-      ${MOD_OWNER_PROFILE_DDL}
       CREATE TABLE IF NOT EXISTS mod_owner_profile_notes (
         id TEXT PRIMARY KEY,
         section TEXT NOT NULL,
@@ -459,8 +462,8 @@ export class OwnerProfileStore {
         deleted_at INTEGER,
         created_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC);
     `);
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC)');
   }
 
   private hasSessionsTable(): boolean {
@@ -548,6 +551,7 @@ export class OwnerProfileStore {
         aliases_json = excluded.aliases_json,
         updated_at = excluded.updated_at
     `).run(displayName, email ?? null, phone ?? null, timezone ?? null, JSON.stringify(aliases), updatedAt);
+    this.onListChanged?.();
     return {
       displayName,
       ...(email !== undefined ? { email } : {}),
@@ -601,6 +605,7 @@ export class OwnerProfileStore {
     this.db.query(
       'INSERT INTO mod_owner_profile_notes (id, section, text, disclosure, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(id, input.section, text, disclosure, provenance ?? null, createdAt);
+    this.onListChanged?.();
     return { id, section: input.section, text, disclosure, ...(provenance ? { provenance } : {}), createdAt };
   }
 
@@ -634,6 +639,7 @@ export class OwnerProfileStore {
     if (!targetId) return { undoneId: null };
     const changed = this.db.query('UPDATE mod_owner_profile_notes SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
       .run(Date.now(), targetId).changes;
+    if (changed > 0) this.onListChanged?.();
     return { undoneId: changed > 0 ? targetId : null };
   }
 
@@ -894,6 +900,7 @@ export function createOwnerProfileModule(
     setup(ctx) {
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_owner_profile', 'mod_owner_profile_notes']);
+      getStore().onListChanged = () => ctx.listChanged?.('owner');
       onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'owner.get',

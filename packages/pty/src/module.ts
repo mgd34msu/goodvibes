@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { MAX_PTY_WRITE_BYTES, type PtyAccessContext, PtyManager } from './manager.ts';
+import { type PtyAccessContext, PtyManager } from './manager.ts';
 
 export interface CreatePtyModuleOptions {
   /** Optional caller principal/session/workspace resolver forwarded to `PtyManager` on every RPC call. */
@@ -12,10 +12,10 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
   return defineModule({
     manifest: {
       id: 'pty',
-      name: 'Integrated Terminal (PTY)',
+      name: 'Terminal',
       version: '4.4.0',
       kind: 'core',
-      description: 'Real kernel pseudo-terminal sessions with live SIGWINCH resize embedded in WebUI, Desktop, and CLI',
+      description: 'Shells in the web and desktop app',
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],
     },
     setup(ctx) {
@@ -36,7 +36,7 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
         method: 'pty.write',
         riskClass: 'exec',
         description: 'Write input to an interactive terminal',
-        inputSchema: z.object({ ptyId: z.string().min(1), data: z.string().max(MAX_PTY_WRITE_BYTES) }),
+        inputSchema: z.object({ ptyId: z.string().min(1), data: z.string() }),
         handler: async (p) => {
           manager.write(p.ptyId, p.data, caller());
           return { ok: true };

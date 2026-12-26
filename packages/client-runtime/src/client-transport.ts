@@ -14,6 +14,7 @@ import {
   dialSseRoute,
   scheduleSseReconnect,
 } from './client-sse.ts';
+import { isNotReached, NOT_REACHED, NotReachedError } from './not-reached.ts';
 import {
   relayDialer,
   validateClientRelayUrl,
@@ -27,6 +28,7 @@ import {
   getRouteKey,
   type ClientRoute,
 } from './routes.ts';
+import { shareSubprotocols } from './share-sign-in.ts';
 import {
   buildRelativeSsePath,
   computeReconnectDelayMs,
@@ -121,7 +123,7 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       resolvePendingPongWaiters(ctx, false);
       resetChunkState(ctx.chunkState);
       for (const p of ctx.pendingRpc.values()) {
-        p.reject(new Error('WebSocket disconnected'));
+        p.reject(new NotReachedError());
       }
       ctx.pendingRpc.clear();
       if (ctx.closed || ctx.options.reconnect === false) {
@@ -130,7 +132,7 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       }
       if (ctx.activeRoute) {
         ctx.routeSelector.markFailed(getRouteKey(ctx.activeRoute), {
-          reason: 'WebSocket disconnected',
+          reason: NOT_REACHED,
           environmentId: ctx.environmentId,
         });
       }
@@ -405,6 +407,7 @@ export async function dialWsRoute(
     let settled = false;
     let ws: WebSocket;
     try {
+      protocols ??= shareSubprotocols(ctx.options, deriveHttpBaseUrl(route.url, route.httpBaseUrl));
       ws = routeToken && !hasBrowserWindow()
         ? createWebSocketWithHeaders(WsCtor, targetUrl, { Authorization: `Bearer ${routeToken}` })
         : protocols && protocols.length > 0
@@ -440,13 +443,13 @@ export async function dialWsRoute(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`WebSocket failed to open (${route.url})`));
+      reject(new NotReachedError(new Error(`WebSocket failed to open (${route.url})`)));
     }, { once: true });
     ws.addEventListener('close', () => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`WebSocket closed before open (${route.url})`));
+      reject(new NotReachedError(new Error(`WebSocket closed before open (${route.url})`)));
     }, { once: true });
   });
 }
@@ -527,7 +530,7 @@ export function adoptConnectedWebSocket(
     resolvePendingPongWaiters(ctx, false);
     resetChunkState(ctx.chunkState);
     for (const p of ctx.pendingRpc.values()) {
-      p.reject(new Error('WebSocket disconnected'));
+      p.reject(new NotReachedError());
     }
     ctx.pendingRpc.clear();
     if (ctx.closed || ctx.options.reconnect === false) {
@@ -535,14 +538,14 @@ export function adoptConnectedWebSocket(
       return;
     }
     ctx.routeSelector.markFailed(getRouteKey(route), {
-      reason: 'WebSocket disconnected',
+      reason: NOT_REACHED,
       environmentId: ctx.environmentId,
     });
     scheduleMultiRouteReconnect(ctx);
   });
   ws.addEventListener('error', () => {
     if (ctx.ws !== ws) return;
-    ctx.setState({ ...ctx.state, lastError: 'WebSocket connection error' });
+    ctx.setState({ ...ctx.state, lastError: NOT_REACHED });
   });
   try {
     if (!begun) ctx.sendFrame(subscribeFrame(ctx));
@@ -644,6 +647,18 @@ async function connectSpecificRoute(
   }
 }
 
+interface RouteFailure {
+  readonly route: ClientRoute;
+  readonly err: unknown;
+}
+
+/** When none of the routes led to the service: what each of them said, unless that was the same everywhere. */
+function noRouteError(failures: readonly RouteFailure[]): Error {
+  const all = failures.map(({ route, err }) => `${route.kind}(${route.url}): ${err instanceof Error ? err.message : String(err)}`);
+  const error = new Error(`All configured routes failed: ${all.join('; ')}`);
+  return failures.every(({ err }) => isNotReached(err)) ? new NotReachedError(error) : error;
+}
+
 export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise<void> {
   const startGen = ctx.connectGen;
   let candidates = ctx.routeSelector.listOrderedCandidates({
@@ -662,7 +677,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
 
   // Single candidate or explicit SSE mode -> direct sequential dial
   if (candidates.length === 1 || (ctx.options.transport === 'sse' && candidates.every((c) => c.kind !== 'relay'))) {
-    const errors: string[] = [];
+    const failures: RouteFailure[] = [];
     for (const candidate of candidates) {
       if (ctx.closed || ctx.connectGen !== startGen) {
         throw new Error('Superseded by disconnect or new connect() call');
@@ -672,15 +687,14 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
         ctx.routeSelector.markHealthy(getRouteKey(candidate), ctx.environmentId);
         return;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`${candidate.kind}(${candidate.url}): ${msg}`);
+        failures.push({ route: candidate, err });
         ctx.routeSelector.markFailed(getRouteKey(candidate), {
-          reason: msg,
+          reason: err instanceof Error ? err.message : String(err),
           environmentId: ctx.environmentId,
         });
       }
     }
-    const combined = new Error(`All configured routes failed: ${errors.join('; ')}`);
+    const combined = noRouteError(failures);
     if (!ctx.closed && ctx.connectGen === startGen) {
       ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: combined.message });
     }
@@ -747,7 +761,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
     let remainingTotal = candidates.length;
     let cancelHeadStartTimer: (() => void) | null = null;
     const controllers = new Map<ClientRoute, AbortController>();
-    const errors: string[] = [];
+    const failures: RouteFailure[] = [];
 
     const clearHeadStart = (): void => {
       if (cancelHeadStartTimer) {
@@ -791,7 +805,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
         settled = true;
         clearRaceRegistration();
         clearHeadStart();
-        reject(new Error(`All configured routes failed: ${errors.join('; ')}`));
+        reject(noRouteError(failures));
       }
     };
 
@@ -816,13 +830,12 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
             resolve(win);
           },
           (err) => {
-            const msg = err instanceof Error ? err.message : String(err);
             remainingTotal -= 1;
             if (isDirect) remainingDirect -= 1;
             if (!settled && !ctrl.signal.aborted && !ctx.closed && ctx.connectGen === startGen) {
-              errors.push(`${route.kind}(${route.url}): ${msg}`);
+              failures.push({ route, err });
               ctx.routeSelector.markFailed(getRouteKey(route), {
-                reason: msg,
+                reason: err instanceof Error ? err.message : String(err),
                 environmentId: ctx.environmentId,
               });
             }
@@ -1007,6 +1020,7 @@ function attachSocket(
   let ws: WebSocket;
   try {
     const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
+    protocols ??= shareSubprotocols(ctx.options, ctx.resolveCurrentHttpBaseUrl());
     ws = routeToken && !hasBrowserWindow()
       ? createWebSocketWithHeaders(WsCtor, buildWsUrl(ctx), { Authorization: `Bearer ${routeToken}` })
       : protocols && protocols.length > 0
@@ -1028,15 +1042,16 @@ function attachSocket(
         },
         (sseErr) => {
           const sseMsg = sseErr instanceof Error ? sseErr.message : String(sseErr);
+          const lastError = isNotReached(sseErr) ? NOT_REACHED : `${msg}; SSE fallback failed: ${sseMsg}`;
           if (rejectPending) {
             if (!ctx.closed && ctx.connectGen === expectedGen) {
-              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: `${msg}; SSE fallback failed: ${sseMsg}` });
+              ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
             }
             rejectPending(sseErr instanceof Error ? sseErr : new Error(sseMsg));
             return;
           }
           if (ctx.closed || ctx.connectGen !== expectedGen) return;
-          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: `${msg}; SSE fallback failed: ${sseMsg}` });
+          ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
           scheduleSseReconnect(ctx);
         },
       );
@@ -1168,14 +1183,14 @@ function attachSocket(
     resolvePendingPongWaiters(ctx, false);
     resetChunkState(ctx.chunkState);
     for (const p of ctx.pendingRpc.values()) {
-      p.reject(new Error('WebSocket disconnected'));
+      p.reject(new NotReachedError());
     }
     ctx.pendingRpc.clear();
     if (singleAttempt && ctx.openReject) {
       const rej = ctx.openReject;
       ctx.openResolve = null;
       ctx.openReject = null;
-      rej(new Error('WebSocket failed to connect'));
+      rej(new NotReachedError());
       return;
     }
     if (!ctx.closed && ctx.options.transport === 'auto' && (!ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2)) {
@@ -1208,14 +1223,14 @@ function attachSocket(
         const rej = ctx.openReject;
         ctx.openResolve = null;
         ctx.openReject = null;
-        rej(new Error('WebSocket failed to connect'));
+        rej(new NotReachedError());
       }
       ctx.setState({ ...ctx.state, connection: 'disconnected' });
       return;
     }
     if (ctx.activeRoute) {
       ctx.routeSelector.markFailed(getRouteKey(ctx.activeRoute), {
-        reason: 'WebSocket disconnected',
+        reason: NOT_REACHED,
         environmentId: ctx.environmentId,
       });
     }
@@ -1243,7 +1258,7 @@ function attachSocket(
 
   ws.addEventListener('error', () => {
     if (ctx.ws !== ws) return;
-    ctx.setState({ ...ctx.state, lastError: 'WebSocket connection error' });
+    ctx.setState({ ...ctx.state, lastError: NOT_REACHED });
   });
 }
 

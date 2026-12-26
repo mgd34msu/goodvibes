@@ -1,6 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
@@ -15,7 +16,9 @@ import {
 import {
   consumePairingFragment, defaultSameOriginWsUrl, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
+import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
+import { lazy, loadPart } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -23,6 +26,7 @@ import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
+import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
 import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
@@ -249,6 +253,7 @@ const ImportConversations = lazy(() => import('./components/ImportConversations.
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
+const PhoneAnswers = lazy(() => import('./components/PhoneAnswers.tsx').then((m) => ({ default: m.PhoneAnswers })));
 const PluginPageView = lazy(() => import('./components/PluginPageView.tsx').then((m) => ({ default: m.PluginPageView })));
 const SettingsModal = lazy(() => import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })));
 const WorkView = lazy(() => import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })));
@@ -316,13 +321,18 @@ export function App() {
   const [pendingShareToken, setPendingShareToken] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const extracted = extractShareTokenFromLocation(window.location);
-    if (!extracted) return null;
+    if (!extracted) {
+      // Loaded anew before the link was checked, which is no longer in the address.
+      if (sharePageState() === 'opened') setSharePageState(undefined);
+      return null;
+    }
     try {
       window.history.replaceState(null, '', extracted.cleanedUrl);
     } catch {
       // Restricted history API
     }
     initialPairPendingRef.current = true;
+    setSharePageState('opened');
     return extracted.token;
   });
   const [sharePasscodePrompt, setSharePasscodePrompt] = useState<{
@@ -413,8 +423,6 @@ export function App() {
     rawClientRef,
     activeEnvIdRef,
     hostEpochRef,
-    activeEnvId,
-    hostEpoch,
   });
 
   const onConnectResetUi = useCallback((opts: {
@@ -507,6 +515,7 @@ export function App() {
     clientStore,
     poolEnvironments,
     poolRef,
+    clientOfMachine,
     signedOut,
     activePhoneExecutor,
     pluginStatuses,
@@ -546,6 +555,7 @@ export function App() {
   });
 
   useBegunUpdate(activeClientState, notify);
+  useBegunCommits(activeClientState, activeEnvId, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,
@@ -560,6 +570,7 @@ export function App() {
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
+  const failedModules = useClientStore(clientStore, (state) => state.failedModules);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -778,6 +789,13 @@ export function App() {
     notify,
   });
 
+  /** The link this page was opened with doesn't let it in. It goes on as any other page. */
+  const leaveShareLink = useCallback((): void => {
+    initialPairPendingRef.current = false;
+    if (sharePageState() === 'opened') setSharePageState(undefined);
+    setSharePasscodePrompt(null);
+  }, []);
+
   // Redeem guest share links (`#/share/<token>`, `?share=<token>`, `/share/<token>`) via JSON POST
   const submitShareRedeem = useCallback(async (token: string, passcode?: string): Promise<void> => {
     setShareRedeemBusy(true);
@@ -789,22 +807,22 @@ export function App() {
         setSharePasscodeInput('');
         setGuestShareBanner(outcome);
         pendingGuestSessionIdRef.current = outcome.sessionId;
-        handleReconnect(defaultSameOriginWsUrl(), '');
+        if (outcome.expiresAt !== undefined) keepShareSignIn(outcome.expiresAt);
+        handleReconnect(defaultSameOriginWsUrl(), '', true);
         setActiveSessionId(outcome.sessionId);
         setDestination('chat');
         notify(`Joined shared session (${outcome.role})`, 'success');
       } else if (outcome.needsPasscode) {
         setSharePasscodePrompt({ token, message: outcome.message });
       } else {
-        initialPairPendingRef.current = false;
-        setSharePasscodePrompt(null);
+        leaveShareLink();
         setShareRedeemError(outcome.message);
         notify(outcome.message, 'error');
       }
     } finally {
       setShareRedeemBusy(false);
     }
-  }, [handleReconnect, notify]);
+  }, [handleReconnect, leaveShareLink, notify]);
 
   useEffect(() => {
     if (!pendingShareToken) return;
@@ -1148,7 +1166,7 @@ export function App() {
   }, []);
 
   const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
-    const { executeAppSlashCommand } = await import('./app/commands-and-palette.ts');
+    const { executeAppSlashCommand } = await loadPart(() => import('./app/commands-and-palette.ts'));
     return executeAppSlashCommand(raw, {
       client: clientRef.current,
       callRpc: callWithStepUp,
@@ -1420,8 +1438,7 @@ export function App() {
             className="gv-btn"
             disabled={shareRedeemBusy}
             onClick={() => {
-              initialPairPendingRef.current = false;
-              setSharePasscodePrompt(null);
+              leaveShareLink();
               setSharePasscodeInput('');
             }}
           >
@@ -1576,6 +1593,13 @@ export function App() {
 
           {shareBanners}
 
+          {connection === 'connected' && failedModules !== undefined && failedModules.length > 0 && (
+            <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
+              <div>{failedModules.map((failed) => <div key={failed.id}>{failedModuleText(failed)}</div>)}</div>
+              <button type="button" className="gv-btn" onClick={() => openSettingsTab('modules')}>Open Modules</button>
+            </div>
+          )}
+
           {workspaceTrustPrompt && connection === 'connected' && (
             <div
               className="gv-banner"
@@ -1698,7 +1722,7 @@ export function App() {
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                     usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-                      const machine = poolRef.current?.getClient(environmentId);
+                      const machine = clientOfMachine(environmentId);
                       return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
                     })}
                     onOpenConversation={(id, environmentId) => {
@@ -2114,7 +2138,13 @@ export function App() {
         </Suspense>
       )}
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast}>
+        {activePhoneExecutor && clientRef.current && (
+          <Suspense fallback={null}>
+            <PhoneAnswers client={clientRef.current} executor={activePhoneExecutor} onNotify={notify} />
+          </Suspense>
+        )}
+      </ToastStack>
       </OpenImport.Provider>
       </ClientStoreContext.Provider>
     </ErrorBoundary>

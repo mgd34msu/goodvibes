@@ -6,10 +6,10 @@ import { loadConnections, removeConnection, saveConnection, testConnection } fro
 import {
   CONNECTION_FORMAT_NAMES,
   CONNECTION_FORMATS,
-  connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
   connectionNameProblem,
+  connectionStateLine,
   keyLeftLine,
   typedModels,
   type Connection,
@@ -46,10 +46,14 @@ export interface ConnectionScreen extends Pages<ConnectionPage, ConnectionVisit>
   /** The address of a new one, once it is typed. */
   address?: string | undefined;
   isSaving?: boolean | undefined;
+  /** Stops the test that runs. */
+  testing?: AbortController | undefined;
 }
 
 type Row = PagesRow<ConnectionVisit>;
 type View = PagesView<ConnectionVisit>;
+
+const REMOVED = 'This connection was removed.';
 
 class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, ConnectionScreen> {
   constructor(tui: TuiSessionState, private readonly actions: Actions, screen: ConnectionScreen) {
@@ -58,24 +62,35 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
 
   leave(notice?: string): void {
     if (this.isOver()) return;
+    this.endTest();
     const { from } = this.screen;
     from.statusNotice = notice;
     this.tui.activeWorkspaceModal = from;
     this.renderNow();
   }
 
-  /** The providers have it as it is now, also when Esc has already led back to them. */
-  private async refreshProviders(): Promise<void> {
-    const { from, connection } = this.screen;
-    const ticket = ++this.tui.modelCatalogLoadSeq;
-    from.loadTicket = ticket;
-    const providers = await this.actions.loadProvidersForModal();
-    if (this.tui.closed || this.tui.hostGen !== this.hostGen || from.loadTicket !== ticket) return;
-    const selected = filterProviderModalEntries(from.providers, from.query, from.filter)[from.selectedIndex]?.id;
-    from.providers = providers;
-    from.refreshing = false;
-    reconcileProviderSelection(from, connection?.id ?? selected);
-    if (this.tui.activeWorkspaceModal === from || !this.isOver()) this.renderNow();
+  /** Shows the connection as the service has it now. */
+  showNow(providers: ProvidersScreen['providers']): void {
+    const { screen } = this;
+    const { connection } = screen;
+    // Without the row that adds one the connections could not be read.
+    if (this.isOver() || !connection || !providers.some((entry) => entry.connection === 'new')) return;
+    const now = providers.find(({ id }) => id === connection.id)?.connection;
+    if (typeof now !== 'object') {
+      this.leave(failedNotice(REMOVED));
+      return;
+    }
+    // It was changed, here or elsewhere: what a test says of it as it was no longer counts.
+    if (now.check === 'running') this.endTest();
+    screen.connection = now;
+  }
+
+  /** False when none runs. */
+  private endTest(): boolean {
+    const { testing } = this.screen;
+    this.screen.testing = undefined;
+    testing?.abort();
+    return testing !== undefined;
   }
 
   askAddress(typed = ''): void {
@@ -107,24 +122,21 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
     if (screen.isSaving) return;
     screen.isSaving = true;
     const before = screen.connection;
-    this.say('Saving it and reading its models…');
     this.attempt(async () => {
       try {
-        const { connection, check } = await saveConnection(this.call, input);
+        const connection = await saveConnection(this.call, input);
+        this.endTest();
         screen.connection = connection;
         screen.editor = undefined;
         if (screen.path.at(-1)?.page.at === 'new') {
           screen.path.splice(0, screen.path.length, { page: { at: 'connection' }, selectedIndex: 0 });
-          const next = check.needsKey ? 'key' : check.problem === undefined ? 'test' : 'models';
-          screen.selectedIndex = connectionView(connection, screen.from).rows.findIndex(({ id }) => id === next);
+          screen.selectedIndex = 0;
         }
         const left = input.key === undefined ? keyLeftLine(before, connection) : undefined;
-        const said = `Saved. ${connectionCheckLine(check, connection.models)}${left ? ` ${left}` : ''}`;
-        this.say(check.problem === undefined ? doneNotice(said) : failedNotice(said));
+        this.say(left ? failedNotice(`Saved. ${left}`) : doneNotice('Saved.'));
       } finally {
         screen.isSaving = false;
       }
-      await this.refreshProviders();
     });
   }
 
@@ -141,23 +153,38 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
   private async readNow(): Promise<Connection | undefined> {
     const { connections } = await loadConnections(this.call);
     const now = connections.find(({ id }) => id === this.screen.connection?.id);
-    if (!now) throw new Error('This connection was removed.');
+    if (!now) throw new Error(REMOVED);
     return now;
   }
 
   test({ id }: Connection): void {
+    const { screen } = this;
+    const turn = new AbortController();
+    screen.testing = turn;
     this.say('Testing…');
     this.attempt(async () => {
-      const { works, message } = await testConnection(this.call, id);
-      this.say(works ? doneNotice(message) : failedNotice(message));
+      try {
+        const { works, message } = await testConnection(this.call, id, turn.signal);
+        if (screen.testing !== turn) return;
+        screen.testing = undefined;
+        this.say(works ? doneNotice(message) : failedNotice(message));
+      } catch (error) {
+        if (screen.testing !== turn) return;
+        screen.testing = undefined;
+        throw error;
+      }
     });
+  }
+
+  stopTest(): void {
+    if (this.endTest()) this.say('Stopped.');
   }
 
   remove({ id, name }: Connection): void {
     this.attempt(async () => {
+      this.endTest();
       await removeConnection(this.call, id);
       this.leave(doneNotice(`${name} is removed.`));
-      await this.refreshProviders();
     });
   }
 
@@ -166,17 +193,29 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
   }
 }
 
-function connectionView(connection: Connection, { providers }: ProvidersScreen): View {
-  const { id: connectionId, name, address, format, key, models, problem } = connection;
+function connectionView(connection: Connection, isTesting: boolean): View {
+  const { name, address, format, key, models, modelCount = 0, problem, check } = connection;
   const isUsable = problem === undefined;
-  const modelCount = providers.find(({ id }) => id === connectionId)?.modelCount ?? 0;
+  const state = connectionStateLine(connection);
   return {
     title: name,
-    lines: isUsable ? [] : [{ text: `Not used: ${problem}`, isWarning: true }],
+    lines: [
+      ...(isUsable ? [] : [{ text: `Not used: ${problem}`, isWarning: true }]),
+      ...(state ? [{ text: state.text, isWarning: state.isProblem }] : []),
+    ],
     rows: [
       ...(isUsable
         ? [
-            { id: 'test', label: 'Test it', run: (visit: ConnectionVisit) => visit.test(connection) },
+            isTesting
+              ? { id: 'test', label: 'Stop the test', run: (visit: ConnectionVisit) => visit.stopTest() }
+              : {
+                  id: 'test',
+                  label: 'Test it',
+                  isMuted: check === 'running',
+                  run: (visit: ConnectionVisit) => {
+                    if (check !== 'running') visit.test(connection);
+                  },
+                },
             {
               id: 'model',
               label: 'Choose one of its models…',
@@ -277,7 +316,7 @@ const NEW_VIEW: View = {
   rows: [],
 };
 
-function shownView({ path, connection, from }: ConnectionScreen): View {
+function shownView({ path, connection, testing }: ConnectionScreen): View {
   if (!connection) return NEW_VIEW;
   switch (path.at(-1)?.page.at) {
     case 'format':
@@ -285,7 +324,7 @@ function shownView({ path, connection, from }: ConnectionScreen): View {
     case 'remove':
       return removeView(connection);
     default:
-      return connectionView(connection, from);
+      return connectionView(connection, testing !== undefined);
   }
 }
 
@@ -316,6 +355,26 @@ export function openConnection(tui: TuiSessionState, actions: Actions, from: Pro
   });
 }
 
+/** Something about the connections changed, here or on another device: the screen that shows them reads them again. */
+export async function refreshConnections(tui: TuiSessionState, actions: Actions & Pick<TuiSessionActions, 'refreshOpenModelList'>): Promise<void> {
+  const open = tui.activeWorkspaceModal;
+  // What is being loaded there with a press goes on.
+  if (open?.kind === 'model' || (open?.kind === 'providers' && open.refreshing)) await actions.refreshOpenModelList?.();
+  const from = open?.kind === 'connection' ? open.from : open;
+  if (from?.kind !== 'providers' || from.refreshing) return;
+  const { hostGen } = tui;
+  const ticket = ++tui.modelCatalogLoadSeq;
+  from.loadTicket = ticket;
+  const providers = await actions.loadProvidersForModal();
+  if (tui.closed || tui.hostGen !== hostGen || from.loadTicket !== ticket) return;
+  const selected = filterProviderModalEntries(from.providers, from.query, from.filter)[from.selectedIndex]?.id;
+  from.providers = providers;
+  const shown = tui.activeWorkspaceModal;
+  reconcileProviderSelection(from, (shown?.kind === 'connection' && shown.connection?.id) || selected);
+  if (shown?.kind === 'connection') new ConnectionVisit(tui, actions, shown).showNow(providers);
+  actions.renderNow();
+}
+
 /** Esc: out of the line that is typed in, then a page back. */
 export function leaveConnection(tui: TuiSessionState, actions: Actions, screen: ConnectionScreen): void {
   const visit = new ConnectionVisit(tui, actions, screen);
@@ -334,7 +393,7 @@ export function leaveConnection(tui: TuiSessionState, actions: Actions, screen: 
 
 export function handleConnectionKey(tui: TuiSessionState, actions: Actions, screen: ConnectionScreen, ev: ModalKeyEvent, nav: ModalNav): void {
   const visit = new ConnectionVisit(tui, actions, screen);
-  if (pressOnPage(screen, shownView(screen), visit, ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, () => shownView(screen), visit, ev, nav)) actions.renderNow();
 }
 
 export function pasteIntoConnection(actions: Actions, screen: ConnectionScreen, text: string): void {

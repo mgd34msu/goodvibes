@@ -878,7 +878,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           Plugins, skills, hooks and rules you installed. None of them runs until you choose Limited or Trusted for it.
           Limited: {TRUST_MEANINGS.limited} Trusted: {TRUST_MEANINGS.trusted}
         </div>
-        <ReadingLine reading={readings['bundles']} what="What is installed" onLoad={() => void readBundles({ isByPerson: true })} />
+        <ReadingLine reading={readings['bundles']} what="The plugins and skills you installed" onLoad={() => void readBundles({ isByPerson: true })} />
         {bundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {bundles.map((b) => (
@@ -1015,7 +1015,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             }}
           />
         </Field>
-        <ReadingLine reading={readings['trust']} what="The trust you gave" onLoad={() => void readTrust({ isByPerson: true })} />
+        <ReadingLine reading={readings['trust']} what="The plugins you trust" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
           isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
         ) : (

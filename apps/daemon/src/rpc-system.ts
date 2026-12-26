@@ -623,7 +623,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'decision.drift',
     riskClass: 'read',
-    description: 'Show how the last decisions of the decision model went and how often you decided otherwise',
+    description: 'Show how the last decisions of the decision model went and how often you decided differently',
     inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
     handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
   });

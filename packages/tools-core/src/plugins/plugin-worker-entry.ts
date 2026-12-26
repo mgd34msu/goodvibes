@@ -567,18 +567,8 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
       },
       ...(opts.hasReserveEventEmit
         ? {
-            reserveEventEmit: (eventName) => {
-              const res = callMainSync({ op: 'reserveEventEmit', eventName }) as {
-                readonly inheritedDepth: number;
-                readonly reservationId: number;
-              };
-              return {
-                inheritedDepth: res.inheritedDepth,
-                release: () => {
-                  post({ type: 'release-event-reservation', reservationId: res.reservationId });
-                },
-              };
-            },
+            reserveEventEmit: (eventName) =>
+              callMainSync({ op: 'reserveEventEmit', eventName }) as { readonly inheritedDepth: number },
           }
         : {}),
       ...(opts.hasOnEventEmitted

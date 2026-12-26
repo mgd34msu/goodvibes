@@ -124,7 +124,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         /** With the files and the history of its folders. */
         includeGit: z.boolean().default(true),
       }),
-      handler: ({ sessionId, includeGit = true }, call) => saves.save(sessionId, { includeGit, signal: call.signal }),
+      handler: ({ sessionId, includeGit = true }, call) => saves.save(sessionId, { includeGit, signal: call?.signal }),
     });
 
     ctx.registerRpc({

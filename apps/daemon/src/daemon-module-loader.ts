@@ -532,6 +532,7 @@ export function populateOptInCatalog(deps: {
     db: sink.db,
     writeLarge: (write) => sink.writeLarge(write),
     writeInSteps: (writes) => sink.writeInSteps(writes),
+    readApart: (sql, params, signal) => sink.readApart(sql, params, signal),
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),

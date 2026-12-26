@@ -339,7 +339,7 @@ describe('import-v3 schema parity with owning modules', () => {
         'modules/mod-calendar/src/index.ts',
         'CalendarStore',
       );
-      const KnowledgeGraphStore = await loadStoreCtor<DisposableStore & { getGraph(): { nodes: unknown[]; edges: unknown[] } }>(
+      const KnowledgeGraphStore = await loadStoreCtor<DisposableStore & { getGraph(): Promise<{ nodes: unknown[]; edges: unknown[] }> }>(
         'modules/mod-knowledge/src/index.ts',
         'KnowledgeGraphStore',
       );
@@ -439,8 +439,9 @@ describe('import-v3 schema parity with owning modules', () => {
       );
 
       expect(calStore.get('v3_evt_1')).not.toBeNull();
-      expect(kgStore.getGraph().nodes.length).toBe(2);
-      expect(kgStore.getGraph().edges.length).toBe(1);
+      const graph = await kgStore.getGraph();
+      expect(graph.nodes.length).toBe(2);
+      expect(graph.edges.length).toBe(1);
       expect(schedStore.list().length).toBe(1);
       expect(skillReg.list().length).toBe(1);
       expect(watchReg.list().length).toBe(1);

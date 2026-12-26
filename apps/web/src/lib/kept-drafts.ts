@@ -37,11 +37,13 @@ export function storedIn(prefix: string): readonly string[] {
 /** The service whose session something was written in, if that is known. */
 export const serviceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
 
-let forgetShown = (_sessionId?: string): void => {};
+type Forget = (sessionId?: string) => void;
+const forgetters: Forget[] = [];
 /** Has `forget` called for what the page itself still holds of a session, or of all of them when none is named. */
-export function alsoForget(forget: (sessionId?: string) => void): void {
-  forgetShown = forget;
+export function alsoForget(forget: Forget): void {
+  forgetters.push(forget);
 }
+const forgetShown: Forget = (...of) => forgetters.forEach((forget) => forget(...of));
 
 export function forgetDraft(sessionId: string): void {
   for (const prefix of PREFIXES) safeRemoveLocalStorage(prefix + sessionId);

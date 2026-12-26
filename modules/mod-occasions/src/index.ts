@@ -221,7 +221,6 @@ export function resolveOccasionCadenceStage(actionKind: OccasionActionKind, days
 
 const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
 const DEFAULT_TICKER_INTERVAL_MS = 3_600_000;
-const DEFAULT_CLASSIFY_TIMEOUT_MS = 15_000;
 
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?$/;
 const DEFAULT_ON_DUE_TIMEOUT_MS = 30_000;
@@ -561,7 +560,7 @@ export class OccasionStore {
     if (!port || !existing || !title || title === existing.title || patch.subjectAttribution !== undefined || this.isSubjectSet(id)) {
       return this.edit(id, patch);
     }
-    const judged = await this.judgeSubject(port, title, patch.notes ?? existing.notes ?? '', this.classifySignal());
+    const judged = await this.judgeSubject(port, title, patch.notes ?? existing.notes ?? '');
     return this.edit(id, patch, judged);
   }
 
@@ -911,7 +910,6 @@ export class OccasionStore {
     title: string,
     notes = '',
     kind?: OccasionRecord['kind'],
-    opts?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined },
   ): Promise<{
     readonly subjectAttribution: OccasionSubjectAttribution;
     readonly actionKind: OccasionActionKind;
@@ -921,52 +919,39 @@ export class OccasionStore {
     let actionKind: OccasionActionKind = defaultActionKindForKind(kind);
     const port = this.options?.judgmentPort?.();
     if (port) {
-      const combinedSignal = this.classifySignal(opts);
-      subjectAttribution = await this.judgeSubject(port, title, notes, combinedSignal);
+      subjectAttribution = await this.judgeSubject(port, title, notes);
       this.assertNotDisposed();
-      if (!combinedSignal.aborted) {
-        try {
-          const i = await occasionInterestBattery.run(
-            port,
-            { title, notes },
-            { site: 'mod-occasions.interest', signal: combinedSignal },
-          );
-          if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
-        } catch { /* fallback to deterministic */ }
-      }
+      try {
+        const i = await occasionInterestBattery.run(
+          port,
+          { title, notes },
+          { site: 'mod-occasions.interest', signal: this.disposeController.signal },
+        );
+        if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
+      } catch { /* fallback to deterministic */ }
       this.assertNotDisposed();
     }
     return { subjectAttribution, actionKind };
   }
 
-  private classifySignal(opts?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }): AbortSignal {
-    const rawTimeout = opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
-      ? Math.floor(opts.timeoutMs)
-      : DEFAULT_CLASSIFY_TIMEOUT_MS;
-    const timeoutMs = Math.max(100, Math.min(60_000, rawTimeout));
-    const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(timeoutMs)];
-    if (opts?.signal) signals.push(opts.signal);
-    return AbortSignal.any(signals);
-  }
-
-  /** Whose date it is by the decision model, and by the title alone where the model isn't sure or gives no answer. */
+  /**
+   * Whose date it is by the decision model, and by the title alone where the model isn't sure or gives no answer. How long
+   * it may take is set with the model.
+   */
   private async judgeSubject(
     port: JudgmentPort,
     title: string,
     notes: string,
-    signal: AbortSignal,
   ): Promise<OccasionSubjectAttribution> {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    if (!signal.aborted) {
-      try {
-        const { readings: { subject } } = await occasionSubjectBattery.run(
-          port,
-          { ownerNames: [...ownerNames], title, notes },
-          { site: 'mod-occasions.subject', signal },
-        );
-        if (subject.outcome === 'act') return subject.choice;
-      } catch { /* fallback to deterministic */ }
-    }
+    try {
+      const { readings: { subject } } = await occasionSubjectBattery.run(
+        port,
+        { ownerNames: [...ownerNames], title, notes },
+        { site: 'mod-occasions.subject', signal: this.disposeController.signal },
+      );
+      if (subject.outcome === 'act') return subject.choice;
+    } catch { /* fallback to deterministic */ }
     return inferSubjectAttribution(title, ownerNames);
   }
 

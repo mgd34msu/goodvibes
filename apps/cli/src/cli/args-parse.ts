@@ -632,10 +632,8 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
           break;
         case '--max-turns': {
           const rawTurns = takeVal();
-          if (!/^\d+$/.test(rawTurns)) return fail(`Invalid --max-turns "${rawTurns}" (expected a whole number from 1 to 500)`);
-          const n = Number.parseInt(rawTurns, 10);
-          if (n < 1 || n > 500) return fail(`Invalid --max-turns "${rawTurns}" (expected a whole number from 1 to 500)`);
-          maxTurns = n;
+          if (!/^0*[1-9]\d*$/.test(rawTurns)) return fail(`Invalid --max-turns "${rawTurns}" (expected a whole number, such as 20)`);
+          maxTurns = Number(rawTurns);
           break;
         }
         case '--max-budget-usd': {

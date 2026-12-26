@@ -11,6 +11,7 @@ import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.t
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -55,11 +56,15 @@ export function AgentOnDevice({ client, call, isConnected, changes, executor, de
   useEffect(() => {
     const show = (): void => setLent(loadPhoneNodeIdentity(client, kept));
     show();
-    setTypedName(undefined);
     // Also when it was taken back somewhere else.
     window.addEventListener(LENDING_CHANGED, show);
     return () => window.removeEventListener(LENDING_CHANGED, show);
   }, [client, executor, isPrimaryHost]);
+  useOnChange([client, executor, isPrimaryHost], () => {
+    setTypedName(undefined);
+    setListed([]);
+    setEnding(undefined);
+  });
   useEffect(() => {
     const show = (): void => {
       setGrants(executor.getGrants());

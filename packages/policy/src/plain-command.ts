@@ -8,6 +8,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isGitDir } from '@goodvibes/sandbox';
 import { pathMatchesSensitivePattern, resolveCandidateWorkingDirs } from './command-expansion.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
@@ -267,16 +268,17 @@ function repositoryTop(cwd: string): string | undefined {
   try {
     for (let folder = cwd; ; folder = dirname(folder)) {
       const dotGit = join(folder, '.git');
-      const found = statSync(dotGit, { throwIfNoEntry: false });
-      if (found) {
-        const pointer = found.isFile() ? /^gitdir: (.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1] : '.git';
+      const isPointer = statSync(dotGit, { throwIfNoEntry: false })?.isFile();
+      if (isPointer || isGitDir(dotGit)) {
+        const pointer = isPointer ? /^gitdir: (.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1] : '.git';
         const git = pointer === undefined ? undefined : resolve(folder, pointer);
-        if (git === undefined || !existsSync(join(git, 'HEAD'))) return undefined;
+        if (git === undefined || !isGitDir(git)) return undefined;
         const config = existsSync(join(git, 'config')) ? readFileSync(join(git, 'config'), 'utf8') : '';
         const top = /^\s*worktree\s*=\s*"?([^"\n]*?)"?\s*$/im.exec(config)?.[1];
         return /^\s*\[include/im.test(config) || (top !== undefined && resolve(git, top) !== folder) ? undefined : folder;
       }
-      if (dirname(folder) === folder) return undefined;
+      // In a Git folder there is no top to name, and Git looks no further.
+      if (dirname(folder) === folder || isGitDir(folder)) return undefined;
     }
   } catch {
     return undefined;

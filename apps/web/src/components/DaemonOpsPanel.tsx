@@ -4,6 +4,7 @@ import { Server } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isRead, useReadings } from '../lib/readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { GoodVibesUpdate } from './GoodVibesUpdate.tsx';
 import { OutboxList } from './OutboxList.tsx';
@@ -33,8 +34,8 @@ export function DaemonOpsPanel({ client, connected, onNotify }: {
 
   useEffect(() => {
     if (connected) readStarts();
-    return () => setStarts(undefined);
   }, [client, connected]);
+  useOnChange([client], () => setStarts(undefined));
 
   const receipts = [...starts?.receipts ?? []].reverse();
   const failed = starts?.failedStartTimestamps.length ?? 0;

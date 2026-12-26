@@ -6,7 +6,9 @@ import type { SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useReadings } from '../lib/readings.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { ReadingLine } from './ReadingLine.tsx';
+import { Tab } from './Tab.tsx';
 
 const ObservabilityOperatorPanel = lazy(() =>
   import('./ObservabilityOperatorPanel.tsx').then((m) => ({ default: m.ObservabilityOperatorPanel })),
@@ -117,12 +119,12 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
   );
   const refresh = (): Promise<unknown> => Promise.all([readStatus(), readTransport(), readPerf(), readHolds()]);
 
-  useEffect(() => () => {
+  useOnChange([client], () => {
     setStatus(undefined);
     setTransport(undefined);
     setPerf(undefined);
     setHolds(undefined);
-  }, [client]);
+  });
 
   useEffect(() => {
     if (client && connected) void refresh();
@@ -282,10 +284,10 @@ export function DiagnosticsPanel({ client, connected, sessions, onNotify }: {
         ))}
       </div>
       <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-        {part === 'overview' && <Overview client={client} connected={connected} />}
-        {part === 'observe' && <ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} />}
-        {part === 'ops' && <DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} />}
-        {part === 'oidc' && <OidcAdminPanel client={client} connected={connected} onNotify={onNotify} />}
+        <Tab id="overview" shown={part}><Overview client={client} connected={connected} /></Tab>
+        <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
+        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
+        <Tab id="oidc" shown={part}><OidcAdminPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
       </Suspense>
     </div>
   );

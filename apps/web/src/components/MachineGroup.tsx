@@ -46,6 +46,7 @@ import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct, type Act } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
@@ -358,7 +359,7 @@ function Reachable({ group: { reachable }, refusal, isOff, onChange }: {
   const [typed, setTyped] = useState<string>();
   const text = typed ?? String(reachable.port);
   const port = typedPort(text);
-  useEffect(() => setTyped(undefined), [reachable.port]);
+  useOnChange([reachable.port], () => setTyped(undefined));
   const problem = refusal ?? reachable.problem;
   return (
     <div className="gv-dest-stack" style={{ gap: 4 }}>

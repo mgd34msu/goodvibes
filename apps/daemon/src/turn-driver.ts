@@ -76,6 +76,7 @@ export async function resolveTurnDriver(
     readonly sessionId: string;
     readonly cwd: string;
   },
+  signal?: AbortSignal,
 ): Promise<TurnDriverChoice> {
   const providerDrivers = deps.sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
   const defaultDriver = deps.sink.getSetting<DriverId>('drivers.default', 'native');
@@ -88,7 +89,7 @@ export async function resolveTurnDriver(
       sessionId: turn.sessionId,
       prompt: turn.prompt,
       cwd: turn.cwd,
-    });
+    }, signal);
     if (routed) model = routed.targetModel;
   }
   const driver = deps.drivers.resolveForTurn({

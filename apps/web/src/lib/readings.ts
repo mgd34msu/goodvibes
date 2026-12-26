@@ -9,6 +9,7 @@ import { isRpcNotFound } from './rpc-helpers.ts';
 import {
   askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
 } from './step-up-rpc.ts';
+import { useOnChange } from './use-on-change.ts';
 import { usePagedList, type PagedList } from './use-paged-list.ts';
 
 export interface Reading {
@@ -106,7 +107,7 @@ export function useReadings(client: GoodVibesClient | null): {
   const [readings, setReadings] = useState<Readings>({});
   const host = useRef({ client, parts: new Map<string, PartUnderWay>() });
   if (host.current.client !== client) host.current = { client, parts: new Map() };
-  useEffect(() => () => setReadings({}), [client]);
+  useOnChange([client], () => setReadings({}));
 
   const end = (part: string, err: unknown, isChanged: boolean): void => {
     setReadings((all) => ({ ...all, [part]: err === undefined ? READ : readingAfter(all[part], err, isChanged) }));

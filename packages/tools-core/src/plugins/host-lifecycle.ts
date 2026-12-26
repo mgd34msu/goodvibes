@@ -24,8 +24,7 @@ import {
 } from './confinement.ts';
 import {
   emitPluginEvent,
-  endHookCommands,
-  releasePluginEventReservations,
+  endHooks,
   reservePluginEventEmit,
   type PluginHostDispatchContext,
 } from './host-dispatch.ts';
@@ -43,7 +42,6 @@ import {
   clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInWorker,
-  MAX_PLUGIN_HOST_FS_BYTES,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
   MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
   MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
@@ -139,8 +137,7 @@ export function unregisterActiveSynchronously(
   reason?: string,
 ): void {
   active.unloadState.unloaded = true;
-  releasePluginEventReservations(ctx, active.id);
-  endHookCommands(ctx, `plugin:${active.id}`);
+  endHooks(ctx, `plugin:${active.id}`);
   try { ctx.callbacks.onPluginUnloaded?.(active.id, reason); } catch { /* best-effort */ }
   for (const tool of active.tools) {
     try { ctx.callbacks.unregisterTool?.(tool.name, active.id); } catch { /* best-effort */ }
@@ -686,18 +683,18 @@ export async function performPluginReload(
             }
             return ctx.callbacks.getConfig?.(manifest.id, key);
           },
-          hostFsRead: async (pluginId, relPath) => {
+          hostFsRead: async (pluginId, relPath, call) => {
             if (unloadState.unloaded) {
               throw new Error(`Plugin "${manifest.id}" is unloaded.`);
             }
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsRead) {
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
-              return ctx.callbacks.hostFsRead(pluginId, relPath);
+              return ctx.callbacks.hostFsRead(pluginId, relPath, call);
             }
-            return defaultHostFsRead(ctx, relPath);
+            return defaultHostFsRead(ctx, relPath, call);
           },
-          hostFsWrite: async (pluginId, relPath, content) => {
+          hostFsWrite: async (pluginId, relPath, content, call) => {
             if (unloadState.unloaded) {
               throw new Error(`Plugin "${manifest.id}" is unloaded.`);
             }
@@ -710,14 +707,11 @@ export async function performPluginReload(
             }
             guard.enforce('runtime', 'filesystem.write');
             if (ctx.callbacks.hostFsWrite) {
-              if (Buffer.byteLength(content, 'utf8') > MAX_PLUGIN_HOST_FS_BYTES) {
-                throw new Error(`Write content for "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit.`);
-              }
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false, { rejectSymlinks: true });
-              await ctx.callbacks.hostFsWrite(pluginId, relPath, content);
+              await ctx.callbacks.hostFsWrite(pluginId, relPath, content, call);
               return;
             }
-            defaultHostFsWrite(ctx, relPath, content);
+            await defaultHostFsWrite(ctx, relPath, content, call);
           },
           hostFsListDir: async (pluginId, relPath) => {
             if (unloadState.unloaded) {
@@ -742,7 +736,7 @@ export async function performPluginReload(
             }
             return defaultHostFsExists(ctx, relPath);
           },
-          hostFetch: async (pluginId, url, init) => {
+          hostFetch: async (pluginId, url, init, call) => {
             if (unloadState.unloaded) {
               throw new Error(`Plugin "${manifest.id}" is unloaded.`);
             }
@@ -763,15 +757,15 @@ export async function performPluginReload(
               const normalizedInit: PluginHostFetchInit = {
                 method: norm.method,
                 headers: norm.headers,
-                timeoutMs: norm.timeoutMs,
+                ...(norm.timeoutMs !== undefined ? { timeoutMs: norm.timeoutMs } : {}),
                 ...(norm.body !== undefined ? { body: norm.body } : {}),
                 ...(norm.allowedDomains !== undefined ? { allowedDomains: norm.allowedDomains } : {}),
               };
-              return ctx.callbacks.hostFetch(pluginId, norm.url, normalizedInit);
+              return ctx.callbacks.hostFetch(pluginId, norm.url, normalizedInit, call);
             }
-            return defaultHostFetch(pluginId, url, effectiveInit);
+            return defaultHostFetch(pluginId, url, effectiveInit, call);
           },
-          hostExec: async (pluginId, command, args, opts) => {
+          hostExec: async (pluginId, command, args, opts, call) => {
             if (unloadState.unloaded) {
               throw new Error(`Plugin "${manifest.id}" is unloaded.`);
             }
@@ -785,9 +779,9 @@ export async function performPluginReload(
             guard.enforce('runtime', 'shell.exec');
             if (ctx.callbacks.hostExec) {
               const { normalizedOpts } = normalizeAndValidatePluginExecRequest(ctx, pluginId, guard, command, args, opts);
-              return ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
+              return ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts, call);
             }
-            return defaultHostExec(ctx, pluginId, guard, command, args, opts);
+            return defaultHostExec(ctx, pluginId, guard, command, args, opts, call);
           },
           hostStorageGet: async (_pluginId, key) => {
             if (unloadState.unloaded) {
@@ -1594,7 +1588,6 @@ export async function performPluginReload(
 
       if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
         unloadState.unloaded = true;
-        releasePluginEventReservations(ctx, manifest.id);
         newInstance.dispose();
         newInstance = undefined;
         if (ctx.isDisposed()) break;
@@ -1642,7 +1635,6 @@ export async function performPluginReload(
 
       if (ctx.isDisposed() || newInstance.disposed || unloadState.unloaded || end.signal.aborted) {
         unloadState.unloaded = true;
-        releasePluginEventReservations(ctx, manifest.id);
         newInstance.dispose();
         newInstance = undefined;
         if (ctx.isDisposed()) break;
@@ -1661,6 +1653,7 @@ export async function performPluginReload(
         guard,
         instance: newInstance,
         unloadState,
+        unfinishedEvents: { count: 0 },
         tools: stagedTools,
         commands: stagedCommands,
         hooks: stagedHooks,
@@ -1722,7 +1715,6 @@ export async function performPluginReload(
         activeCommitState.committed = true;
       } catch (commitErr) {
         unloadState.unloaded = true;
-        releasePluginEventReservations(ctx, manifest.id);
         for (const t of committedTools) {
           try { ctx.callbacks.unregisterTool?.(t.name, manifest.id); } catch { /* ignore */ }
         }
@@ -1758,9 +1750,6 @@ export async function performPluginReload(
     } catch (err) {
       if (newInstance) {
         try { newInstance.dispose(); } catch { /* ignore */ }
-      }
-      if (!ctx.activePlugins.has(manifest.id)) {
-        releasePluginEventReservations(ctx, manifest.id);
       }
       if (ctx.isDisposed()) break;
       if (ctx.unwanted.has(`plugin:${manifest.id}`)) continue;

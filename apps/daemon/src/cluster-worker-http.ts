@@ -32,21 +32,22 @@ export async function postToWorker(request: {
   let base: string;
   let addresses: readonly string[];
   try {
-    const resolved = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`);
+    const resolved = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`, { signal });
     if (resolved.url.protocol === 'http:') {
       const isPrivateTarget = resolved.addresses.length > 0
         ? resolved.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
         : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
       if (!isPrivateTarget) {
         throw new Error(
-          `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
+          `The key of "${node.label}" is not sent to ${resolved.url.host} without encryption. Use an address with https://.`,
         );
       }
     }
     base = `${resolved.url.origin}${resolved.url.pathname.replace(/\/+$/, '')}`;
     addresses = resolved.addresses;
   } catch (err) {
-    throw unreached(err);
+    // Stopped, it is not for another machine to take over.
+    throw signal?.aborted ? lost() : unreached(err);
   }
   if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
   const post = (path: string, body: string | Uint8Array, contentType: string): Promise<Response> =>

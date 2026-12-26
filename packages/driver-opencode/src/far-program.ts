@@ -4,6 +4,7 @@
  * shows and hands it to whoever opens it, so both ends agree on a key first and only write what nobody else can read.
  */
 import type * as Crypto from 'node:crypto';
+import { piecesOfBody } from '@goodvibes/sandbox';
 
 /** What a frame is, beside the two that `openTalk` uses itself. */
 export const FRAME = {
@@ -148,6 +149,7 @@ const crypto = process.getBuiltinModule('node:crypto');
 const { stdin, stdout } = process;
 stdin.setRawMode(true);
 const openTalk = ${openTalk.toString()};
+const piecesOfBody = ${piecesOfBody.toString()};
 const requests = new Map();
 let last = 0;
 let secret;
@@ -169,7 +171,7 @@ const isKnown = (given) => {
 };
 
 const passOn = async (id, body) => {
-  for await (const chunk of body ?? []) {
+  if (body) for await (const chunk of piecesOfBody(body)) {
     for (let at = 0; at < chunk.length; at += ${PIECE_BYTES}) await talk.send(${FRAME.data}, id, chunk.subarray(at, at + ${PIECE_BYTES}));
   }
   await talk.send(${FRAME.end}, id);

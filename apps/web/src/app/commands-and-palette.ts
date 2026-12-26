@@ -191,7 +191,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     { id: 'set-voice', label: 'Voice', group: 'Settings', run: () => ctx.openSettingsTab('voice') },
     { id: 'set-remote', label: 'Remote access (connect a phone or another computer)', group: 'Settings', run: () => ctx.openSettingsTab('remote') },
     { id: 'set-modules', label: 'Modules', group: 'Settings', run: () => ctx.openSettingsTab('modules') },
-    { id: 'set-plugins', label: 'Plugins and bundles', group: 'Settings', run: () => ctx.openSettingsTab('plugins') },
+    { id: 'set-plugins', label: 'Plugins', group: 'Settings', run: () => ctx.openSettingsTab('plugins') },
     { id: 'set-appearance', label: 'Appearance (theme, spacing, motion)', group: 'Settings', run: () => ctx.openSettingsTab('appearance') },
     { id: 'set-diagnostics', label: 'Diagnostics and updates', group: 'Settings', run: () => ctx.openSettingsTab('diagnostics') },
     { id: 'set-migration', label: 'Import from GoodVibes 3', group: 'Settings', run: () => ctx.openSettingsTab('migration') },

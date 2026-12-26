@@ -27,7 +27,7 @@ import {
   type GoodVibesClient,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, firstChars, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
+import { DRIVER_IDS, firstChars, isBranchName, toBranchName, type DriverId, type StageResult } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
@@ -60,6 +60,7 @@ import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
+import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
 
 const BranchCompareDrawer = lazy(() =>
@@ -462,11 +463,11 @@ export function InspectorPanels(props: {
     void (async () => {
       try {
         const paths = changedFilesRef.current.find((f) => f.path === filePath)?.toStage ?? [];
-        await reqClient.call('git.stage', { cwd, paths: paths.length > 0 ? paths : [filePath] });
+        const { leftOut } = await reqClient.call<StageResult>('git.stage', { cwd, paths: paths.length > 0 ? paths : [filePath] });
         if (!isCurrentHost(reqClient, reqHostGen)) return;
         await refreshGitRef.current();
         if (!isCurrentHost(reqClient, reqHostGen)) return;
-        onNotifyRef.current(`Staged ${filePath}`, 'info');
+        onNotifyRef.current(leftOut ? `Staged ${filePath}. ${leftOut}` : `Staged ${filePath}`, 'info');
       } catch (err) {
         if (isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) {
           onNotifyRef.current(errMsg(err), 'error');
@@ -1285,7 +1286,7 @@ export function InspectorPanels(props: {
                 {checkpoints.map((cp) => (
                   <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
                     <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                      {cp.label} · <code>{cp.commitSha.slice(0, 8)}</code>
+                      {cp.label} · {new Date(cp.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · <code>{cp.commitSha.slice(0, 8)}</code>
                       {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}
                     </span>
                     <button
@@ -1638,11 +1639,11 @@ export function InspectorPanels(props: {
           </>
         )}
 
-        {activeTab === 'ops' && (
+        <Tab id="ops" shown={activeTab}>
           <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
             <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onNotify={onNotify} />
           </Suspense>
-        )}
+        </Tab>
       </div>
 
       <ConfirmDialog

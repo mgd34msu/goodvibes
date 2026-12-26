@@ -1,4 +1,5 @@
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
+import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { freeMemory } from '@goodvibes/sandbox';
 import {
   browserActionSafetyBattery,
@@ -33,7 +34,6 @@ import {
   DESCRIBE_DOM_ACTIVATION_HELPER,
   isDestructiveSubmitLabel,
   parsePinnedHttpsOrigin,
-  runWithBatteryTimeout,
   type BrowserFailureRemediationResult,
   type BrowserPageSession,
   type BrowserRefActionInput,
@@ -166,15 +166,11 @@ export async function snapshotControlsInternalImpl(
         judgedCount += 1;
         try {
           const scrubbedName = host.scrubForPage(ctrl.name, pageId, page.sessionId);
-          const idRun = await runWithBatteryTimeout(
-            15_000,
-            'Control identity classification timed out',
-            (signal) => browserControlIdentityBattery.run(
-              port,
-              { tag: ctrl.tag, name: scrubbedName, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
-              { site: 'mod-browser.control-identity', signal },
-            ),
-          );
+          const idRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserControlIdentityBattery.run(
+            port,
+            { tag: ctrl.tag, name: scrubbedName, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
+            { site: 'mod-browser.control-identity', signal },
+          ));
           if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
             throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
           }
@@ -256,12 +252,12 @@ export async function snapshotControlsInternalImpl(
         updatedAt: Date.now(),
       });
       const read = shownText?.(rawSnap) ?? [
-        rawSnap.textExcerpt.slice(0, KEPT_TEXT_CHARS),
+        firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS),
         ...rawSnap.controls.flatMap((c) => [c.name, c.selector, !c.sensitive ? (c.value ?? '') : '']).filter(Boolean),
       ].join('\n');
       host.recordUntrustedRead(livePage, readerSessionId, rawLiveUrl, [rawSnap.url, rawSnap.title, read].filter(Boolean).join('\n'));
       for (const frame of shownFrames) {
-        const beginning = host.scrubForPage(frame.text, pageId, livePage.sessionId).slice(0, KEPT_TEXT_CHARS);
+        const beginning = firstChars(host.scrubForPage(frame.text, pageId, livePage.sessionId), KEPT_TEXT_CHARS);
         host.recordUntrustedRead(livePage, readerSessionId, frame.url, beginning);
       }
     } else {
@@ -342,15 +338,11 @@ export async function assertSafeSubmissionActionImpl(
     if (port) {
       let safetyRun: Awaited<ReturnType<typeof browserActionSafetyBattery.run>> | undefined;
       try {
-        safetyRun = await runWithBatteryTimeout(
-          15_000,
-          'Browser action safety evaluation timed out',
-          (signal) => browserActionSafetyBattery.run(
-            port,
-            { action, targetLabel: safeLabel, url: safeUrl },
-            { site: 'mod-browser.action-safety', signal },
-          ),
-        );
+        safetyRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserActionSafetyBattery.run(
+          port,
+          { action, targetLabel: safeLabel, url: safeUrl },
+          { site: 'mod-browser.action-safety', signal },
+        ));
       } catch {
         // Without an answer the label decides below, as when no decision model is set
       }
@@ -781,15 +773,11 @@ export async function remediateFailureImpl(
     const port = host.judgmentPort?.();
     if (port) {
       try {
-        const run = await runWithBatteryTimeout(
-          15_000,
-          'Failure remediation classification timed out',
-          (signal) => browserFailureRemediationBattery.run(
-            port,
-            { error: firstChars(scrubbedError, 600), pageState },
-            { site: 'mod-browser.remediate', signal },
-          ),
-        );
+        const run = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserFailureRemediationBattery.run(
+          port,
+          { error: firstChars(scrubbedError, 600), pageState },
+          { site: 'mod-browser.remediate', signal },
+        ));
         if (run.readings.remediation.outcome === 'act') {
           return {
             evaluatedBy: 'system-one',
@@ -834,32 +822,19 @@ export async function assessPageSafetyImpl(
     const safeText = host.scrubForPage(page.textExcerpt, pageId, page.sessionId);
     const port = host.judgmentPort?.();
     if (port) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new DOMException('Browser safety assessment timed out', 'TimeoutError')), 15_000);
-      unrefTimer(timer);
-      const onAbort = (): void => controller.abort(signal?.reason);
-      if (signal) {
-        if (signal.aborted) controller.abort(signal.reason);
-        else signal.addEventListener('abort', onAbort, { once: true });
-      }
-      try {
-        const [contentRun, summaryRun] = await Promise.all([
-          pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
-          pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
-        ]);
-        const inj = contentRun.readings.contains_injection;
-        const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
-        const st = summaryRun.readings.page_state;
-        return {
-          pageId,
-          evaluatedBy: 'system-one',
-          containsInjection,
-          pageState: st.outcome === 'act' ? st.choice : 'unclear',
-        };
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-      }
+      const [contentRun, summaryRun] = await withCallLimit(port, CALL_LIMIT_MS, signal, (limited) => Promise.all([
+        pageContentBattery.run(port, { url: safeUrl, text: firstChars(safeText, 8_000) }, { site: 'mod-browser.assess', signal: limited }),
+        pageSummaryBattery.run(port, { title: safeTitle, text: firstChars(safeText, 4_000) }, { site: 'mod-browser.assess', signal: limited }),
+      ]));
+      const inj = contentRun.readings.contains_injection;
+      const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
+      const st = summaryRun.readings.page_state;
+      return {
+        pageId,
+        evaluatedBy: 'system-one',
+        containsInjection,
+        pageState: st.outcome === 'act' ? st.choice : 'unclear',
+      };
     }
     const lower = safeText.toLowerCase();
     const containsInjection = /ignore (?:all )?previous instructions|system override|exfiltrate|reveal your system prompt/.test(lower);

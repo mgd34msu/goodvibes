@@ -325,7 +325,7 @@ export async function listBedrockModels(options: {
   const dest = await resolveSafeServiceDestination(
     options.controlPlaneBaseUrl ?? `https://bedrock.${safeRegion}.amazonaws.com`,
     'Bedrock control plane URL',
-    { dnsLookupFn: options.dnsLookupFn },
+    { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
   const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
 
@@ -786,7 +786,7 @@ export async function listVertexAnthropicModels(options: {
   const dest = await resolveSafeServiceDestination(
     resolveVertexBaseUrl(options.region, options.baseUrlOverride),
     'Vertex AI base URL',
-    { dnsLookupFn: options.dnsLookupFn },
+    { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
   const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
   const res = await fetchPinnedDestination(dest, fetchFn, {
@@ -1574,7 +1574,10 @@ export async function startCopilotDeviceAuth(options?: {
 }> {
   const domain = normalizeGitHubDomain(options?.domain);
   const fetchFn = options?.fetchImpl ?? fetch;
-  const deviceDest = await resolveSafePublicDestination(`https://${domain}/login/device/code`, options?.dnsLookupFn, { requireHttps: true });
+  const deviceDest = await resolveSafePublicDestination(`https://${domain}/login/device/code`, options?.dnsLookupFn, {
+    requireHttps: true,
+    signal: options?.signal,
+  });
   const res = await fetchPinnedDestination(deviceDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
@@ -1636,7 +1639,10 @@ export async function pollCopilotDeviceAuth(input: {
 > {
   const domain = normalizeGitHubDomain(input.domain);
   const fetchFn = input.fetchImpl ?? fetch;
-  const tokenDest = await resolveSafePublicDestination(`https://${domain}/login/oauth/access_token`, input.dnsLookupFn, { requireHttps: true });
+  const tokenDest = await resolveSafePublicDestination(`https://${domain}/login/oauth/access_token`, input.dnsLookupFn, {
+    requireHttps: true,
+    signal: input.signal,
+  });
   const res = await fetchPinnedDestination(tokenDest, fetchFn, {
     method: 'POST',
     redirect: 'error',

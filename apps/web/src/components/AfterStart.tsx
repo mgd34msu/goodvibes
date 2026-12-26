@@ -1,11 +1,13 @@
 /** What the page needs, but not before it is there. It is loaded once the page has nothing else to do. */
 import { useEffect, useState } from 'react';
-import { stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { endingLine, stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { X } from 'lucide-react';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
 import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { NewVersion } from './NewVersion.tsx';
+import { RefusedEntries } from './RefusedEntries.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
 function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
@@ -42,14 +44,27 @@ function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readon
   ));
 }
 
-export function AfterStart({ client, computer, store, onNotify }: {
+function Ending({ store }: { readonly store: ClientStore }) {
+  const line = useClientStore(store, endingLine);
+  return line === undefined ? null : <div className="gv-toast info" role="status"><span>{line}</span></div>;
+}
+
+export function AfterStart({ client, computer, store, isConnected, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** The computer that is on screen. */
   readonly computer: string;
   readonly store: ClientStore;
+  readonly isConnected: boolean;
   readonly onNotify: Notify;
 }) {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
-  return <WaitingCalls store={store} onNotify={onNotify} />;
+  return (
+    <>
+      <Ending store={store} />
+      <WaitingCalls store={store} onNotify={onNotify} />
+      <RefusedEntries />
+      <NewVersion store={store} isConnected={isConnected} />
+    </>
+  );
 }

@@ -208,7 +208,7 @@ export class BitbucketForgeService {
 
   private async resolveDestination(base: string): Promise<ResolvedDestination> {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
-      return resolveSafeServiceDestination(base, 'Bitbucket address', { dnsLookupFn: this.options?.dnsLookupFn });
+      return resolveSafeServiceDestination(base, 'Bitbucket address', { dnsLookupFn: this.options?.dnsLookupFn, signal: this.options?.stop });
     }
     return { url: new URL(base), addresses: [] };
   }

@@ -109,6 +109,7 @@ export class JiraTrackerService {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
       return resolveSafeServiceDestination(safeBase, 'Jira base URL', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeBase), addresses: [] };
@@ -349,7 +350,7 @@ export function createJiraTrackerModule(
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
               .join('\n');
-            recordRead(sid, `jira:${p.jql.trim().slice(0, 80)}`, summary);
+            recordRead(sid, `jira:${firstChars(p.jql.trim(), 80)}`, summary);
           }
           return { issues, nextCursor };
         },
@@ -402,7 +403,7 @@ export function createJiraTrackerModule(
           const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
-          recordRead(chat.sessionId, `jira:${p.jql.trim().slice(0, 80)}`, output);
+          recordRead(chat.sessionId, `jira:${firstChars(p.jql.trim(), 80)}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

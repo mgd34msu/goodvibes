@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Award, FileDiff, FileText, Scale } from 'lucide-react';
-import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { comparableText, comparedLine, computeLineDiff, judgeLine, nameOfProgram, takeAttempt, whyNotTaken, type GoodVibesClient, type JudgeVerdict } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
-import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { AttemptTotal } from './ConversationTotal.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ContractAttemptView {
@@ -26,9 +26,6 @@ export interface ContractAttemptView {
   readonly status?: 'running' | 'completed' | 'failed' | 'cancelled' | undefined;
   readonly failureReason?: string | undefined;
   readonly diff?: string | undefined;
-  readonly tokensUsed?: number | undefined;
-  readonly costUsd?: number | undefined;
-  readonly toolCalls?: number | undefined;
 }
 
 export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefined {
@@ -63,14 +60,6 @@ export function isAttemptPassed(att: ContractAttemptView): boolean {
   return status === 'passed' || status === 'completed';
 }
 
-interface JudgeVerdict {
-  readonly evaluatedBy: string;
-  readonly satisfied: boolean;
-  readonly reason?: string | undefined;
-  /** How many characters of a very long answer the decision model did not get. */
-  readonly leftOut?: number | undefined;
-}
-
 export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[], currentId: string): string {
   if (currentId && attempts.some((a) => a.id === currentId)) return currentId;
   return attempts.find((a) => a.winner)?.id ?? attempts[0]?.id ?? '';
@@ -79,11 +68,13 @@ export function resolveInitialWinnerId(attempts: readonly ContractAttemptView[],
 export function AttemptComparison(props: {
   readonly client: GoodVibesClient | null;
   readonly contractId: string;
+  /** How far the contract is. */
+  readonly status?: string | undefined;
   readonly attempts: readonly ContractAttemptView[];
   readonly onWinnerPicked: () => Promise<void>;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, contractId, attempts, onWinnerPicked, onNotify } = props;
+  const { client, contractId, status, attempts, onWinnerPicked, onNotify } = props;
   /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
   const [clickedId, setClickedId] = useState('');
   const [leftId, setLeftId] = useState<string>('');
@@ -128,26 +119,23 @@ export function AttemptComparison(props: {
     setRightId('');
   }, [client, contractId]);
 
-  // Reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
+  const whyNotOf = (att: ContractAttemptView): string | undefined => whyNotTaken({ ...att, hasFailed: isAttemptFailed(att) }, attempts, status);
+
+  // The question closes when its attempt can't be taken any more
   useEffect(() => {
     setConfirmPick((prev) => {
-      if (!prev) return null;
-      const latest = attempts.find((a) => a.id === prev.id);
-      if (!latest || latest.winner || isAttemptFailed(latest)) return null;
-      return latest;
+      const latest = prev && attempts.find((a) => a.id === prev.id);
+      return latest && whyNotOf(latest) === undefined ? latest : null;
     });
-  }, [attempts]);
+  }, [attempts, status]);
 
   const effectiveLeft = attempts.find((a) => a.id === leftId) ?? attempts[0];
   const effectiveRight = attempts.find((a) => a.id === rightId) ?? attempts[1];
 
   const diff = useMemo(() => {
     if (!effectiveLeft || !effectiveRight || effectiveLeft.id === effectiveRight.id) return null;
-    const leftDiff = getAttemptUnifiedDiff(effectiveLeft);
-    const rightDiff = getAttemptUnifiedDiff(effectiveRight);
-    const leftText = leftDiff?.trim() ? leftDiff : effectiveLeft.summary;
-    const rightText = rightDiff?.trim() ? rightDiff : effectiveRight.summary;
-    return computeLineDiff(leftText, rightText);
+    const textOf = (att: ContractAttemptView): string => comparableText({ ...att, unifiedDiff: getAttemptUnifiedDiff(att) });
+    return computeLineDiff(textOf(effectiveLeft), textOf(effectiveRight));
   }, [effectiveLeft, effectiveRight]);
 
   const askJudge = async (att: ContractAttemptView): Promise<void> => {
@@ -166,12 +154,7 @@ export function AttemptComparison(props: {
       });
       if (!isCurrentContext(reqClient, reqContractId)) return;
       setVerdicts((prev) => ({ ...prev, [att.id]: res }));
-      onNotify(
-        res.evaluatedBy === 'system-one'
-          ? `${att.label} ${res.satisfied ? 'does what the contract asks' : 'needs a look from you'}.${res.leftOut === undefined ? '' : ` The answer is too long for the decision model: it read the beginning and the end, without ${res.leftOut.toLocaleString()} characters between them.`}`
-          : (res.reason ?? 'No decision model is set up, so look at this one yourself.'),
-        res.satisfied ? 'success' : 'info',
-      );
+      onNotify(judgeLine(att.label, res), res.satisfied ? 'success' : 'info');
     } catch (err) {
       if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {
         onNotify(errMsg(err), 'error');
@@ -194,6 +177,7 @@ export function AttemptComparison(props: {
 
   const chosenId = resolveInitialWinnerId(attempts, clickedId);
   const chosenAttempt = attempts.find((a) => a.id === chosenId) ?? attempts[0]!;
+  const whyNot = whyNotOf(chosenAttempt);
 
   return (
     <div className="gv-dest-stack">
@@ -230,9 +214,7 @@ export function AttemptComparison(props: {
               </div>
               <div className="gv-row-wrap gv-muted" style={{ fontSize: 11 }}>
                 {att.model && <span>{att.model}</span>}
-                {att.tokensUsed !== undefined && <span>{att.tokensUsed.toLocaleString()} tokens</span>}
-                {att.costUsd !== undefined && <span>${att.costUsd.toFixed(4)}</span>}
-                {att.toolCalls !== undefined && <span>{att.toolCalls} tool call{att.toolCalls === 1 ? '' : 's'}</span>}
+                <AttemptTotal client={client} sessionId={att.sessionId} state={att.isPaused ? 'paused' : effectiveStatus ?? ''} />
               </div>
               {att.failureReason && (
                 <div
@@ -310,16 +292,14 @@ export function AttemptComparison(props: {
 
       <div className="gv-row-between">
         <span className="gv-muted" style={{ fontSize: 12 }}>
-          Selected: <strong>{chosenAttempt.label}</strong>
+          Selected: <strong>{chosenAttempt.label}</strong>{whyNot && `. ${whyNot}`}
         </span>
         <button
           type="button"
           className="gv-btn gv-btn-accent"
-          disabled={promoting || chosenAttempt.winner || isAttemptFailed(chosenAttempt)}
+          disabled={promoting || whyNot !== undefined}
           onClick={() => {
-            if (!promotingRef.current && !chosenAttempt.winner && !isAttemptFailed(chosenAttempt)) {
-              setConfirmPick(chosenAttempt);
-            }
+            if (!promotingRef.current) setConfirmPick(chosenAttempt);
           }}
         >
           <Award size={13} /> {promoting ? 'Taking it…' : chosenAttempt.winner ? 'Taken' : `Take ${chosenAttempt.label}…`}
@@ -330,7 +310,7 @@ export function AttemptComparison(props: {
         <div className="gv-card" style={{ background: 'var(--bg-canvas)' }}>
           <div className="gv-row-between">
             <strong>Compare Two Attempts</strong>
-            <div className="gv-row">
+            <div className="gv-row-wrap">
               <select className="gv-select" aria-label="Left attempt" value={effectiveLeft.id} onChange={(e) => setLeftId(e.target.value)}>
                 {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({nameOfProgram(a.driverId)})</option>)}
               </select>
@@ -341,14 +321,19 @@ export function AttemptComparison(props: {
             </div>
           </div>
           {diff ? (
-            <div className="gv-diff-body" style={{ maxHeight: 220 }}>
-              {diff.rows.map((row, idx) => (
-                <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
-                  {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
-                  {row.text || ' '}
-                </div>
-              ))}
-            </div>
+            <>
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                {comparedLine(effectiveLeft.label, effectiveRight.label, diff.additions + diff.deletions === 0)}
+              </div>
+              <div className="gv-diff-body" style={{ maxHeight: 220 }}>
+                {diff.rows.map((row, idx) => (
+                  <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
+                    {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
+                    {row.text || ' '}
+                  </div>
+                ))}
+              </div>
+            </>
           ) : (
             <div className="gv-muted" style={{ fontSize: 12 }}>Choose two different attempts.</div>
           )}
@@ -366,7 +351,7 @@ export function AttemptComparison(props: {
           const reqContractId = contractId;
           if (!reqClient || !confirmPick || promotingRef.current) return;
           const latestTarget = attempts.find((a) => a.id === confirmPick.id);
-          if (!latestTarget || latestTarget.winner || isAttemptFailed(latestTarget)) {
+          if (!latestTarget || whyNotOf(latestTarget)) {
             setConfirmPick(null);
             onNotify('This attempt has changed since and can no longer be taken.', 'info');
             return;
@@ -377,33 +362,10 @@ export function AttemptComparison(props: {
           setPromoting(true);
           setConfirmPick(null);
           try {
-            const res = await reqClient.call<{
-              readonly ok?: boolean | undefined;
-              readonly merged?: boolean | undefined;
-              readonly conflicted?: boolean | undefined;
-              readonly conflictFiles?: readonly string[] | undefined;
-              readonly error?: string | undefined;
-            }>('contracts.attempts.pickWinner', {
-              contractId: reqContractId,
-              attemptId: target.id,
-            });
+            const said = await takeAttempt(reqClient, reqContractId, target);
             if (!isCurrentContext(reqClient, reqContractId)) return;
-            if (!res || res.ok !== true) {
-              const conflictDetail = res?.conflicted && Array.isArray(res.conflictFiles) && res.conflictFiles.length > 0
-                ? ` (${res.conflictFiles.slice(0, 5).join(', ')}${res.conflictFiles.length > 5 ? ', …' : ''})`
-                : '';
-              const failureText = (typeof res?.error === 'string' && res.error.trim())
-                ? `${res.error.trim()}${conflictDetail}`
-                : (res?.conflicted
-                  ? `Its changes conflict with files that changed since${conflictDetail}`
-                  : `${target.label} could not be taken.`);
-              onNotify(failureText, 'error');
-              return;
-            }
             await onWinnerPicked();
-            if (isCurrentContext(reqClient, reqContractId)) {
-              onNotify(`${target.label} is taken, and the contract is finished.`, 'success');
-            }
+            if (isCurrentContext(reqClient, reqContractId)) onNotify(said, 'success');
           } catch (err) {
             if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {
               onNotify(errMsg(err), 'error');

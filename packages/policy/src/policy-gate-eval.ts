@@ -13,8 +13,10 @@ import {
   reachesProductPastGate,
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
-import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { MAX_SCRIPT_BYTES, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
+import { detectScriptLanguage, readLocalScriptBounded } from './shell-ast/walk-paths.ts';
+import { writtenOut } from './shell-ast/written-out.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   neverRunAtAll,
@@ -102,9 +104,10 @@ export function checkNeverRunWithPatterns(
   rawInput?: Readonly<Record<string, unknown>>,
   plain = plainCommand(command, resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1)),
   knownFolders?: KnownFolders,
+  isOnAnotherMachine = false,
 ): string | undefined {
   const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
-  const builtIn = checkBuiltInNeverRun(plain, read);
+  const builtIn = checkBuiltInNeverRun(plain, read) ?? checkWithValues(command, read, knownFolders, isOnAnotherMachine);
   const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
   if (builtIn !== undefined || own.length === 0) return builtIn;
   const isAsWritten = plain === command && !knownFolders;
@@ -491,6 +494,38 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
   admin: 'it changes settings or access',
 };
 
+/**
+ * The same list for what the command comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
+ * before it comes to something that can't be read. Where a value isn't known, nothing changes.
+ */
+function checkWithValues(
+  command: string,
+  { walkedByCwd, readScripts }: NeverRunReading,
+  knownFolders: KnownFolders | undefined,
+  isOnAnotherMachine: boolean,
+): string | undefined {
+  const everything = neverRunAtAll('deleting the whole system or your home folder');
+  const home = process.env['HOME']?.trim() || homedir();
+  const variable = (name: string): string | undefined => {
+    if (name === 'HOME' || isOnAnotherMachine) return name === 'HOME' ? home : undefined;
+    return knownFolders && /^(?:TMPDIR|TEMP|TMP)$/.test(name) ? knownFolders()?.[name] : process.env[name];
+  };
+  const script = (path: string): string | undefined => {
+    const read = readScripts && !isOnAnotherMachine ? readLocalScriptBounded(path, MAX_SCRIPT_BYTES) : undefined;
+    return read?.ok && detectScriptLanguage(path, read.content) === 'shell' ? read.content : undefined;
+  };
+  // On another machine a command begins in the home folder.
+  for (const start of isOnAnotherMachine ? [home] : walkedByCwd.map(({ cwd }) => cwd)) {
+    for (const { text, cwd } of writtenOut(command, { cwd: start, variable, script })) {
+      const plain = plainCommand(text, cwd);
+      const reason = checkBuiltInNeverRun(plain, readForNeverRun(plain, cwd, undefined, knownFolders));
+      if (reason !== undefined) return reason;
+      if (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything) return everything;
+    }
+  }
+  return undefined;
+}
+
 const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
   once: '',
   session: ' for this chat',
@@ -629,7 +664,9 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     ? undefined
     : inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0];
   for (const rawCmd of new Set(allRawCommands)) {
-    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly, knownFolders);
+    const neverRunReason = checkNeverRunWithPatterns(
+      ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly, knownFolders, runsOnAnotherMachine(req.toolName),
+    );
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
     }

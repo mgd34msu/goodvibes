@@ -10,7 +10,7 @@ import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts
 import {
   FilesBeside, giveName, inTurn, privateFile, privateFolder, privateTextAside, remove, sameFileAt, type Steps,
 } from './files-beside.ts';
-import { assertNotSymlinkOrDir, readRegularPrivateFile } from './private-state-file.ts';
+import { assertNotSymlinkOrDir, readPrivateJson, readRegularPrivateFile, whyNotReadable, type PrivateJson } from './private-state-file.ts';
 import { countLineBreaks } from './tui/composer.ts';
 import type { PickerItem } from './tui/palette.ts';
 
@@ -89,19 +89,16 @@ function filesIn(folder: string): readonly string[] {
   }
 }
 
-function listIn(path: string): readonly unknown[] {
-  try {
-    const list: unknown = JSON.parse(readRegularPrivateFile(path) ?? '[]');
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
-}
+const asList = (value: unknown): readonly unknown[] | undefined => (Array.isArray(value) ? value : undefined);
+const listIn = (dataDir: string): PrivateJson<readonly unknown[]> => readPrivateJson(join(dataDir, LIST), asList);
 
-function promptsIn(dataDir: string): EarlierPrompt[] {
+/** What is said when it can't be read. */
+export const historyProblem = (dataDir: string): string | undefined => whyNotReadable(join(dataDir, LIST), asList);
+
+function promptsIn(dataDir: string, { value: list = [] } = listIn(dataDir)): EarlierPrompt[] {
   const folder = join(dataDir, LONG_PROMPTS);
   const files = new Set(filesIn(folder));
-  const listed = listIn(join(dataDir, LIST)).flatMap((entry): EarlierPrompt[] => {
+  const listed = list.flatMap((entry): EarlierPrompt[] => {
     if (typeof entry === 'string') return entry.trim() ? [entry] : [];
     const { file, begin, lines } = (entry ?? {}) as { readonly file?: unknown; readonly begin?: unknown; readonly lines?: unknown };
     if (typeof file !== 'string' || typeof begin !== 'string' || typeof lines !== 'number' || !files.delete(file)) return [];
@@ -137,7 +134,8 @@ function* store(dataDir: string, typed: readonly string[]): Steps<readonly Earli
   try {
     for (const text of new Set(typed)) if (isLong(text)) aside.set(text, yield* privateTextAside(newFile(dataDir), text, LABEL));
     return yield* inTurn(dataDir, 'cli-history', LABEL, function* () {
-      const prompts = [...typed, ...promptsIn(dataDir)];
+      const before = listIn(dataDir);
+      const prompts = [...typed, ...promptsIn(dataDir, before)];
       const stored: EarlierPrompt[] = [];
       for (const prompt of prompts.slice(0, MAX_HISTORY_ENTRIES)) {
         if (typeof prompt !== 'string' || !isLong(prompt)) {
@@ -153,7 +151,7 @@ function* store(dataDir: string, typed: readonly string[]): Steps<readonly Earli
         else yield* privateFile(path, prompt, LABEL);
         stored.push(long);
       }
-      yield* privateFile(list, `${JSON.stringify(stored, null, 2)}\n`, LABEL);
+      yield* privateFile(list, `${JSON.stringify(stored, null, 2)}\n`, LABEL, before);
       written.length = 0;
       for (const prompt of prompts.slice(MAX_HISTORY_ENTRIES)) if (typeof prompt !== 'string') yield* prompt.delete();
       return stored.slice(0, typed.length);

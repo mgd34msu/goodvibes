@@ -74,7 +74,6 @@ export type ForgejoFetchLike = (input: string | URL | Request, init?: RequestIni
 const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_CHECK_PAGES = 20;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function assertSlug(raw: string, label: string): string {
@@ -147,6 +146,7 @@ export class ForgejoService {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
       return resolveSafeServiceDestination(safeBase, 'Forgejo API base', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeBase), addresses: [] };
@@ -272,9 +272,11 @@ export class ForgejoService {
     const safeRef = assertRef(ref);
     const statuses: Record<string, unknown>[] = [];
     let commit: string | undefined;
-    // Forgejo hands them out in pages of 30 or, asked for more, 50.
-    for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
-      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`).catch(async (err: unknown) => {
+    const known = new Set<unknown>();
+    for (let page = 1, isLast = false; !isLast; page += 1) {
+      const { data, total } = await this.request(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`, {}, (body, headers) => ({
+        data: body, total: Number(headers.get('x-total-count')),
+      })).catch(async (err: unknown) => {
         if (!(err instanceof ServiceRefusedError) || err.status !== 404) throw err;
         // Says the same of a repository that the token may not see.
         await this.request<unknown>(`/api/v1/repos/${o}/${r}`);
@@ -282,10 +284,11 @@ export class ForgejoService {
       });
       if (isRecord(data) && typeof data['sha'] === 'string') commit = data['sha'];
       const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
-      const known = new Set(statuses.map((s) => s['context']));
       const added = batch.filter((s) => !known.has(s['context']));
+      for (const status of added) known.add(status['context']);
       statuses.push(...added);
-      if (batch.length < 30 || added.length === 0) break;
+      // A page that is not the last one has 50, or 30, or as many as the server is set to, which then says that there are more.
+      isLast = added.length === 0 || (batch.length < 30 && !(total > statuses.length));
     }
     return statuses.map((s) => ({
       context: String(s['context'] ?? ''),

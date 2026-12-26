@@ -33,8 +33,9 @@ describe('SafeRegex linear-time Thompson NFA / Pike VM', () => {
     expect(() => compileSafeRegex('(a)\\1')).toThrow(/backreference/i);
     expect(() => compileSafeRegex('(?=foo)bar')).toThrow(/lookaround/i);
     expect(() => compileSafeRegex('(?i:foo)')).toThrow(/modifier/i);
-    expect(() => compileSafeRegex('a{0,50}'.repeat(15) + '!')).toThrow(/complexity budget/i);
-    expect(() => compileSafeRegex('a'.repeat(257))).toThrow(/1-256/);
+    expect(() => compileSafeRegex('(?:a{0,500}){500}!')).toThrow(/too complicated/);
+    expect(() => compileSafeRegex('')).toThrow(/empty/);
+    expect(compileSafeRegex(Array.from({ length: 2_000 }, (_, i) => `word${i};`).join('|')).exec('a word1234;')).toEqual(['word1234;']);
 
     // Nested quantifiers over zero-instruction AST nodes compile (no exponential compile-time blowup)
     const emptyNest = compileSafeRegex('(?:(?:(?:(?:){500}){500}){500}){500}');

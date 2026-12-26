@@ -14,6 +14,7 @@ import { A_LATER_VERSION } from '../../daemon/src/boot-rollback.ts';
 import { whatIsKept } from '../../daemon/src/kept-database.ts';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
+import { helpForCommand } from './cli/help-texts.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export interface DbCommandOptions {
@@ -23,27 +24,6 @@ export interface DbCommandOptions {
   readonly out?: ((s: string) => void) | undefined;
   readonly errOut?: ((s: string) => void) | undefined;
   readonly now?: number | undefined;
-}
-
-export function formatDbHelpText(): string {
-  return [
-    'goodvibes db <check|restore|salvage> — Offline SQLite database recovery & maintenance',
-    '',
-    'Usage:',
-    '  goodvibes db check [--data-dir <dir>] [--json]',
-    '      Say whether this version can read the data, or whether a newer one has used it.',
-    '  goodvibes db restore [--data-dir <dir>] [--json]',
-    '      Put the data back as it was before the update to this version, with what was done since, to install',
-    '      the version before again. This works as long as the new version has not yet run without a failure.',
-    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
-    '      Repair a damaged database.',
-    '',
-    'Notes:',
-    '  - GoodVibes must not run during restore and salvage. To end it: goodvibes service stop',
-    '  - Salvage preserves the original DB non-destructively as <db>.corrupt.<timestamp> before atomic swap.',
-    '  - It quarantines process-bound outbox rows, settles stuck sessions/messages/approvals, and rebuilds FTS5.',
-    '',
-  ].join('\n');
 }
 
 function normalizeSalvageDbName(raw: string): SalvageDatabaseName | null {
@@ -71,34 +51,19 @@ function detectRequestedOutput(
 }
 
 function formatSalvageReportText(report: SalvageReport): string {
-  const lines: string[] = [
-    `Database salvage complete (${sanitizeDisplayText(report.dbName)}):`,
-    `  Database:           ${sanitizeDisplayText(report.dbPath)}`,
-    `  Corrupt backup:     ${sanitizeDisplayText(report.corruptBackupPath)}`,
-    `  Preserved sidecars: ${report.preservedSidecars.length > 0 ? report.preservedSidecars.map((p) => sanitizeDisplayText(p)).join(', ') : 'none'}`,
-    `  Integrity check:    ${sanitizeDisplayText(report.integrityCheck)}`,
-    `  Runtime epoch:      ${report.priorRuntimeEpoch} -> ${report.newRuntimeEpoch}`,
-    `  Tables salvaged:    ${report.tables.length} (${report.totalRowsCopied} rows copied, ${report.totalRowsFailed} rows failed)`,
-    `  Outbox:             ${report.outboxQuarantined} quarantined, ${report.outboxRequeued} requeued, ${report.outboxDropped} dropped`,
-    `  Settled in-flight:  ${report.settledSessions} sessions, ${report.settledMessages} messages, ${report.settledApprovals} approvals`,
-    `  Rebuilt FTS5:       ${report.rebuiltFtsTables.length > 0 ? report.rebuiltFtsTables.map((t) => sanitizeDisplayText(t)).join(', ') : 'none'}`,
-    `  Foreign key issues: ${report.foreignKeyViolations}`,
-  ];
-  const nonEmptyTables = report.tables.filter((t) => t.rowsCopied > 0 || t.rowsFailed > 0);
-  if (nonEmptyTables.length > 0) {
-    lines.push('  Per-table counts:');
-    for (const tbl of nonEmptyTables) {
-      lines.push(`    - ${sanitizeDisplayText(tbl.table)}: ${tbl.rowsCopied} copied, ${tbl.rowsFailed} failed`);
-    }
-  }
-  if (report.warnings.length > 0) {
-    lines.push('  Warnings:');
-    for (const warning of report.warnings) {
-      lines.push(`    - ${sanitizeDisplayText(warning)}`);
-    }
-  }
-  lines.push('');
-  return lines.join('\n');
+  const wasUnderWay = report.settledSessions + report.settledMessages + report.settledApprovals + report.outboxQuarantined > 0;
+  return [
+    `The database is repaired: ${sanitizeDisplayText(report.dbPath)}`,
+    `  Check:          ${report.integrityCheck === 'ok' ? 'in order' : sanitizeDisplayText(report.integrityCheck)}`,
+    `  Entries:        ${report.totalRowsCopied} saved, ${report.totalRowsFailed} lost`,
+    ...report.tables.filter(({ rowsFailed }) => rowsFailed > 0)
+      .map(({ table, rowsFailed }) => `                  ${rowsFailed} of the lost ones in ${sanitizeDisplayText(table)}`),
+    ...(report.foreignKeyViolations > 0 ? [`                  ${report.foreignKeyViolations} of the saved ones belong to a lost one`] : []),
+    `  Damaged files:  kept as ${[report.corruptBackupPath, ...report.preservedSidecars].map(sanitizeDisplayText).join(', ')}`,
+    ...(wasUnderWay ? ['  What was at work or still to be sent does not go on by itself, and says so where you see it.'] : []),
+    ...report.warnings.map((warning) => `  Warning:        ${sanitizeDisplayText(warning)}`),
+    '',
+  ].join('\n');
 }
 
 /** The data as the version before the update to this one left it, with what was done since. */
@@ -138,7 +103,7 @@ export async function runDbCommand(
 
   const subcommand = argv[0]?.trim().toLowerCase();
   if (!subcommand || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
-    out(formatDbHelpText());
+    out(helpForCommand('db') ?? '');
     return 0;
   }
 
@@ -158,7 +123,7 @@ export async function runDbCommand(
   for (let i = 1; i < argv.length; i += 1) {
     const raw = argv[i]!;
     if (raw === '--help' || raw === '-h') {
-      out(formatDbHelpText());
+      out(helpForCommand('db') ?? '');
       return 0;
     }
     if (!raw.startsWith('-')) {

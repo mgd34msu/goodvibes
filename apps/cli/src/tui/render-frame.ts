@@ -212,7 +212,7 @@ function computeWorkspaceModalCacheKey(
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
-      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}|${s.bookmarks.problem() ?? ''}`;
     }
     case 'mcp':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
@@ -230,8 +230,11 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(channelOnScreen(wm, s))}`;
     case 'purchases':
       return `${base}|${JSON.stringify(purchasesOnScreen(wm))}`;
-    case 'pages':
-      return `${base}|${wm.name}|${JSON.stringify(wm.onScreen())}`;
+    case 'pages': {
+      const { view, ...rest } = wm.onScreen();
+      const { diff, ...page } = view;
+      return `${base}|${wm.name}|${JSON.stringify([page, rest])}|${diff ? keyOf(diff) : ''}`;
+    }
     case 'contract-change':
       return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
@@ -377,6 +380,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       items: s.bookmarks.list(),
+      problem: s.bookmarks.problem(),
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       isLight,

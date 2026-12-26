@@ -11,6 +11,7 @@ import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -30,6 +31,7 @@ import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
+import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -94,7 +96,7 @@ export function WorkView(props: {
   onSelect.current = onSelectSession;
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
-  const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const [subTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -102,17 +104,17 @@ export function WorkView(props: {
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
   const [hasAllContracts, setHasAllContracts] = useState(true);
-  const [selectedContractId, setSelectedContractId] = useState<string | null>(null);
+  const [selectedContractId, setSelectedContractId] = usePlaceState<string | null>('work.contract', null);
   const [tasks, setTasks] = useState<ContractTaskRow[]>([]);
   const [attempts, setAttempts] = useState<readonly AttemptRow[]>([]);
   const [hasAllAttempts, setHasAllAttempts] = useState(true);
-  const [newTitle, setNewTitle] = useState('');
-  const [newGoal, setNewGoal] = useState('');
-  const [newCriteria, setNewCriteria] = useState('');
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [newTaskDep, setNewTaskDep] = useState('');
-  const [bestOfCount, setBestOfCount] = useState<number>(2);
-  const [bestOfDrivers, setBestOfDrivers] = useState<readonly DriverId[]>(['native', 'native', 'native', 'native']);
+  const [newTitle, setNewTitle] = usePlaceState('typed.work.title', '');
+  const [newGoal, setNewGoal] = usePlaceState('typed.work.goal', '');
+  const [newCriteria, setNewCriteria] = usePlaceState('typed.work.criteria', '');
+  const [newTaskTitle, setNewTaskTitle] = usePlaceState('typed.work.task', '');
+  const [newTaskDep, setNewTaskDep] = usePlaceState('typed.work.taskAfter', '');
+  const [bestOfCount, setBestOfCount] = usePlaceState<number>('typed.work.bestOf', 2);
+  const [bestOfDrivers, setBestOfDrivers] = usePlaceState<readonly DriverId[]>('typed.work.drivers', ['native', 'native', 'native', 'native']);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -194,10 +196,12 @@ export function WorkView(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
+      if (isFirst) return;
       inFlightApprovalIdsRef.current.clear();
       creatingContractRef.current = false;
       setCreatingContract(false);
@@ -406,10 +410,10 @@ export function WorkView(props: {
         </div>
       </div>
 
-      {subTab === 'contracts' && (
+      <Tab id="contracts" shown={subTab}>{subTab === 'contracts' && (
         <div className="gv-dest-stack">
         <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} initialSection="kanban" isBoardOff={!contractsEnabled} onNotify={onNotify} />
+          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} isBoardOff={!contractsEnabled} onNotify={onNotify} />
         </Suspense>
         {!contractsEnabled ? (
           <div className="gv-card">
@@ -471,20 +475,22 @@ export function WorkView(props: {
               </button>
 
               <div className="gv-section-label">Contracts ({contracts.length}{hasAllContracts ? '' : '+'})</div>
-              {contracts.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
-                  onClick={() => setSelectedContractId(c.id)}
-                >
-                  <span>{c.title}</span>
-                  <span className="gv-pill">{c.status}</span>
-                </button>
-              ))}
+              <div className="gv-list-part">
+                {contracts.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    onClick={() => setSelectedContractId(c.id)}
+                  >
+                    <span style={{ overflowWrap: 'anywhere' }}>{c.title}</span>
+                    <span className="gv-pill">{c.status}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="gv-card">
+            <div className="gv-card gv-attempts">
               <div className="gv-row-between">
                 <strong>Tasks and Attempts</strong>
                 {selectedContractId && (
@@ -691,6 +697,7 @@ export function WorkView(props: {
                     key={selectedContractId}
                     client={client}
                     contractId={selectedContractId}
+                    status={selectedContract?.status}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);
@@ -706,13 +713,13 @@ export function WorkView(props: {
           </div>
         )}
         </div>
-      )}
+      )}</Tab>
 
-      {subTab === 'automation' && (
+      <Tab id="automation" shown={subTab}>
         <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
-      )}
+      </Tab>
 
-      {subTab === 'approvals' && (
+      <Tab id="approvals" shown={subTab}>{subTab === 'approvals' && (
         <div className="gv-dest-stack">
           {state.approvals.length === 0 ? (
             <div className="gv-card gv-muted"><ShieldAlert size={15} /> Nothing waits for your answer.</div>
@@ -797,7 +804,7 @@ export function WorkView(props: {
             onNotify={onNotify}
           />
         </div>
-      )}
+      )}</Tab>
 
       {subTab === 'fleet' && (
         <div className="gv-dest-grid">
@@ -820,7 +827,7 @@ export function WorkView(props: {
         </div>
       )}
 
-      {subTab === 'usage' && (
+      <Tab id="usage" shown={subTab}>{subTab === 'usage' && (
         <>
           <Suspense fallback={<div className="gv-card gv-muted">Loading the usage history…</div>}>
             <UsagePage machines={usageMachines} onOpenConversation={onOpenConversation} onNotify={onNotify} />
@@ -862,7 +869,7 @@ export function WorkView(props: {
             </div>
           )}
         </>
-      )}
+      )}</Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

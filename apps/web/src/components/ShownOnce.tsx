@@ -1,6 +1,7 @@
 /** A code or key that is there only now: its text, its picture to scan where it has one, and the ways to copy and hide it. */
-import { useEffect } from 'react';
+import { useEffect, useMemo } from 'react';
 import { CODE_SHOWN_MS } from '@goodvibes/client-runtime';
+import { useHoldPage } from '../lib/page-place.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -9,15 +10,18 @@ export function ShownOnce({ text, picture, onHide, onNotify }: {
   readonly text: string;
   /** As SVG. */
   readonly picture?: string | undefined;
-  /** Comes by itself after five minutes. */
+  /** Comes by itself after five minutes, those on a tab that isn't shown included. */
   readonly onHide: () => void;
   readonly onNotify: Notify;
 }) {
   const hide = useStableCallback(onHide);
+  // The page that is loaded for a new version doesn't have it any more
+  useHoldPage(() => true);
+  const until = useMemo(() => Date.now() + CODE_SHOWN_MS, [text]);
   useEffect(() => {
-    const timer = setTimeout(hide, CODE_SHOWN_MS);
+    const timer = setTimeout(hide, Math.max(0, until - Date.now()));
     return () => clearTimeout(timer);
-  }, [text, hide]);
+  }, [until, hide]);
 
   const copy = async (): Promise<void> => {
     const isCopied = await safeCopyText(text);

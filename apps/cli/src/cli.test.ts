@@ -599,7 +599,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(parseCliArgs(['remove']).parseError).toBeUndefined();
       expect(parseCliArgs(['stauts']).parseError).toContain('status');
       // - `parseDurationMs` caps at 32-bit setTimeout maximum
-      expect(() => parseDurationMs('1000h')).toThrow(/exceeds maximum/);
+      expect(() => parseDurationMs('1000h')).toThrow(/is too long/);
       // - `--max-turns=1` allows 1 tool wave AND lets model synthesize final text answer
       let oneWaveOut = '';
       expect(await runCli({
@@ -661,7 +661,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
           stdout: (s) => { webAttachOut += s; },
           standaloneDaemonOptions: { dataDir: liveDir },
         })).toBe(0);
-        expect(webAttachOut).toContain(`WebUI available at http://localhost:${new URL(liveDaemon.url).port}\n`);
+        expect(webAttachOut).toContain(`The web app: http://localhost:${new URL(liveDaemon.url).port}\n`);
         expect(webAttachOut).not.toContain(liveDaemon.token);
         expect(webAttachOut).not.toContain('?token=');
       } finally {

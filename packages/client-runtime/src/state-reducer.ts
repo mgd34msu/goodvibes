@@ -82,6 +82,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
+  readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -192,7 +194,7 @@ export function setOwnRecordEntry<V>(
   return next;
 }
 
-function deleteOwnRecordEntry<V>(
+export function deleteOwnRecordEntry<V>(
   record: Readonly<Record<string, V>>,
   key: string,
 ): Record<string, V> {
@@ -221,7 +223,7 @@ function recordDeletedSessionCursor(
   return next;
 }
 
-function recordMessageCursors(
+export function recordMessageCursors(
   prev: Readonly<Record<string, number>> | undefined,
   messageIds: readonly string[],
   eventSeq: number | undefined,
@@ -449,6 +451,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    endsAfter: snap.endsAfter,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -1373,14 +1376,15 @@ export function applySessionEvent(
         return state;
       }
       const messages = getOwn(state.messagesBySession, ev.sessionId);
+      const isOfTurn = (m: MessageRecord): boolean => m.role === 'assistant' && m.turnId === ev.turnId;
+      const cursors = recordMessageCursors(state.messageCursorById, messages?.filter(isOfTurn).map(({ id }) => id) ?? [], eventSeq);
       return {
         ...state,
         ...(messages ? {
           messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => (
-            m.role === 'assistant' && m.turnId === ev.turnId
-              ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
-              : m))),
+            isOfTurn(m) ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) } : m))),
         } : {}),
+        ...(cursors ? { messageCursorById: cursors } : {}),
         ...(ev.isOfEarlierTurn ? {} : {
           sessions: changeSession(state.sessions, ev.sessionId, (s) => ({ ...s, lastUsage: ev.usage, updatedAt: effectiveTs })),
           lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
@@ -1702,8 +1706,12 @@ export function applySessionEvent(
       return { ...state, programServers: ev.programServers };
     case 'settings.program_accounts':
       return { ...state, programAccounts: ev.programAccounts };
+    case 'settings.driver_statuses':
+      return { ...state, drivers: ev.drivers };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'service.ending':
+      return { ...state, endsAfter: ev.waitsFor };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

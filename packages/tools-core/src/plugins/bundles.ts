@@ -1,44 +1,28 @@
-import { createHash } from 'node:crypto';
 import {
-  closeSync,
-  constants as fsConstants,
   existsSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
-  openSync,
   readdirSync,
-  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { isIP } from 'node:net';
-import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import {
-  assertSafePublicHttpsUrl,
-  pinnedHttpRequestAnyAddress,
-  removeTreeSync,
-  resolveSafePublicDestination,
-  resolveSafeServiceDestination,
-  spawnContainedProcess,
-  type DnsLookupFn,
-  type ResolvedDestination,
-} from '@goodvibes/sandbox';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   isPluginCapability,
   MAX_PLUGIN_BYTES,
+  MAX_PLUGIN_ENTRIES,
   PLUGIN_NAME_RE,
+  pluginTooLarge,
   PluginTrustStore,
+  tooManyPluginFiles,
   readRegularFileNoFollow,
   type PluginCapability,
   type PluginTrustTier,
   resolveCapabilityManifest,
 } from './trust.ts';
-import { unrefTimer } from '@goodvibes/contracts';
 import { finishSwaps, swapNames } from './bundle-swap.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 export {
@@ -63,12 +47,10 @@ export {
  * `main@0793f5bee:platform/runtime/ecosystem/bundle-*.ts` & `marketplace-index.ts`.
  */
 
-export const MAX_BUNDLE_BYTES = MAX_PLUGIN_BYTES;
-export const MAX_BUNDLE_ENTRIES = 4_096;
-export const MAX_MARKETPLACE_INDEX_BYTES = 4 * 1024 * 1024;
-export const MAX_BUNDLE_REDIRECTS = 5;
+export { BundlePinRefusal, fetchAndVerifyBundle, SHA256_HEX_RE } from './bundle-download.ts';
+export { fetchCatalog, readCatalogFile } from './catalog-source.ts';
+
 export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';
-export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export type BundleKind = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
 const ALLOWED_BUNDLE_KINDS = new Set<string>(['plugin', 'skill', 'hook-pack', 'policy-pack']);
@@ -93,13 +75,6 @@ export interface BundleManifestV1 {
   readonly entry?: string | undefined;
   readonly main?: string | undefined;
   readonly capabilities: BundleCapabilities;
-}
-
-export class BundlePinRefusal extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'BundlePinRefusal';
-  }
 }
 
 export class BundleCapabilityViolation extends Error {
@@ -292,374 +267,6 @@ export function planBundleActivation(
   };
 }
 
-async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Uint8Array> {
-  const lenHeader = resp.headers.get('content-length');
-  if (lenHeader && Number(lenHeader) > maxBytes) {
-    throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
-  }
-  if (!resp.body) {
-    const ab = await resp.arrayBuffer();
-    if (ab.byteLength > maxBytes) throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
-    return new Uint8Array(ab);
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return out;
-}
-
-/**
- * Fetch bundle bytes from `file`, `url`, or `git` and verify exact 64-hex SHA-256 pin BEFORE returning bytes.
- * No bypass flag exists; any missing or mismatched pin throws `BundlePinRefusal`.
- */
-const LOOPBACK_BUNDLE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-
-async function resolveBundleRemoteDestination(
-  rawUrl: string,
-  allowLocalhostUrl: boolean,
-  allowQuery: boolean,
-  options?: {
-    readonly useRealTransport: boolean;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
-  },
-): Promise<ResolvedDestination> {
-  const trimmed = rawUrl.trim();
-  const parsed = new URL(trimmed);
-  if (parsed.username || parsed.password) {
-    throw new BundlePinRefusal('Embedded credentials are not allowed in bundle URL.');
-  }
-  if (!allowQuery && (parsed.search || parsed.hash)) {
-    throw new BundlePinRefusal('Query parameters and fragments are not allowed in git bundle URL.');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (allowLocalhostUrl && LOOPBACK_BUNDLE_HOSTS.has(host)) {
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new BundlePinRefusal(`Unsupported loopback bundle URL scheme: ${parsed.protocol}`);
-    }
-    return resolveSafeServiceDestination(trimmed, 'bundle URL', {
-      allowQuery,
-      preserveTrailingSlash: true,
-      ...(options?.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
-    });
-  }
-  if (!options?.useRealTransport && !options?.dnsLookupFn) {
-    return { url: assertSafePublicHttpsUrl(trimmed), addresses: [] };
-  }
-  // Public hosts MUST use HTTPS and pass full SSRF + DNS resolution validation (blocking RFC1918, loopback, metadata)
-  return resolveSafePublicDestination(trimmed, options?.dnsLookupFn, { requireHttps: true });
-}
-
-export async function fetchAndVerifyBundle(
-  source: PinnedBundleSource,
-  opts?: {
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
-    readonly allowLocalhostUrl?: boolean | undefined;
-    readonly cwd?: string | undefined;
-  },
-): Promise<{ readonly bytes: Uint8Array; readonly sha256: string }> {
-  const expected = source.sha256.trim().toLowerCase();
-  if (!SHA256_HEX_RE.test(expected)) {
-    throw new BundlePinRefusal('A 64-character lowercase hexadecimal --sha256 pin is required for all bundle installs.');
-  }
-
-  let bytes: Uint8Array;
-  if (source.kind === 'file') {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
-    const fd = openSync(source.location, flags);
-    try {
-      const st = fstatSync(fd);
-      if (!st.isFile()) throw new BundlePinRefusal(`Bundle file "${source.location}" is not a regular file.`);
-      if (st.size > MAX_BUNDLE_BYTES) throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
-      bytes = new Uint8Array(readFileSync(fd));
-      if (bytes.byteLength > MAX_BUNDLE_BYTES) {
-        throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
-      }
-    } finally {
-      closeSync(fd);
-    }
-  } else if (source.kind === 'url') {
-    const fetcher = opts?.fetchImpl ?? fetch;
-    const useRealTransport = fetcher === fetch;
-    let currentUrl = source.location;
-    let resp: Response | undefined;
-    // Only allow loopback destinations if the initial URL itself was loopback (never public -> loopback redirect)
-    let allowLoopback = opts?.allowLocalhostUrl === true;
-    for (let hop = 0; hop <= MAX_BUNDLE_REDIRECTS; hop += 1) {
-      const dest = await resolveBundleRemoteDestination(currentUrl, allowLoopback, true, {
-        useRealTransport,
-        dnsLookupFn: opts?.dnsLookupFn,
-      });
-      if (!LOOPBACK_BUNDLE_HOSTS.has(dest.url.hostname.toLowerCase())) {
-        allowLoopback = false;
-      }
-      resp = useRealTransport
-        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', isOpenEnded: true })
-        : await fetcher(dest.url.toString(), { method: 'GET', redirect: 'manual' });
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location');
-        await resp.body?.cancel().catch(() => {});
-        if (!loc || hop === MAX_BUNDLE_REDIRECTS) {
-          throw new BundlePinRefusal(`Bundle URL redirect refused or exceeded ${MAX_BUNDLE_REDIRECTS} hops.`);
-        }
-        currentUrl = new URL(loc, dest.url).toString();
-        continue;
-      }
-      break;
-    }
-    if (!resp || !resp.ok) {
-      await resp?.body?.cancel().catch(() => {});
-      throw new BundlePinRefusal(`Failed to fetch bundle URL "${source.location}": HTTP ${resp?.status ?? 0}`);
-    }
-    bytes = await readBoundedBytes(resp, MAX_BUNDLE_BYTES);
-  } else {
-    const ref = source.ref?.trim() ?? '';
-    if (
-      !ref
-      || ref.startsWith('-')
-      || ref.startsWith('+')
-      || /[\s\0:\\]/.test(ref)
-      || ref.includes('..')
-      || ref.includes('@{')
-    ) {
-      throw new BundlePinRefusal('Git bundle source requires a safe non-empty --ref (commit/tag/branch).');
-    }
-    const validatedGitDest = await resolveBundleRemoteDestination(source.location, opts?.allowLocalhostUrl === true, false, {
-      useRealTransport: true,
-      dnsLookupFn: opts?.dnsLookupFn,
-    });
-    const validatedGitUrl = validatedGitDest.url.toString();
-    const gitUrlParsed = validatedGitDest.url;
-    const bareHost = gitUrlParsed.hostname.replace(/^\[|\]$/g, '');
-    const gitPort = gitUrlParsed.port || (gitUrlParsed.protocol === 'https:' ? '443' : '80');
-    const gitAllowProtocol =
-      opts?.allowLocalhostUrl === true && gitUrlParsed.protocol === 'http:' && LOOPBACK_BUNDLE_HOSTS.has(gitUrlParsed.hostname.toLowerCase())
-        ? 'http:https'
-        : 'https';
-    const gitBaseArgs: string[] = [
-      'git',
-      '-c', 'http.followRedirects=false',
-      '-c', 'credential.helper=',
-      '-c', 'http.proxy=',
-      '-c', 'http.extraHeader=',
-      '-c', 'core.sshCommand=false',
-      '-c', 'core.symlinks=false',
-      '-c', 'core.hooksPath=/dev/null',
-      '-c', 'core.fsmonitor=false',
-      '-c', 'protocol.file.allow=never',
-      '-c', 'submodule.recurse=false',
-      '-c', 'http.curloptResolve=',
-    ];
-    if (isIP(bareHost) === 0) {
-      if (validatedGitDest.addresses.length === 0) {
-        throw new BundlePinRefusal(`Unable to resolve pinned IP address for git bundle host "${bareHost}".`);
-      }
-      const formattedAddrs = validatedGitDest.addresses
-        .map((ip) => (ip.includes(':') && !ip.startsWith('[') ? `[${ip}]` : ip))
-        .join(',');
-      gitBaseArgs.push('-c', `http.curloptResolve=+${bareHost}:${gitPort}:${formattedAddrs}`);
-    }
-    const gitEnv: Record<string, string | undefined> = {
-      ...process.env,
-      GIT_ALLOW_PROTOCOL: gitAllowProtocol,
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-    };
-
-    const readBoundedStream = async (
-      stream: ReadableStream<Uint8Array> | undefined,
-      cap: number,
-      onOverflow: () => void,
-    ): Promise<Uint8Array> => {
-      if (!stream) return new Uint8Array(0);
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          if (total + value.byteLength > cap) {
-            onOverflow();
-            await reader.cancel().catch(() => {});
-            break;
-          }
-          chunks.push(value);
-          total += value.byteLength;
-        }
-      } catch {
-        // stream aborted/terminated
-      } finally {
-        reader.releaseLock();
-      }
-      const out = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return out;
-    };
-
-    const runContainedGit = async (
-      args: readonly string[],
-      cwd: string,
-      maxStdoutBytes: number,
-    ): Promise<{
-      readonly exitCode: number;
-      readonly stdout: Uint8Array;
-      readonly stderr: Uint8Array;
-      readonly exceededCap: boolean;
-    }> => {
-      const proc = spawnContainedProcess([...args], {
-        cwd,
-        sandboxPolicy: 'host',
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        env: gitEnv,
-        allowDangerousEnvKeys: ['GIT_CONFIG_GLOBAL'],
-      });
-      let exceededCap = false;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const terminateProc = (): void => {
-        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-        if (!killTimer) {
-          killTimer = setTimeout(() => {
-            try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-          }, 1_500);
-          unrefTimer(killTimer);
-        }
-      };
-
-      try {
-        const [stdout, stderr, exitCode] = await Promise.all([
-          readBoundedStream(proc.stdout, maxStdoutBytes, () => {
-            exceededCap = true;
-            terminateProc();
-          }),
-          readBoundedStream(proc.stderr, 64 * 1024, () => {
-            // drop excess stderr without killing process
-          }),
-          proc.exited,
-        ]);
-        return { exitCode, stdout, stderr, exceededCap };
-      } finally {
-        if (killTimer) clearTimeout(killTimer);
-      }
-    };
-
-    const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-bundle-'));
-    try {
-      // Fast path: try `git archive --remote` first (supported by SSH/git-daemon/custom remotes).
-      const remoteArchiveArgs = [
-        ...gitBaseArgs,
-        'archive',
-        '--format=tar',
-        `--remote=${validatedGitUrl}`,
-        '--',
-        ref,
-      ];
-      const remoteRes = await runContainedGit(
-        remoteArchiveArgs,
-        tmpDir,
-        MAX_BUNDLE_BYTES,
-      );
-      if (remoteRes.exceededCap) {
-        throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
-      }
-      if (remoteRes.exitCode === 0) {
-        bytes = remoteRes.stdout;
-      } else {
-        // Fallback path for HTTPS hosts (e.g., GitHub, GitLab) that disable `git-upload-archive`:
-        // initialize a private bare repository (no working-tree checkout, hooks/symlinks/file-protocol disabled),
-        // perform a shallow single-ref fetch with identical SSRF/DNS-pinning/no-redirect flags,
-        // and archive the fetched commit locally via `git archive --format=tar FETCH_HEAD`.
-        const remoteErr = new TextDecoder('utf-8').decode(remoteRes.stderr).trim();
-        const bareRepoDir = join(tmpDir, 'repo.git');
-        const initRes = await runContainedGit(
-          [...gitBaseArgs, 'init', '--bare', '--quiet', bareRepoDir],
-          tmpDir,
-          64 * 1024,
-        );
-        if (initRes.exitCode !== 0) {
-          const initErr = new TextDecoder('utf-8').decode(initRes.stderr).trim();
-          throw new BundlePinRefusal(`git archive failed (exit ${remoteRes.exitCode}: ${remoteErr}); bare fallback init failed (exit ${initRes.exitCode}): ${initErr}`);
-        }
-
-        const fetchRes = await runContainedGit(
-          [
-            ...gitBaseArgs,
-            '-C', bareRepoDir,
-            'fetch',
-            '--depth=1',
-            '--no-tags',
-            '--no-recurse-submodules',
-            '--',
-            validatedGitUrl,
-            ref,
-          ],
-          tmpDir,
-          64 * 1024,
-        );
-        if (fetchRes.exitCode !== 0) {
-          const fetchErr = new TextDecoder('utf-8').decode(fetchRes.stderr).trim();
-          throw new BundlePinRefusal(
-            `git archive failed (exit ${remoteRes.exitCode}: ${remoteErr}); shallow fetch fallback failed (exit ${fetchRes.exitCode}): ${fetchErr}`,
-          );
-        }
-
-        const localArchiveRes = await runContainedGit(
-          [...gitBaseArgs, '-C', bareRepoDir, 'archive', '--format=tar', 'FETCH_HEAD'],
-          tmpDir,
-          MAX_BUNDLE_BYTES,
-        );
-        if (localArchiveRes.exceededCap) {
-          throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
-        }
-        if (localArchiveRes.exitCode !== 0) {
-          const localErr = new TextDecoder('utf-8').decode(localArchiveRes.stderr).trim();
-          throw new BundlePinRefusal(`git local archive fallback failed (exit ${localArchiveRes.exitCode}): ${localErr}`);
-        }
-        bytes = localArchiveRes.stdout;
-      }
-    } finally {
-      removeTreeSync(tmpDir);
-    }
-  }
-
-  const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== expected) {
-    throw new BundlePinRefusal(
-      `Bundle SHA-256 pin mismatch: expected ${expected}, got ${actual}. Refusing to unpack unverified bundle.`,
-    );
-  }
-  return { bytes, sha256: actual };
-}
-
 function readTarString(block: Uint8Array, offset: number, length: number): string {
   let end = offset;
   const max = offset + length;
@@ -793,7 +400,7 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
   let offset = 0;
   let nextPaxPath: string | undefined;
   let hasPendingPax = false;
-  let entryCount = 0;
+  let contentBytes = 0;
   let sawZeroEof = false;
 
   while (offset + 512 <= bytes.byteLength) {
@@ -809,10 +416,6 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
       }
       sawZeroEof = true;
       break;
-    }
-    entryCount += 1;
-    if (entryCount > MAX_BUNDLE_ENTRIES) {
-      throw new Error(`Bundle archive exceeded maximum entry count (${MAX_BUNDLE_ENTRIES}).`);
     }
     if (!verifyTarChecksum(header)) {
       throw new Error(`Corrupt tar header checksum at offset ${offset}`);
@@ -865,6 +468,10 @@ export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
     const isDir = typeFlag === '5';
     const relPath = normalizeAndCheckArchivePath(rawName, isDir);
     if (!relPath) continue;
+    contentBytes += size;
+    if (contentBytes > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPath, contentBytes);
+    // The installer adds one file.
+    if (files.size + dirs.size >= MAX_PLUGIN_ENTRIES) throw tooManyPluginFiles();
 
     // Check parent prefixes do not collide with existing files for BOTH directory and file entries
     // (including case-insensitive collisions for APFS/NTFS safety)

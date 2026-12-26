@@ -755,7 +755,7 @@ describe('turn.usage before turn.completed renders after streamed assistant text
       // Turn 2 (cancelled)
       const idxCancelPartial = outText.indexOf('Partial before cancel');
       const idxUsage2 = outText.indexOf('[usage: 20 in / 5 out]');
-      const idxCancelMarker = outText.indexOf('[Turn cancelled]');
+      const idxCancelMarker = outText.indexOf('[Stopped]');
       expect(idxCancelPartial).toBeGreaterThan(-1);
       expect(idxUsage2).toBeGreaterThan(idxCancelPartial);
       expect(idxCancelMarker).toBeGreaterThan(idxUsage2);
@@ -1065,7 +1065,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
         stderr: () => {},
       });
       expect(codeBundle).toBe(0);
-      expect(bundleOut.join('')).toContain('Exported redacted support bundle to');
+      expect(bundleOut.join('')).toContain('The report is written to');
       expect(bundleOut.join('')).not.toContain('\x1b');
 
       // 4. doctor stateDir and daemonUrl sanitization
@@ -1080,7 +1080,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
         stderr: () => {},
       });
       expect(codeDoctor).toBe(0);
-      expect(doctorOut.join('')).toContain('State dir:');
+      expect(doctorOut.join('')).toContain('Your data:');
       expect(doctorOut.join('')).not.toContain('\x1b');
     } finally {
       daemon.stop();

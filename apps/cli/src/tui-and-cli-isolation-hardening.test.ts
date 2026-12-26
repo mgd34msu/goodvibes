@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { createInitialClientState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ApprovalRecord, EventEnvelope, SessionRecord } from '@goodvibes/contracts';
+import type { ApprovalRecord, EventEnvelope, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { startDaemon } from '@goodvibes/daemon';
 import { createBuiltinCoreTools, McpToolPinStore, ToolRegistry } from '@goodvibes/tools-core';
 import { runCli } from './cli.ts';
@@ -130,6 +130,7 @@ function createMockTuiClient(
       }
       return res ?? {};
     },
+    wholeMessage: async (message: MessageRecord) => message,
   } as unknown as GoodVibesClient;
 
   return { client, calls, setState, emitEvent };
@@ -601,7 +602,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
           stderr: (s: string) => { errOut += s; },
         });
         expect(code).toBe(1);
-        expect(errOut).toContain('requires a running persistent daemon');
+        expect(errOut).toContain('GoodVibes has to run');
       }
 
       // MED-6: start a real shared daemon with discovery file and verify restricted `-c` keys are refused
@@ -864,7 +865,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     const mcpScreen = gridText(ctrl!);
     expect(mcpScreen).toContain('srv-1');
     expect(mcpScreen).not.toContain('disconnected');
-    expect(mcpScreen).toContain('sse');
+    expect(mcpScreen).toContain('(SSE)');
     ctrl!.feedInput('\x1b');
     await flushMicrotasks();
 

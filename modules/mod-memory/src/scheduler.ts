@@ -1,5 +1,5 @@
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { partOfEntry } from '@goodvibes/tools-core';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
@@ -19,7 +19,6 @@ export function formatConsolidationReceipt({ scanned, merged, archived, proposal
 export interface MemoryUsageTrackerOptions {
   readonly store: MemoryStore;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  readonly timeoutMs?: number | undefined;
 }
 
 interface PendingTurnInjection {
@@ -104,12 +103,6 @@ export class MemoryUsageTracker {
     if (port) {
       const controller = new AbortController();
       this.inflightControllers.add(controller);
-      const rawTimeoutMs = this.options.timeoutMs;
-      const timeoutMs = typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs)
-        ? Math.max(500, Math.min(60_000, Math.floor(rawTimeoutMs)))
-        : 8_000;
-      const timer = setTimeout(() => controller.abort(new DOMException('Memory usage check timed out', 'TimeoutError')), timeoutMs);
-      unrefTimer(timer);
       try {
         // Map memory IDs to collision-proof candidate keys so reserved rerank sentinels
         // (e.g. a memory saved with id === 'none') never cause rankTogether() to throw RangeError.
@@ -122,12 +115,12 @@ export class MemoryUsageTracker {
             content: `${r.title}: ${partOfEntry(r.content, firstChars(responseTrimmed, 3_000), 400)}`,
           };
         });
-        const ranked = await memoryUsageBattery.rerank(
+        const ranked = await withCallLimit(port, CALL_LIMIT_MS, controller.signal, (signal) => memoryUsageBattery.rerank(
           port,
           partOfEntry(responseTrimmed, candidates.map(({ content }) => content).join(' '), 3_000),
           candidates,
-          { site: 'mod-memory.usage-tracker', signal: controller.signal },
-        );
+          { site: 'mod-memory.usage-tracker', signal },
+        ));
         if (this.disposed || controller.signal.aborted) {
           return { assessed: [], referenced: [] };
         }
@@ -148,7 +141,6 @@ export class MemoryUsageTracker {
         // Timeout/abort => do NOT increment assessedCount (never decay on unassessed)
         return { assessed: [], referenced: [] };
       } finally {
-        clearTimeout(timer);
         this.inflightControllers.delete(controller);
       }
     } else {

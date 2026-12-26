@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -25,6 +25,7 @@ import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/
 import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
+import { endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -136,14 +137,16 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   if (parsed.intakeStatus) {
     const bindingRes = await tryBuildLocalIntakeBinding();
     if (!bindingRes.ok) {
-      return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+      return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
     }
     const report = intakeJournal.inspectStatus(bindingRes.binding);
     const failed = report.status === 'invalid' || report.status === 'unavailable';
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: !failed, stopReason: 'completed', intake: report })}\n`);
     } else {
-      out(`Intake status: ${report.status} (next=${report.nextStep})${report.record ? ` [request=${sanitizeDisplayText(report.record.command.requestId)}, state=${report.record.state}]` : ''}\n${sanitizeDisplayText(report.message)}\n`);
+      const message = report.record ? sanitizeDisplayText(report.record.command.text) : '';
+      const shown = firstChars(message, 200);
+      out(`${stripAllAnsi(report.message)}\n${message ? `Its message: ${shown}${shown === message ? '' : `… (${message.length} characters)`}\n` : ''}`);
     }
     return { kind: 'exit', exitCode: failed ? 1 : 0 };
   }
@@ -151,7 +154,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   if (parsed.intakeCancel) {
     const bindingRes = await tryBuildLocalIntakeBinding();
     if (!bindingRes.ok) {
-      return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+      return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
     }
     const binding = bindingRes.binding;
     let existing: NativeIntakeJournalRecord | undefined;
@@ -166,7 +169,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
           return {
             kind: 'exit',
             exitCode: emitIntakeUnknownError(
-              `Failed to reset corrupt headless intake journal: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`,
+              `What was kept of the runs that were cut off can't be read, and could not be removed: ${resetErr instanceof Error ? resetErr.message : String(resetErr)}`,
             ),
           };
         }
@@ -174,26 +177,26 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
           return {
             kind: 'exit',
             exitCode: emitIntakeUnknownError(
-              'Headless intake journal changed concurrently while resetting; re-run --intake-status or --intake-cancel.',
+              'Another run changed it at the same moment. Try again: goodvibes run --intake-status',
             ),
           };
         }
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, resetJournal: true })}\n`);
         } else {
-          out('Cleared unreadable/oversize headless intake journal.\n');
+          out("What was kept of the runs that were cut off could not be read. It is removed.\n");
         }
         return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
       }
       return {
         kind: 'exit',
         exitCode: emitIntakeUnknownError(
-          `Failed to read headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
+          `What was kept of the runs that were cut off can't be read: ${err instanceof Error ? err.message : String(err)}`,
         ),
       };
     }
     if (!existing) {
-      return { kind: 'exit', exitCode: emitUsageError('No pending headless intake record to cancel.', parsed.output, out, errOut) };
+      return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
@@ -201,14 +204,14 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       return {
         kind: 'exit',
         exitCode: emitIntakeUnknownError(
-          `Failed to cancel headless intake "${sanitizeDisplayText(existing.command.requestId)}": ${err instanceof Error ? err.message : String(err)}`,
+          `The run that was cut off could not be forgotten: ${err instanceof Error ? err.message : String(err)}`,
         ),
       };
     }
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
     } else {
-      out(`Cancelled pending headless intake "${sanitizeDisplayText(existing.command.requestId)}".\n`);
+      out('The run that was cut off is forgotten.\n');
     }
     return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
   }
@@ -223,7 +226,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
     if (parsed.intakeRetry || parsed.intakeResume) {
       const bindingRes = await tryBuildLocalIntakeBinding();
       if (!bindingRes.ok) {
-        return { kind: 'exit', exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut) };
+        return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
       }
       resolvedIntakeBinding = bindingRes.binding;
       let existing: NativeIntakeJournalRecord | undefined;
@@ -233,7 +236,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         return {
           kind: 'exit',
           exitCode: emitUsageError(
-            `Cannot load headless intake journal: ${err instanceof Error ? err.message : String(err)}`,
+            `What was kept of the runs that were cut off can't be read: ${err instanceof Error ? err.message : String(err)}`,
             parsed.output,
             out,
             errOut,
@@ -244,7 +247,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         return {
           kind: 'exit',
           exitCode: emitUsageError(
-            `No pending headless intake record found for ${parsed.intakeRetry ? '--intake-retry' : '--intake-resume'}.`,
+            'No run was cut off in this folder.',
             parsed.output,
             out,
             errOut,
@@ -255,7 +258,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         return {
           kind: 'exit',
           exitCode: emitUsageError(
-            `Intake "${sanitizeDisplayText(existing.command.requestId)}" was already dispatched (state="${existing.state}"). Use --intake-resume to inspect/reconcile or --intake-cancel to clear.`,
+            'The message of this run was sent already. To go on with it, or for the answer that came: goodvibes run --intake-resume',
             parsed.output,
             out,
             errOut,
@@ -280,7 +283,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         return {
           kind: 'exit',
           exitCode: emitUsageError(
-            `Error reading --prompt-file: ${err instanceof Error ? err.message : String(err)}`,
+            `The file of --prompt-file could not be read: ${err instanceof Error ? err.message : String(err)}`,
             parsed.output,
             out,
             errOut,
@@ -291,7 +294,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
     if (!resolvedRunPrompt.trim()) {
       return {
         kind: 'exit',
-        exitCode: emitUsageError('`goodvibes run` requires a prompt or `--prompt-file <path|->`.', parsed.output, out, errOut),
+        exitCode: emitUsageError('Give the message, as in goodvibes run "<message>", or a file with it: --prompt-file <path|->', parsed.output, out, errOut),
       };
     }
     if (parsed.schema) {
@@ -303,7 +306,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
           return {
             kind: 'exit',
             exitCode: emitUsageError(
-              `Error reading --schema file: ${err instanceof Error ? err.message : String(err)}`,
+              `The file of --schema could not be read: ${err instanceof Error ? err.message : String(err)}`,
               parsed.output,
               out,
               errOut,
@@ -314,11 +317,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       try {
         const sObj = JSON.parse(schemaText) as unknown;
         if (!sObj || typeof sObj !== 'object' || Array.isArray(sObj)) {
-          return { kind: 'exit', exitCode: emitUsageError('--schema must be a JSON Schema object', parsed.output, out, errOut) };
+          return { kind: 'exit', exitCode: emitUsageError('--schema takes a JSON schema, or a file with one.', parsed.output, out, errOut) };
         }
         parsedSchemaObj = sObj as Record<string, unknown>;
       } catch {
-        return { kind: 'exit', exitCode: emitUsageError('Invalid JSON passed to --schema', parsed.output, out, errOut) };
+        return { kind: 'exit', exitCode: emitUsageError('What --schema was given is no JSON.', parsed.output, out, errOut) };
       }
       resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
     }
@@ -357,9 +360,7 @@ export async function reconcileHeadlessIntakeResume(input: {
   const { client, parsed, intakeJournal, effectiveIntakeBinding, resumedIntakeRecord, parsedSchemaObj, isTty, out, errOut } = input;
   if (resumedIntakeRecord.state === 'blocked' || resumedIntakeRecord.state === 'refused') {
     const stopReason = resumedIntakeRecord.state === 'blocked' ? 'native-blocked' : 'native-refused';
-    const safeRequestId = sanitizeDisplayText(resumedIntakeRecord.command.requestId);
-    const safeReason = resumedIntakeRecord.reason ? sanitizeDisplayText(resumedIntakeRecord.reason) : '';
-    const msg = `Intake "${safeRequestId}" is ${resumedIntakeRecord.state}${safeReason ? ` (${safeReason})` : ''}. Run --intake-cancel to clear.`;
+    const msg = `The message of this run was refused${resumedIntakeRecord.reason ? ` (${resumedIntakeRecord.reason})` : ''}. To forget it: goodvibes run --intake-cancel`;
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
     } else {
@@ -379,7 +380,7 @@ export async function reconcileHeadlessIntakeResume(input: {
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason, ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), requestId: resumedIntakeRecord.command.requestId })}\n`);
     } else {
-      out(`Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" already ${resumedIntakeRecord.state}.\n`);
+      out('The run was ended already, so there is nothing to go on with.\n');
     }
     return exitCodeForStopReason(stopReason);
   }
@@ -393,7 +394,7 @@ export async function reconcileHeadlessIntakeResume(input: {
       detail?.session
       && (detail.session.status === 'running' || detail.session.status === 'waiting_approval' || Boolean(detail.session.activeTurnId))
     ) {
-      const msg = `Original turn is still active on session "${sanitizeDisplayText(resumedIntakeRecord.sessionId)}". Wait for completion or run --intake-cancel.`;
+      const msg = `The run is still going on in the chat ${sanitizeDisplayText(resumedIntakeRecord.sessionId)}. Try again when it is done.`;
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId: resumedIntakeRecord.sessionId, error: msg })}\n`);
       } else {
@@ -464,7 +465,7 @@ export async function reconcileHeadlessIntakeResume(input: {
   // Fail-closed idempotency invariant: if the intake was already dispatched to the daemon (`turn` or `processing`),
   // NEVER silently re-dispatch a second `turn.send`!
   if (alreadyDispatched) {
-    const msg = `Intake "${sanitizeDisplayText(resumedIntakeRecord.command.requestId)}" was already dispatched (state=${resumedIntakeRecord.state}) with no recorded assistant reply. Refusing to re-dispatch duplicate side effects; inspect session or run --intake-cancel.`;
+    const msg = `The message was sent, but no answer came. It isn't sent again by itself, since what it asked for may be done in part.${resumedIntakeRecord.sessionId ? ` Look at the chat: goodvibes --resume ${sanitizeDisplayText(resumedIntakeRecord.sessionId)}` : ''}\nTo forget the run: goodvibes run --intake-cancel`;
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', ...(resumedIntakeRecord.sessionId ? { sessionId: resumedIntakeRecord.sessionId } : {}), error: msg })}\n`);
     } else {
@@ -536,7 +537,8 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
     return 'context_overflow';
   }
   if (
-    lower.includes('preflight')
+    saysNoKeyYet(errorMessage)
+    || lower.includes('preflight')
     || lower.includes('api key')
     || lower.includes('not authenticated')
     || lower.includes('no provider')
@@ -817,9 +819,7 @@ export async function executeHeadlessRun(
       settled = true;
       if (timer) { clearTimeout(timer); timer = null; }
       if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
-      process.off('SIGHUP', onSignal);
+      for (const signal of endSignals()) process.off(signal, onSignal);
       unsub();
       unsubState();
       if (intakeMeta && !keepIntakeForRecovery && intakeRecord) {
@@ -855,7 +855,7 @@ export async function executeHeadlessRun(
         if (!wanted) return;
         errOut(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.\n`);
         if (stdinClosed) {
-          resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+          resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
         } else {
           pendingApprovalIds.add(approvalId);
         }
@@ -885,7 +885,7 @@ export async function executeHeadlessRun(
           ? 'A question needs an answer'
           : allow
             ? 'Allowed via --answer-permissions=allow'
-            : 'Headless run requires explicit permission mode or --answer-permissions=allow',
+            : 'Nobody can be asked in this run. --autonomy or --answer-permissions=allow lets it do more',
       }).catch(() => {});
     };
 
@@ -897,21 +897,21 @@ export async function executeHeadlessRun(
       try {
         parsedLine = JSON.parse(trimmed);
       } catch (err) {
-        errOut(`Warning: Ignoring malformed permission response JSON on stdin: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        errOut(`Warning: This line is no answer, it is no JSON: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
         return;
       }
       if (!parsedLine || typeof parsedLine !== 'object' || Array.isArray(parsedLine)) {
-        errOut('Warning: Ignoring invalid permission response on stdin (expected JSON object with boolean "approved").\n');
+        errOut('Warning: This line is no answer. An answer looks like this: {"approvalId":"…","approved":true}\n');
         return;
       }
       const msg = parsedLine as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown; sessionId?: unknown; answers?: unknown };
       if (typeof msg.approved !== 'boolean') {
-        errOut('Warning: Ignoring invalid permission response on stdin (missing boolean "approved").\n');
+        errOut('Warning: This answer has no "approved", which is true or false.\n');
         return;
       }
       if (msg.sessionId !== undefined) {
         if (typeof msg.sessionId !== 'string' || (msg.sessionId !== sessionId && !trackedChildSessions.has(msg.sessionId))) {
-          errOut(`Warning: Refusing permission response for unrelated session "${sanitizeDisplayText(String(msg.sessionId))}".\n`);
+          errOut(`Warning: This answer is for another chat, ${sanitizeDisplayText(String(msg.sessionId))}.\n`);
           return;
         }
       }
@@ -919,7 +919,7 @@ export async function executeHeadlessRun(
       const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
       const parsedAnswers = msg.answers === undefined ? undefined : ApprovalAnswerSchema.array().safeParse(msg.answers);
       if (parsedAnswers && !parsedAnswers.success) {
-        errOut('Warning: Ignoring permission response on stdin with invalid "answers".\n');
+        errOut('Warning: The "answers" of this answer can\'t be read.\n');
         return;
       }
       const answers = parsedAnswers?.data;
@@ -947,7 +947,7 @@ export async function executeHeadlessRun(
         }
         return;
       }
-      errOut('Warning: Ignoring permission response on stdin with invalid "approvalId".\n');
+      errOut('Warning: The "approvalId" of this answer can\'t be read.\n');
     };
 
     // Interactive stdin NDJSON permission responses in stream-json when bare `--answer-permissions` is passed
@@ -964,7 +964,7 @@ export async function executeHeadlessRun(
           stdinClosed = true;
           for (const approvalId of [...pendingApprovalIds]) {
             if (purchaseApprovalIds.has(approvalId)) continue;
-            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+            resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
           }
         });
       }
@@ -1128,16 +1128,14 @@ export async function executeHeadlessRun(
       }, true);
     };
 
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-    process.on('SIGHUP', onSignal);
+    for (const signal of endSignals()) process.on(signal, onSignal);
 
     const unsubState = client.subscribeState((st) => {
       if (st.connection === 'disconnected' && !settled && !cancelling) {
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
-          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'Daemon connection lost during headless run' });
+          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'The connection to GoodVibes was lost' });
         } else {
-          errOut('Daemon connection lost during headless run.\n');
+          errOut('The connection to GoodVibes was lost. How far the run came: goodvibes run --intake-status\n');
         }
         finish(exitCodeForStopReason('disconnected'), true);
       }
@@ -1147,9 +1145,9 @@ export async function executeHeadlessRun(
       timer = setTimeout(() => {
         cancelAndFinish('timeout', () => {
           if (parsed.output === 'json' || parsed.output === 'stream-json') {
-            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'Timed out waiting for turn completion' });
+            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'The time of --timeout was over before the answer was done' });
           } else {
-            errOut('Timed out waiting for turn completion.\n');
+            errOut('The time of --timeout was over before the answer was done.\n');
           }
         }, true);
       }, parsed.timeoutMs);
@@ -1274,7 +1272,7 @@ export async function executeHeadlessRun(
           }
           if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
           else if (stdinClosed) {
-            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+            resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
             return;
           }
           pendingApprovalIds.add(approvalId);
@@ -1305,7 +1303,7 @@ export async function executeHeadlessRun(
         }
         const settleParentCompletion = (content: string): void => {
           if (childFailures.length > 0) {
-            const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
+            const childErr = `${childFailures.length === 1 ? 'An agent of this chat' : `${childFailures.length} agents of this chat`} failed: ${childFailures.join('; ')}`;
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
               emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
             } else {
@@ -1403,7 +1401,7 @@ export async function executeHeadlessRun(
         }
         if (env.event.approval.toolName === PURCHASE_TOOL) purchaseApprovalIds.add(approvalId);
         else if (stdinClosed) {
-          resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+          resolveApprovalNow(approvalId, false, 'once', 'No answer came: the input of the run ended');
           return;
         }
         pendingApprovalIds.add(approvalId);
@@ -1417,7 +1415,7 @@ export async function executeHeadlessRun(
       const content = pendingParentCompletion.finalContent;
       pendingParentCompletion = null;
       if (childFailures.length > 0) {
-        const childErr = `Delegated child session(s) failed: ${childFailures.join('; ')}`;
+        const childErr = `${childFailures.length === 1 ? 'An agent of this chat' : `${childFailures.length} agents of this chat`} failed: ${childFailures.join('; ')}`;
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
           emitFinalFrame({ ok: false, stopReason: 'error', sessionId, content, error: childErr });
         } else {

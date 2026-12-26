@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/contracts/board';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useAct, type Act } from '../lib/use-act.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -28,17 +29,13 @@ export interface BoardProps {
   readonly onError: (err: unknown) => void;
 }
 
-type Act = (run: () => Promise<string>) => Promise<boolean>;
-
 const NO_ITEM = { repo: '', number: '', title: '', author: '', body: '' };
 
 export function Board({ client, call, state, activeProjectId, activeSessionId, onNotify, onError }: BoardProps) {
   const [cards, setCards] = useState<readonly BoardCard[]>();
   const [problem, setProblem] = useState<string>();
   const [isOff, setOff] = useState(false);
-  const [isBusy, setBusy] = useState(false);
   const [chosenProject, setChosenProject] = useState<string>();
-  const [name, setName] = useState('');
   const reads = useRef({ last: 0, shown: 0 });
 
   const read = (): void => {
@@ -75,21 +72,8 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
     return () => clearTimeout(timer);
   }, [cards, nextFree]);
 
-  useEffect(() => () => { reads.current.shown = Number.POSITIVE_INFINITY; }, []);
-
-  const act: Act = async (run) => {
-    setBusy(true);
-    try {
-      onNotify(await run(), 'success');
-      return true;
-    } catch (err) {
-      onError(err);
-      return false;
-    } finally {
-      setBusy(false);
-      read();
-    }
-  };
+  const { act: actOnce, isBusy } = useAct(client, onNotify);
+  const act: Act = (run) => actOnce(run).finally(read);
 
   const shownProject = chosenProject ?? activeProjectId ?? '';
   const projectNames = useMemo(() => {
@@ -115,22 +99,12 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
       <div className="gv-card">
         <div className="gv-row-wrap" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
           <strong>Board{cards ? ` (${shown.length})` : ''}</strong>
-          <span className="gv-row-wrap">
-            <select aria-label="Project of the board" className="gv-select" value={shownProject} onChange={(event) => setChosenProject(event.target.value)}>
-              <option value="">All projects</option>
-              {[...projectNames].map(([id, called]) => <option key={id} value={id}>{called}</option>)}
-            </select>
-            <input
-              className="gv-input"
-              style={{ width: 170 }}
-              aria-label="Name under which you take cards"
-              placeholder="Take cards as “You”"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </span>
+          <select aria-label="Project of the board" className="gv-select" value={shownProject} onChange={(event) => setChosenProject(event.target.value)}>
+            <option value="">All projects</option>
+            {[...projectNames].map(([id, called]) => <option key={id} value={id}>{called}</option>)}
+          </select>
         </div>
-        <NewCard isBusy={isBusy || !client} onAdd={(card) => act(async () => {
+        <NewCard isBusy={isBusy} onAdd={(card) => act(async () => {
           const { status } = await addBoardCard(call, { ...card, projectId: newIn });
           return `The card is under "${BOARD_COLUMN_NAMES[status]}".`;
         })} />
@@ -153,7 +127,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
                   return `"${card.title}" is under "${BOARD_COLUMN_NAMES[to]}".`;
                 })}
                 onTake={(card) => void act(async () => {
-                  const taken = await takeBoardCard(call, card, name.trim() || 'You');
+                  const taken = await takeBoardCard(call, card);
                   return `${cardTakenLine(taken) ?? 'Taken'}: "${card.title}"`;
                 })}
                 onGiveBack={(card) => void act(async () => {
@@ -165,7 +139,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
           })}
         </div>
       </div>
-      <Incoming isBusy={isBusy || !client} onPut={(item) => act(async () =>
+      <Incoming isBusy={isBusy} onPut={(item) => act(async () =>
         incomingCardLine(await putOnBoard(call, { ...item, projectId: newIn }, activeSessionId)))} />
     </div>
   );
@@ -277,7 +251,7 @@ function Incoming({ isBusy, onPut }: {
   );
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
-      <strong>Put a pull request or an issue on the board</strong>
+      <strong>Put a Pull Request or an Issue on the Board</strong>
       <span className="gv-muted" style={{ fontSize: 12 }}>Its text is checked first. When it looks like instructions to an agent, the card is held back until you move it.</span>
       <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
         <select className="gv-select" aria-label="Where it comes from" value={forge} onChange={(event) => setForge(event.target.value as BoardSource)}>
@@ -312,7 +286,7 @@ function Incoming({ isBusy, onPut }: {
             if (isPut) setTyped((now) => (now === typed ? NO_ITEM : now));
           }}
         >
-          Put on the board
+          Put It on the Board
         </button>
       </span>
     </div>

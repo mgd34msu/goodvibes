@@ -48,11 +48,13 @@ export {
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
-export { fetchPublicFile } from './public-file.ts';
+export { fetchPublicFile, piecesOfBody } from './public-file.ts';
+export { lookUpName } from './name-lookup.ts';
 export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
-export { endProgram, endWithout } from './program-end.ts';
+export { endProgram, endSignals, endWithout } from './program-end.ts';
+export { terminalLine, type TerminalLine } from './terminal-line.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
@@ -79,6 +81,8 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  safeRegexOrWhy,
+  type SafeRegexOptions,
 } from './safe-regex.ts';
 export { beforeIn, PatternScan } from './pattern-scan.ts';
 export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';
@@ -193,6 +197,7 @@ export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
@@ -208,7 +213,7 @@ export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { gitIgnoreFolder, gitSettings, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';
+export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';

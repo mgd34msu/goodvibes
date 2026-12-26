@@ -5,7 +5,6 @@ import { takeKeyboard } from '../tui/typed-ahead.ts';
 import {
   CLI_VERSION,
   emitUsageError,
-  formatCliHelpText,
   generateShellCompletion,
   parseCliArgs,
   resolveGoodVibesV4HomeFast,
@@ -31,6 +30,7 @@ async function handleEarlyCliCommandsLazy(input: {
   }
 
   if (parsed.command === 'help') {
+    const { formatCliHelpText } = await import('./help-texts.ts');
     out(formatCliHelpText(parsed));
     return { kind: 'exit', exitCode: 0 };
   }
@@ -44,7 +44,7 @@ async function handleEarlyCliCommandsLazy(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        '--port and --hostname are only valid with `goodvibes daemon`, `goodvibes web`, `goodvibes relay`, or offline `--intake-status`/`--intake-cancel`.',
+        '--port and --hostname go only with `goodvibes serve`, `goodvibes web` and `goodvibes relay serve`, and with `goodvibes run` for --intake-status and --intake-cancel.',
         parsed.output,
         out,
         errOut,
@@ -61,7 +61,7 @@ async function handleEarlyCliCommandsLazy(input: {
     return {
       kind: 'exit',
       exitCode: emitUsageError(
-        `-c / --config is not supported for \`goodvibes ${parsed.command}\` (only interactive TUI, \`run\`, and \`acp\`).`,
+        `-c and --config go only with the terminal app, \`goodvibes run\` and \`goodvibes acp\`, not with \`goodvibes ${parsed.command}\`.`,
         parsed.output,
         out,
         errOut,
@@ -171,7 +171,7 @@ async function handleEarlyCliCommandsLazy(input: {
         agentPane: parsed.agentPane || route === 'work' || route === 'places',
       };
     } else {
-      out(`GoodVibes deep link target: #/${route || 'chat'}\n`);
+      out(`The link leads to #/${route || 'chat'}. Run in a terminal, this command opens it.\n`);
       return { kind: 'exit', exitCode: 0 };
     }
   }
@@ -201,8 +201,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   let { typedAhead } = options;
-  // `--accessible` leaves the keyboard to the terminal, which shows and edits a line itself.
-  const canTypeAhead = options.isTty !== false && !options.stdin && !options.stdout && !parsed.accessible;
+  /** For the chat that opens. What is typed from now on is for it. */
+  const takeTyping = async (): Promise<void> => {
+    if (options.isTty === false || options.stdin || options.stdout) return;
+    if (parsed.accessible || process.env['TERM'] === 'dumb') (await import('./long-lines.ts')).takeLongLines();
+    else typedAhead ??= takeKeyboard();
+  };
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
     if (parsed.cwd !== undefined && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
@@ -212,8 +216,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
-    if (parsed.command !== 'tui') typedAhead?.giveBack();
-    else if (canTypeAhead) typedAhead ??= takeKeyboard();
+    if (parsed.command === 'tui') {
+      await takeTyping();
+    } else {
+      typedAhead?.giveBack();
+      typedAhead = undefined;
+    }
 
     const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
     if (isHomeReplacementReady(dataDir)) {
@@ -237,7 +245,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const tty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
       if (!tty) {
         return emitUsageError(
-          'Interactive TUI requires a TTY (both stdin and stdout). Use `goodvibes run "<prompt>"` (or `-p`) for piped/non-interactive execution.',
+          'The terminal app needs a terminal to read from and to write to. For a script: goodvibes run "<message>"',
           parsed.output,
           out,
           errOut,
@@ -327,7 +335,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (mgmtResult.kind === 'handled') return mgmtResult.exitCode;
       if (mgmtResult.kind === 'resume-tui') {
         parsed = { ...parsed, command: 'tui', resumeSessionId: mgmtResult.resumeSessionId, prompt: undefined };
-        if (canTypeAhead) typedAhead = takeKeyboard();
+        await takeTyping();
       }
 
       // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)
@@ -347,6 +355,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         stdin: options.stdin,
         stdinText: options.stdinText,
         isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        isReadByPerson: options.isTty ?? (options.stdout === undefined && process.stdout.isTTY),
         accessible: parsed.accessible,
         noColor: parsed.noColor,
         pickerImpl: options.pickerImpl,

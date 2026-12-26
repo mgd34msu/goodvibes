@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import {
   acpSelection,
@@ -20,6 +19,7 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RefusedError,
+  ReplyMarksSchema,
   sameValues,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
@@ -55,16 +55,9 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportInSteps, redactExportText, redactKnownValues, redactValue } from '@goodvibes/redaction';
+import { redactExportInSteps, redactValue } from '@goodvibes/redaction';
+import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
 import {
-  assertWithinWorkspace,
-  doInSteps,
-  pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
-  resolveSafeServiceDestination,
-} from '@goodvibes/sandbox';
-import {
-  diffWorktree,
   inspectWorktreeSafety,
   resolveCheckpointFolders,
   resolveGitRepoRoot,
@@ -87,6 +80,7 @@ import {
   cleanRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeAgentRunsForPrincipal,
+  sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   shouldStripHostPathsForPrincipal,
@@ -102,18 +96,23 @@ import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
-import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
+import { applyArrivedSecurity } from './handoff-security.ts';
 import { withMentionedFiles } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
+import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { roomForTexts } from './texts-in-window.ts';
+import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 /** Up to here nobody has to look for the model that would be chosen. */
 const ALWAYS_FITS_BYTES = 64 * 1024;
+/** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
+const SENT_BY_OLDER_MESSAGES = 200;
+const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -514,9 +513,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
       options: z.array(z.object({
-        id: z.string().min(1).max(300),
-        value: z.union([z.string().max(300), z.boolean(), z.null()]),
-      })).max(32).optional(),
+        id: z.string().min(1),
+        value: z.union([z.string(), z.boolean(), z.null()]),
+      })).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
@@ -909,6 +908,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       ));
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.reply',
+    riskClass: 'read',
+    description: 'Fetch one reply as it is now, for an app that lacks some of its text',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      /** What the app has of its texts. Of one that begins like that it gets the rest. */
+      held: ReplyMarksSchema.optional(),
+      /** As in `session.detail`. */
+      filesLater: z.boolean().optional(),
+      filesUpTo: z.number().int().nonnegative().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      if (message?.sessionId !== p.sessionId) throw new Error(`This session has no such message: ${p.messageId}`);
+      const reply = { cursor: sink.getCurrentSeq(), message: withFilesUpTo(message, p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity)) };
+      const shown = await doInSteps(sanitizeReplyForPrincipal(reply, requestPrincipalStorage.getStore(), buildExportRedactionContext()));
+      return p.held ? withoutHeld(shown, p.held) : shown;
     },
   });
 
@@ -2005,7 +2027,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.handoff',
     riskClass: 'admin',
-    description: 'Bundle session transcript, checkpoints, branch/worktree state, and git diff, transfer to a linked peer daemon (resolving peer URL and vault credential server-side when peerId/linkId is supplied), and mark source session read-only',
+    description: 'Move a session with its agents, files, checkpoints and the state of its folders to another computer as soon as the work in it is finished, and close it here. The address and token of a linked one are known here (peerId/linkId)',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       peerId: z.string().trim().min(1).optional(),
@@ -2017,14 +2039,15 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       includeDiff: z.boolean().optional(),
       includeGit: z.boolean().optional(),
       markReadOnly: z.boolean().optional(),
+      /** Changes nothing any more: every session moves as a whole. */
       version: z.union([z.literal(1), z.literal(2)]).optional(),
-      /** Leaves a session here that waits for its work to finish before it moves. */
+      /** Leaves a session here that waits to be moved or is on its way. */
       stay: z.literal(true).optional(),
     }).refine(
       (data) => Boolean(data.peerId || data.linkId || data.targetUrl || data.stay),
       { message: 'session.handoff requires peerId, linkId, or targetUrl' },
     ),
-    handler: async function handOver(p): Promise<{ readonly ok: boolean; readonly handedOff: boolean; readonly waiting?: boolean }> { return withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       if (caller?.sessionId) {
@@ -2033,7 +2056,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (caller && !isAdminPrincipal(caller)) {
         throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for session.handoff`);
       }
-      if (p.stay) return { ok: daemon.handoffV2?.waiting.cancel(p.sessionId) === true, handedOff: false };
+      const { moves } = daemon.handoffV2!;
+      if (p.stay) return { ok: moves.cancel(p.sessionId), handedOff: false };
       if (p.peerId && p.linkId && p.peerId !== p.linkId) {
         throw new Error('session.handoff received conflicting peerId and linkId values');
       }
@@ -2050,21 +2074,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.bearerToken !== undefined && !p.bearerToken.trim()) {
         throw new Error('session.handoff bearerToken cannot be empty');
       }
-      const detail = sink.getSessionDetail(p.sessionId);
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-      const waiting = p.version === 2 ? daemon.handoffV2?.waiting : undefined;
-      const mustWait = detail.session.status !== 'closed' && detail.session.status !== 'suspended' && waiting?.isWorking(p.sessionId) === true;
-      if (!mustWait && (detail.session.status !== 'idle' || detail.session.activeTurnId)) {
-        throw new Error(`Cannot hand off session "${p.sessionId}" while status is "${detail.session.status}"`);
-      }
 
-      // Resolve target peer link & outbound credential server-side BEFORE building/sending the bundle
       let peerLabel: string | undefined;
       let resolvedLinkId: string | undefined;
       let resolvedToken: string | undefined = (p.targetBearerToken ?? p.bearerToken)?.trim() || undefined;
       if (resolvedPeerRef) {
         const directLink = live.peerLinksStore!.getLinkById(resolvedPeerRef);
-        const activeLinks = live.peerLinksStore!.listLinks(500, { includeRevoked: false });
+        const activeLinks = live.peerLinksStore!.listLinks({ includeRevoked: false });
         let matchedLink =
           directLink && directLink.enabled && directLink.revokedAt === undefined
             ? directLink
@@ -2096,180 +2112,91 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
 
-      const lockdownSourceSession = async (opts?: { readonly preserveManagedWorktree?: boolean | undefined }): Promise<void> => {
+      if (!resolvedToken) {
+        throw new Error(
+          'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
+        );
+      }
+      const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
+        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });
+        if (!live.peerLinksStore) throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
+        return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
+      };
+
+      /** What there is in the worktree of the session that nothing else has, when it stayed here. */
+      const workLeftHere = async (): Promise<{ readonly dirtyFilesCount?: number; readonly unmergedCommitsCount?: number } | undefined> => {
+        const session = sink.getSession(p.sessionId);
+        if (!session?.worktreePath || !existsSync(session.worktreePath)) return undefined;
+        const c = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
+        try {
+          const top = (await resolveGitRepoRoot(session.worktreePath, c)) ?? session.worktreePath;
+          const projectPath = sink.listProjects().find(({ id }) => id === session.projectId)?.path;
+          const repoRoot = projectPath && ((await resolveGitRepoRoot(projectPath, c)) ?? projectPath);
+          const { safeToDelete, dirtyFilesCount, unmergedCommitsCount } = await inspectWorktreeSafety(repoRoot ?? top, top, session.branchName, c);
+          return safeToDelete ? undefined : { dirtyFilesCount, unmergedCommitsCount };
+        } catch {
+          return {};
+        }
+      };
+      const lockdownSourceSession = async (keepsWorktree: boolean): Promise<void> => {
         if (p.markReadOnly === false || live.daemonStopped || sink.isClosed()) return;
-        const latestSession = sink.getSession(detail.session.id);
+        const latestSession = sink.getSession(p.sessionId);
         if (latestSession) {
           if (latestSession.status === 'running' || latestSession.status === 'waiting_approval' || latestSession.activeTurnId) {
-            engine.cancelTurn(detail.session.id);
+            engine.cancelTurn(p.sessionId);
           }
-          const afterCancel = sink.getSession(detail.session.id);
-          // When a v1 (truncated-diff) handoff runs on a session with uncommitted changes in a
-          // managed worktree, do NOT mark the session 'closed' (which would expose its worktree
-          // to orphan GC) — lock it down to read-only 'plan' mode while preserving the worktree.
-          if (afterCancel && afterCancel.status !== 'closed' && !opts?.preserveManagedWorktree) {
+          const afterCancel = sink.getSession(p.sessionId);
+          // The worktree of a closed session may be cleared away. One with work that is nowhere else is only locked.
+          if (afterCancel && afterCancel.status !== 'closed' && !keepsWorktree) {
             sink.commit([{
-              sessionId: detail.session.id,
+              sessionId: p.sessionId,
               event: { type: 'session.updated', session: { ...afterCancel, activeTurnId: null, status: 'closed', updatedAt: Date.now() } },
             }]);
           }
-          daemon.narrowSessionCeiling(detail.session.id, undefined, { permissionMode: 'plan' });
+          daemon.narrowSessionCeiling(p.sessionId, undefined, { permissionMode: 'plan' });
         }
-        daemon.execution?.mcpGateway.revokeBySession(detail.session.id);
-        await daemon.execution?.pythonPtc.teardownSession(detail.session.id).catch(() => {});
-        await evictCachedDriver(detail.session.id);
+        daemon.execution?.mcpGateway.revokeBySession(p.sessionId);
+        await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
+        await evictCachedDriver(p.sessionId);
       };
 
-      if (p.version === 2 && daemon.handoffV2) {
-        if (p.targetUrl && !resolvedLinkId && !resolvedToken) {
-          throw new Error(
-            'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
-          );
-        }
-        if (mustWait) {
-          waiting!.moveWhenDone(p.sessionId, peerLabel ?? new URL(p.targetUrl!).host, async () => (await handOver(p)).handedOff);
-          return { ok: true, version: 2, sourceSessionId: detail.session.id, handedOff: false, waiting: true };
-        }
-        const effectiveIncludeGit = p.includeGit ?? p.includeDiff !== false;
-        const v2Res = await daemon.handoffV2.sendChunkedHandoffV2({
-          sessionId: detail.session.id,
-          ...(resolvedLinkId ? { linkId: resolvedLinkId } : {}),
-          ...(p.targetUrl ? { targetUrl: p.targetUrl } : {}),
-          bearerToken: resolvedToken!,
-          ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
-          includeGit: effectiveIncludeGit,
-        });
-        await lockdownSourceSession();
-        return { ok: true, version: 2, sourceSessionId: detail.session.id, ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}), handedOff: true, readOnly: p.markReadOnly !== false, ...v2Res };
+      const { url } = await find(call?.signal);
+      let leftHere: Awaited<ReturnType<typeof workLeftHere>>;
+      const { waits, moved } = moves.move({
+        sessionId: p.sessionId,
+        to: peerLabel ?? url.host,
+        find,
+        token: resolvedToken,
+        targetProjectId: p.targetProjectId,
+        includeGit: p.includeGit ?? p.includeDiff !== false,
+        afterwards: async ({ filesWent }) => {
+          leftHere = filesWent ? undefined : await workLeftHere();
+          await lockdownSourceSession(leftHere !== undefined);
+        },
+      }, call);
+      if (waits) {
+        // The session says how it ends.
+        moved.catch(() => {});
+        return { ok: true, sourceSessionId: p.sessionId, handedOff: false, waiting: true };
       }
-      const proj = sink.listProjects().find((pr) => pr.id === detail.session.projectId);
-      let currentUser: string | undefined;
-      try { currentUser = userInfo().username; } catch { /* ignore */ }
-      const handoffExportCtx = {
-        profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-        homeDirectory: homedir(),
-        ...(currentUser ? { userName: currentUser } : {}),
-      };
-      const requireOs = (): boolean => policy.requiresOsContainment();
-      const handoffRepoRoot = proj
-        ? await resolveGitRepoRoot(proj.path, { requireOsContainment: requireOs })
-        : null;
-      let gitDiff: { readonly diffStat: string; readonly unifiedDiff: string; readonly changedFiles: readonly string[] } | undefined;
-      if (p.includeDiff !== false && handoffRepoRoot) {
-        const targetPath = detail.session.worktreePath ?? handoffRepoRoot;
-        try {
-          const d = await diffWorktree(handoffRepoRoot, targetPath, {
-            requireOsContainment: requireOs,
-          });
-          gitDiff = {
-            diffStat: redactExportText(d.diffStat, handoffExportCtx),
-            unifiedDiff: redactExportText(firstChars(d.unifiedDiff, 64 * 1024), handoffExportCtx),
-            changedFiles: d.changedFiles,
-          };
-        } catch {
-          // Best-effort git diff capture
-        }
-      }
-      const bundle = {
-        sourceSessionId: detail.session.id,
-        title: redactExportText(detail.session.title, handoffExportCtx),
-        driverId: detail.session.driverId,
-        ...(detail.session.model ? { model: detail.session.model } : {}),
-        ...(detail.session.branchName ? { branchName: detail.session.branchName } : {}),
-        ...(p.targetProjectId ? { targetProjectId: p.targetProjectId } : {}),
-        messages: detail.messages.slice(-200).map((m) => ({
-          role: m.role,
-          content: redactExportText(m.content, handoffExportCtx),
-          createdAt: m.createdAt,
-        })),
-        checkpoints: detail.checkpoints.slice(-100).map((c) => ({
-          id: c.id,
-          label: redactExportText(c.label, handoffExportCtx),
-          refName: c.refName,
-          commitSha: c.commitSha,
-          ...(c.turnId ? { turnId: c.turnId } : {}),
-          createdAt: c.createdAt,
-        })),
-        ...(gitDiff ? { gitDiff } : {}),
-        security: collectSecurityStateForSession(daemon, detail.session.id),
-      };
-
-      let remoteResult: unknown;
-      try {
-        if (resolvedLinkId) {
-          remoteResult = await live.peerLinksStore!.forwardRpc({
-            linkId: resolvedLinkId,
-            method: 'session.receiveHandoff',
-            params: bundle,
-            bearerToken: resolvedToken!,
-          });
-        } else {
-          const dest = await resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL');
-          const rpcUrl = new URL('/api/rpc', dest.url);
-          const reqHeaders: Record<string, string> = {
-            'content-type': 'application/json',
-            ...(resolvedToken ? { authorization: `Bearer ${resolvedToken}` } : {}),
-          };
-          // Enforce DNS-pinned socket connection to prevent DNS-rebinding TOCTOU
-          const resp = await pinnedHttpRequestAnyAddress(rpcUrl, dest.addresses, {
-            method: 'POST',
-            headers: reqHeaders,
-            signal: AbortSignal.timeout(20_000),
-            body: JSON.stringify({ method: 'session.receiveHandoff', params: bundle }),
-          });
-          if (!resp.ok) {
-            throw new Error(`The other computer did not take the chat: it answered HTTP ${resp.status}.`);
-          }
-          remoteResult = await readBoundedJsonStrict(resp, 1024 * 1024, 'Session handoff response');
-        }
-      } catch (err) {
-        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [resolvedToken]));
-      }
-      let preserveManagedWorktree = false;
-      let preservedDirtyFilesCount: number | undefined;
-      let preservedUnmergedCommitsCount: number | undefined;
-      if (detail.session.worktreePath && existsSync(detail.session.worktreePath)) {
-        try {
-          const wtRoot = (await resolveGitRepoRoot(detail.session.worktreePath, { requireOsContainment: requireOs }))
-            ?? detail.session.worktreePath;
-          const safety = await inspectWorktreeSafety(
-            handoffRepoRoot ?? proj?.path ?? wtRoot,
-            wtRoot,
-            detail.session.branchName,
-            { requireOsContainment: requireOs },
-          );
-          if (!safety.safeToDelete) {
-            preserveManagedWorktree = true;
-            preservedDirtyFilesCount = safety.dirtyFilesCount;
-            preservedUnmergedCommitsCount = safety.unmergedCommitsCount;
-          }
-        } catch {
-          // Fail safe: if we cannot prove a managed worktree is clean and merged on v1 handoff, preserve it
-          preserveManagedWorktree = true;
-        }
-      }
-      await lockdownSourceSession({ preserveManagedWorktree });
+      const { filesWent: _went, warnings, ...result } = await moved;
       return {
         ok: true,
-        sourceSessionId: detail.session.id,
+        sourceSessionId: p.sessionId,
         ...(resolvedLinkId ? { peerId: resolvedLinkId } : {}),
         handedOff: true,
         readOnly: p.markReadOnly !== false,
-        ...(preserveManagedWorktree ? { worktreePreserved: true } : {}),
-        ...(preservedDirtyFilesCount !== undefined ? { dirtyFilesCount: preservedDirtyFilesCount } : {}),
-        ...(preservedUnmergedCommitsCount !== undefined ? { unmergedCommitsCount: preservedUnmergedCommitsCount } : {}),
-        messageCount: bundle.messages.length,
-        checkpointCount: bundle.checkpoints.length,
-        hasDiff: Boolean(gitDiff),
-        remote: remoteResult,
+        ...(leftHere ? { worktreePreserved: true, ...leftHere } : {}),
+        ...result,
+        ...(warnings.length > 0 ? { warnings } : {}),
       };
-    }); },
+    },
   });
 
   ctx.registerRpc({
     method: 'session.receiveHandoff',
     riskClass: 'write',
-    description: 'Receive a handed-off session bundle from a peer daemon and materialize a local session with its transcript and handoff metadata',
+    description: 'Take in a session as a version of GoodVibes sends it that moves only its last messages: with its text and what is said of its branch and changes',
     inputSchema: z.object({
       sourceSessionId: z.string().min(1),
       title: z.string().min(1),
@@ -2281,7 +2208,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         role: z.enum(['user', 'assistant', 'system']),
         content: z.string(),
         createdAt: z.number().optional(),
-      })).max(200),
+      })),
       checkpoints: z.array(z.object({
         id: z.string(),
         label: z.string().optional(),
@@ -2289,7 +2216,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         commitSha: z.string(),
         turnId: z.string().optional(),
         createdAt: z.number().optional(),
-      })).max(100).optional(),
+      })).optional(),
       gitDiff: z.object({
         diffStat: z.string(),
         unifiedDiff: z.string(),
@@ -2302,7 +2229,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const requestedDriver = p.driverId;
       const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDriver);
-      const title = `${p.title} (handoff)`;
+      const { title } = p;
       const tellWarnings = await runPreSessionHooks({
         projectId: project.id,
         title,
@@ -2329,7 +2256,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           event: {
             type: 'message.upserted',
             message: {
-              id: `ho_${now}_${idx}`,
+              id: `ho_${created.id}_${idx}`,
               sessionId: created.id,
               role: safeRole,
               content: m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content,
@@ -2350,7 +2277,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         && (p.gitDiff.diffStat.trim() || p.gitDiff.unifiedDiff.trim() || p.gitDiff.changedFiles.length > 0),
       );
       if (hasGitDiff || persistedCheckpointCount > 0 || p.branchName) {
-        const checkpointSummaryLines = checkpointMetaList.slice(0, 20).map(
+        const checkpointSummaryLines = checkpointMetaList.map(
           (cp) => `- ${cp.label?.trim() || cp.refName} (${cp.commitSha.slice(0, 12)})`,
         );
         const diffSummary = [
@@ -2362,7 +2289,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           p.gitDiff && p.gitDiff.changedFiles.length > 0 ? `Changed files: ${p.gitDiff.changedFiles.join(', ')}` : '',
           p.gitDiff && p.gitDiff.diffStat.trim() ? `Diff stat:\n${p.gitDiff.diffStat.trim()}` : '',
           p.gitDiff && p.gitDiff.unifiedDiff.trim()
-            ? `Unified diff:\n\`\`\`diff\n${firstChars(p.gitDiff.unifiedDiff, 32 * 1024)}\n\`\`\``
+            ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff}\n\`\`\``
             : '',
         ].filter(Boolean).join('\n');
         batch.push({
@@ -2370,7 +2297,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           event: {
             type: 'message.upserted',
             message: {
-              id: `ho_meta_${now}`,
+              id: `ho_meta_${created.id}`,
               sessionId: created.id,
               // Never plant `role: 'system'` from remote handoff metadata (blocks non-peer device prompt injection too)
               role: 'user',
@@ -2386,6 +2313,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sink.commit(batch);
       }
       applyArrivedSecurity(daemon, created.id, p.security, requestPrincipalStorage.getStore());
+      if (p.messages.length === SENT_BY_OLDER_MESSAGES || (p.gitDiff?.unifiedDiff.length ?? 0) >= SENT_BY_OLDER_DIFF_CHARS) {
+        engine.addNote({
+          sessionId: created.id,
+          id: `handoff_${created.id}`,
+          text: 'This session comes from an older GoodVibes, which sends the last 200 messages and the first 64 KB of a diff. If there was more, it stayed on the other computer. With the same version on both, all of it goes along.',
+          tone: 'plain',
+        });
+      }
       tellWarnings(created.id);
       return {
         ok: true,

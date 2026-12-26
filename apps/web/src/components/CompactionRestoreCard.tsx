@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, History, RotateCcw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 export interface CompactionSnapshotSummary {
   readonly snapshotId: string;
@@ -42,6 +44,7 @@ export function computeCompactionSavings(snap: {
 export function CompactionRestoreCard(props: {
   readonly client: GoodVibesClient | null;
   readonly sessionId?: string | undefined;
+  readonly isConnected: boolean;
   readonly messageCount: number;
   readonly disabled?: boolean | undefined;
   readonly handoffText?: string | undefined;
@@ -52,6 +55,7 @@ export function CompactionRestoreCard(props: {
   const {
     client,
     sessionId,
+    isConnected,
     messageCount,
     disabled = false,
     handoffText,
@@ -62,6 +66,7 @@ export function CompactionRestoreCard(props: {
   const [snapshots, setSnapshots] = useState<CompactionSnapshotSummary[]>(() =>
     snapshotsOverride ? [...snapshotsOverride] : [],
   );
+  const { readings, read } = useReadings(client);
   const [expanded, setExpanded] = useState(false);
   const [confirmSnap, setConfirmSnap] = useState<CompactionSnapshotSummary | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -100,42 +105,29 @@ export function CompactionRestoreCard(props: {
     }
   }, [disabled]);
 
-  useEffect(() => {
-    if (snapshotsOverride !== undefined) {
-      setSnapshots([...snapshotsOverride]);
-      return undefined;
-    }
-    if (!client || !sessionId) {
-      setSnapshots([]);
-      return undefined;
-    }
-    let cancelled = false;
-    void client
-      .call<{ snapshots: CompactionSnapshotSummary[] }>('compaction.snapshots', { sessionId })
-      .then((res) => {
-        if (!cancelled) {
-          const ordered = [...(res.snapshots ?? [])].sort(
-            (a, b) => b.timestamp - a.timestamp || b.snapshotId.localeCompare(a.snapshotId),
-          );
-          setSnapshots(ordered);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSnapshots([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, sessionId, messageCount, snapshotsOverride]);
+  const load = (why?: WhyRead): void => {
+    if (!client || !sessionId || snapshotsOverride !== undefined) return;
+    void read<{ readonly snapshots?: readonly CompactionSnapshotSummary[] }>(sessionId, 'compaction.snapshots', { sessionId }, ({ snapshots: found = [] }) => {
+      if (activeSessionIdRef.current !== sessionId) return;
+      setSnapshots([...found].sort((a, b) => b.timestamp - a.timestamp || b.snapshotId.localeCompare(a.snapshotId)));
+    }, why);
+  };
+  useEffect(() => setSnapshots(snapshotsOverride ? [...snapshotsOverride] : []), [client, sessionId, snapshotsOverride]);
+  useReadingByItself(client, isConnected, messageCount, load, sessionId);
 
-  if (snapshots.length === 0) return null;
-  const latest = snapshots[0]!;
+  const latest = snapshots[0];
+  const reading = readings[sessionId ?? ''];
+  const problem = reading?.problem === undefined
+    ? null
+    : <ReadingLine reading={reading} what="The times this chat was shortened" onLoad={() => load({ isByPerson: true })} />;
+  if (!latest) return problem;
   const { compactedCount, savedTokens, savedPercent } = computeCompactionSavings(latest);
   const effectiveHandoff = (handoffText ?? latest.handoffText ?? '').trim();
   const restoreBlocked = disabled || restoring;
 
   return (
     <>
+      {problem}
       <div className="gv-compaction-card gv-compaction-restore-card" role="region" aria-label="How the chat was shortened">
         <div className="gv-row-between">
           <button

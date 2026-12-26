@@ -1,5 +1,6 @@
-import { closeSync, existsSync, fstatSync, lstatSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, read, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafePublicHttpUrl,
@@ -8,29 +9,25 @@ import {
   openFolder,
   openInPlace,
   openOrMakeFolder,
+  piecesOfBody,
   pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
+  putWholeIn,
+  requestUntilSilent,
   resolveSafePublicDestination,
   runContained,
   thoseInPlace,
-  writeWholeIn,
 } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
+import { callOfItsOwn, type PluginHostCall, type UnderWay } from './host-calls.ts';
 import { pluginFolders } from './plugin-folders.ts';
 import {
   ALLOWED_PLUGIN_FETCH_METHODS,
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
-  DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS,
-  DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS,
   FORBIDDEN_PLUGIN_FETCH_HEADERS,
-  MAX_PLUGIN_HOST_EXEC_BYTES,
-  MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_FETCH_BYTES,
-  MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_FS_BYTES,
+  LIMITED_PLUGIN_MEMORY_BYTES,
   type PluginHostExecOptions,
   type PluginHostExecResult,
   type PluginHostFetchInit,
@@ -38,6 +35,7 @@ import {
 } from './sandbox-worker.ts';
 import type { PluginRuntimeHostCallbacks } from './schema-zod.ts';
 import type { PluginTrustTier } from './trust.ts';
+import { timeLimit, tooLargeForPlugin } from './validators.ts';
 
 export const DEFAULT_ENTRY_CANDIDATES = ['index.js', 'index.ts', 'index.mjs', 'index.cjs'] as const;
 
@@ -118,8 +116,6 @@ export function sanitizePluginFetchHeaders(headers?: Readonly<Record<string, str
   }
   return out;
 }
-
-const MAX_PLUGIN_LIST_DIR_ENTRIES = 2_000;
 
 /**
  * Reserved lifecycle, routing, and security envelope keys that plugin-returned
@@ -534,39 +530,74 @@ export function checkHostExecNeverRun(
   }
 }
 
-export function defaultHostFsRead(ctx: HostConfinementContext, relPath: string): string {
+/** What comes for a plugin, piece by piece: all of it, or none when it doesn't fit. */
+class AnswerForPlugin {
+  private pieces: Uint8Array[] = [];
+  private isWhole = true;
+
+  constructor(private readonly underWay: UnderWay) {}
+
+  get fits(): boolean {
+    return this.isWhole;
+  }
+
+  add(piece: Uint8Array): void {
+    if (!this.isWhole) return;
+    if (this.underWay.take(piece.byteLength)) {
+      this.pieces.push(piece);
+      return;
+    }
+    this.isWhole = false;
+    this.letGo();
+  }
+
+  bytes(): Buffer {
+    return Buffer.concat(this.pieces);
+  }
+
+  letGo(): void {
+    this.underWay.giveBack(this.pieces.reduce((all, { byteLength }) => all + byteLength, 0));
+    this.pieces = [];
+  }
+}
+
+const readPiece = promisify(read);
+const READ_AT_ONCE = 4 * 1024 * 1024;
+/** For what was added since the file was opened. */
+const NEXT_BYTES = 64 * 1024;
+
+export async function defaultHostFsRead(ctx: HostConfinementContext, relPath: string, call = callOfItsOwn()): Promise<string> {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath, false);
   const fd = openInPlace(safeFull);
+  const content = new AnswerForPlugin(call.underWay);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
       throw new Error(`Refused plugin read of non-regular file "${relPath}".`);
     }
-    if (st.size > MAX_PLUGIN_HOST_FS_BYTES) {
-      throw new Error(`File "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte read limit.`);
+    if (st.size > LIMITED_PLUGIN_MEMORY_BYTES) throw tooLargeForPlugin(`File "${relPath}"`);
+    for (let at = 0; ;) {
+      call.signal.throwIfAborted();
+      const piece = Buffer.allocUnsafe(st.size > at ? Math.min(READ_AT_ONCE, st.size - at) : NEXT_BYTES);
+      const { bytesRead } = await readPiece(fd, piece, 0, piece.byteLength, at);
+      if (bytesRead === 0) return content.bytes().toString('utf8');
+      content.add(piece.subarray(0, bytesRead));
+      if (!content.fits) throw tooLargeForPlugin(`File "${relPath}"`);
+      at += bytesRead;
     }
-    const buf = Buffer.allocUnsafe(MAX_PLUGIN_HOST_FS_BYTES + 1);
-    let total = 0;
-    while (total < buf.byteLength) {
-      const n = readSync(fd, buf, total, buf.byteLength - total, total);
-      if (n <= 0) break;
-      total += n;
-      if (total > MAX_PLUGIN_HOST_FS_BYTES) {
-        throw new Error(`File "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte read limit.`);
-      }
-    }
-    return buf.subarray(0, total).toString('utf8');
   } finally {
+    content.letGo();
     closeSync(fd);
   }
 }
 
-export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string, content: string): void {
-  const byteLen = Buffer.byteLength(content, 'utf8');
-  if (byteLen > MAX_PLUGIN_HOST_FS_BYTES) {
-    throw new Error(`Write content for "${relPath}" exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit.`);
-  }
+export async function defaultHostFsWrite(
+  ctx: HostConfinementContext,
+  relPath: string,
+  content: string,
+  { signal }: Pick<PluginHostCall, 'signal'> = callOfItsOwn(),
+): Promise<void> {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath, false, { rejectSymlinks: true });
   try {
@@ -584,7 +615,7 @@ export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string,
   }
   const folder = openOrMakeFolder(dirname(safeFull));
   try {
-    writeWholeIn(folder, basename(safeFull), Buffer.from(content));
+    await putWholeIn(folder, basename(safeFull), Buffer.from(content), () => signal.throwIfAborted());
   } finally {
     folder.close();
   }
@@ -596,18 +627,16 @@ export function filterPluginListDirEntries(
   entries: readonly string[],
 ): readonly string[] {
   const canonicalRoot = realpathSync(assertSafeWorkspaceDir(workspaceRoot, 'plugin workspace root'));
-  return entries
-    .filter((entry) => {
-      if (typeof entry !== 'string' || !entry || entry.includes('\0')) return false;
-      const normEntry = entry.replaceAll('\\', '/');
-      const segments = normEntry.split('/').filter(Boolean);
-      if (segments.some((seg) => seg === '..' || isSensitivePluginDotSegment(seg))) return false;
-      if (isSensitiveWorkspaceFilePath(normEntry)) return false;
-      const entryRel = relative(canonicalRoot, join(safeDirFull, entry)).replaceAll('\\', '/');
-      if (entryRel === '..' || entryRel.startsWith('../')) return false;
-      return !isSensitiveWorkspaceFilePath(entryRel);
-    })
-    .slice(0, MAX_PLUGIN_LIST_DIR_ENTRIES);
+  return entries.filter((entry) => {
+    if (typeof entry !== 'string' || !entry || entry.includes('\0')) return false;
+    const normEntry = entry.replaceAll('\\', '/');
+    const segments = normEntry.split('/').filter(Boolean);
+    if (segments.some((seg) => seg === '..' || isSensitivePluginDotSegment(seg))) return false;
+    if (isSensitiveWorkspaceFilePath(normEntry)) return false;
+    const entryRel = relative(canonicalRoot, join(safeDirFull, entry)).replaceAll('\\', '/');
+    if (entryRel === '..' || entryRel.startsWith('../')) return false;
+    return !isSensitiveWorkspaceFilePath(entryRel);
+  });
 }
 
 export async function defaultHostFsListDir(ctx: HostConfinementContext, relPath?: string): Promise<readonly string[]> {
@@ -638,7 +667,7 @@ export interface NormalizedPluginFetchRequest {
   readonly method: string;
   readonly headers: Record<string, string>;
   readonly body?: string | undefined;
-  readonly timeoutMs: number;
+  readonly timeoutMs?: number | undefined;
   readonly allowedDomains?: readonly string[] | undefined;
 }
 
@@ -663,20 +692,9 @@ export function normalizeAndValidatePluginFetchRequest(
     throw new Error(`Unsupported plugin fetch HTTP method "${method}".`);
   }
   const rawBody = init?.body;
-  if (rawBody !== undefined) {
-    if (typeof rawBody !== 'string') {
-      throw new Error('Plugin fetch request body must be a string.');
-    }
-    if (Buffer.byteLength(rawBody, 'utf8') > MAX_PLUGIN_HOST_FETCH_BYTES) {
-      throw new Error(`Plugin fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit.`);
-    }
+  if (rawBody !== undefined && typeof rawBody !== 'string') {
+    throw new Error('Plugin fetch request body must be a string.');
   }
-  const rawTimeout = init?.timeoutMs;
-  const requestedTimeout =
-    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
-      ? Math.floor(rawTimeout)
-      : DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS;
-  const timeoutMs = Math.max(100, Math.min(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS, requestedTimeout));
 
   const parsedUrl = assertSafePublicHttpUrl(url);
   const safeUrl = parsedUrl.toString();
@@ -692,34 +710,57 @@ export function normalizeAndValidatePluginFetchRequest(
     method,
     headers,
     ...(body !== undefined ? { body } : {}),
-    timeoutMs,
+    ...timeLimit(init?.timeoutMs),
     ...(allowedDomains !== undefined ? { allowedDomains } : {}),
   };
 }
+
+async function readAnswerForPlugin(underWay: UnderWay, resp: Response, host: string): Promise<string> {
+  if (!resp.body) return '';
+  const answer = new AnswerForPlugin(underWay);
+  try {
+    for await (const piece of piecesOfBody(resp.body)) {
+      answer.add(piece);
+      if (!answer.fits) throw tooLargeForPlugin(`The answer of ${host}`);
+    }
+    return new TextDecoder().decode(answer.bytes());
+  } finally {
+    answer.letGo();
+  }
+}
+
+/** As many as browsers follow. */
+const MOST_REDIRECTS = 20;
 
 export async function defaultHostFetch(
   pluginId: string,
   url: string,
   init?: PluginHostFetchInit,
+  call = callOfItsOwn(),
 ): Promise<PluginHostFetchResponse> {
   const normalized = normalizeAndValidatePluginFetchRequest(pluginId, url, init);
   let method = normalized.method;
   let body = normalized.body;
-  const signal = AbortSignal.timeout(normalized.timeoutMs);
+  const { timeoutMs } = normalized;
+  const signal = timeoutMs === undefined ? call.signal : AbortSignal.any([call.signal, AbortSignal.timeout(timeoutMs)]);
+  /** Without a time of the plugin's own, the request goes on while something comes or goes. */
+  const ask = (host: string, request: (within: AbortSignal) => Promise<Response>): Promise<Response> =>
+    (timeoutMs === undefined ? requestUntilSilent(host, request, signal) : request(signal));
 
-  let current = await resolveSafePublicDestination(normalized.url);
+  let current = await resolveSafePublicDestination(normalized.url, undefined, { signal });
   assertPluginAllowedDomain(pluginId, current.url.toString(), normalized.allowedDomains);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
   let activeHeaders: Record<string, string> = { ...normalized.headers };
 
-  for (let hop = 0; hop <= 5; hop += 1) {
-    const resp = await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
+  for (let hop = 0; hop <= MOST_REDIRECTS; hop += 1) {
+    const { url: asked, addresses } = current;
+    const request = {
       method,
       headers: activeHeaders,
       ...(body !== undefined && method !== 'GET' && method !== 'HEAD' ? { body } : {}),
-      signal,
-    });
+    };
+    const resp = await ask(asked.host, (within) => pinnedHttpRequestAnyAddress(asked, addresses, { ...request, signal: within }));
 
     if (REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');
@@ -729,7 +770,7 @@ export async function defaultHostFetch(
       }
       const nextUrl = new URL(location, current.url).toString();
       assertPluginAllowedDomain(pluginId, nextUrl, normalized.allowedDomains);
-      const next = await resolveSafePublicDestination(nextUrl);
+      const next = await resolveSafePublicDestination(nextUrl, undefined, { signal });
       assertPluginAllowedDomain(pluginId, next.url.toString(), normalized.allowedDomains);
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {
@@ -753,15 +794,14 @@ export async function defaultHostFetch(
       continue;
     }
 
-    const bodyRes = await readBoundedTextStream(resp, MAX_PLUGIN_HOST_FETCH_BYTES);
     return {
       status: resp.status,
       ok: resp.ok,
       headers: Object.fromEntries(resp.headers),
-      text: bodyRes.text,
+      text: await readAnswerForPlugin(call.underWay, resp, asked.host),
     };
   }
-  throw new Error('Plugin fetch exceeded maximum redirect limit (5)');
+  throw new Error(`${current.url.host} is not the end either: the request was led on to another address more than ${MOST_REDIRECTS} times.`);
 }
 
 export interface NormalizedPluginExecRequest {
@@ -770,7 +810,6 @@ export interface NormalizedPluginExecRequest {
   readonly argv: readonly string[];
   readonly normalizedOpts: PluginHostExecOptions & {
     readonly cwd: string;
-    readonly timeoutMs: number;
     readonly readOnlyCwd: boolean;
     readonly isolateNetwork: boolean;
     readonly requireOsContainment: boolean;
@@ -795,12 +834,6 @@ export function normalizeAndValidatePluginExecRequest(
     : root;
   const argv = [command, ...(args ?? [])];
   checkHostExecNeverRun(ctx, pluginId, argv, cwd);
-  const rawTimeout = opts?.timeoutMs;
-  const requestedTimeout =
-    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
-      ? Math.floor(rawTimeout)
-      : DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS;
-  const timeoutMs = Math.max(100, Math.min(MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS, requestedTimeout));
   const isolateNetwork = !guard.allows('runtime', 'network.outbound') || opts?.isolateNetwork === true;
   const readOnlyCwd = !guard.allows('runtime', 'filesystem.write') || opts?.readOnlyCwd === true;
   // Fail closed when read-only workspace or network isolation is required to honor declared plugin
@@ -816,7 +849,7 @@ export function normalizeAndValidatePluginExecRequest(
     argv,
     normalizedOpts: {
       cwd,
-      timeoutMs,
+      ...timeLimit(opts?.timeoutMs),
       readOnlyCwd,
       isolateNetwork,
       requireOsContainment,
@@ -831,6 +864,7 @@ export async function defaultHostExec(
   command: string,
   args?: readonly string[],
   opts?: PluginHostExecOptions,
+  { signal, underWay } = callOfItsOwn(),
 ): Promise<PluginHostExecResult> {
   const { root, cwd, argv, normalizedOpts } = normalizeAndValidatePluginExecRequest(
     ctx,
@@ -840,22 +874,32 @@ export async function defaultHostExec(
     args,
     opts,
   );
-  const res = await runContained(argv, {
-    cwd,
-    workspaceRoot: root,
-    timeoutMs: normalizedOpts.timeoutMs,
-    maxOutputBytes: MAX_PLUGIN_HOST_EXEC_BYTES,
-    useBubblewrap: true,
-    boundary: normalizedOpts.requireOsContainment || normalizedOpts.readOnlyCwd ? 'required' : 'host-allowed',
-    isolateNetwork: normalizedOpts.isolateNetwork,
-    ownFolderOnly: true,
-    ...pluginFolders(ctx.ecosystemDir, 'plugin', pluginId),
-    ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
-  });
-  return {
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    timedOut: res.timedOut,
-  };
+  const stdout = new AnswerForPlugin(underWay);
+  const stderr = new AnswerForPlugin(underWay);
+  try {
+    signal.throwIfAborted();
+    const { exitCode, timedOut, aborted } = await runContained(argv, {
+      cwd,
+      workspaceRoot: root,
+      timeoutMs: normalizedOpts.timeoutMs,
+      signal,
+      onOutput: (piece) => stdout.add(piece),
+      onErrorOutput: (piece) => stderr.add(piece),
+      useBubblewrap: true,
+      boundary: normalizedOpts.requireOsContainment || normalizedOpts.readOnlyCwd ? 'required' : 'host-allowed',
+      isolateNetwork: normalizedOpts.isolateNetwork,
+      ownFolderOnly: true,
+      ...pluginFolders(ctx.ecosystemDir, 'plugin', pluginId),
+      ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
+    });
+    if (aborted) throw new Error(`"${command}" was stopped.`);
+    // The command isn't ended for it: what it does may be all that was wanted
+    if (!stdout.fits || !stderr.fits) {
+      throw tooLargeForPlugin(`"${command}" ${timedOut ? 'was stopped when its time was up' : `ended with exit code ${exitCode}`}, but what it wrote`);
+    }
+    return { exitCode, stdout: stdout.bytes().toString('utf8'), stderr: stderr.bytes().toString('utf8'), timedOut };
+  } finally {
+    stdout.letGo();
+    stderr.letGo();
+  }
 }

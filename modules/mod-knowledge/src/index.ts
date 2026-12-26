@@ -9,13 +9,23 @@ import {
   ledSoOnly,
   shortTitle,
   textPiece,
-  unrefTimer,
 } from '@goodvibes/contracts';
-import { matchOfWord, rowsWithWord, runSchemaMigrations, searchedWords, wordsOf, type IndexedTexts } from '@goodvibes/kernel';
+import {
+  matchOfWord,
+  queryForWord,
+  runSchemaMigrations,
+  searchedWords,
+  TableReads,
+  wordsOf,
+  type IndexedTexts,
+  type ReadApart,
+  type RowWithWord,
+} from '@goodvibes/kernel';
+import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
   type CloseEntry,
   type EmbeddingProvider,
@@ -132,7 +142,6 @@ const MAX_KNOWLEDGE_TOOL_TITLE_CHARS = 200;
 const MAX_KNOWLEDGE_TOOL_BODY_CHARS = 1_000;
 const MAX_WORK_PLAN_BATCH_SIZE = 100;
 const MAX_WORK_PLAN_TASK_JSON_BYTES = 16_384;
-const RESOLVE_ALIAS_TOTAL_BUDGET_MS = 12_000;
 
 interface NodeSqlFilterOpts {
   readonly space?: string | undefined;
@@ -140,10 +149,25 @@ interface NodeSqlFilterOpts {
   readonly excludeUntrusted?: boolean | undefined;
 }
 
+export interface KnowledgeListOptions {
+  readonly query?: string | undefined;
+  readonly space?: string | undefined;
+  readonly limit?: number | undefined;
+  readonly offset?: number | undefined;
+  /** How much of each text to read; all of it when left out. */
+  readonly bodyChars?: number | undefined;
+  readonly excludeBrowserHistory?: boolean | undefined;
+}
+
 function clampKnowledgeInt(value: number | undefined, fallback: number, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
+
+const pageOf = ({ limit, offset }: KnowledgeListOptions, usualLimit: number): { readonly limit: number; readonly offset: number } => ({
+  limit: clampKnowledgeInt(limit, usualLimit, 1, MAX_KNOWLEDGE_LIST_ROWS),
+  offset: clampKnowledgeInt(offset, 0, 0, Number.MAX_SAFE_INTEGER),
+});
 
 function isBrowserHistorySpaceName(space: string): boolean {
   const norm = space.trim().toLowerCase();
@@ -285,6 +309,7 @@ function safeParseJsonRecord(raw: string | null): Record<string, unknown> | unde
 export class KnowledgeGraphStore {
   private readonly vectors: EntryVectors;
   private readonly writeLarge: (write: () => void) => void;
+  private readonly reads: TableReads;
   /** Called when an entry, a link or another name of an entry comes, changes or goes. */
   onListChanged: (() => void) | undefined;
 
@@ -296,9 +321,12 @@ export class KnowledgeGraphStore {
       readonly writeLarge?: ((write: () => void) => void) | undefined;
       /** Does many writes, one small piece of `writes` after the other. */
       readonly writeInSteps?: WriteInSteps | undefined;
+      /** Reads what takes long in a thread. */
+      readonly readApart?: ReadApart | undefined;
     },
   ) {
     this.writeLarge = options?.writeLarge ?? ((write) => write());
+    this.reads = new TableReads(db, 'mod_knowledge_nodes', options?.readApart);
     runSchemaMigrations(this.db, 'mod-knowledge', MOD_KNOWLEDGE_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
@@ -306,11 +334,15 @@ export class KnowledgeGraphStore {
     this.vectors = new EntryVectors(this.db, {
       entries: 'mod_knowledge_nodes',
       vectors: 'mod_knowledge_vectors',
-      nearest: 'mod_knowledge_vec0',
+      copy: 'mod_knowledge_vec0',
       meta: 'mod_knowledge_meta',
       id: 'node_id',
       revision: 'revision',
-    }, { provider: options?.embeddingProvider, writeInSteps: options?.writeInSteps });
+    }, {
+      provider: options?.embeddingProvider,
+      writeInSteps: options?.writeInSteps,
+      readIds: (sql, params, signal) => this.reads.rows(sql, params, signal),
+    });
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -637,12 +669,8 @@ export class KnowledgeGraphStore {
     }
 
     const hydratedById = new Map<string, KnowledgeNode>();
-    const lexHits = mode !== 'semantic'
-      ? this.searchWithScores(trimmed, opts?.space, limit * 2, {
-          excludeBrowserHistory: opts?.excludeBrowserHistory,
-          excludeUntrusted: opts?.excludeUntrusted,
-        })
-      : [];
+    const lexHits = mode !== 'semantic' ? await this.findByWords(trimmed, limit * 2, sqlFilter, opts?.signal) : [];
+    if (opts?.signal?.aborted) return [];
     const lexScores = new Map<string, number>();
     for (const hit of lexHits) {
       lexScores.set(hit.node.id, hit.score);
@@ -811,7 +839,7 @@ export class KnowledgeGraphStore {
     }
 
     // 2. Exact normalized title/slug match
-    const candidates = this.search(input.name, space, 12);
+    const candidates = (await this.findByWords(input.name, 12, { space })).map(({ node }) => node);
     const wanted = titleKey(input.name);
     const exact = candidates.find((c) => titleKey(c.title) === wanted)
       ?? candidates.find((c) => normalizeAlias(c.title) === norm
@@ -819,36 +847,24 @@ export class KnowledgeGraphStore {
     if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
     // 3. The name but for its signs, when that is the name of one entry only
-    const meant = this.nodeNamedWithoutSigns(norm, space);
+    const meant = await this.nodeNamedWithoutSigns(norm, space);
     if (meant) return { resolved: true, via: 'without-signs', node: meant, confidence: 1 };
 
-    // 4. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
-    if (input.judgmentPort) {
-      const pool = candidates.length > 0 ? candidates : this.search('', space, 12);
-      const deadlineMs = Date.now() + RESOLVE_ALIAS_TOTAL_BUDGET_MS;
+    // 4. System One `entityAliasBattery` resolution against top shortlist
+    const port = input.judgmentPort;
+    if (port) {
+      const pool = candidates.length > 0 ? candidates : (await this.findByWords('', 12, { space })).map(({ node }) => node);
       for (const c of pool.slice(0, 6)) {
         if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
-        const remainingMs = deadlineMs - Date.now();
-        if (remainingMs < 250) break;
-        const controller = new AbortController();
-        const onExternalAbort = (): void => {
-          controller.abort(input.signal?.reason ?? new Error('Entity alias resolution aborted'));
-        };
-        input.signal?.addEventListener('abort', onExternalAbort, { once: true });
-        const timer = setTimeout(
-          () => controller.abort(new DOMException('Entity alias resolution timed out', 'TimeoutError')),
-          Math.min(8_000, remainingMs),
-        );
-        unrefTimer(timer);
         try {
-          const run = await entityAliasBattery.run(
-            input.judgmentPort,
+          const run = await withCallLimit(port, CALL_LIMIT_MS, input.signal, (signal) => entityAliasBattery.run(
+            port,
             {
               entityA: { name: input.name, context: input.context ?? '' },
               entityB: { name: c.title, context: partOfEntry(c.body, input.name, 260) },
             },
-            { site: 'mod-knowledge.entity-alias', signal: controller.signal },
-          );
+            { site: 'mod-knowledge.entity-alias', signal },
+          ));
           if (input.signal?.aborted) {
             return { resolved: false, via: 'none', confidence: 0 };
           }
@@ -862,9 +878,6 @@ export class KnowledgeGraphStore {
           }
         } catch {
           // Continue to next candidate
-        } finally {
-          clearTimeout(timer);
-          input.signal?.removeEventListener('abort', onExternalAbort);
         }
       }
     }
@@ -872,19 +885,23 @@ export class KnowledgeGraphStore {
     return { resolved: false, via: 'none', confidence: 0 };
   }
 
-  private nodeNamedWithoutSigns(norm: string, space: string): KnowledgeNode | undefined {
-    const ids = new Set<string>();
-    for (const { id, title } of this.db.query<{ id: string; title: string }, [string]>(
-      'SELECT id, title FROM mod_knowledge_nodes WHERE space = ?',
-    ).iterate(space)) {
-      if (isSameWithoutSigns(norm, normalizeAlias(title))) ids.add(id);
-    }
-    for (const { id, alias } of this.db.query<{ id: string; alias: string }, [string]>(
-      'SELECT canonical_node_id AS id, alias_norm AS alias FROM mod_knowledge_aliases WHERE space = ?',
-    ).iterate(space)) {
-      if (isSameWithoutSigns(norm, alias)) ids.add(id);
-    }
-    const [id, ...others] = ids;
+  private async nodeNamedWithoutSigns(norm: string, space: string): Promise<KnowledgeNode | undefined> {
+    const titles = await this.reads.rows<{ id: string; title: string }>('SELECT id, title FROM mod_knowledge_nodes WHERE space = ?', [space]);
+    const aliases = await this.reads.rows<{ id: string; alias: string }>(
+      'SELECT canonical_node_id AS id, alias_norm AS alias FROM mod_knowledge_aliases WHERE space = ?', [space],
+    );
+    const [id, ...others] = await doInSteps((function* () {
+      const ids = new Set<string>();
+      for (const node of titles) {
+        if (isSameWithoutSigns(norm, normalizeAlias(node.title))) ids.add(node.id);
+        yield;
+      }
+      for (const { id: named, alias } of aliases) {
+        if (isSameWithoutSigns(norm, alias)) ids.add(named);
+        yield;
+      }
+      return ids;
+    })());
     const node = id === undefined || others.length > 0 ? undefined : this.getNode(id)?.node;
     return node?.space === space ? node : undefined;
   }
@@ -1005,7 +1022,7 @@ export class KnowledgeGraphStore {
     if (deletes.length > MAX_WORK_PLAN_BATCH_SIZE) {
       throw new Error(`Work plan commit deletes exceeds maximum batch size (${MAX_WORK_PLAN_BATCH_SIZE}).`);
     }
-    const writtenBy = input.writtenBy?.trim().slice(0, 128) || null;
+    const writtenBy = firstChars(input.writtenBy?.trim() ?? '', 128) || null;
     return this.db.transaction(() => {
       const metaMax = this.db.query<{ r: number }, [string, string]>(
         'SELECT last_revision AS r FROM mod_knowledge_work_plan_meta WHERE space_id = ? AND work_plan_id = ?',
@@ -1136,58 +1153,47 @@ export class KnowledgeGraphStore {
   }
 
   /** The first nodes that `listNodes` finds with the links between them, and how many nodes it finds in all. */
-  getGraph(opts?: Parameters<KnowledgeGraphStore['listNodes']>[0]): {
+  async getGraph(opts: KnowledgeListOptions = {}): Promise<{
     readonly nodes: readonly KnowledgeNode[];
     /** With an offset also those that lead to the nodes before it, so that all parts together have every link. */
     readonly edges: readonly KnowledgeEdge[];
     readonly totalNodeCount: number;
-  } {
-    const { nodes, total: totalNodeCount } = this.listNodes({ ...opts, limit: opts?.limit ?? 80 });
-    let edges: KnowledgeEdge[] = [];
-    if (nodes.length > 0) {
-      const before: string[] = [];
-      for (let offset = 0; offset < (opts?.offset ?? 0); offset += MAX_KNOWLEDGE_LIST_ROWS) {
-        const limit = Math.min(MAX_KNOWLEDGE_LIST_ROWS, (opts?.offset ?? 0) - offset);
-        before.push(...this.listNodes({ ...opts, limit, offset, bodyChars: 0 }).nodes.map(({ id }) => id));
-      }
-      const here = nodes.map(({ id }) => id);
-      edges = edgesOf(this.db.query<KnowledgeEdgeRow, string[]>(
-        `SELECT id, from_id, to_id, relation, created_at FROM (
-           SELECT rowid AS place, * FROM mod_knowledge_edges
-           WHERE from_id IN (SELECT value FROM json_each(?)) AND to_id IN (SELECT value FROM json_each(?))
-           UNION ALL
-           SELECT rowid AS place, * FROM mod_knowledge_edges
-           WHERE to_id IN (SELECT value FROM json_each(?)) AND from_id IN (SELECT value FROM json_each(?))
-         ) ORDER BY created_at DESC, place DESC`,
-      ).all(JSON.stringify(here), JSON.stringify([...here, ...before]), JSON.stringify(here), JSON.stringify(before)));
-    }
-    return { nodes, edges, totalNodeCount };
+  }> {
+    const { limit, offset } = pageOf(opts, 80);
+    const { rowIds, total: totalNodeCount } = await this.listedRows(opts, offset + limit, 0);
+    const here = rowIds.slice(offset);
+    if (here.length === 0) return { nodes: [], edges: [], totalNodeCount };
+    const inRows = '(SELECT id FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?)))';
+    const edges = await this.reads.rows<KnowledgeEdgeRow>(
+      `SELECT id, from_id, to_id, relation, created_at FROM (
+         SELECT rowid AS place, * FROM mod_knowledge_edges WHERE from_id IN ${inRows} AND to_id IN ${inRows}
+         UNION ALL
+         SELECT rowid AS place, * FROM mod_knowledge_edges WHERE to_id IN ${inRows} AND from_id IN ${inRows}
+       ) ORDER BY created_at DESC, place DESC`,
+      [here, rowIds, here, rowIds.slice(0, offset)].map((rows) => JSON.stringify(rows)),
+    );
+    return { nodes: this.nodesInRows(here, opts.bodyChars), edges: edgesOf([...edges]), totalNodeCount };
   }
 
-  buildPacket(opts: {
+  async buildPacket(opts: {
     readonly task: string;
     readonly space?: string | undefined;
     readonly budgetTokens?: number | undefined;
     readonly includeUntrusted?: boolean | undefined;
-  }): {
+  }): Promise<{
     readonly items: readonly KnowledgePacketItem[];
     readonly estimatedTokens: number;
     readonly truncated: boolean;
     readonly totalCandidates: number;
     readonly droppedCount: number;
-  } {
+  }> {
     const budget = clampKnowledgeInt(opts.budgetTokens, 2_000, 128, 32_000);
     const trimmedTask = opts.task.trim();
     const explicitUntrustedSpace = opts.space !== undefined && isUntrustedKnowledgeSpace(opts.space);
     const allowUntrusted = opts.includeUntrusted === true || (explicitUntrustedSpace && opts.includeUntrusted !== false);
     const excludeUntrusted = !allowUntrusted;
     // Push untrusted exclusion INTO SQL WHERE BEFORE LIMIT so untrusted nodes cannot starve trusted owner knowledge
-    const seedHits: KnowledgeSearchHit[] = this.searchWithScores(opts.task, opts.space, 80, {
-      excludeUntrusted,
-    }).map((entry) => ({
-      node: entry.node,
-      score: entry.score,
-    }));
+    const seedHits: readonly KnowledgeSearchHit[] = await this.findByWords(opts.task, 80, { space: opts.space, excludeUntrusted });
     const seedIds = new Set(seedHits.map((h) => h.node.id));
     const neighborHits = trimmedTask.length > 0
       ? this.expandOneHopNeighbors(seedHits, seedIds, {
@@ -1279,76 +1285,63 @@ export class KnowledgeGraphStore {
     return nodes.map((node) => ({ ...node, ...connections.get(node.id)! }));
   }
 
-  private searchWithScores(
+  /** The notes with the words of a search, or the last changed without words, those that fit best first. None when it was stopped. */
+  private async findByWords(
     query: string,
-    space?: string,
-    limit = 20,
-    filter?: Pick<NodeSqlFilterOpts, 'excludeBrowserHistory' | 'excludeUntrusted'>,
-  ): Array<{ readonly node: KnowledgeNode; readonly score: number }> {
-    const safeLimit = clampKnowledgeInt(limit, 20, 1, 200);
-    const fullFilter: NodeSqlFilterOpts = {
-      ...(space !== undefined ? { space } : {}),
-      ...(filter?.excludeBrowserHistory ? { excludeBrowserHistory: true } : {}),
-      ...(filter?.excludeUntrusted ? { excludeUntrusted: true } : {}),
-    };
-    const { clauses: ftsClauses, params: ftsFilterParams } = buildNodeFilterWhere('k', fullFilter);
-    const ftsExtraWhere = ftsClauses.length > 0 ? ` AND ${ftsClauses.join(' AND ')}` : '';
+    limit: number,
+    filter: NodeSqlFilterOpts,
+    signal?: AbortSignal,
+  ): Promise<Array<{ readonly node: KnowledgeNode; readonly score: number }>> {
+    const { clauses, params } = buildNodeFilterWhere('k', filter);
+    const where = clauses.length > 0 ? clauses.join(' AND ') : '1';
     const terms = searchedWords(query);
     if (terms.length > 0) {
       try {
         const words = wordsOf(this.db, 'mod_knowledge_fts');
-        const ftsExpr = terms.map((t) => matchOfWord(words, t)).join(' OR ');
-        const ftsRows = this.db.query<
-          RawKnowledgeNodeRow & { readonly bm25_rank: number },
-          (string | number)[]
-        >(`
+        const match = terms.map((t) => matchOfWord(words, t)).join(' OR ');
+        // With CROSS JOIN SQLite asks the index only once
+        const rows = [...await this.reads.rows<RawKnowledgeNodeRow & { readonly bm25_rank: number }>(`
           SELECT k.*, bm25(mod_knowledge_fts) AS bm25_rank
-          FROM mod_knowledge_fts f
-          JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
-          WHERE mod_knowledge_fts MATCH ?${ftsExtraWhere}
+          FROM mod_knowledge_fts f CROSS JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
+          WHERE mod_knowledge_fts MATCH ? AND ${where}
           ORDER BY bm25_rank, k.updated_at DESC, k.rowid DESC
-          LIMIT ?
-        `).all(ftsExpr, ...ftsFilterParams, safeLimit);
-        if (ftsRows.length > 0) {
-          const normScores = normalizeBm25Scores(ftsRows.map((r) => r.bm25_rank));
-          return ftsRows.map((row, idx) => ({
-            node: rowToKnowledgeNode(row),
-            score: normScores[idx] ?? 1 / (1 + idx),
-          }));
+          LIMIT ?`, [match, ...params, limit], signal)];
+        if (rows.length > 0) {
+          const normScores = normalizeBm25Scores(rows.map((r) => r.bm25_rank));
+          return rows.map((row, idx) => ({ node: rowToKnowledgeNode(row), score: normScores[idx] ?? 1 / (1 + idx) }));
         }
       } catch {
-        // Fallback to substring scan
+        if (signal?.aborted) return [];
+        // The index can't answer, so the texts themselves are looked through
       }
     }
-
-    const { clauses: scanClauses, params: scanParams } = buildNodeFilterWhere('', fullFilter);
-    const scanWhere = scanClauses.length > 0 ? `WHERE ${scanClauses.join(' AND ')}` : '';
-    const rows = this.db.query<RawKnowledgeNodeRow, string[]>(
-      `SELECT * FROM mod_knowledge_nodes ${scanWhere} ORDER BY updated_at DESC, rowid DESC LIMIT 1000`,
-    ).all(...scanParams);
     const lowerTerms = terms.map((t) => t.toLowerCase());
-    const nodes: KnowledgeNode[] = rows.map(rowToKnowledgeNode).filter((n) => nodeMatchesFilter(n, fullFilter));
-    if (lowerTerms.length === 0) {
-      return nodes.slice(0, safeLimit).map((node, idx) => ({ node, score: 1 / (1 + idx) }));
+    try {
+      const rows = await this.reads.rows<RawKnowledgeNodeRow>(
+        `SELECT k.* FROM mod_knowledge_nodes k WHERE ${where} ORDER BY k.updated_at DESC, k.rowid DESC LIMIT ?`,
+        [...params, MAX_KNOWLEDGE_LIST_ROWS],
+        signal,
+      );
+      return await doInSteps((function* () {
+        const found: Array<{ readonly node: KnowledgeNode; readonly matched: number }> = [];
+        for (const row of rows) {
+          const node = rowToKnowledgeNode(row);
+          const text = `${node.title} ${node.body} ${node.slug}`.toLowerCase();
+          const matched = lowerTerms.filter((t) => text.includes(t)).length;
+          if ((matched > 0 || lowerTerms.length === 0) && nodeMatchesFilter(node, filter)) found.push({ node, matched });
+          if (lowerTerms.length === 0 && found.length === limit) break;
+          yield;
+        }
+        if (lowerTerms.length === 0) return found.map(({ node }, idx) => ({ node, score: 1 / (1 + idx) }));
+        return found
+          .sort((a, b) => b.matched - a.matched || b.node.updatedAt - a.node.updatedAt)
+          .slice(0, limit)
+          .map(({ node, matched }) => ({ node, score: matched / lowerTerms.length }));
+      })(), signal);
+    } catch (err) {
+      if (signal?.aborted) return [];
+      throw err;
     }
-    return nodes
-      .map((n) => ({
-        n,
-        matched: lowerTerms.reduce((s, t) => s + (`${n.title} ${n.body} ${n.slug}`.toLowerCase().includes(t) ? 1 : 0), 0),
-      }))
-      .filter((x) => x.matched > 0)
-      .sort((a, b) => b.matched - a.matched || b.n.updatedAt - a.n.updatedAt)
-      .slice(0, safeLimit)
-      .map((x) => ({ node: x.n, score: x.matched / lowerTerms.length }));
-  }
-
-  search(
-    query: string,
-    space?: string,
-    limit = 20,
-    filter?: Pick<NodeSqlFilterOpts, 'excludeBrowserHistory' | 'excludeUntrusted'>,
-  ): KnowledgeNode[] {
-    return this.searchWithScores(query, space, limit, filter).map((x) => x.node);
   }
 
   /**
@@ -1356,43 +1349,60 @@ export class KnowledgeGraphStore {
    * that hold every word of it, those with all of them in the title first. A word counts anywhere in a title
    * ("bericht" finds "Jahresbericht"), and at the start of a word in the text.
    */
-  listNodes(opts: {
-    readonly query?: string | undefined;
-    readonly space?: string | undefined;
-    readonly limit?: number | undefined;
-    readonly offset?: number | undefined;
-    /** How much of each text to read; all of it when left out. */
-    readonly bodyChars?: number | undefined;
-    readonly excludeBrowserHistory?: boolean | undefined;
-  } = {}): { readonly nodes: readonly KnowledgeNode[]; readonly total: number } {
-    const limit = clampKnowledgeInt(opts.limit, 100, 1, MAX_KNOWLEDGE_LIST_ROWS);
-    const offset = clampKnowledgeInt(opts.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  async listNodes(opts: KnowledgeListOptions = {}): Promise<{ readonly nodes: readonly KnowledgeNode[]; readonly total: number }> {
+    const { limit, offset } = pageOf(opts, 100);
+    const { rowIds, total } = await this.listedRows(opts, limit, offset);
+    return { nodes: this.nodesInRows(rowIds, opts.bodyChars), total };
+  }
+
+  /** The rows of such a page, or of all that come after `offset`, and how many there are. */
+  private async listedRows(opts: KnowledgeListOptions, limit: number, offset: number): Promise<{ readonly rowIds: readonly number[]; readonly total: number }> {
     const { clauses, params } = buildNodeFilterWhere('', opts);
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const pace = new Pace();
+    const idsOf = (rows: Iterable<RowWithWord>, isIn: (row: RowWithWord) => boolean = () => true): Promise<Set<number>> => doInSteps((function* () {
+      const ids = new Set<number>();
+      for (const row of rows) {
+        if (isIn(row)) ids.add(row.r);
+        yield;
+      }
+      return ids;
+    })(), undefined, pace);
     const terms = searchedWords(opts.query ?? '');
-    let rowIds: number[];
-    let total: number;
     if (terms.length === 0) {
-      total = this.db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`).get(...params)?.c ?? 0;
-      rowIds = this.db.query<{ r: number }, (string | number)[]>(
+      const [count] = await this.reads.rows<{ c: number }>(`SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${where}`, params);
+      const rows = await this.reads.rows<RowWithWord>(
         `SELECT rowid AS r FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-      ).all(...params, limit, offset).map((row) => row.r);
-    } else {
-      const words = terms.map((term) => ({ folded: foldSearchText(term), rows: rowsWithWord(this.db, NODE_TEXTS, term) }));
+        [...params, limit, offset],
+      );
+      return { rowIds: [...await idsOf(rows)], total: count?.c ?? 0 };
+    }
+    const words: Array<{ readonly folded: string; readonly rows: ReadonlySet<number> }> = [];
+    for (const term of terms) {
+      const { sql, param, holdsIt } = queryForWord(this.db, NODE_TEXTS, term);
+      words.push({ folded: foldSearchText(term), rows: await idsOf(await this.reads.rows<RowWithWord>(sql, [param]), holdsIt) });
+    }
+    const titles = await this.reads.rows<{ r: number; title: string }>(
+      `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`, params,
+    );
+    return doInSteps((function* () {
       const byTitle: number[] = [];
       const byText: number[] = [];
-      for (const row of this.db.query<{ r: number; title: string }, string[]>(
-        `SELECT rowid AS r, title FROM mod_knowledge_nodes ${where} ORDER BY updated_at DESC, rowid DESC`,
-      ).all(...params)) {
+      for (const row of titles) {
         const title = foldSearchText(row.title);
         if (words.every((word) => title.includes(word.folded))) byTitle.push(row.r);
         else if (words.every((word) => word.rows.has(row.r) || title.includes(word.folded))) byText.push(row.r);
+        yield;
       }
-      total = byTitle.length + byText.length;
-      rowIds = [...byTitle, ...byText].slice(offset, offset + limit);
-    }
-    if (rowIds.length === 0) return { nodes: [], total };
-    const chars = opts.bodyChars === undefined ? undefined : clampKnowledgeInt(opts.bodyChars, 0, 0, Number.MAX_SAFE_INTEGER);
+      const all = byTitle.concat(byText);
+      return { rowIds: all.slice(offset, offset + limit), total: all.length };
+    })(), undefined, pace);
+  }
+
+  /** The notes of these rows in their order, with so much of their texts as `bodyChars` says, or all of it. */
+  nodesInRows(rowIds: readonly number[], bodyChars?: number): KnowledgeNode[] {
+    if (rowIds.length === 0) return [];
+    const chars = bodyChars === undefined ? undefined : clampKnowledgeInt(bodyChars, 0, 0, Number.MAX_SAFE_INTEGER);
     const body = !chars
       ? chars === undefined ? 'body' : `'' AS body`
       : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
@@ -1401,18 +1411,15 @@ export class KnowledgeGraphStore {
        FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
     ).all(JSON.stringify(rowIds));
     const byRowId = new Map(rows.map((row) => [row.r, row]));
-    return { nodes: rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode), total };
+    return rowIds.flatMap((r) => byRowId.get(r) ?? []).map(rowToKnowledgeNode);
   }
 
-  /** All nodes that hold every word of a query, in the order of `listNodes`, without those that are known already. */
-  idsWithWords(query: string, space: string | undefined, known: ReadonlySet<string>): string[] {
-    const ids: string[] = [];
-    for (let offset = 0, total = 1; offset < total; offset += MAX_KNOWLEDGE_LIST_ROWS) {
-      const page = this.listNodes({ query, space, limit: MAX_KNOWLEDGE_LIST_ROWS, offset, bodyChars: 0 });
-      ids.push(...page.nodes.map((node) => node.id));
-      total = page.total;
-    }
-    return ids.filter((id) => !known.has(id));
+  /** The rows of all notes that hold every word of a query, in the order of `listNodes`, without those that are known already. */
+  async rowsWithWords(query: string, space: string | undefined, known: readonly KnowledgeNode[]): Promise<readonly number[]> {
+    const knownRows = new Set(this.db.query<{ r: number }, [string]>(
+      'SELECT rowid AS r FROM mod_knowledge_nodes WHERE id IN (SELECT value FROM json_each(?))',
+    ).all(JSON.stringify(known.map(({ id }) => id))).map(({ r }) => r));
+    return (await this.listedRows({ query, space }, Number.MAX_SAFE_INTEGER, 0)).rowIds.filter((r) => !knownRows.has(r));
   }
 
   listSpaces(prefix?: string): string[] {
@@ -1545,6 +1552,7 @@ export function createKnowledgeModule(
     readonly onReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
     readonly writeLarge?: ((write: () => void) => void) | undefined;
     readonly writeInSteps?: WriteInSteps | undefined;
+    readonly readApart?: ReadApart | undefined;
   },
 ): GoodVibesModule {
   let store: KnowledgeGraphStore | null = null;
@@ -1557,6 +1565,7 @@ export function createKnowledgeModule(
         embeddingProvider: options?.embeddingProvider,
         writeLarge: options?.writeLarge,
         writeInSteps: options?.writeInSteps,
+        readApart: options?.readApart,
       });
     }
     return store;
@@ -1734,7 +1743,7 @@ export function createKnowledgeModule(
           assertNotDeviceBrowserHistorySpace('knowledge.list', p?.space);
           const activeStore = assertActive();
           const excludeBrowserHistory = isDeviceCaller();
-          const { nodes, total } = activeStore.listNodes({ ...p, excludeBrowserHistory });
+          const { nodes, total } = await activeStore.listNodes({ ...p, excludeBrowserHistory });
           return { nodes: p?.withConnections ? activeStore.withConnections(nodes, { excludeBrowserHistory }) : nodes, total };
         },
       });
@@ -1970,61 +1979,50 @@ export function createKnowledgeModule(
               ranked: items.slice(0, scoreLimit).map((it) => ({ ...(it.node ? { node: it.node } : { candidate: it.text }), relevance: 2 })),
             };
           }
-          const controller = new AbortController();
-          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Knowledge module disposed'));
-          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new DOMException('Knowledge rank timed out', 'TimeoutError')), 15_000);
-          unrefTimer(timer);
-          try {
-            const scopeRun = await scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal: controller.signal });
-            if (!isActive()) throw new Error('Knowledge module disposed');
-            const scopeActed = scopeRun.readings.scope.outcome === 'act';
-            const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
-            scopeRun.recordAction(`knowledge:scope:${scope}`);
-            if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
-            const toScore = items.slice(0, scoreLimit);
-            const scoredResults = new Array<
-              { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
-            >(toScore.length);
-            let nextIdx = 0;
-            const worker = async (): Promise<void> => {
-              while (true) {
-                const idx = nextIdx;
-                nextIdx += 1;
-                if (idx >= toScore.length) return;
-                if (!isActive()) throw new Error('Knowledge module disposed');
-                const it = toScore[idx]!;
-                const rankRun = await contentRankBattery.run(
-                  port,
-                  { query: p.query, candidate: it.text },
-                  { site: 'mod-knowledge.rank', signal: controller.signal },
-                );
-                if (!isActive()) throw new Error('Knowledge module disposed');
-                const relevance = rankRun.readings.relevance.level;
-                rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
-                scoredResults[idx] = {
-                  ...(it.node ? { node: it.node } : { candidate: it.text }),
-                  relevance,
-                };
-              }
-            };
-            await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
-            const scored = scoredResults.filter(
-              (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
-                entry !== undefined,
-            );
-            scored.sort((a, b) => b.relevance - a.relevance);
-            const overflow = p.limit === undefined
-              ? items.slice(scoreLimit).map((it) => ({
-                  ...(it.node ? { node: it.node } : { candidate: it.text }),
-                  relevance: 0,
-                }))
-              : [];
-            return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
-          } finally {
-            clearTimeout(timer);
-            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
-          }
+          const { signal: disposed } = activeDisposeController;
+          const scopeRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+            scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal }));
+          if (!isActive()) throw new Error('Knowledge module disposed');
+          const scopeActed = scopeRun.readings.scope.outcome === 'act';
+          const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
+          scopeRun.recordAction(`knowledge:scope:${scope}`);
+          if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
+          const toScore = items.slice(0, scoreLimit);
+          const scoredResults = new Array<
+            { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
+          >(toScore.length);
+          let nextIdx = 0;
+          const worker = async (): Promise<void> => {
+            while (true) {
+              const idx = nextIdx;
+              nextIdx += 1;
+              if (idx >= toScore.length) return;
+              if (!isActive()) throw new Error('Knowledge module disposed');
+              const it = toScore[idx]!;
+              const rankRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+                contentRankBattery.run(port, { query: p.query, candidate: it.text }, { site: 'mod-knowledge.rank', signal }));
+              if (!isActive()) throw new Error('Knowledge module disposed');
+              const relevance = rankRun.readings.relevance.level;
+              rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
+              scoredResults[idx] = {
+                ...(it.node ? { node: it.node } : { candidate: it.text }),
+                relevance,
+              };
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
+          const scored = scoredResults.filter(
+            (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
+              entry !== undefined,
+          );
+          scored.sort((a, b) => b.relevance - a.relevance);
+          const overflow = p.limit === undefined
+            ? items.slice(scoreLimit).map((it) => ({
+                ...(it.node ? { node: it.node } : { candidate: it.text }),
+                relevance: 0,
+              }))
+            : [];
+          return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
         },
       });
       ctx.registerTool?.({
@@ -2114,12 +2112,12 @@ export function createKnowledgeModule(
           // After the best come all others that hold every word
           const others = found.length < MAX_KNOWLEDGE_SEARCH_HITS
             ? []
-            : activeStore.idsWithWords(parsed.query ?? '', effectiveSpace, new Set(found.map((h) => h.node.id)));
+            : await activeStore.rowsWithWords(parsed.query ?? '', effectiveSpace, found.map((h) => h.node));
           const total = found.length + others.length;
           const end = offset + (parsed.limit ?? 8);
           const hits: Array<Pick<KnowledgeSearchHit, 'node' | 'closestPiece'>> = [
             ...found.slice(offset, end),
-            ...others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length)).flatMap((id) => activeStore.getNode(id, { maxEdges: 1 }) ?? []),
+            ...activeStore.nodesInRows(others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length))).map((node) => ({ node })),
           ];
           const trustedSections: string[] = [];
           const untrustedLines: string[] = [];

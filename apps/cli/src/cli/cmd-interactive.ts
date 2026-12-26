@@ -24,6 +24,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
+  savedHostsProblem,
   type createSwitchableGoodVibesClient,
 } from '../cli-hosts.ts';
 import {
@@ -36,7 +37,7 @@ import type { OpenHost } from '../host-connection.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
-import { loadCliHistory } from '../prompt-history.ts';
+import { historyProblem, loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -160,6 +161,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchableClient.swap(nextClient);
     },
   });
+  // The host where the chat should open may be among the saved ones.
+  const problems = [parsed.sshTarget || parsed.standalone ? undefined : savedHostsProblem(dataDir), historyProblem(dataDir)];
+  const startNotes = [input.startNote, ...problems.map((problem) => problem && sanitizeDisplayText(problem))].filter(Boolean);
   if (input.startOn) hostController.moveTo(input.startOn).previous.dispose();
   if (parsed.resumeSessionId || parsed.continueLast) {
     await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
@@ -698,7 +702,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(parsed.prompt?.trim()
         ? { initialPrompt: parsed.prompt.trim() }
         : {}),
-      startNote: input.startNote,
+      startNote: startNotes.join('\n'),
       typedAhead: input.typedAhead?.handOver(),
       onOpen: followDefaultHost,
       onSessionChanged: (id) => {
@@ -751,7 +755,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       errOut,
       startNote: [
         ...(input.startOn ? [`On ${sanitizeDisplayText(input.startOn.host.label)} (${formatRouteTierBadge(input.startOn.host.routeTier)})`] : []),
-        ...(input.startNote ? [input.startNote] : []),
+        ...startNotes,
       ].join('\n'),
       typedAhead: input.typedAhead?.handOver(),
       typedLines: input.typedLines,

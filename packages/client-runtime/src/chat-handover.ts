@@ -1,50 +1,66 @@
-/** Takes in a chat that GoodVibes on another computer gave out as a file. */
-import { bytesToHex, sha256End, sha256Start, sha256Take } from '@goodvibes/relay-protocol';
+/** Chats as files, whatever their size: saves one, and takes in one that GoodVibes here or on another computer gave out. */
+import { sendInPieces, type Arrived, type Caller, type FileAtHand, type LargeFileHooks } from './large-files.ts';
 import type { ProgramRpcCall } from './program-models.ts';
+import { isUnknownMethod, newIdempotencyKey } from './rpc-error.ts';
 
-/** What the service takes in one piece. */
-const PIECE_BYTES = 192 * 1024;
-/** What is hashed here before the page gets its turn again. */
-const HASHED_AT_ONCE = 1024 * 1024;
+export interface SavedChat {
+  /** What to call the file. */
+  readonly name: string;
+  readonly sizeBytes: number;
+  /** What is not in it. */
+  readonly warnings: readonly string[];
+}
 
-async function checksumOf(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  // A browser only has its own over https or on this computer itself.
-  if (globalThis.crypto?.subtle) return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
-  const state = sha256Start();
-  let at = 0;
-  for (; bytes.byteLength - at > HASHED_AT_ONCE; at += HASHED_AT_ONCE) {
-    sha256Take(state, bytes.subarray(at, at + HASHED_AT_ONCE));
-    await new Promise((resolve) => setTimeout(resolve));
+/** Gives a chat with its agents and files to `take`, in Base64, one piece after the other. */
+export async function saveChat(
+  client: Caller,
+  /** `includeGit`: with the files and the history of its folders. */
+  chat: { readonly sessionId: string; readonly includeGit: boolean },
+  take: (dataBase64: string) => void,
+  /** `onPacked`: the service has all of it in one file, which comes now. */
+  { onPacked, onBytes, signal }: LargeFileHooks & { readonly onPacked?: ((saved: SavedChat) => void) | undefined } = {},
+): Promise<SavedChat> {
+  const { file, ...saved } = await client.call<SavedChat & { readonly file: string }>('session.handoff.save', chat, { signal, isShown: true }).catch((err: unknown) => {
+    throw isUnknownMethod(err) ? new Error('GoodVibes on that computer is too old to save a chat this way. Update it there first.') : err;
+  });
+  onPacked?.(saved);
+  try {
+    for (let offset: number | undefined = 0; offset !== undefined;) {
+      const piece: { readonly dataBase64: string; readonly nextOffset?: number } = await client.call(
+        'session.handoff.piece', { file, offset }, { isRepeatable: true, signal, isShown: true },
+      );
+      take(piece.dataBase64);
+      offset = piece.nextOffset;
+      onBytes?.(offset ?? saved.sizeBytes);
+    }
+  } finally {
+    // The service needs it no more, whether all of it is here or not. Otherwise it goes at the next start.
+    void client.call('session.handoff.piece', { file }, { isRepeatable: true, isShown: true }).catch(() => {});
   }
-  return bytesToHex(sha256End(state, bytes.subarray(at), bytes.byteLength));
+  return saved;
 }
 
-function inBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-/** A chat with its sub-agents and files goes over in pieces, with a checksum of the whole. */
-async function takeInPieces(call: ProgramRpcCall, text: string): Promise<void> {
-  const bytes = new TextEncoder().encode(text);
-  const sha256 = await checksumOf(bytes);
-  const { transferId } = await call('session.handoff.init', {
-    handoffId: `file_${sha256.slice(0, 32)}`,
-    totalBytes: bytes.byteLength,
-    totalChunks: Math.ceil(bytes.byteLength / PIECE_BYTES),
-    sha256,
-  }) as { readonly transferId: string };
-  for (let index = 0; index * PIECE_BYTES < bytes.byteLength; index += 1) {
-    const piece = bytes.subarray(index * PIECE_BYTES, (index + 1) * PIECE_BYTES);
-    await call('session.handoff.chunk', { transferId, index, dataBase64: inBase64(piece) });
-  }
-  await call('session.handoff.commit', { transferId, sha256 });
-}
-
-export async function takeInChat(call: ProgramRpcCall, text: string): Promise<void> {
-  const chat = JSON.parse(text) as unknown;
-  if (typeof chat !== 'object' || chat === null || Array.isArray(chat)) throw new Error('This file holds no chat.');
-  if ('bundle' in chat || 'version' in chat) return takeInPieces(call, text);
-  await call('session.receiveHandoff', { ...chat });
+/** `id` is the same for the same file. Sent once more after a stop, it goes on where it was. */
+export async function takeInChat(
+  client: Caller,
+  /** Asks for the passkey when the host wants that. */
+  call: ProgramRpcCall,
+  file: FileAtHand & { readonly id: string },
+  hooks: LargeFileHooks = {},
+): Promise<void> {
+  const { id, name, sizeBytes } = file;
+  const { sha256 } = await sendInPieces<Arrived & { readonly sha256?: string }>(
+    file,
+    hooks,
+    async (piece, options) => {
+      const { files } = await client.call<{ readonly files: readonly [Arrived & { readonly sha256?: string }] }>(
+        'session.handoff.files', { pieces: [{ file: id, name, sizeBytes, ...piece }] }, options,
+      );
+      return files[0];
+    },
+    (answer) => answer.sha256 !== undefined,
+  ).catch((err: unknown) => {
+    throw isUnknownMethod(err) ? new Error('GoodVibes on that computer is too old to take in a chat this way. Update it there first.') : err;
+  });
+  await call('session.handoff.commit', { sha256 }, { idempotencyKey: newIdempotencyKey(), signal: hooks.signal, isShown: true });
 }

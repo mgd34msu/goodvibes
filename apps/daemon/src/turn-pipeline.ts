@@ -67,8 +67,8 @@ import {
 } from '@goodvibes/sandbox';
 import {
   createWorktree,
+  findGitRepoRoot,
   removeManagedWorktree,
-  resolveGitRepoRoot,
 } from '@goodvibes/vcs-git';
 import {
   intersectAutonomyLevels,
@@ -571,8 +571,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         && !effectiveWorktreePath
         && (req.worktree === true || (req.worktree !== false && hasConcurrentSubagent));
       if (wantsWorktree) {
-        const resolvedRepoRoot = await resolveGitRepoRoot(project.path, {
+        let whyNoWorktree = `"${project.path}" is not inside a git repository.`;
+        const resolvedRepoRoot = await findGitRepoRoot(project.path, {
           requireOsContainment: () => policy.requiresOsContainment(),
+        }).catch((err: unknown) => {
+          whyNoWorktree = err instanceof Error ? err.message : String(err);
+          return null;
         });
         if (resolvedRepoRoot) {
           let canonProjectPath = resolve(project.path);
@@ -609,7 +613,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             // Best-effort isolation for implicit concurrent subagents if repo has no commits yet
           }
         } else if (req.worktree === true) {
-          worktreeWarning = `Worktree isolation was requested, but "${project.path}" is not inside a git repository; subagent is sharing the workspace folder.`;
+          worktreeWarning = `Worktree isolation was requested, but the subagent is sharing the workspace folder: ${whyNoWorktree}`;
         }
       }
 
@@ -1617,7 +1621,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               sessionDriverId: ctx.session.driverId,
               model: ctx.session.model,
               ...virtualRouteCtx,
-            });
+            }, ctx.signal);
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
         if (!ctx.ownTurn) {
@@ -1643,7 +1647,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const resolvedList: string[] = [];
             for (const entry of rawFallbacks) {
               if (typeof entry !== 'string' || !entry.trim()) continue;
-              const routedFb = await pluginHost.routeVirtualModel(entry.trim(), virtualRouteCtx).catch(() => null);
+              const routedFb = await pluginHost.routeVirtualModel(entry.trim(), virtualRouteCtx, ctx.signal).catch(() => null);
               resolvedList.push(routedFb ? routedFb.targetModel : entry.trim());
             }
             turnVirtualFallbackModels = resolvedList;
@@ -1654,7 +1658,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const nextTiers: Partial<Record<DecisionRouterTier, string>> = {};
             for (const tier of ['fast', 'standard', 'deep'] as const) {
               if (typeof rec[tier] === 'string' && rec[tier].trim()) {
-                const routedTier = await pluginHost.routeVirtualModel(rec[tier].trim(), virtualRouteCtx).catch(() => null);
+                const routedTier = await pluginHost.routeVirtualModel(rec[tier].trim(), virtualRouteCtx, ctx.signal).catch(() => null);
                 nextTiers[tier] = routedTier ? routedTier.targetModel : rec[tier].trim();
               }
             }
@@ -2393,13 +2397,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true, project }));
               skillsDeltaBlock = delta.renderedDelta;
             }
-            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt, { project });
-            if (triggered.length > 0) {
-              const lines = triggered.map(
-                (m) => `- **${m.skill.name}** (id: \`${m.skill.id}\`, matched: ${m.matchedTriggers.join(', ')}): ${m.skill.description}`,
-              );
-              triggeredSkillsBlock = `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
-            }
+            triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
           const promptBlocks: string[] = [];
           if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);

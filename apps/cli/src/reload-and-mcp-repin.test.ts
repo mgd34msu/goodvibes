@@ -170,7 +170,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
     });
     expect(badNameCode).toBe(2);
-    expect(err).toContain('Invalid MCP server name');
+    expect(err).toContain("can't be the name of an MCP server");
 
     // Corrupt pin file fails closed
     writeFileSync(pinPath, '{not valid json', { mode: 0o600 });
@@ -277,7 +277,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       callDaemonRpc,
     });
     expect(statusCode).toBe(0);
-    expect(out).toContain('ext-one@1.2.0 [loaded] tier=limited');
+    expect(out).toContain('ext-one@1.2.0 [loaded, limited]');
     expect(out).not.toContain('\x1b[');
     expect(err).toBe('');
 
@@ -321,7 +321,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
     expect(pluginHelpCode).toBe(0);
     expect(pluginHelpOut).toContain('goodvibes plugin status');
     expect(pluginHelpOut).toContain('goodvibes plugin reload');
-    expect(pluginHelpOut).toContain('goodvibes plugin run|invoke');
+    expect(pluginHelpOut).toContain('goodvibes plugin run');
     expect(pluginHelpOut).toContain('goodvibes plugin unload');
   });
 
@@ -383,9 +383,9 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
       callDaemonRpc,
     })).toBe(0);
-    expect(out).toContain('ok-plug@1.0.0 [runs] tier=limited');
-    expect(out).toContain('bad-plug@0.1.0 [held back] tier=untrusted (hash mismatch)');
-    expect(out).toContain("err-plug@0.2.0 [didn't start] tier=limited (syntax error)");
+    expect(out).toContain('ok-plug@1.0.0 [runs, limited]');
+    expect(out).toContain('bad-plug@0.1.0 [held back, untrusted] (hash mismatch)');
+    expect(out).toContain("err-plug@0.2.0 [didn't start, limited] (syntax error)");
     expect(err).toBe('');
 
     out = '';

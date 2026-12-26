@@ -20,6 +20,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   createContainedKeychainRunner,
+  endSignals,
   freeSpaceIn,
   isCloudMetadataHost,
   proxyTo,
@@ -39,6 +40,7 @@ import type {
   MasterKeyStorageMode,
 } from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
+import { helpForCommand } from './cli/help-texts.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -101,24 +103,9 @@ async function assertBackupIsNotNewer(dbPath: string): Promise<void> {
 
 const MAX_SECRET_FILE_BYTES = 64 * 1024;
 const GVBACKUP_EXT_RE = /\.gvbackup$/i;
-
-export function formatBackupHelpText(): string {
-  return [
-    'goodvibes backup <export|import|transfer> — Encrypted portable GoodVibes v4 home backups (.gvbackup)',
-    '',
-    'Usage:',
-    '  goodvibes backup export <outFile.gvbackup> [--data-dir <dir>] [--passphrase-file <path>] [--include-code-indexes] [--json]',
-    '  goodvibes backup import <inFile.gvbackup> [--target <dir>] [--mode migrate|clone] [--force] [--passphrase-file <path>] [--json]',
-    '  goodvibes backup transfer <targetUrl|outFile.gvbackup> [--out <tmpFile.gvbackup>] [--data-dir <dir>] [--mode migrate|clone]',
-    '                            [--force] [--include-code-indexes] [--passphrase-file <path>] [--token-file <path>|--token-stdin] [--json]',
-    '',
-    'Security:',
-    '  - Passphrase is read ONLY from --passphrase-file, GOODVIBES_BACKUP_PASSPHRASE, or a hidden TTY prompt (never argv).',
-    '  - Completely disjoint from redacted `goodvibes support-bundle` diagnostics; archives require the `.gvbackup` extension.',
-    '  - `clone` mode rotates cluster node_id and clears host-bound pairing/push tables; `migrate` preserves identity for hardware moves.',
-    '',
-  ].join('\n');
-}
+const PASSPHRASE = 'the passphrase of the backup';
+/** `daemon.json` is where a service writes it. */
+const TOKEN = 'the token in daemon.json, in the data folder of the other GoodVibes';
 
 function detectRequestedOutput(
   argv: readonly string[],
@@ -153,16 +140,16 @@ function readSecretFileNoFollow(filePath: string, label: string, trimAll: boolea
   try {
     st = lstatSync(resolved);
   } catch {
-    throw new Error(`${label} file not found: "${resolved}"`);
+    throw new Error(`The file with ${label} is not there: "${resolved}"`);
   }
   if (st.isSymbolicLink()) {
-    throw new Error(`Refusing symlink for ${label} file: "${resolved}"`);
+    throw new Error(`The file with ${label} is only a link, which is not followed: "${resolved}"`);
   }
   if (!st.isFile()) {
-    throw new Error(`${label} path is not a regular file: "${resolved}"`);
+    throw new Error(`This is no file to read ${label} from: "${resolved}"`);
   }
   if (st.size > MAX_SECRET_FILE_BYTES) {
-    throw new Error(`${label} file exceeds maximum allowed size (${MAX_SECRET_FILE_BYTES} bytes)`);
+    throw new Error(`This file is too large to hold only ${label}: "${resolved}" (more than ${sizeText(MAX_SECRET_FILE_BYTES)})`);
   }
   const openFlags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0);
   const fd = openSync(resolved, openFlags);
@@ -170,7 +157,7 @@ function readSecretFileNoFollow(filePath: string, label: string, trimAll: boolea
     const raw = readFileSync(fd, 'utf8');
     const value = trimAll ? raw.trim() : raw.replace(/\r?\n$/, '');
     if (value.length === 0) {
-      throw new Error(`${label} file is empty: "${resolved}"`);
+      throw new Error(`The file with ${label} is empty: "${resolved}"`);
     }
     return value;
   } finally {
@@ -214,24 +201,24 @@ async function resolveBackupPassphrase(input: {
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
 }): Promise<string> {
   if (input.passphraseFile !== undefined) {
-    return readSecretFileNoFollow(resolve(input.cwd, input.passphraseFile), 'Passphrase', false);
+    return readSecretFileNoFollow(resolve(input.cwd, input.passphraseFile), PASSPHRASE, false);
   }
   const fromEnv = input.env['GOODVIBES_BACKUP_PASSPHRASE'];
   if (typeof fromEnv === 'string' && fromEnv.length > 0) {
     return fromEnv;
   }
   if (input.readPassphraseImpl) {
-    const entered = await input.readPassphraseImpl('backup passphrase');
+    const entered = await input.readPassphraseImpl(PASSPHRASE);
     if (entered && entered.length > 0) return entered;
-    throw new Error('Backup passphrase cancelled or empty');
+    throw new Error('No passphrase was entered.');
   }
   if (input.isTty) {
-    const entered = await readHiddenSecretFromTty('backup passphrase', input.promptOut, input.stdin);
+    const entered = await readHiddenSecretFromTty(PASSPHRASE, input.promptOut, input.stdin);
     if (entered && entered.length > 0) return entered;
-    throw new Error('Backup passphrase cancelled or empty');
+    throw new Error('No passphrase was entered.');
   }
   throw new Error(
-    'Missing backup passphrase. Provide --passphrase-file <path>, set GOODVIBES_BACKUP_PASSPHRASE, or run interactively in a TTY.',
+    'The backup needs a passphrase. Give it with --passphrase-file <file> or GOODVIBES_BACKUP_PASSPHRASE, or run this in a terminal, where you are asked.',
   );
 }
 
@@ -249,11 +236,11 @@ async function resolveTransferBearerToken(input: {
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
 }): Promise<string> {
   if (input.tokenFile !== undefined) {
-    return readSecretFileNoFollow(resolve(input.cwd, input.tokenFile), 'Bearer token', true);
+    return readSecretFileNoFollow(resolve(input.cwd, input.tokenFile), 'the token', true);
   }
   if (input.tokenStdin) {
     const tok = await readSingleLineFromStdin(input.stdinText, input.stdin);
-    if (!tok) throw new Error('Empty bearer token received on stdin');
+    if (!tok) throw new Error('There was no token on standard input.');
     return tok;
   }
   const envTok = input.env['GOODVIBES_DAEMON_TOKEN']?.trim() || input.env['GOODVIBES_BACKUP_TOKEN']?.trim();
@@ -272,18 +259,18 @@ async function resolveTransferBearerToken(input: {
   }
 
   if (input.readPassphraseImpl) {
-    const entered = await input.readPassphraseImpl('daemon bearer token');
+    const entered = await input.readPassphraseImpl(TOKEN);
     if (entered && entered.trim().length > 0) return entered.trim();
-    throw new Error('Daemon bearer token cancelled or empty');
+    throw new Error('No token was entered.');
   }
   if (input.isTty) {
-    const entered = await readHiddenSecretFromTty('daemon bearer token', input.promptOut, input.stdin);
+    const entered = await readHiddenSecretFromTty(TOKEN, input.promptOut, input.stdin);
     if (entered && entered.trim().length > 0) return entered.trim();
-    throw new Error('Daemon bearer token cancelled or empty');
+    throw new Error('No token was entered.');
   }
 
   throw new Error(
-    'Missing daemon bearer token for backup transfer. Provide --token-file <path>, --token-stdin, GOODVIBES_DAEMON_TOKEN, or run interactively.',
+    `This needs ${TOKEN}. Give it with --token-file <file>, --token-stdin or GOODVIBES_DAEMON_TOKEN, or run this in a terminal, where you are asked.`,
   );
 }
 
@@ -319,7 +306,7 @@ function progressLine(write: ((text: string) => void) | undefined): { readonly s
       if (!write || (shown === step && now - shownAt < PROGRESS_EVERY_MS)) return;
       shown = step;
       shownAt = now;
-      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))} % of ${sizeText(all)}` : undefined;
+      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))}% of ${sizeText(all)}` : undefined;
       write(`\r\x1b[K${step}${share ?? (done === undefined ? '…' : `: ${sizeText(done)}`)}`);
     },
     end: () => {
@@ -337,15 +324,14 @@ async function stoppable<T>(
   const controller = new AbortController();
   const progress = progressLine(write);
   const stop = (): void => controller.abort(new StoppedError('Stopped before it was finished. Nothing half done is left.'));
-  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
-  for (const name of signals) process.on(name, stop);
+  for (const name of endSignals()) process.on(name, stop);
   try {
     return await work(controller.signal, progress.show);
   } catch (err) {
     throw controller.signal.aborted ? controller.signal.reason : err;
   } finally {
     progress.end();
-    for (const name of signals) process.off(name, stop);
+    for (const name of endSignals()) process.off(name, stop);
   }
 }
 
@@ -364,7 +350,7 @@ function lockImportTarget(targetDir: string): HeldHomeLock | null {
 
 function assertGvBackupExtension(filePath: string, flagLabel: string): string | null {
   if (!GVBACKUP_EXT_RE.test(filePath.trim())) {
-    return `${flagLabel} must end with ".gvbackup" so policy protection guards the encrypted archive (got "${filePath}")`;
+    return `${flagLabel} must have a name that ends with .gvbackup, so that GoodVibes protects it (it is "${filePath}")`;
   }
   return null;
 }
@@ -387,43 +373,40 @@ function isLoopbackTransferHost(rawHost: string): boolean {
 
 function validateTransferHttpUrl(rawUrl: string): URL {
   if (/[\x00-\x1f\x7f\s]/.test(rawUrl)) {
-    throw new Error(`Invalid transfer URL "${rawUrl}"`);
+    throw new Error(`"${rawUrl}" is no address.`);
   }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid transfer URL "${rawUrl}" (expected http:// or https:// daemon URL)`);
+    throw new Error(`"${rawUrl}" is no address. One looks like https://other-computer.example:4878`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported transfer URL scheme "${parsed.protocol}" (expected http: or https:)`);
+    throw new Error(`The address must begin with https:// or http://, not with ${parsed.protocol}`);
   }
   if (parsed.protocol === 'http:' && !isLoopbackTransferHost(parsed.hostname)) {
     throw new Error(
-      `Refusing cleartext http:// transfer URL for non-loopback host "${parsed.hostname}"; use https:// to protect daemon bearer tokens and backup passphrases.`,
+      `Over http:// the passphrase and the token could be read on the way to ${parsed.hostname}. Use its https:// address.`,
     );
   }
   if (parsed.search || parsed.hash) {
-    throw new Error('Refusing transfer URL with query string or fragment; supply only the base daemon origin/path.');
+    throw new Error('Give only the address of the other GoodVibes, without a part that begins with ? or #.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Refusing credentials embedded in transfer URL; use --token-file, --token-stdin, or GOODVIBES_DAEMON_TOKEN');
+    throw new Error('Keep the password out of the address. The token goes in with --token-file, --token-stdin or GOODVIBES_DAEMON_TOKEN.');
   }
   if (isCloudMetadataHost(parsed.hostname)) {
-    throw new Error(`Refusing cloud metadata host in transfer URL: "${parsed.hostname}"`);
+    throw new Error(`${parsed.hostname} is where a cloud provider keeps the credentials of its computers. GoodVibes does not go there.`);
   }
   return parsed;
 }
 
 function formatExportText(res: ExportEncryptedHomeBackupResult): string {
   return [
-    'Encrypted home backup exported:',
-    `  Archive:             ${sanitizeDisplayText(res.outFile)}`,
-    `  Size:                ${sizeText(res.bytesWritten)} (${res.entryCount} entries)`,
-    `  Secrets exported:    ${res.secretsExported}`,
-    `  Databases included:  ${res.includedDatabases.length > 0 ? res.includedDatabases.join(', ') : 'none'}`,
-    `  Files included:      ${res.includedFiles.length}`,
-    `  Outbox quarantined:  ${res.outboxQuarantined}`,
+    `The backup is written: ${sanitizeDisplayText(res.outFile)} (${sizeText(res.bytesWritten)})`,
+    `  Databases:           ${res.includedDatabases.join(', ') || 'none'}`,
+    `  Files:               ${res.includedFiles.length}`,
+    `  Keys and passwords:  ${res.secretsExported}`,
     ...formatLeftOut(res.leftOut),
     '',
   ].join('\n');
@@ -443,29 +426,16 @@ function formatLeftOut(leftOut: readonly LeftOut[]): readonly string[] {
 }
 
 function formatImportText(res: ImportEncryptedHomeBackupResult): string {
-  const lines = [
-    `Encrypted home backup imported (${res.mode} mode):`,
-    `  Target directory:    ${sanitizeDisplayText(res.targetDir)}`,
-    `  Secrets imported:    ${res.secretsImported} (re-encrypted under fresh local master key)`,
-    `  Databases restored:  ${res.restoredDatabases.length > 0 ? res.restoredDatabases.join(', ') : 'none'}`,
-    `  Files restored:      ${res.restoredFiles.length}`,
-    `  Runtime epoch:       ${res.newRuntimeEpoch}`,
-    `  Outbox quarantined:  ${res.outboxQuarantined}`,
-    `  Rebuilt FTS5:        ${res.rebuiltFtsTables.length > 0 ? res.rebuiltFtsTables.join(', ') : 'none'}`,
-    `  Dropped vec0 tables: ${res.droppedVec0Tables.length > 0 ? res.droppedVec0Tables.join(', ') : 'none'}`,
-  ];
-  if (res.rotatedClusterNodeId) {
-    lines.push(`  Rotated node ID:     ${sanitizeDisplayText(res.rotatedClusterNodeId)}`);
-  }
-  if (res.clearedHostBoundTables.length > 0) {
-    lines.push(`  Cleared host tables: ${res.clearedHostBoundTables.join(', ')}`);
-  }
-  lines.push(
+  return [
+    `The backup is imported into ${sanitizeDisplayText(res.targetDir)}`,
+    `  Databases:           ${res.restoredDatabases.join(', ') || 'none'}`,
+    `  Files:               ${res.restoredFiles.length}`,
+    `  Keys and passwords:  ${res.secretsImported}`,
+    ...(res.mode === 'clone' ? ['  Paired devices:      none taken over, since the other computer goes on. Pair them with this one again'] : []),
     ...formatLeftOut(res.leftOut),
     '  Work under way:      What was at work, due or still to be sent when the backup was made does not go on by itself, and says so where you see it',
     '',
-  );
-  return lines.join('\n');
+  ].join('\n');
 }
 
 /**
@@ -487,7 +457,7 @@ export async function runBackupCommand(
 
   const subcommand = argv[0]?.trim().toLowerCase();
   if (!subcommand || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
-    out(formatBackupHelpText());
+    out(helpForCommand('backup') ?? '');
     return 0;
   }
   if (subcommand !== 'export' && subcommand !== 'import' && subcommand !== 'transfer') {
@@ -513,7 +483,7 @@ export async function runBackupCommand(
   for (let i = 1; i < argv.length; i += 1) {
     const raw = argv[i]!;
     if (raw === '--help' || raw === '-h') {
-      out(formatBackupHelpText());
+      out(helpForCommand('backup') ?? '');
       return 0;
     }
     if (!raw.startsWith('-')) {
@@ -542,14 +512,14 @@ export async function runBackupCommand(
     switch (flag) {
       case '--passphrase':
         return emitUsageError(
-          'Refusing --passphrase on command line (visible in process listings). Use --passphrase-file <path>, GOODVIBES_BACKUP_PASSPHRASE, or a hidden TTY prompt.',
+          'Other programs could read --passphrase in the command. Use --passphrase-file <file> or GOODVIBES_BACKUP_PASSPHRASE, or leave it out and you are asked.',
           errorOutput,
           out,
           errOut,
         );
       case '--token':
         return emitUsageError(
-          'Refusing --token on command line (visible in process listings). Use --token-file <path>, --token-stdin, GOODVIBES_DAEMON_TOKEN, or a hidden TTY prompt.',
+          'Other programs could read --token in the command. Use --token-file <file>, --token-stdin or GOODVIBES_DAEMON_TOKEN, or leave it out and you are asked.',
           errorOutput,
           out,
           errOut,
@@ -705,13 +675,13 @@ export async function runBackupCommand(
       const outArg = positionals[0];
       if (!outArg || positionals.length > 1) {
         return emitUsageError(
-          'Usage: goodvibes backup export <outFile.gvbackup> [--data-dir <dir>] [--passphrase-file <path>] [--include-code-indexes] [--json]',
+          'Usage: goodvibes backup export <file.gvbackup>. More: goodvibes backup --help',
           output,
           out,
           errOut,
         );
       }
-      const extErr = assertGvBackupExtension(outArg, 'Backup output file');
+      const extErr = assertGvBackupExtension(outArg, 'The backup');
       if (extErr) return emitUsageError(extErr, output, out, errOut);
 
       const res = await exportTo(resolve(cwd, outArg));
@@ -727,7 +697,7 @@ export async function runBackupCommand(
       const inArg = positionals[0];
       if (!inArg || positionals.length > 1) {
         return emitUsageError(
-          'Usage: goodvibes backup import <inFile.gvbackup> [--target <dir>] [--mode migrate|clone] [--force] [--passphrase-file <path>] [--json]',
+          'Usage: goodvibes backup import <file.gvbackup>. More: goodvibes backup --help',
           output,
           out,
           errOut,
@@ -752,7 +722,7 @@ export async function runBackupCommand(
     const targetArg = positionals[0];
     if (!targetArg || positionals.length > 1) {
       return emitUsageError(
-        'Usage: goodvibes backup transfer <targetUrl|outFile.gvbackup> [--out <tmpFile.gvbackup>] [--data-dir <dir>] [--mode migrate|clone] [--force] [--passphrase-file <path>] [--token-file <path>|--token-stdin] [--json]',
+        'Usage: goodvibes backup transfer <address>. More: goodvibes backup --help',
         output,
         out,
         errOut,
@@ -765,7 +735,7 @@ export async function runBackupCommand(
       const extErr = assertGvBackupExtension(targetArg, 'Transfer target');
       if (extErr) {
         return emitUsageError(
-          `Transfer target must be an http(s):// daemon URL or a local ".gvbackup" output path (got "${targetArg}")`,
+          `"${targetArg}" is neither an address that begins with https:// nor a file whose name ends with .gvbackup.`,
           output,
           out,
           errOut,
@@ -835,16 +805,16 @@ export async function runBackupCommand(
         if (response.status >= 300 && response.status < 400) {
           await response.body?.cancel().catch(() => {});
           throw new Error(
-            `HTTP redirects are not allowed for authenticated backup transfer (HTTP ${response.status} from ${parsedUrl.origin})`,
+            `${parsedUrl.origin} sends on to another address, and the token goes only to the one you gave (HTTP ${response.status}).`,
           );
         }
         if (!response.ok) {
           const reason = messageIn(await response.text().catch(() => ''));
           throw new Error(
-            `Online backup export failed with HTTP ${response.status} from ${parsedUrl.origin}${reason ? `: ${reason}` : ''}`,
+            `${parsedUrl.origin} did not give the backup (HTTP ${response.status})${reason ? `: ${reason}` : ''}`,
           );
         }
-        if (!response.body) throw new Error(`Online backup export from ${parsedUrl.origin} returned an empty response body`);
+        if (!response.body) throw new Error(`${parsedUrl.origin} gave an empty backup.`);
 
         const size = Number(response.headers.get(BACKUP_BYTES_HEADER) ?? response.headers.get('content-length') ?? 0);
         const folder = transferOutFile === undefined ? openTransferFolder(importTarget, size) : undefined;
@@ -862,11 +832,9 @@ export async function runBackupCommand(
             out(isJson
               ? `${JSON.stringify({ schemaVersion: 1, ok: true, action: 'transfer', ...summary }, null, 2)}\n`
               : [
-                'Encrypted home backup downloaded:',
-                `  Source:  ${sanitizeDisplayText(parsedUrl.origin)}`,
-                `  Archive: ${sanitizeDisplayText(path)} (${sizeText(bytes)})`,
+                `The backup from ${sanitizeDisplayText(parsedUrl.origin)} is here: ${sanitizeDisplayText(path)} (${sizeText(bytes)})`,
                 ...formatLeftOut(leftOut),
-                '  Next:    Run `goodvibes backup import <archive> --mode migrate|clone` to restore.',
+                '  To read it in: goodvibes backup import <file> --mode <migrate|clone>',
                 '',
               ].join('\n'));
             return 0;
@@ -885,10 +853,7 @@ export async function runBackupCommand(
               importResult: importRes,
             }, null, 2)}\n`);
           } else {
-            out(`Downloaded ${sizeText(bytes)} from ${sanitizeDisplayText(parsedUrl.origin)}.\n`);
-            if (transferOutFile !== undefined) {
-              out(`Saved encrypted archive: ${sanitizeDisplayText(transferOutFile)}\n`);
-            }
+            out(`The backup from ${sanitizeDisplayText(parsedUrl.origin)} is here (${sizeText(bytes)})${transferOutFile !== undefined ? ` and is kept as ${sanitizeDisplayText(transferOutFile)}` : ''}.\n`);
             out(formatImportText(importRes));
           }
           return 0;

@@ -14,6 +14,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { SshRun } from '@goodvibes/contracts/ssh-runs';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { usePlaceState } from '../lib/page-place.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -82,11 +83,11 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
   readonly onNotify: Notify;
 }) {
   const [now, setNow] = useState(Date.now);
-  const [hostId, setHostId] = useState('');
+  const [hostId, setHostId] = usePlaceState('typed.ssh.host', '');
   const [command, setCommand] = useState('');
   const [isStarting, setIsStarting] = useState(false);
   /** The command whose output is shown. Until somebody chooses, it is the newest. */
-  const [open, setOpen] = useState<string>();
+  const [open, setOpen] = usePlaceState<string | undefined>('ssh.open', undefined);
   const { run: ask, tellError } = useClientCalls(client, onNotify, () => {
     setOpen(undefined);
     setCommand('');

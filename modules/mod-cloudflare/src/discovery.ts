@@ -48,7 +48,7 @@ export async function discoverZones(
 ): Promise<readonly CloudflareZoneRecord[]> {
   const rawZoneName = cleanString(input.zoneName);
   const normalizedZoneName = rawZoneName ? normalizeHostname(rawZoneName) || rawZoneName : '';
-  return (await tryDiscover('domains',input.warnings, () =>
+  return (await tryDiscover('domains', input.warnings, () =>
     client.listZones({
       ...(input.accountId ? { accountId: input.accountId } : {}),
       ...(normalizedZoneName ? { name: normalizedZoneName } : {}),

@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { useIsPartMissing } from '../lib/lazy-part.ts';
 import { NOTICES_ID, renderInModalPortal, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { useNoticePlace } from '../lib/notice-place.ts';
+import { forgetOpen } from '../lib/page-place.ts';
 import { applyPwaUpdate } from '../lib/pwa.ts';
 
 export interface ToastItem {
@@ -55,7 +56,7 @@ export class ErrorBoundary extends Component<{ readonly children: ReactNode }, {
   }
 
   override componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Captured into local UI boundary
+    forgetOpen();
   }
 
   override render(): ReactNode {

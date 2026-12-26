@@ -17,7 +17,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **Sandbox for Commands** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
 
 You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
 
@@ -129,7 +129,7 @@ Before any shell command is evaluated or executed, `walkShellCommand` parses it 
 
 ### Owner & Built-In `never-run` Rail
 
-Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd`/redirection, `chmod -R 777 /`) and custom owner patterns registered via `/permissions` (`permissions.neverRun.add`) are **unconditionally denied across every autonomy level — including `yolo`**.
+Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw block-device `dd`/redirection, `chmod -R 777 /`) and custom owner patterns registered via `/permissions` (`permissions.neverRun.add`) are **unconditionally denied across every autonomy level — including `yolo`**. The built-in patterns are also looked for in what a command comes to: when the name or the text stands in a variable, comes from `read`, `printf -v`, a function or printed text, goes to another shell, a container or a computer over SSH, or stands in front of a line that can't be read. What only becomes known while the command runs can't be recognized.
 
 ### Managed Policy & Remembered Permission Rules
 

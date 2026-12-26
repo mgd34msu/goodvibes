@@ -1137,9 +1137,9 @@ export class TriggerEngine {
 
 const extractorSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('raw') }),
-  z.object({ kind: z.literal('jsonpath'), path: z.string().min(1).max(256) }),
-  z.object({ kind: z.literal('regex'), pattern: z.string().min(1).max(256), group: z.number().int().min(0).max(20).optional() }),
-  z.object({ kind: z.literal('jq'), expr: z.string().min(1).max(512) }),
+  z.object({ kind: z.literal('jsonpath'), path: z.string().min(1) }),
+  z.object({ kind: z.literal('regex'), pattern: z.string().min(1), group: z.number().int().min(0).optional() }),
+  z.object({ kind: z.literal('jq'), expr: z.string().min(1) }),
 ]);
 
 export interface PromptTriggerDispatchContext {
@@ -1405,8 +1405,8 @@ export function createTriggersModule(
         inputSchema: z.object({
           id: z.string().min(1).max(80).optional(),
           eventType: z.string().trim().min(1),
-          matchPattern: z.string().max(256).optional(),
-          excludePattern: z.string().max(256).optional(),
+          matchPattern: z.string().optional(),
+          excludePattern: z.string().optional(),
           dedupTtlMs: z.number().int().min(0).max(86_400_000).optional(),
           maxQueue: z.number().int().min(1).max(10_000).optional(),
         }),

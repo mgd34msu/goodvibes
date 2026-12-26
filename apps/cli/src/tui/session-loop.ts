@@ -43,7 +43,7 @@ import {
 } from '@goodvibes/contracts';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
@@ -145,10 +145,10 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
-import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
+import { noteProgramAccounts, openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { openSshScreen } from './ssh-screen.ts';
-import { showProgramSetups } from './program-setups.ts';
+import { noteDriverStatuses, showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
@@ -1055,7 +1055,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                const text = st.message ?? `Sign-in ${st.status}`;
+                const text = st.message
+                  ?? (st.status === 'cancelled' ? 'The sign-in was cancelled' : st.status === 'expired' ? 'The sign-in took too long. Begin it again' : 'You could not be signed in');
                 wm.statusNotice = st.status === 'cancelled' ? text : failedNotice(text);
                 renderNow();
               }
@@ -1265,7 +1266,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'modules') {
       const { answer, problem } = await answered('The modules', tui.client.call<{
-        modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
+        modules?: Array<{ id: string; name: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
       }>('modules.list', {}));
       if (isStaleOpen()) return;
       const modules: ModuleModalEntry[] = (answer?.modules ?? [])
@@ -1273,7 +1274,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .map((m) => ({
           id: m.id,
           name: m.name,
-          category: m.category ?? 'extension',
           description: m.description ?? m.name,
           enabled: isSwitchedOn(m),
           bootError: m.bootError,
@@ -1587,7 +1587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Bookmarks',
           description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: String(tui.bookmarks.list().length),
+          value: tui.bookmarks.problem() === undefined ? String(tui.bookmarks.list().length) : "Can't be read",
         },
         {
           id: 'open:mail',
@@ -3181,6 +3181,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
+    if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
+    if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
       refreshUsage(tui, actions);
@@ -3417,7 +3419,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
+    const problems = [tui.foldStore.problem(), ...tui.keybindings.problems()].flatMap((problem) => problem ? [sanitizeDisplayText(problem)] : []);
+    if (problems.length > 0) appendTextToTranscript(tui, problems.join('\n'), true);
     renderNow();
+    // The first picture doesn't wait for it. After a crash the terminal is free again only once the crash file is written.
+    setImmediate(shortenCrashFile);
     void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({

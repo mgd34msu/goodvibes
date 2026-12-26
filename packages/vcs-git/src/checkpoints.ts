@@ -339,8 +339,10 @@ export function storeFiles(input: FilesInput): Promise<StoredFiles> {
 async function storeWorktree<T>(input: FilesInput, use: (stored: StoredWorktree) => Promise<T>, mayGoOn = true): Promise<T> {
   const c = pickContainment(input);
   const cwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
+  const { gitDir, worktreeRoot } = discoverRepoLayout(cwd);
+  if (gitDir === undefined) throw new Error('This folder is not in a Git repository, so there are no checkpoints of its files.');
   // All of the repository is saved, also when the open folder is only a part of it.
-  const top = discoverRepoLayout(cwd).worktreeRoot ?? cwd;
+  const top = worktreeRoot ?? cwd;
   const tmpDir = makeWorkFolder();
   let last: LastIndex | undefined;
   try {
@@ -538,7 +540,7 @@ async function nameCheckpoint(
     return listDifferences(top, ['diff-tree', '-r', parent, tree], c);
   };
   const [commitSha, differences] = await whenAllEnded([
-    storeCheckpointCommit(gitFolder, { tree,parents: [...(parent ? [parent] : []), notes.sha], message: input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}` }, run, c),
+    storeCheckpointCommit(gitFolder, { tree, parents: [...(parent ? [parent] : []), notes.sha], message: input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}` }, run, c),
     // The checkpoint is there, also when its files can't be counted.
     readDifferences().catch(() => undefined),
   ]);
@@ -553,14 +555,14 @@ async function nameCheckpoint(
   if (kept !== undefined) {
     rememberCheckpoint(top, c, kept, { ref: refName, commit: commitSha, tree, parent, notes, rules: rulesText, ignoredFiles, absent: changes.absent, differences });
   }
-  const below = textName(relative(top, cwd));
+  const changed = differences && countChanges(differences, textName(relative(top, cwd)));
   return {
     id,
     sessionId: input.sessionId,
     ...(input.turnId ? { turnId: input.turnId } : {}),
     refName,
     commitSha,
-    label: input.label ?? `Turn ${input.turnNumber} (${differences ? countChanges(differences, below) : 0} files changed)`,
+    label: input.label ?? `Checkpoint ${input.turnNumber}${changed === undefined ? '' : ` (${changed} ${changed === 1 ? 'file' : 'files'} changed)`}`,
     createdAt: Date.now(),
   };
 }

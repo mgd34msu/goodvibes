@@ -397,6 +397,7 @@ async function readResourceInspector(
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
+          problem?: string;
         }>;
       }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
@@ -423,6 +424,7 @@ async function readResourceInspector(
             detailLines: [
               s.description || 'It has no description.',
               '',
+              ...(s.problem ? [s.problem, ''] : []),
               `ID: ${s.id}`,
               `Status: ${reviewState}, ${enabled ? 'on' : 'off'}`,
               'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',
@@ -445,7 +447,6 @@ async function readResourceInspector(
           status: 'ok' as const,
           hook: h,
           detailLines: [
-            hookText(h),
             `Message: ${h.message}`,
             ...(h.command ? [`Command: ${h.command}`] : []),
             ...(h.url ? [`Address: ${h.url}`] : []),
@@ -580,11 +581,11 @@ async function readResourceInspector(
         deleteHint: 'remove',
         items: list.map((w) => ({
           id: w.path,
-          label: `${w.branch}${w.isMain ? ' (main)' : ''}`,
+          label: w.branch,
           desc: w.path,
-          right: w.isMain ? 'main' : 'linked',
-          status: w.isMain ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Branch: ${w.branch}`, `Path: ${w.path}`, '', w.isMain ? 'Primary worktree.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
+          ...(w.isMain ? { right: 'main folder' } : {}),
+          status: 'ok' as const,
+          detailLines: [w.isMain ? 'This is the main folder of the project.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
         })),
       };
     }
@@ -602,14 +603,17 @@ async function readResourceInspector(
       return {
         title: 'Checkpoints',
         emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send.',
-        primaryHint: 'restore',
+        primaryHint: 'go back to it',
         items: cps.map((cp) => ({
           id: cp.id,
           label: cp.label || cp.id,
           desc: cp.commitSha.slice(0, 8),
           right: dayOrTime(cp.createdAt),
           status: 'ok' as const,
-          detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.'],
+          detailLines: [
+            ...(cp.repoPath ? [`Folder: ${cp.repoPath}`] : []),
+            `Commit: ${cp.commitSha}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.',
+          ],
         })),
       };
     }

@@ -48,14 +48,13 @@ import {
   mayHaveArrived,
   NoAnswerError,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
   requestsToOther,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
-export const MAX_ACTIVE_PEER_LINKS = 256;
-export const MAX_TOTAL_PEER_LINKS = 1_000;
+/** Links that were ended are kept up to this many, the newest. */
+const ENDED_LINKS_KEPT = 1_000;
 const MAX_PEER_LABEL_LENGTH = 128;
 const MAX_PEER_URL_LENGTH = 2048;
 const MAX_PEER_ORIGIN_LENGTH = 256;
@@ -72,18 +71,11 @@ export interface PeerLinkRecord {
   readonly allowInsecureHttp?: boolean | undefined;
 }
 
-export interface ForwardHandoffChunksOptions {
-  readonly bearerToken: string;
-  readonly initMethod?: string | undefined;
-  readonly chunkMethod?: string | undefined;
-  readonly commitMethod?: string | undefined;
-  readonly fetchImpl?: typeof fetch | undefined;
-  readonly dnsLookupFn?: DnsLookupFn | undefined;
-  readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+interface LinkToReach {
+  readonly linkId: string;
   readonly allowInsecureHttp?: boolean | undefined;
-  readonly timeoutMs?: number | undefined;
-  /** For the last call, in which the other computer works on everything that arrived. */
-  readonly commitTimeoutMs?: number | undefined;
+  readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** A call the linked computer did not answer, or refused. */
@@ -100,13 +92,6 @@ export class PeerRpcError extends Error {
   ) {
     super(message);
   }
-}
-
-export interface ForwardHandoffChunksResult {
-  readonly initResponse: unknown;
-  readonly chunkResponses: readonly unknown[];
-  readonly commitResponse: unknown;
-  readonly chunksForwarded: number;
 }
 
 const MODE_RANK: Record<PermissionMode, number> = {
@@ -189,20 +174,16 @@ export class PeerLinkStore {
     });
   }
 
-  private pruneExcessRevokedRows(): void {
-    const totalRow = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get();
-    const total = totalRow?.count ?? 0;
-    if (total < MAX_TOTAL_PEER_LINKS) return;
-    const toRemove = total - MAX_TOTAL_PEER_LINKS + 1;
+  private dropOldestEnded(): void {
     this.db.query(`
       DELETE FROM mod_peer_links
       WHERE id IN (
         SELECT id FROM mod_peer_links
         WHERE enabled = 0 OR revoked_at IS NOT NULL
-        ORDER BY COALESCE(revoked_at, created_at) ASC, created_at ASC
-        LIMIT ?
+        ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+        LIMIT -1 OFFSET ?
       )
-    `).run(toRemove);
+    `).run(ENDED_LINKS_KEPT);
   }
 
   createLink(input: {
@@ -227,17 +208,7 @@ export class PeerLinkStore {
     }
     const modeCeiling = intersectModeCeiling(input.hostCeiling, input.requestedCeiling);
 
-    const activeRow = this.db.query<{ count: number }, []>(
-      'SELECT COUNT(*) AS count FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL',
-    ).get();
-    if ((activeRow?.count ?? 0) >= MAX_ACTIVE_PEER_LINKS) {
-      throw new Error(`${MAX_ACTIVE_PEER_LINKS} computers are linked already. Remove one of them first.`);
-    }
-    this.pruneExcessRevokedRows();
-    const totalAfterPrune = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get()?.count ?? 0;
-    if (totalAfterPrune >= MAX_TOTAL_PEER_LINKS) {
-      throw new Error(`${MAX_TOTAL_PEER_LINKS.toLocaleString('en-US')} linked computers are kept already. Remove one of them first.`);
-    }
+    this.dropOldestEnded();
 
     const id = `peer_${randomUUID().slice(0, 10)}`;
     const bearerToken = `gvpeer_${randomBytes(24).toString('base64url')}`;
@@ -262,23 +233,17 @@ export class PeerLinkStore {
     };
   }
 
-  listLinks(
-    limit = 200,
-    options?: { readonly includeRevoked?: boolean | undefined },
-  ): PeerLinkRecord[] {
-    const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
+  listLinks(options?: { readonly includeRevoked?: boolean | undefined }): PeerLinkRecord[] {
     const includeRevoked = options?.includeRevoked !== false;
     const sql = includeRevoked
       ? `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
          FROM mod_peer_links
-         ORDER BY (CASE WHEN enabled = 1 AND revoked_at IS NULL THEN 0 ELSE 1 END) ASC, created_at DESC
-         LIMIT ?`
+         ORDER BY (CASE WHEN enabled = 1 AND revoked_at IS NULL THEN 0 ELSE 1 END) ASC, created_at DESC`
       : `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
          FROM mod_peer_links
          WHERE enabled = 1 AND revoked_at IS NULL
-         ORDER BY created_at DESC
-         LIMIT ?`;
-    return this.db.query<PeerLinkRow, [number]>(sql).all(clamped).map(mapPeerLinkRow);
+         ORDER BY created_at DESC`;
+    return this.db.query<PeerLinkRow, []>(sql).all().map(mapPeerLinkRow);
   }
 
   verifyToken(
@@ -335,34 +300,16 @@ export class PeerLinkStore {
     return mapPeerLinkRow(r);
   }
 
-  private async resolvePeerRpcTarget(input: {
-    readonly linkId: string;
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
-    readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-    readonly allowInsecureHttp?: boolean | undefined;
-  }): Promise<{
-    readonly url: URL;
-    readonly rpcUrl: URL;
-    readonly addresses: readonly string[];
-    readonly usePinnedTransport: boolean;
-    readonly fetchImpl: typeof fetch;
-    readonly requestFn: typeof pinnedHttpRequestAnyAddress;
-  }> {
+  /** Where a linked computer is now, with the checked addresses of its host. */
+  async placeOf(input: LinkToReach): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
     const link = this.getLinkById(input.linkId);
     if (!link || !link.enabled || link.revokedAt !== undefined) {
       throw new Error('This computer is no longer linked.');
     }
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
-    const validatedUrl = validatePeerUrl(link.url, { allowInsecureHttp });
-    const fetchImpl = input.fetchImpl ?? fetch;
-    const usePinnedTransport = input.requestFn !== undefined || fetchImpl === fetch;
-    const dest = await resolveSafeServiceDestination(validatedUrl, 'peer link URL', {
-      ...(input.dnsLookupFn
-        ? { dnsLookupFn: input.dnsLookupFn }
-        : !usePinnedTransport
-          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
-          : {}),
+    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', {
+      dnsLookupFn: input.dnsLookupFn,
+      signal: input.signal,
     });
     if (dest.url.protocol === 'http:' && !allowInsecureHttp) {
       for (const addr of dest.addresses) {
@@ -373,92 +320,17 @@ export class PeerLinkStore {
         }
       }
     }
-    const basePath = dest.url.pathname.replace(/\/$/, '');
-    const rpcUrl = new URL(`${dest.url.origin}${basePath}/api/rpc`);
-    return {
-      url: dest.url,
-      rpcUrl,
-      addresses: dest.addresses,
-      usePinnedTransport,
-      fetchImpl,
-      requestFn: input.requestFn ?? pinnedHttpRequestAnyAddress,
-    };
-  }
-
-  private async postPeerRpc(
-    target: {
-      readonly rpcUrl: URL;
-      readonly addresses: readonly string[];
-      readonly usePinnedTransport: boolean;
-      readonly fetchImpl: typeof fetch;
-      readonly requestFn: typeof pinnedHttpRequestAnyAddress;
-    },
-    method: string,
-    params: unknown,
-    bearerToken: string,
-    timeoutMs = 20_000,
-  ): Promise<unknown> {
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      authorization: `Bearer ${bearerToken}`,
-    };
-    const body = JSON.stringify({ method, params: params ?? {} });
-    const signal = AbortSignal.timeout(timeoutMs);
-    const clean = (text: string): string => redactKnownValues(text, [bearerToken]);
-    try {
-      const resp = target.usePinnedTransport && target.addresses.length > 0
-        ? await target.requestFn(target.rpcUrl, target.addresses, {
-            method: 'POST',
-            headers,
-            body,
-            signal,
-          })
-        : await target.fetchImpl(target.rpcUrl.toString(), {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            signal,
-            body,
-          });
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`The linked computer sends GoodVibes on to another address (HTTP ${resp.status}). Enter the address it really has.`);
-      }
-      if (!resp.ok) {
-        const answer = await readBoundedJsonStrict(resp, 64 * 1024, 'Peer RPC response').catch(() => undefined);
-        const said = answer && typeof answer === 'object' && 'message' in answer && typeof answer.message === 'string'
-          ? clean(answer.message) : undefined;
-        const why = said ?? (resp.status === 401 ? 'it does not know the token stored here' : `it answered HTTP ${resp.status}`);
-        throw new PeerRpcError(`The linked computer refused this: ${why}`, method, resp.status, said);
-      }
-      return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
-    } catch (err) {
-      if (err instanceof PeerRpcError) throw err;
-      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
-      throw new PeerRpcError(clean(err instanceof Error ? err.message : String(err)), method, undefined, undefined, code);
-    }
+    return { url: dest.url, addresses: dest.addresses };
   }
 
   /** Forward a JSON-RPC call to an active peer daemon link over HTTP `/api/rpc`. */
-  async forwardRpc(input: {
-    readonly linkId: string;
+  async forwardRpc(input: LinkToReach & {
     readonly method: string;
     readonly params?: unknown;
     readonly bearerToken: string;
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-    readonly allowInsecureHttp?: boolean | undefined;
-    readonly signal?: AbortSignal | undefined;
   }): Promise<unknown> {
-    const { url, addresses, usePinnedTransport, fetchImpl, requestFn } = await this.resolvePeerRpcTarget(input);
-    const send = requestsToOther({
-      name: 'The linked computer',
-      url,
-      addresses,
-      requestFn,
-      ...(usePinnedTransport && addresses.length > 0 ? {} : { fetchImpl }),
-    });
+    const send = requestsToOther({ name: 'The linked computer', ...await this.placeOf(input), requestFn: input.requestFn });
     const { method, bearerToken: token, signal } = input;
     try {
       return { ok: true, result: await callOtherService(send, { method, params: input.params ?? {}, token, signal, mayHaveArrived }) };
@@ -470,54 +342,6 @@ export class PeerLinkStore {
       }
       throw new PeerRpcError(said, method, undefined, undefined, err instanceof NoAnswerError ? err.code : undefined);
     }
-  }
-
-  /**
-   * Forward a chunked handoff sequence (`init` -> ordered `chunks` -> `commit`) to an active peer daemon
-   * over the canonical DNS-pinned HTTPS transport while honoring `allowInsecureHttp` and redacting bearer tokens.
-   */
-  async forwardHandoffChunks(
-    linkId: string,
-    initPayload: unknown,
-    chunks: readonly unknown[],
-    commitPayload: unknown,
-    opts: ForwardHandoffChunksOptions,
-  ): Promise<ForwardHandoffChunksResult> {
-    const bearerToken = opts.bearerToken.trim();
-    if (!bearerToken) {
-      throw new Error('The token of the linked computer is missing.');
-    }
-    const initMethod = opts.initMethod?.trim() || 'session.handoff.init';
-    const chunkMethod = opts.chunkMethod?.trim() || 'session.handoff.chunk';
-    const commitMethod = opts.commitMethod?.trim() || 'session.handoff.commit';
-    const timeoutMs = opts.timeoutMs ?? 20_000;
-
-    let target: Awaited<ReturnType<PeerLinkStore['resolvePeerRpcTarget']>>;
-    try {
-      target = await this.resolvePeerRpcTarget({
-        linkId,
-        fetchImpl: opts.fetchImpl,
-        dnsLookupFn: opts.dnsLookupFn,
-        requestFn: opts.requestFn,
-        allowInsecureHttp: opts.allowInsecureHttp,
-      });
-    } catch (err) {
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [bearerToken]));
-    }
-
-    const initResponse = await this.postPeerRpc(target, initMethod, initPayload, bearerToken, timeoutMs);
-    const chunkResponses: unknown[] = [];
-    for (const chunk of chunks) {
-      const resp = await this.postPeerRpc(target, chunkMethod, chunk, bearerToken, timeoutMs);
-      chunkResponses.push(resp);
-    }
-    const commitResponse = await this.postPeerRpc(target, commitMethod, commitPayload, bearerToken, opts.commitTimeoutMs ?? timeoutMs);
-    return {
-      initResponse,
-      chunkResponses,
-      commitResponse,
-      chunksForwarded: chunks.length,
-    };
   }
 
   revokeLink(linkId: string): boolean {
@@ -575,7 +399,7 @@ export function createPeerLinksModule(
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
             throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
           }
-          return getStore().forwardRpc({ ...p, signal: call.signal });
+          return getStore().forwardRpc({ ...p, signal: call?.signal });
         },
       });
       ctx.registerRpc({
@@ -613,13 +437,8 @@ export function createPeerLinksModule(
         method: 'peers.listLinks',
         riskClass: 'admin',
         description: 'List peer daemon links (never returns bearer tokens or hashes)',
-        inputSchema: z.object({
-          limit: z.number().int().min(1).max(500).optional(),
-          includeRevoked: z.boolean().optional(),
-        }).optional(),
-        handler: async (p) => ({
-          links: getStore().listLinks(p?.limit, p?.includeRevoked !== undefined ? { includeRevoked: p.includeRevoked } : undefined),
-        }),
+        inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+        handler: async (p) => ({ links: getStore().listLinks(p) }),
       });
       ctx.registerRpc({
         method: 'peers.verifyToken',

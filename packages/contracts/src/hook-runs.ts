@@ -119,13 +119,16 @@ const WHEN: Readonly<Record<string, string>> = {
   'pre-compact': 'Before a chat is shortened', 'post-compact': 'After a chat was shortened', 'on-error': 'After an error',
 };
 
+/** When a hook runs, such as `Before a tool`. */
+export const hookStageText = (stage: string): string => WHEN[stage] ?? stage;
+
 /** What a hook does and when, such as `Refuses · before a tool: exec`. */
 export function hookText({ stage, toolPattern, action, runner = 'pattern' }: ListedHook): string {
   const actions: Readonly<Record<string, string>> = HOOK_ACTIONS;
   const runners: Readonly<Record<string, string>> = HOOK_RUNNERS;
   return [
     actions[action] ?? action,
-    `${(WHEN[stage] ?? stage).toLowerCase()}${stage.endsWith('-tool') ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}` : ''}`,
+    `${hookStageText(stage).toLowerCase()}${stage.endsWith('-tool') ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}` : ''}`,
     ...(runner === 'pattern' ? [] : [(runners[runner] ?? runner).toLowerCase()]),
   ].join(' · ');
 }
@@ -158,5 +161,5 @@ export function newHookOf(draft: HookDraft): { readonly problem: string; readonl
 /** A hook that runs and for how long already, as a person reads it. */
 export function runningHookText({ stage, target, isBackground, startedAt }: RunningHook, now: number): string {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  return `${WHEN[stage] ?? stage} · ${target} · for ${seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`}${isBackground ? ' · in the background' : ''}`;
+  return `${hookStageText(stage)} · ${target} · for ${seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`}${isBackground ? ' · in the background' : ''}`;
 }

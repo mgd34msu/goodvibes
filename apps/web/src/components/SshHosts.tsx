@@ -12,6 +12,7 @@ import {
   type SshHostKey,
   type SshRun,
 } from '@goodvibes/contracts/ssh-runs';
+import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field, WARNING } from './FormField.tsx';
@@ -82,7 +83,7 @@ export function SshHosts({ client, isConnected, hosts, heading, onChanged, onNot
   readonly onChanged: () => Promise<void>;
   readonly onNotify: Notify;
 }) {
-  const [changing, setChanging] = useState<SshHost>();
+  const [changing, setChanging] = usePlaceState<SshHost | undefined>('infra.ssh.changing', undefined);
   const [removing, setRemoving] = useState<SshHost>();
   const [looks, setLooks] = useState<Readonly<Record<string, Look | undefined>>>({});
   const [runs, setRuns] = useState<readonly SshRun[]>([]);

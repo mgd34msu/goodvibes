@@ -1,5 +1,5 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
-import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
@@ -478,10 +478,10 @@ export function handleChangesModalKey(
       const unstages = isUnstaging(wm.scope, cur);
       const paths = (unstages ? cur.toUnstage : cur.toStage) ?? [cur.path];
       setModalInFlight(wm, opKey, true);
-      void tui.client.call(unstages ? 'git.unstage' : 'git.stage', { cwd: sessionFolder(tui), paths })
-        .then(async () => {
+      void tui.client.call<StageResult>(unstages ? 'git.unstage' : 'git.stage', { cwd: sessionFolder(tui), paths })
+        .then(async ({ leftOut }) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}`;
+          const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}${leftOut ? `. ${leftOut}` : ''}`;
           if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           actions.setTransientStatus(msg);
         })
@@ -660,10 +660,14 @@ export function handleBookmarksModalKey(
         actions.renderNow();
         return;
       }
-      tui.bookmarks.remove(item.key);
+      try {
+        tui.bookmarks.remove(item.key);
+        actions.setTransientStatus(`Removed bookmark "${item.label}"`);
+      } catch (err) {
+        actions.setTransientStatus(`"${item.label}" could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const nextFiltered = filterBookmarks(tui.bookmarks.list(), wm.query);
       wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-      actions.setTransientStatus(`Removed bookmark "${item.label}"`);
       actions.renderNow();
     }
   } else if (ev.name === 'backspace') {
@@ -868,7 +872,7 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started and is ${run.status} now`}`);
+            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started: ${stateWords(run.status)}`}`);
             actions.renderNow();
           }
         })

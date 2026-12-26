@@ -219,6 +219,8 @@ export function buildLandlockWrappedCommand(
     readonly settingsCover?: { readonly file: string; readonly places: ReadonlySet<string> } | undefined;
     /** Another folder with settings, see `wrapContainedCommand`. */
     readonly settingsFolder?: string | undefined;
+    /** Files with settings of the person that are closed for writing alone. */
+    readonly openSettings?: ReadonlySet<string> | undefined;
     readonly forGit?: ForGit | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
@@ -650,6 +652,7 @@ export function buildLandlockWrappedCommand(
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   if (options.settingsFolder) roSet.add(options.settingsFolder);
+  for (const path of options.openSettings ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
@@ -747,6 +750,7 @@ export function buildLandlockWrappedCommand(
     return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
   configs.push(config());
+  options.gitCommand?.setRights?.({ held, writable: rwSet });
   // A longer argument isn't possible. Without the folders of the person and of submodules a command that writes there gets an error.
   const configJson = configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? configs[0] ?? '';
   const launcherPath = options.launcherPath?.trim() || process.execPath;

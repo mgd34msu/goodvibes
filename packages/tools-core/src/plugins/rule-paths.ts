@@ -55,6 +55,14 @@ export const nearForms = (written: string, folders: readonly string[]): readonly
 /** Whether a rule's text begins at the root or the home folder; any other is about a path in the project. */
 const isFullPath = (text: string): boolean => text.startsWith('~') || isAbsolute(text);
 
+/** Whether something fits, found out in steps: the texts it is asked of can be of any length. */
+export type FitSteps = Generator<void, boolean>;
+
+export function* someFits<T>(items: Iterable<T>, fits: (item: T) => FitSteps): FitSteps {
+  for (const item of items) if (yield* fits(item)) return true;
+  return false;
+}
+
 /**
  * Whether what a rule says about a path fits it. `fits` compares one written form with one expected value.
  * `folders` are the session's own folder first, then the ones attached to it.
@@ -63,35 +71,37 @@ export function pathFits(
   written: string,
   expected: unknown,
   folders: readonly string[],
-  fits: (value: string, expected: unknown) => boolean,
-): boolean {
+  fits: (value: string, expected: unknown) => FitSteps,
+): FitSteps {
   const { near, full } = formsOf(written, folders);
 
-  const fitsNamed = (text: string, asExpected: (path: string) => unknown): boolean => {
-    if (fits(written, asExpected(text))) return true;
+  const fitsOne = (paths: readonly string[], wanted: ReadonlySet<string>, asExpected: (path: string) => unknown): FitSteps =>
+    someFits(paths, (path) => someFits(wanted, (want) => fits(sameCase(path), asExpected(sameCase(want)))));
+
+  function* fitsNamed(text: string, asExpected: (path: string) => unknown): FitSteps {
+    if (yield* fits(written, asExpected(text))) return true;
     if (isFullPath(text)) {
       const named = resolve(text.replace(/^~(?=$|\/)/, homeFolder()));
-      const wanted = new Set([named, followed(named)]);
-      return full.some((path) => [...wanted].some((want) => fits(sameCase(path), asExpected(sameCase(want)))));
+      return yield* fitsOne(full, new Set([named, followed(named)]), asExpected);
     }
     const named = posix.normalize(withSlashes(text));
     // `**/` also stands for no folder at all.
-    const wanted = new Set([named, named.replaceAll('**/', '')]);
-    return near.some((path) => [...wanted].some((want) => fits(sameCase(path), asExpected(sameCase(want)))));
-  };
+    return yield* fitsOne(near, new Set([named, named.replaceAll('**/', '')]), asExpected);
+  }
 
-  const fitsRule = (rule: unknown): boolean => {
-    if (Array.isArray(rule)) return rule.some(fitsRule);
-    if (typeof rule === 'string') return fitsNamed(rule, (path) => path);
+  function* fitsRule(rule: unknown): FitSteps {
+    if (Array.isArray(rule)) return yield* someFits(rule, fitsRule);
+    if (typeof rule === 'string') return yield* fitsNamed(rule, (path) => path);
     if (rule && typeof rule === 'object') {
       const { regex, glob, includes, equals, not } = rule as Readonly<Record<string, unknown>>;
-      if (typeof regex === 'string') return (/^\^?(?:\\?\/|~)/.test(regex) ? [...near, ...full] : near).some((path) => fits(path, rule));
-      if (typeof glob === 'string') return fitsNamed(glob, (path) => ({ glob: path }));
-      if (typeof includes === 'string') return (isFullPath(includes) ? [...near, ...full] : near).some((path) => fits(path, rule));
-      if (typeof equals === 'string') return fitsNamed(equals, (path) => ({ equals: path }));
-      if (not !== undefined) return !fitsRule(not);
+      const fitsIt = (path: string): FitSteps => fits(path, rule);
+      if (typeof regex === 'string') return yield* someFits(/^\^?(?:\\?\/|~)/.test(regex) ? [...near, ...full] : near, fitsIt);
+      if (typeof glob === 'string') return yield* fitsNamed(glob, (path) => ({ glob: path }));
+      if (typeof includes === 'string') return yield* someFits(isFullPath(includes) ? [...near, ...full] : near, fitsIt);
+      if (typeof equals === 'string') return yield* fitsNamed(equals, (path) => ({ equals: path }));
+      if (not !== undefined) return !(yield* fitsRule(not));
     }
-    return fits(written, rule);
-  };
+    return yield* fits(written, rule);
+  }
   return fitsRule(expected);
 }

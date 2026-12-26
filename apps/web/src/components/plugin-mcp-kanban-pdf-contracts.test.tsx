@@ -40,6 +40,7 @@ const STRICT_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     ref: z.string().trim().min(1).optional(),
     bundleId: z.string().trim().min(1).optional(),
     catalogIndex: z.unknown().optional(),
+    manifestPubkeyFingerprint: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
     trustedPublisherFingerprints: z.array(z.string().trim().min(1)).optional(),
     publicKeyPem: z.string().trim().min(1).optional(),
     requireManifestSignature: z.boolean().optional(),
@@ -556,8 +557,10 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
 
     const { win, rootEl } = installMiniDom();
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
-    const v2Index = {
+    const catalog = {
+      ok: true,
       version: 2,
+      signed: true,
       catalogId: 'corp-v2',
       sequence: 12,
       publisherKeyFingerprint: 'f'.repeat(64),
@@ -607,7 +610,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         digest: { aggregateDigest: '4'.repeat(64), fileCount: 2 },
         trust: { effectiveTier: 'untrusted' },
       }),
-      'plugins.catalog.browse': () => ({ ok: true, version: 2, signed: true, index: v2Index, bundles: v2Index.bundles }),
+      'plugins.catalog.browse': () => catalog,
       'plugins.bundles.install': () => ({ ok: true, installed: true }),
       'plugins.trust.set': () => ({ ok: true }),
       'plugins.trust.revoke': () => ({ ok: true }),
@@ -626,8 +629,8 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       await flushMicrotasks();
     });
 
-    expect(rootEl.querySelector('[data-trust-row="my-skill-bundle"]')).not.toBeNull();
-    const revokeBtn = rootEl.querySelector('[data-trust-revoke="my-skill-bundle"]')!;
+    expect(rootEl.querySelector('[data-trust-row="skill:my-skill-bundle"]')).not.toBeNull();
+    const revokeBtn = rootEl.querySelector('[data-trust-revoke="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(revokeBtn);
       await flushMicrotasks();
@@ -639,7 +642,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     });
     expect(client.calls.some((c) => c.method === 'plugins.trust.revoke' && c.params?.['id'] === 'my-skill-bundle' && c.params?.['kind'] === 'skill')).toBe(true);
 
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="my-skill-bundle"]')!;
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(verifyBtn);
       await flushMicrotasks();
@@ -670,8 +673,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         sha256: '2'.repeat(64),
       },
       bundleId: 'my-skill-bundle',
-      catalogIndex: v2Index,
-      trustedPublisherFingerprints: ['f'.repeat(64)],
+      manifestPubkeyFingerprint: '1'.repeat(64),
     });
 
     await act(async () => { root.unmount(); });
@@ -807,7 +809,6 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         <EcosystemOpsPanel
           client={client}
           state={{ ...createInitialClientState(), connection: 'connected' }}
-          initialSection="kanban"
           onNotify={(msg, tone) => notices.push({ msg, tone })}
         />,
       );
@@ -827,10 +828,10 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
 
     await press('Take');
     expect(inColumn('In progress')).toBe(true);
-    expect(rootEl.textContent).toContain('Taken by You');
+    expect(rootEl.textContent).toContain('Taken by you');
     await press('Give back');
     expect(inColumn('Ready')).toBe(true);
-    expect(rootEl.textContent).not.toContain('Taken by You');
+    expect(rootEl.textContent).not.toContain('Taken by you');
 
     await act(async () => { root.unmount(); });
   });

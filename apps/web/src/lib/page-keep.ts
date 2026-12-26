@@ -1,0 +1,300 @@
+/**
+ * Keeps what is open on the page, how far it is scrolled and what is typed while the page is loaded again for a new version
+ * of GoodVibes, and puts it back. Keys and passwords are never written down; the new page says which ones have to be typed
+ * again.
+ */
+import { useSyncExternalStore } from 'react';
+import { openDialog } from './modal-portal.ts';
+import { messageField } from './notice-place.ts';
+import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
+import { refusedEntries, type RefusedEntry } from './refused-entry.ts';
+import { safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
+import { isSecret, labelOf } from './typed-field.ts';
+
+/** How long the new page may still change by itself before what is not in its field again is shown beside the page. */
+const LOOK_FOR_MS = 4_000;
+/** What was begun by a press longer ago than this is among the calls that are shown as waiting while it runs. */
+const UNTIL_SHOWN_WAITING_MS = 10_000;
+
+/** One of several things with the same name on the page. */
+interface Spot {
+  readonly name: string;
+  readonly at: number;
+  readonly of: number;
+}
+
+interface FilledField extends Spot {
+  readonly label: string;
+  /** What it holds. Never written down for a key or a password. */
+  readonly value?: string;
+  /** What is chosen, as it is shown. Only text is put back by itself, since a choice can act at once. */
+  readonly choice?: string;
+}
+
+/** By the first thing in sight, since what is above it can have other heights when it was not drawn yet. */
+interface ScrolledBox extends Spot {
+  /** Its number among the rows of a list, or among what else is in the box, and which row it is. */
+  readonly child: number;
+  readonly row?: string | undefined;
+  /** How far it is below the top of the box. */
+  readonly below: number;
+}
+
+interface KeptPlace {
+  readonly open?: Readonly<Record<string, unknown>>;
+  readonly filled?: readonly FilledField[];
+  readonly scrolled?: readonly ScrolledBox[];
+  readonly refused?: readonly RefusedEntry[];
+}
+
+export interface NotBack {
+  readonly typed: readonly { readonly label: string; readonly text: string }[];
+  /** What has to be entered again. */
+  readonly again: readonly string[];
+}
+
+const before = pageBefore as KeptPlace | undefined;
+/** What the page before this one held and this one doesn't yet. */
+let waiting = before?.filled ?? [];
+let scrolled = before?.scrolled ?? [];
+
+/** The fields that hold something else than they did before somebody typed there, also those on a tab that isn't shown now. */
+function filledFields(): readonly Field[] {
+  return [...fieldsBefore].flatMap(([field, { held, page, tab }]) => {
+    if (field.isConnected || (page?.isConnected && !tab?.isConnected)) return stateOf(field) === held ? [] : [field];
+    fieldsBefore.delete(field);
+    return [];
+  });
+}
+
+/** What can't be kept: keys and passwords, and files. */
+const isUnkept = (field: Field): boolean => field.type === 'file' || isSecret(field);
+
+/** What is chosen in a field that isn't for text. */
+function choiceOf(field: Field): string | undefined {
+  if (field instanceof HTMLSelectElement) return field.selectedOptions[0]?.textContent?.trim() ?? '';
+  return /^(?:checkbox|radio)$/.test(field.type) ? (stateOf(field) === 'true' ? 'on' : 'off') : undefined;
+}
+
+/** The tab it stands on. The new page has only the tab that is shown at first. */
+const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
+/** With the title of the form it is in, since many are called "Name". */
+const nameOf = (field: Field): string => [
+  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''),
+  field.localName, field.type, labelOf(field),
+].join(' ');
+const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
+
+function spotOf<E extends Element>(element: E, all: readonly E[], name: (element: E) => string): Spot {
+  const same = all.filter((one) => name(one) === name(element));
+  return { name: name(element), at: same.indexOf(element), of: same.length };
+}
+
+/** The element at a spot, once there are as many with its name as there were. */
+function atSpot<E extends Element>(spot: Spot, all: readonly E[], name: (element: E) => string): E | undefined {
+  const same = all.filter((one) => name(one) === spot.name);
+  return same.length === spot.of ? same[spot.at] : undefined;
+}
+
+const fieldsIn = (root: Node): readonly Field[] =>
+  (root instanceof Element || root instanceof Document ? [...root.querySelectorAll<Field>('input, textarea, select')] : []);
+const rowOf = (element: Element): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
+/** The rows of a long list stand in parts, which can be other ones on the new page. */
+const rowsOf = (box: Element): readonly Element[] => {
+  const rows = box.matches('.gv-long-list') ? box.querySelectorAll('[data-row]') : [];
+  return [...(rows.length > 0 ? rows : box.children)];
+};
+/** The chat keeps its place by itself. */
+const allBoxes = (): readonly Element[] => [...document.querySelectorAll('div, main, section:not(.gv-chat-scroll), aside, nav, ul')];
+
+function keepPlace(): void {
+  const boxes = allBoxes();
+  const filled = filledFields().filter((field) => !fieldsBefore.get(field)?.isKept || isUnkept(field)).map((field): FilledField => {
+    const choice = choiceOf(field);
+    return {
+      ...spotOf(field, fieldsIn(field.getRootNode()), nameOf),
+      label: labelOf(field),
+      ...(isUnkept(field) ? {} : { value: stateOf(field), ...(choice === undefined ? {} : { choice }) }),
+    };
+  });
+  safeSetSessionStorage(PLACE_KEY, JSON.stringify({
+    // With what wasn't back on the page from the one before
+    open: Object.fromEntries([...wasOpen, ...[...isOpen].map(([name, ask]) => [name, ask()] as const)]),
+    filled: [...waiting, ...filled],
+    refused: refusedEntries(),
+    scrolled: boxes.filter((box) => box.scrollTop > 0).flatMap((box): ScrolledBox[] => {
+      const top = box.getBoundingClientRect().top;
+      const rows = rowsOf(box);
+      const isBelow = (element: Element): boolean => element.getBoundingClientRect().bottom > top + 1;
+      // The rows of a part that was never drawn reach out of it, unseen
+      const child = rows.findIndex((one) => isBelow(one.closest('.gv-list-part') ?? one) && isBelow(one));
+      const first = rows[child];
+      return first ? [{ ...spotOf(box, boxes, boxName), child, row: rowOf(first), below: first.getBoundingClientRect().top - top }] : [];
+    }),
+  } satisfies KeptPlace));
+}
+
+/** Whether nothing is typed, open or running on the page that would be disturbed if it were loaded again now. */
+export function isPageAtRest(): boolean {
+  const box = messageField();
+  return filledFields().length === 0
+    && !(isField(box) && box.value)
+    && ![...holds.values()].some((isBusy) => isBusy())
+    && !openDialog()
+    // Terminals, panels and app pages, whose contents the page doesn't know
+    && !document.querySelector('.xterm, iframe')
+    && ![...document.querySelectorAll('audio, video')].some((media) => media instanceof HTMLMediaElement && !media.paused)
+    && !globalThis.speechSynthesis?.speaking
+    && document.getSelection()?.isCollapsed !== false
+    && performance.now() - lastActedAt() > UNTIL_SHOWN_WAITING_MS;
+}
+
+const NOTHING: NotBack = { typed: [], again: [] };
+let shown = NOTHING;
+const listeners = new Set<() => void>();
+
+function show(): void {
+  if (waiting.length === 0) safeRemoveSessionStorage(PLACE_KEY);
+  else safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: waiting } satisfies KeptPlace));
+  shown = {
+    typed: waiting.flatMap(({ label, value, choice = value }) => (choice ? [{ label, text: choice }] : [])),
+    again: [...new Set(waiting.flatMap(({ label, value }) => (value === undefined ? [label] : [])))],
+  };
+  for (const listener of listeners) listener();
+}
+
+const subscribe = (listener: () => void): (() => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+
+/** What was typed on the page before this one and is not back in its field. */
+export const useNotBack = (): NotBack => useSyncExternalStore(subscribe, () => shown, () => NOTHING);
+
+export function dismissNotBack(): void {
+  waiting = [];
+  show();
+}
+
+keepWith({ keep: keepPlace, forget: dismissNotBack });
+
+function type(field: Field, text: string): void {
+  const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  // React notices a change only when the value is set past its own setter.
+  Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(field, text);
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/** What was put into a field here. */
+const putHere = new Map<Field, string>();
+
+/** Whether a field holds again what it did. Text is put back, unless somebody has typed something else there since. */
+function isBack({ value, choice, ...spot }: FilledField, fields: readonly Field[]): boolean {
+  const field = value === undefined ? undefined : atSpot(spot, fields, nameOf);
+  if (!field || value === undefined) return false;
+  if (stateOf(field) !== value) {
+    if (choice !== undefined || field.disabled) return false;
+    if (fieldsBefore.has(field) && putHere.get(field) !== value) return false;
+    noteField(field, stateOf(field));
+    type(field, value);
+  } else {
+    noteField(field, '');
+  }
+  putHere.set(field, value);
+  return stateOf(field) === value;
+}
+
+let hasBegun = false;
+
+/**
+ * The page is connected, so that its parts read what they show: what was typed goes back into them. Until they have read
+ * it, they can still put something else there.
+ */
+export function bringBack(): void {
+  if (hasBegun || !before) return;
+  hasBegun = true;
+  let isRead = false;
+  let endsAt = performance.now() + LOOK_FOR_MS;
+  let isScrolling = false;
+  const boxOf = new Map<ScrolledBox, Element>();
+  const rowsSeen = new Map<Element, number>();
+  /** The first thing that was in sight, once its box is there and has it. */
+  const firstOf = (spot: ScrolledBox): Element | undefined => {
+    const box = boxOf.get(spot);
+    return box?.isConnected ? firstInSight(rowsOf(box), spot) : undefined;
+  };
+  /** Until everything is read and drawn, what is above can still change. Then the boxes are scrolled again, unless somebody does something. */
+  const scrollBack = (): void => {
+    if (lastActedAt() > 0) scrolled = [];
+    // What is still being read is waited for however long that takes, and nothing is done meanwhile.
+    else if (performance.now() > endsAt) scrolled = scrolled.filter((spot) => !firstOf(spot));
+    isScrolling = scrolled.length > 0 && performance.now() <= endsAt;
+    if (!isScrolling) return;
+    for (const spot of scrolled) {
+      const box = boxOf.get(spot);
+      if (!box?.isConnected) continue;
+      const first = firstOf(spot);
+      if (first) {
+        const by = first.getBoundingClientRect().top - box.getBoundingClientRect().top - spot.below;
+        if (Math.abs(by) >= 1) box.scrollTop += by;
+      } else if (box.scrollHeight - box.clientHeight - box.scrollTop >= 1) {
+        // At its end a list reads its next rows. How far down that is only shows once those before it are drawn.
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+    requestAnimationFrame(scrollBack);
+  };
+  const lookForBoxes = (): void => {
+    if (scrolled.length === 0) return;
+    if (scrolled.some((spot) => !boxOf.get(spot)?.isConnected)) {
+      const boxes = allBoxes();
+      for (const spot of scrolled) {
+        const box = atSpot(spot, boxes, boxName);
+        if (box) boxOf.set(spot, box);
+      }
+    }
+    for (const box of boxOf.values()) {
+      const count = rowsOf(box).length;
+      if (rowsSeen.get(box) === count) continue;
+      rowsSeen.set(box, count);
+      endsAt = performance.now() + LOOK_FOR_MS;
+    }
+    if (!isScrolling) scrollBack();
+  };
+  const putBack = (): void => {
+    if (waiting.length > 0) {
+      const fields = fieldsIn(document);
+      const left = waiting.filter((one) => !isBack(one, fields));
+      if (isRead && left.length !== waiting.length) {
+        waiting = left;
+        show();
+      }
+    }
+    lookForBoxes();
+    if (isRead && waiting.length === 0 && scrolled.length === 0) changes.disconnect();
+  };
+  const changes = new MutationObserver(putBack);
+  const end = (): void => {
+    const left = endsAt - performance.now();
+    if (left > 0) {
+      setTimeout(end, left);
+      return;
+    }
+    isRead = true;
+    putBack();
+    show();
+  };
+  changes.observe(document.body, { childList: true, subtree: true });
+  putBack();
+  setTimeout(end, LOOK_FOR_MS);
+}
+
+/** So many more rows than there were above it, and it isn't in the list any more. */
+const ROWS_ADDED = 20;
+
+/** What was the first thing in sight of a box. Missing as long as its list isn't read that far. */
+function firstInSight(rows: readonly Element[], { child, row }: ScrolledBox): Element | undefined {
+  const at = rows[child];
+  if (row === undefined || (at && rowOf(at) === row)) return at;
+  return rows.find((other) => rowOf(other) === row) ?? (rows.length > child + ROWS_ADDED ? at : undefined);
+}

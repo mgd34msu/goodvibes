@@ -1,6 +1,7 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -12,6 +13,7 @@ import { CloudflareWorkers } from './CloudflareWorkers.tsx';
 import { Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 const TABS = [['tunnels', 'Tunnels'], ['names', 'Names (DNS)'], ['access', 'Who gets in'], ['workers', 'Workers']] as const;
 
@@ -36,8 +38,8 @@ function Choice({ label, items, value, onChoose }: {
 export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }: ScreenPart) {
   const [status, setStatus] = useState<CloudflareStatus>();
   const [places, setPlaces] = useState<CloudflarePlaces>();
-  const [chosen, setChosen] = useState<{ readonly accountId?: string; readonly zoneId?: string }>({});
-  const [tab, setTab] = useState<(typeof TABS)[number][0]>('tunnels');
+  const [chosen, setChosen] = usePlaceState<{ readonly accountId?: string; readonly zoneId?: string }>('cloudflare.chosen', {});
+  const [tab, setTab] = usePlaceState<(typeof TABS)[number][0]>('cloudflare', 'tunnels');
   const [changes, setChanges] = useState(0);
   const { readings, read, note } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);
@@ -117,12 +119,14 @@ export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }:
               </button>
             ))}
           </div>
-          {tab === 'tunnels' && <CloudflareTunnels {...part} key={account.id} accountId={account.id} />}
-          {tab === 'names' && (zone
-            ? <CloudflareNames {...part} key={zone.id} zone={zone} />
-            : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>)}
-          {tab === 'access' && <CloudflareAccess {...part} key={account.id} accountId={account.id} />}
-          {tab === 'workers' && <CloudflareWorkers {...part} key={account.id} accountId={account.id} />}
+          <Tab id="tunnels" shown={tab}><CloudflareTunnels {...part} key={account.id} accountId={account.id} /></Tab>
+          <Tab id="names" shown={tab}>
+            {zone
+              ? <CloudflareNames {...part} key={zone.id} zone={zone} />
+              : <div className="gv-muted">{zones.length > 0 ? 'Choose a domain above first.' : 'This account has no domain.'}</div>}
+          </Tab>
+          <Tab id="access" shown={tab}><CloudflareAccess {...part} key={account.id} accountId={account.id} /></Tab>
+          <Tab id="workers" shown={tab}><CloudflareWorkers {...part} key={account.id} accountId={account.id} /></Tab>
         </div>
       )}
     </div>

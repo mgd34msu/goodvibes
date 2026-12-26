@@ -1,26 +1,35 @@
 /**
  * Linear-time Thompson NFA / Pike VM regular expression engine (`SafeRegex`).
  *
- * Guarantees strict O(N * S) worst-case execution time with S <= MAX_NFA_STATES (512)
+ * Guarantees strict O(N * S) worst-case execution time with S <= MAX_PARTS
  * and ZERO backtracking. Eliminates exponential and polynomial ReDoS by construction
  * across untrusted user-supplied patterns in triggers, stream watchers, and workflows.
  */
 
 import { doAtOnce } from './pace.ts';
 
-const MAX_PATTERN_LENGTH = 256;
+/** Each level is a call inside a call while the pattern is read. */
 const MAX_GROUP_DEPTH = 24;
-const MAX_CAPTURE_GROUPS = 20;
-const MAX_NFA_STATES = 512;
-export const DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS = 50_000;
-/** Also with as many states as a pattern can have, going through so many characters takes only a few milliseconds. */
-const CHARS_PER_STEP = 1_024;
+/** At worst every character of a text is compared with all parts of a pattern. With this many that takes a few milliseconds. */
+const MAX_PARTS = 32_768;
+/** How many comparisons are made between two looks at the clock. */
+const PARTS_PER_STEP = 64 * 1_024;
+
+const tooManyParts = (label: string): Error =>
+  new Error(`${label} is too complicated: with all its repeats it has more than ${MAX_PARTS.toLocaleString('en-US')} parts, and each character of a text is compared with them`);
 
 type CharMatcher = (code: number) => boolean;
 
 type AstNode =
   | { readonly kind: 'empty' }
-  | { readonly kind: 'matcher'; readonly match: CharMatcher }
+  | {
+      readonly kind: 'matcher';
+      readonly match: CharMatcher;
+      /** What it stands for when that is a single character, in both cases where they don't count. */
+      readonly codes?: readonly number[] | undefined;
+      /** How many parts are between its brackets. */
+      readonly parts?: number | undefined;
+    }
   | { readonly kind: 'assert'; readonly assertKind: 'start' | 'end' | 'word' | 'non-word' }
   | { readonly kind: 'concat'; readonly items: readonly AstNode[] }
   | { readonly kind: 'alt'; readonly branches: readonly AstNode[] }
@@ -33,7 +42,22 @@ type Inst =
   | { readonly op: 'assert'; readonly assertKind: 'start' | 'end' | 'word' | 'non-word' }
   | { readonly op: 'jmp'; target: number }
   | { readonly op: 'split'; first: number; second: number }
+  | Choice
   | { readonly op: 'save'; readonly slot: number };
+
+/** One of several branches, each list with the last branch first. A long list of words costs only those that fit. */
+interface Choice {
+  readonly op: 'choose';
+  /** The branches that begin with a single character, by that character. */
+  readonly byCode: Map<number, number[]>;
+  readonly others: number[];
+}
+
+function branchesAt({ byCode, others }: Choice, code: number): readonly number[] {
+  const fitting = byCode.get(code);
+  if (!fitting) return others;
+  return others.length === 0 ? fitting : [...fitting, ...others].sort((a, b) => b - a);
+}
 
 function isWordCode(code: number): boolean {
   return (code >= 48 && code <= 57) // 0-9
@@ -54,18 +78,30 @@ function asciiFold(code: number): number {
   return code >= 65 && code <= 90 ? code + 32 : code;
 }
 
-function makeCharMatcher(ch: string, ignoreCase: boolean): CharMatcher {
+/** What stands for a character: itself, and in both cases where they don't count. */
+function codesOf(ch: string, ignoreCase: boolean): readonly number[] {
   const code = ch.charCodeAt(0);
-  if (!ignoreCase) return (c) => c === code;
+  if (!ignoreCase) return [code];
   const folded = asciiFold(code);
   const lower = ch.toLowerCase();
   const upper = ch.toUpperCase();
-  if (lower.length === 1 && upper.length === 1) {
-    const lc = lower.charCodeAt(0);
-    const uc = upper.charCodeAt(0);
-    return (c) => c === lc || c === uc || asciiFold(c) === folded;
-  }
-  return (c) => asciiFold(c) === folded;
+  return [...new Set([
+    folded,
+    folded >= 97 && folded <= 122 ? folded - 32 : folded,
+    ...(lower.length === 1 && upper.length === 1 ? [lower.charCodeAt(0), upper.charCodeAt(0)] : []),
+  ])];
+}
+
+function matcherOfCodes(codes: readonly number[]): CharMatcher {
+  const [first, second = first] = codes;
+  return codes.length > 2 ? (c) => codes.includes(c) : (c) => c === first || c === second;
+}
+
+const makeCharMatcher = (ch: string, ignoreCase: boolean): CharMatcher => matcherOfCodes(codesOf(ch, ignoreCase));
+
+function characterNode(ch: string, ignoreCase: boolean): AstNode {
+  const codes = codesOf(ch, ignoreCase);
+  return { kind: 'matcher', match: matcherOfCodes(codes), codes };
 }
 
 function makeRangeMatcher(from: number, to: number, ignoreCase: boolean): CharMatcher {
@@ -86,6 +122,7 @@ function makeRangeMatcher(from: number, to: number, ignoreCase: boolean): CharMa
 class RegexParser {
   private pos = 0;
   private depth = 0;
+  private parts = 0;
   groupCount = 0;
 
   constructor(
@@ -103,10 +140,17 @@ class RegexParser {
     return node;
   }
 
+  /** A pattern that is too long is not even read to its end. */
+  private countPart(): void {
+    this.parts += 1;
+    if (this.parts > MAX_PARTS) throw tooManyParts(this.label);
+  }
+
   private parseAlternation(): AstNode {
     const branches: AstNode[] = [this.parseConcat()];
     while (this.pos < this.src.length && this.src[this.pos] === '|') {
       this.pos += 1;
+      this.countPart();
       branches.push(this.parseConcat());
     }
     return branches.length === 1 ? branches[0]! : { kind: 'alt', branches };
@@ -183,6 +227,7 @@ class RegexParser {
   }
 
   private parseAtom(): AstNode {
+    this.countPart();
     const ch = this.src[this.pos]!;
     if (ch === '(') {
       this.pos += 1;
@@ -205,9 +250,6 @@ class RegexParser {
       }
       if (capturing) {
         this.groupCount += 1;
-        if (this.groupCount > MAX_CAPTURE_GROUPS) {
-          throw new Error(`${this.label}: exceeds maximum capture groups (${MAX_CAPTURE_GROUPS})`);
-        }
         groupIndex = this.groupCount;
       }
       const inner = this.parseAlternation();
@@ -241,7 +283,7 @@ class RegexParser {
       throw new Error(`${this.label}: nothing to repeat before "${ch}"`);
     }
     this.pos += 1;
-    return { kind: 'matcher', match: makeCharMatcher(ch, this.ignoreCase) };
+    return characterNode(ch, this.ignoreCase);
   }
 
   private parseEscape(): AstNode {
@@ -276,20 +318,20 @@ class RegexParser {
         const hex = this.src.slice(this.pos, this.pos + 2);
         if (/^[0-9a-fA-F]{2}$/.test(hex)) {
           this.pos += 2;
-          return { kind: 'matcher', match: makeCharMatcher(String.fromCharCode(parseInt(hex, 16)), this.ignoreCase) };
+          return characterNode(String.fromCharCode(parseInt(hex, 16)), this.ignoreCase);
         }
-        return { kind: 'matcher', match: makeCharMatcher('x', this.ignoreCase) };
+        return characterNode('x', this.ignoreCase);
       }
       case 'u': {
         const hex = this.src.slice(this.pos, this.pos + 4);
         if (/^[0-9a-fA-F]{4}$/.test(hex)) {
           this.pos += 4;
-          return { kind: 'matcher', match: makeCharMatcher(String.fromCharCode(parseInt(hex, 16)), this.ignoreCase) };
+          return characterNode(String.fromCharCode(parseInt(hex, 16)), this.ignoreCase);
         }
-        return { kind: 'matcher', match: makeCharMatcher('u', this.ignoreCase) };
+        return characterNode('u', this.ignoreCase);
       }
       default:
-        return { kind: 'matcher', match: makeCharMatcher(esc, this.ignoreCase) };
+        return characterNode(esc, this.ignoreCase);
     }
   }
 
@@ -358,9 +400,10 @@ class RegexParser {
           }
           return negated;
         };
-        return { kind: 'matcher', match: combined };
+        return { kind: 'matcher', match: combined, parts: 1 + matchers.length };
       }
       first = false;
+      this.countPart();
       const unit = this.readClassUnit();
       if (
         unit.charCode !== undefined
@@ -382,29 +425,45 @@ class RegexParser {
   }
 }
 
-function compileAstToNfa(root: AstNode, label: string): Inst[] {
-  const prog: Inst[] = [];
-  const MAX_COMPILE_STEPS = MAX_NFA_STATES * 4;
-  let compileSteps = 0;
+/** The single characters it can begin with, if it can't begin in any other way. */
+function firstCodes(node: AstNode | undefined): readonly number[] | undefined {
+  switch (node?.kind) {
+    case 'matcher':
+      return node.codes;
+    case 'concat':
+      return firstCodes(node.items[0]);
+    case 'capture':
+      return firstCodes(node.inner);
+    case 'repeat':
+      return node.min > 0 ? firstCodes(node.inner) : undefined;
+    default:
+      return undefined;
+  }
+}
 
-  const emit = (inst: Inst): number => {
-    if (prog.length >= MAX_NFA_STATES) {
-      throw new Error(`${label} rejected: exceeds maximum linear NFA complexity budget (${MAX_NFA_STATES} states)`);
-    }
+function compileAstToNfa(root: AstNode, label: string, groupCount: number): { readonly prog: Inst[]; readonly parts: number } {
+  const prog: Inst[] = [];
+  const MAX_COMPILE_STEPS = MAX_PARTS * 4;
+  /** Each of them notes the places of all groups anew. */
+  const partsOfSave = 1 + (groupCount >> 2);
+  let compileSteps = 0;
+  let parts = 0;
+
+  const emit = (inst: Inst, count = 1): number => {
+    parts += count;
+    if (parts > MAX_PARTS) throw tooManyParts(label);
     prog.push(inst);
     return prog.length - 1;
   };
 
   const compileNode = (node: AstNode): void => {
     compileSteps += 1;
-    if (compileSteps > MAX_COMPILE_STEPS) {
-      throw new Error(`${label} rejected: exceeds maximum compilation complexity budget`);
-    }
+    if (compileSteps > MAX_COMPILE_STEPS) throw tooManyParts(label);
     switch (node.kind) {
       case 'empty':
         return;
       case 'matcher':
-        emit({ op: 'char', match: node.match });
+        emit({ op: 'char', match: node.match }, node.parts);
         return;
       case 'assert':
         emit({ op: 'assert', assertKind: node.assertKind });
@@ -413,37 +472,34 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
         for (const item of node.items) compileNode(item);
         return;
       case 'capture': {
-        emit({ op: 'save', slot: node.groupIndex * 2 });
+        emit({ op: 'save', slot: node.groupIndex * 2 }, partsOfSave);
         compileNode(node.inner);
-        emit({ op: 'save', slot: node.groupIndex * 2 + 1 });
+        emit({ op: 'save', slot: node.groupIndex * 2 + 1 }, partsOfSave);
         return;
       }
       case 'alt': {
-        const jumpsToEnd: number[] = [];
-        for (let i = 0; i < node.branches.length; i += 1) {
-          const isLast = i === node.branches.length - 1;
-          if (!isLast) {
-            const splitIdx = emit({ op: 'split', first: 0, second: 0 });
-            const branchStart = prog.length;
-            (prog[splitIdx] as { op: 'split'; first: number; second: number }).first = branchStart;
-            compileNode(node.branches[i]!);
-            const jmpIdx = emit({ op: 'jmp', target: 0 });
-            jumpsToEnd.push(jmpIdx);
-            (prog[splitIdx] as { op: 'split'; first: number; second: number }).second = prog.length;
-          } else {
-            compileNode(node.branches[i]!);
+        const byCode = new Map<number, number[]>();
+        const others: number[] = [];
+        const jumpsToEnd: { target: number }[] = [];
+        emit({ op: 'choose', byCode, others });
+        for (const branch of node.branches) {
+          const codes = firstCodes(branch);
+          if (!codes) others.push(prog.length);
+          for (const code of codes ?? []) {
+            const fitting = byCode.get(code);
+            if (fitting) fitting.push(prog.length);
+            else byCode.set(code, [prog.length]);
           }
+          compileNode(branch);
+          const jump: { readonly op: 'jmp'; target: number } = { op: 'jmp', target: 0 };
+          emit(jump);
+          jumpsToEnd.push(jump);
         }
-        const endPc = prog.length;
-        for (const j of jumpsToEnd) {
-          (prog[j] as { op: 'jmp'; target: number }).target = endPc;
-        }
+        for (const list of [others, ...byCode.values()]) list.reverse();
+        for (const jump of jumpsToEnd) jump.target = prog.length;
         return;
       }
       case 'repeat': {
-        if (node.min > MAX_NFA_STATES || (node.max !== null && node.max > MAX_NFA_STATES)) {
-          throw new Error(`${label} rejected: quantifier count exceeds maximum NFA budget (${MAX_NFA_STATES})`);
-        }
         if (node.min === 0 && node.max === 0) return;
         // Emit `min` mandatory copies, short-circuiting immediately if body emits 0 instructions
         if (node.min > 0) {
@@ -507,7 +563,7 @@ function compileAstToNfa(root: AstNode, label: string): Inst[] {
   compileNode(root);
   emit({ op: 'save', slot: 1 });
   emit({ op: 'match' });
-  return prog;
+  return { prog, parts };
 }
 
 function checkAssertion(
@@ -550,29 +606,25 @@ export class SafeRegex {
   readonly source: string;
   readonly flags: string;
   readonly stateCount: number;
-  readonly maxInputChars: number;
   private readonly prog: readonly Inst[];
+  private readonly charsPerStep: number;
   private readonly slotCount: number;
   private readonly multiline: boolean;
 
   constructor(
     source: string,
     flags: string,
-    prog: readonly Inst[],
+    { prog, parts }: { readonly prog: readonly Inst[]; readonly parts: number },
     groupCount: number,
-    options?: { readonly multiline?: boolean | undefined; readonly maxInputChars?: number | undefined },
+    options?: { readonly multiline?: boolean | undefined },
   ) {
     this.source = source;
     this.flags = flags;
     this.prog = prog;
     this.stateCount = prog.length;
+    this.charsPerStep = Math.min(1_024, Math.ceil(PARTS_PER_STEP / parts));
     this.slotCount = (groupCount + 1) * 2;
     this.multiline = options?.multiline ?? false;
-    this.maxInputChars = options?.maxInputChars ?? DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS;
-  }
-
-  private boundInput(input: string): string {
-    return input.length > this.maxInputChars ? input.slice(0, this.maxInputChars) : input;
   }
 
   /** Fast O(N * S) boolean match without allocating capture arrays. */
@@ -581,8 +633,7 @@ export class SafeRegex {
   }
 
   /** The same in steps, for a long text. */
-  *testSteps(rawInput: string): Generator<void, boolean> {
-    const input = this.boundInput(rawInput);
+  *testSteps(input: string): Generator<void, boolean> {
     const prog = this.prog;
     const nStates = prog.length;
     const visited = new Int32Array(nStates);
@@ -602,6 +653,8 @@ export class SafeRegex {
           work.push(inst.target);
         } else if (inst.op === 'split') {
           work.push(inst.second, inst.first);
+        } else if (inst.op === 'choose') {
+          for (const branch of branchesAt(inst, input.charCodeAt(pos))) work.push(branch);
         } else if (inst.op === 'save') {
           work.push(cur + 1);
         } else if (inst.op === 'assert') {
@@ -614,8 +667,9 @@ export class SafeRegex {
       }
     };
 
+    const { charsPerStep } = this;
     for (let pos = 0; pos <= input.length; pos += 1) {
-      if (pos % CHARS_PER_STEP === CHARS_PER_STEP - 1) yield;
+      if (pos % charsPerStep === charsPerStep - 1) yield;
       gen += 1;
       // Spawn new unanchored thread at current position
       addState(current, 0, pos, gen);
@@ -654,8 +708,7 @@ export class SafeRegex {
   }
 
   /** The same in steps, for a long text. */
-  *execSteps(rawInput: string, fromIndex = 0): Generator<void, SafeRegexMatch | null> {
-    const input = this.boundInput(rawInput);
+  *execSteps(input: string, fromIndex = 0): Generator<void, SafeRegexMatch | null> {
     const startPos = Math.max(0, Math.floor(fromIndex));
     if (startPos > input.length) return null;
     const prog = this.prog;
@@ -680,6 +733,8 @@ export class SafeRegex {
           work.push({ pc: inst.target, saved: frame.saved });
         } else if (inst.op === 'split') {
           work.push({ pc: inst.second, saved: frame.saved }, { pc: inst.first, saved: frame.saved });
+        } else if (inst.op === 'choose') {
+          for (const pc of branchesAt(inst, input.charCodeAt(pos))) work.push({ pc, saved: frame.saved });
         } else if (inst.op === 'save') {
           const copy = new Int32Array(frame.saved);
           copy[inst.slot] = pos;
@@ -696,8 +751,9 @@ export class SafeRegex {
 
     const emptySlots = new Int32Array(slotCount).fill(-1);
 
+    const { charsPerStep } = this;
     for (let pos = startPos; pos <= input.length; pos += 1) {
-      if (pos % CHARS_PER_STEP === CHARS_PER_STEP - 1) yield;
+      if (pos % charsPerStep === charsPerStep - 1) yield;
       gen += 1;
       // Only spawn new unanchored starting threads if we have not found a match yet (leftmost-first!)
       if (bestSaved === null) {
@@ -753,29 +809,33 @@ export class SafeRegex {
   }
 }
 
+export interface SafeRegexOptions {
+  readonly ignoreCase?: boolean | undefined;
+  readonly multiline?: boolean | undefined;
+  readonly dotAll?: boolean | undefined;
+}
+
+/** The same without an error: of a pattern that can't be used it gives why, such as "it is too complicated". */
+export function safeRegexOrWhy(pattern: string, options?: SafeRegexOptions): SafeRegex | string {
+  try {
+    return compileSafeRegex(pattern, { ...options, label: 'it' });
+  } catch (err) {
+    return (err instanceof Error ? err.message : String(err)).replace(/^it: /, '');
+  }
+}
+
 export function compileSafeRegex(
   pattern: string,
-  options?: {
-    readonly ignoreCase?: boolean | undefined;
-    readonly multiline?: boolean | undefined;
-    readonly dotAll?: boolean | undefined;
-    readonly maxInputChars?: number | undefined;
-    readonly label?: string | undefined;
-  },
+  options?: SafeRegexOptions & { readonly label?: string | undefined },
 ): SafeRegex {
   const label = options?.label ?? 'Safe regex';
-  if (!pattern || pattern.length > MAX_PATTERN_LENGTH) {
-    throw new Error(`${label} must be 1-${MAX_PATTERN_LENGTH} characters`);
-  }
+  if (!pattern) throw new Error(`${label} is empty`);
   const ignoreCase = options?.ignoreCase ?? false;
   const multiline = options?.multiline ?? false;
   const dotAll = options?.dotAll ?? false;
   const parser = new RegexParser(pattern, ignoreCase, dotAll, label);
   const ast = parser.parse();
-  const prog = compileAstToNfa(ast, label);
+  const compiled = compileAstToNfa(ast, label, parser.groupCount);
   const flags = `${ignoreCase ? 'i' : ''}${multiline ? 'm' : ''}${dotAll ? 's' : ''}`;
-  return new SafeRegex(pattern, flags, prog, parser.groupCount, {
-    multiline,
-    maxInputChars: options?.maxInputChars,
-  });
+  return new SafeRegex(pattern, flags, compiled, parser.groupCount, { multiline });
 }

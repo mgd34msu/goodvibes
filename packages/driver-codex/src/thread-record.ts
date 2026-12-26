@@ -17,6 +17,18 @@ export const newestTurnIn = (path: string): Promise<string | undefined> =>
   newestIn(path, '"turn_id"', (line) => words(record(record(line)?.['payload'])?.['turn_id']));
 
 /**
+ * Whether the newest turn has put something aside with `store(...)` in a script of Codex' own. It is there for later scripts,
+ * and in no file: a thread that is opened again no longer has it. Codex tells of these scripts nowhere else.
+ */
+export async function hasStoredValues(path: string): Promise<boolean> {
+  return await newestIn(path, ['"custom_tool_call"', '"task_started"'], (line) => {
+    const { type, name, input } = record(record(line)?.['payload']) ?? {};
+    if (type === 'task_started') return 'begun';
+    return type === 'custom_tool_call' && name === 'exec' && typeof input === 'string' && /\bstore\s*\(/.test(input) ? 'stored' : undefined;
+  }) === 'stored';
+}
+
+/**
  * Codex files a record by the day it began, and begins another one each time a thread goes back: the newest one counts. When
  * the thread began stands in its id.
  */

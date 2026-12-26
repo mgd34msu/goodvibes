@@ -6,13 +6,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery, why_no_room,
-    DaemonDiscovery, HomeHolder,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_started_again, resolve_daemon_discovery,
+    why_no_room, DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
@@ -270,7 +270,12 @@ pub fn collect_daemon_boot_diagnostics_in(
             .as_ref()
             .filter(|h| h.can_start_without_secrets())
             .map(|_| data_dir.display().to_string()),
-        waiting: holder.map(|h| h.describe()),
+        waiting: match holder {
+            Some(holder) => Some(holder.describe()),
+            None if daemon_alive => None,
+            None if is_started_again() => Some(STARTING_AGAIN.to_string()),
+            None => WAITS_FOR.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        },
     }
 }
 
@@ -427,6 +432,13 @@ pub(crate) fn get_last_boot_error(app: &tauri::AppHandle) -> Option<String> {
         .and_then(|g| g.clone())
 }
 
+/// Why nothing happens yet, while this app starts or restarts the service.
+static WAITS_FOR: Mutex<Option<String>> = Mutex::new(None);
+
+fn note_waiting(message: Option<String>) {
+    *WAITS_FOR.lock().unwrap_or_else(PoisonError::into_inner) = message;
+}
+
 /// Tells every window why nothing happens yet, once for each reason.
 struct WaitingNotice<'a> {
     app: &'a tauri::AppHandle,
@@ -439,12 +451,19 @@ impl<'a> WaitingNotice<'a> {
     }
 
     fn tell(&mut self, message: String) {
+        note_waiting(Some(message.clone()));
         if message == self.said {
             return;
         }
         let payload = DaemonWaitingPayload { message };
         emit_webview_app_event(self.app, "goodvibes:daemon-waiting", &payload);
         self.said = payload.message;
+    }
+}
+
+impl Drop for WaitingNotice<'_> {
+    fn drop(&mut self) {
+        note_waiting(None);
     }
 }
 
@@ -491,6 +510,8 @@ fn report_boot_error(app: &tauri::AppHandle, data_dir: &Path, err: String) -> Da
         daemon_alive: false,
     }
 }
+
+const STARTING_AGAIN: &str = "GoodVibes is starting again…";
 
 /// A daemon ends with this code when it went back to the version before, and wants to be started again.
 const START_AGAIN: i32 = 75;
@@ -540,6 +561,8 @@ pub(crate) fn ensure_local_daemon_and_notify(
                 // Another program was faster. When it ends, there is one to start again.
                 started = None;
             }
+        } else if started.is_none() && is_started_again() {
+            notice.tell(STARTING_AGAIN.to_string());
         } else {
             match (&started, end) {
                 (Some(s), None) => notice.tell(
@@ -619,13 +642,15 @@ pub fn terminate_live_local_daemon_in(
     if !ask_to_end(pid) && is_daemon_pid_alive(pid) {
         return Err(format!("The local daemon (process {pid}) could not be asked to end"));
     }
-    let ending = HomeHolder {
-        pid,
-        service: Some("ending".to_string()),
-        why: None,
-        way_out: None,
-    };
     while is_daemon_pid_alive(pid) {
+        let ending = home_holder(data_dir)
+            .filter(|holder| holder.pid == pid && holder.service.as_deref() == Some("ending"))
+            .unwrap_or_else(|| HomeHolder {
+                pid,
+                service: Some("ending".to_string()),
+                why: None,
+                way_out: None,
+            });
         on_wait(ending.describe());
         std::thread::sleep(Duration::from_millis(100));
     }

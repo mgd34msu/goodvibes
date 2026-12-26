@@ -143,12 +143,10 @@ export async function requestWithoutDeadline(
   if (useRealSocket || config.dnsLookupFn !== undefined) {
     try {
       signal.throwIfAborted();
-      pinnedDest = await interruptible(
-        resolveSafeServiceDestination(url, 'judgment endpoint', {
-          ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
-        }),
+      pinnedDest = await resolveSafeServiceDestination(url, 'judgment endpoint', {
+        ...(config.dnsLookupFn ? { dnsLookupFn: config.dnsLookupFn } : {}),
         signal,
-      );
+      });
     } catch (err) {
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
       if (err instanceof BlockedAddressError) throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');

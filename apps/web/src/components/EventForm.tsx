@@ -3,6 +3,7 @@ import { useId, useRef, useState, type RefObject } from 'react';
 import {
   addEvent, changeEvent, draftProblem, eventDraft, eventRepeats, repeatProblem, withStart, type CalendarEvent, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { WARNING } from './FormField.tsx';
 
@@ -17,7 +18,7 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
   readonly onCancel?: (() => void) | undefined;
 }) {
   const [draft, setDraftState] = useState(() => unsaved?.current ?? eventDraft(event));
-  const [scope, setScope] = useState<'date' | 'series'>('date');
+  const [scope, setScope] = usePlaceState<'date' | 'series'>(`calendar.scope ${event?.id}`, 'date');
   const [isSaving, setIsSaving] = useState(false);
   const latest = useRef(draft);
   latest.current = draft;

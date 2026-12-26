@@ -550,8 +550,8 @@ describe('Plugin confinement (sensitive files & network isolation) and signed ca
     ];
     for (const rel of sensitive) {
       expect(() => resolvePluginWorkspacePath(ws, rel)).toThrow(/sensitive/i);
-      expect(() => defaultHostFsRead(ctx, rel)).toThrow(/sensitive/i);
-      expect(() => defaultHostFsWrite(ctx, rel, 'overwrite')).toThrow(/sensitive/i);
+      await expect(defaultHostFsRead(ctx, rel)).rejects.toThrow(/sensitive/i);
+      await expect(defaultHostFsWrite(ctx, rel, 'overwrite')).rejects.toThrow(/sensitive/i);
     }
 
     const topEntries = await defaultHostFsListDir(ctx, '.');

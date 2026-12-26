@@ -21,6 +21,7 @@ import {
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
+import type { ReadApart } from '@goodvibes/kernel';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
@@ -496,6 +497,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly writeLarge?: ((write: () => void) => void) | undefined;
   /** Does many writes, one small piece of `writes` after the other. */
   readonly writeInSteps?: ((writes: Iterator<void>) => Promise<void>) | undefined;
+  /** Reads what takes long in a thread. */
+  readonly readApart?: ReadApart | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -945,6 +948,7 @@ export function createDefaultOptInCatalog(deps: {
         ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-knowledge', async () => {
@@ -965,6 +969,7 @@ export function createDefaultOptInCatalog(deps: {
         onReady: deps.onKnowledgeReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
+        readApart: deps.readApart,
       });
     }),
     entry('mod-schedules', async () => {
@@ -2005,6 +2010,7 @@ export function createDefaultOptInCatalog(deps: {
           decisionLog: deps.decisionLog,
           getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+          secretStore: resolvedSecretPort,
           ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
         },
         deps.onObserveReady,

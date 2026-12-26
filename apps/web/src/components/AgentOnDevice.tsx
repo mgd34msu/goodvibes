@@ -7,6 +7,7 @@ import {
   type DeviceCapabilityId, type DeviceGrantDecision, type PhoneNodeExecutor, type PhoneNodeIdentity,
 } from '../lib/phone-node.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
@@ -45,10 +46,8 @@ export function AgentOnDevice({ client, executor, deviceId, deviceName, isPrimar
   const [trying, setTrying] = useState<DeviceCapabilityId>();
   const [isEnding, setEnding] = useState(false);
 
-  useEffect(() => {
-    setLent(loadPhoneNodeIdentity(client, kept));
-    setTypedName(undefined);
-  }, [client, executor, isPrimaryHost]);
+  useEffect(() => setLent(loadPhoneNodeIdentity(client, kept)), [client, executor, isPrimaryHost]);
+  useOnChange([client, executor, isPrimaryHost], () => setTypedName(undefined));
   useEffect(() => {
     const show = (): void => {
       setGrants(executor.getGrants());
@@ -136,7 +135,7 @@ export function AgentOnDevice({ client, executor, deviceId, deviceName, isPrimar
           {activity.slice(0, drawn).map(({ workId, at, capability, ok, detail }) => (
             <div key={workId} className="gv-row-between" style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                {ABILITY[capability]}{!ok && <span className="gv-muted">. {detail}</span>}
+                {ABILITY[capability]}{!ok && detail && <span className="gv-muted">. {detail}</span>}
               </span>
               <span className={`gv-pill ${ok ? 'gv-pill-ok' : ''}`} style={{ flexShrink: 0 }} title={new Date(at).toLocaleString()}>{ok ? 'done' : 'not done'}</span>
             </div>

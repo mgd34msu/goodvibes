@@ -2,9 +2,13 @@
 import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import { Activity, Cpu, HeartPulse, Radio, RefreshCw, Server } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { SessionRecord } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useReadings } from '../lib/readings.ts';
+import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { ReadingLine } from './ReadingLine.tsx';
+import { Tab } from './Tab.tsx';
 
 const ObservabilityOperatorPanel = lazy(() =>
   import('./ObservabilityOperatorPanel.tsx').then((m) => ({ default: m.ObservabilityOperatorPanel })),
@@ -13,7 +17,7 @@ const DaemonOpsPanel = lazy(() =>
   import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
 );
 const OidcAdminPanel = lazy(() =>
-  import('./OidcSsoControls.tsx').then((m) => ({ default: m.OidcAdminPanel })),
+  import('./OidcAdminPanel.tsx').then((m) => ({ default: m.OidcAdminPanel })),
 );
 
 interface ServiceStatus {
@@ -104,21 +108,23 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
   const [holds, setHolds] = useState<readonly ProviderHold[]>();
   const { readings, read } = useReadings(client);
 
-  const refresh = (): Promise<unknown> => Promise.all([
-    read('status', 'daemon.status', {}, setStatus),
-    read('transport', 'daemon.transport.metrics', {}, setTransport),
-    read('perf', 'daemon.perf.metrics', {}, setPerf),
-    read<{ readonly health: Readonly<Record<string, ProviderHold>> }>('providers', 'providers.health', {}, ({ health }) => {
-      setHolds(Object.values(health).sort((a, b) => a.provider.localeCompare(b.provider)));
-    }),
-  ]);
+  const readStatus = (): Promise<void> => read('status', 'daemon.status', {}, setStatus);
+  const readTransport = (): Promise<void> => read('transport', 'daemon.transport.metrics', {}, setTransport);
+  const readPerf = (): Promise<void> => read('perf', 'daemon.perf.metrics', {}, setPerf);
+  const readHolds = (): Promise<void> => read<{ readonly health: Readonly<Record<string, ProviderHold>> }>(
+    'providers',
+    'providers.health',
+    {},
+    ({ health }) => setHolds(Object.values(health).sort((a, b) => a.provider.localeCompare(b.provider))),
+  );
+  const refresh = (): Promise<unknown> => Promise.all([readStatus(), readTransport(), readPerf(), readHolds()]);
 
-  useEffect(() => () => {
+  useOnChange([client], () => {
     setStatus(undefined);
     setTransport(undefined);
     setPerf(undefined);
     setHolds(undefined);
-  }, [client]);
+  });
 
   useEffect(() => {
     if (client && connected) void refresh();
@@ -149,7 +155,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
       </div>
 
       <Card icon={<Server size={14} />} title="The service">
-        <ReadingLine reading={readings['status']} what="The state of the service" />
+        <ReadingLine reading={readings['status']} what="The state of the service" onLoad={() => void readStatus()} />
         {status && (
           <>
             <Fact label="Version">{status.version}</Fact>
@@ -173,7 +179,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
       </Card>
 
       <Card icon={<Radio size={14} />} title="Connections">
-        <ReadingLine reading={readings['transport']} what="The connections" />
+        <ReadingLine reading={readings['transport']} what="The connections" onLoad={() => void readTransport()} />
         {transport && (
           <>
             <Fact label="Apps connected">{transport.ws.connectedClients + transport.sseClients}</Fact>
@@ -181,7 +187,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
             <Fact label="Changes sent to them">{transport.ws.broadcastDeliveries}</Fact>
             {writes > 0 && (
               <Fact label="Sent on without being written out again">
-                {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)} %
+                {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)}%
               </Fact>
             )}
             <Fact label="Tools running">{transport.outboxWorker.runningEffects} of at most {transport.outboxWorker.maxConcurrentEffects} at a time</Fact>
@@ -191,7 +197,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
       </Card>
 
       <Card icon={<Cpu size={14} />} title="Speed">
-        <ReadingLine reading={readings['perf']} what="The times" />
+        <ReadingLine reading={readings['perf']} what="The times" onLoad={() => void readPerf()} />
         {perf && (
           <>
             <Fact label="Time to start">{ms(perf.bootTiming.totalBootMs)}</Fact>
@@ -207,7 +213,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                       <th scope="col" style={NUMBER}>Times</th>
                       <th scope="col" style={NUMBER}>Failed</th>
                       <th scope="col" style={NUMBER}>Half of them within</th>
-                      <th scope="col" style={NUMBER}>95 % within</th>
+                      <th scope="col" style={NUMBER}>95% within</th>
                       <th scope="col" style={NUMBER}>Longest</th>
                     </tr>
                   </thead>
@@ -231,7 +237,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
       </Card>
 
       <Card icon={<HeartPulse size={14} />} title="Providers that are left alone for now">
-        <ReadingLine reading={readings['providers']} what="The state of the providers" />
+        <ReadingLine reading={readings['providers']} what="The state of the providers" onLoad={() => void readHolds()} />
         {holds?.length === 0 && <div className="gv-muted">None. Every provider is used as chosen.</div>}
         {holds?.map((hold) => (
           <div key={hold.provider}>
@@ -248,12 +254,12 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
 
 const NUMBER = { textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap', paddingLeft: 10 } as const;
 
-export function DiagnosticsPanel(props: {
+export function DiagnosticsPanel({ client, connected, sessions, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
-  readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
+  readonly sessions: readonly SessionRecord[];
+  readonly onNotify: Notify;
 }) {
-  const { client, connected, onNotify } = props;
   const [part, setPart] = useState<'overview' | 'observe' | 'ops' | 'oidc'>('overview');
 
   return (
@@ -278,10 +284,10 @@ export function DiagnosticsPanel(props: {
         ))}
       </div>
       <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-        {part === 'overview' && <Overview client={client} connected={connected} />}
-        {part === 'observe' && <ObservabilityOperatorPanel client={client} connected={connected} onNotify={onNotify} />}
-        {part === 'ops' && <DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} />}
-        {part === 'oidc' && <OidcAdminPanel client={client} connected={connected} onNotify={onNotify} />}
+        <Tab id="overview" shown={part}><Overview client={client} connected={connected} /></Tab>
+        <Tab id="observe" shown={part}><ObservabilityOperatorPanel client={client} connected={connected} sessions={sessions} onNotify={onNotify} /></Tab>
+        <Tab id="ops" shown={part}><DaemonOpsPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
+        <Tab id="oidc" shown={part}><OidcAdminPanel client={client} connected={connected} onNotify={onNotify} /></Tab>
       </Suspense>
     </div>
   );

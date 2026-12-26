@@ -3,6 +3,7 @@ import { useState } from 'react';
 import type { AccessField, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { takenOut, useKeptForm, useSending } from '../lib/kept-form.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
@@ -42,7 +43,7 @@ export function LinearIssues({ client, isConnected, hostId, onNotify }: {
   const [typed, type] = useKeptForm(hostId, 'linear');
   const [teams, setTeams] = useState<readonly Team[]>([]);
   /** The key of the team whose issues are shown, empty for all. */
-  const [teamKey, setTeamKey] = useState('');
+  const [teamKey, setTeamKey] = usePlaceState('linear.team', '');
   const { readings: { teams: teamsReading }, read } = useReadings(client);
   const issues = useForgeList<LinearIssue>(issueId, client, `linear ${teamKey}`);
   const { tellError } = useClientCalls(client, onNotify, () => {

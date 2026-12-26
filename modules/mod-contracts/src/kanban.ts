@@ -326,7 +326,7 @@ export class KanbanBoardStore {
     const priority = Math.max(-100, Math.min(100, Math.floor(input.priority ?? 0)));
     const wipGroup = firstChars(input.wipGroup?.trim() || 'default', 128);
     const contractId = input.contractId?.trim() || null;
-    const sourceRef = input.sourceRef?.trim().slice(0, 512) || null;
+    const sourceRef = firstChars(input.sourceRef?.trim() ?? '', 512) || null;
     const tainted = Boolean(input.tainted || quarantined);
     const exposed = Boolean(input.exposed || quarantined);
     const quarantineReason = firstChars(input.quarantineReason?.trim() ?? '', 512) || null;
@@ -847,7 +847,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.cards.claim',
     riskClass: 'write',
-    description: 'Take a card of the board for a while, so that nobody else takes it. The answer has the leaseToken for moving it on or giving it back.',
+    description: 'Take a card of the board for a while, so that no other agent takes it. The answer has the leaseToken for moving it on or giving it back.',
     inputSchema: z.object({
       cardId: z.string().min(1),
       workerId: z.string().trim().min(1).max(256),

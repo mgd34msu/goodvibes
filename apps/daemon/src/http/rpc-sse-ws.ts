@@ -57,6 +57,7 @@ import {
 import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
+import { TextsOnce } from '../texts-once.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { rpcParts, type RpcBody } from './rpc-parts.ts';
@@ -560,6 +561,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         isRelayed: wsIsRelayed,
         ...(compactWire ? { compactWire: true } : {}),
         loadsFilesLater: url.searchParams.get('files') === 'later',
+        wantsTextsOnce: url.searchParams.get('texts') === 'once',
         ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
         boundPort: httpCtx.boundPort,
       };
@@ -601,6 +603,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         JSON.stringify(compactWire ? compactWireIds(payload) : payload);
       const eventJson = (envelope: EventEnvelope): string | LongJson => jsonOf(compactWire ? compactWireIds(envelope) : envelope);
       const filesLater = url.searchParams.get('files') === 'later';
+      const textsOnce = url.searchParams.get('texts') === 'once' ? new TextsOnce() : undefined;
       // An app of GoodVibes up to 4.4.0
       const isOlderClient = compactWire && !url.searchParams.has('files');
 
@@ -761,8 +764,9 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             const envelopes = isRestrictedDevicePrincipal(liveSsePrincipal)
               ? cleanedReplies.inPlaceOf(env, sanitizedEnv, getPrincipalRedactionContext(liveSsePrincipal))
               : [sanitizedEnv];
-            for (const envelope of envelopes) {
-              const { seq } = envelope;
+            for (const one of envelopes) {
+              const { seq } = one;
+              const envelope = textsOnce?.inPlaceOf(one) ?? one;
               const data = eventJson(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
               const head = `event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: `;
               if (isOlderClient && seq > 0 && isLongerThan(data, OLDER_CLIENT_LINE_CHARS)) {

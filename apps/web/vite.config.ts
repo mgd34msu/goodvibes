@@ -58,6 +58,15 @@ export default defineConfig({
               priority: 30,
               test: /[\\/]node_modules[\\/](?:react-markdown|remark-|mdast-|micromark|hast-|unified|unist-|vfile)/,
             },
+            // What every page needs at once. In fifty small files it would take longer to come, and pack worse.
+            {
+              name: 'start',
+              priority: 20,
+              tags: ['$initial'],
+              test: /[\\/](?:apps[\\/]web[\\/]src[\\/](?:app|components|lib)|packages[\\/](?:client-runtime|relay-protocol)[\\/]src)[\\/]/,
+              // Those of `contracts` come with whichever part uses them
+              includeDependenciesRecursively: false,
+            },
           ],
         },
       },

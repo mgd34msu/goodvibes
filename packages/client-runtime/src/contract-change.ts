@@ -1,5 +1,6 @@
 /** A work contract in a screen: its attempts, running it, its criteria as they are typed, and what the service is sent for them. */
 import type { DriverId } from '@goodvibes/contracts';
+import type { GoodVibesClient } from './client.ts';
 
 export interface ContractCriterion {
   readonly id: string;
@@ -21,15 +22,80 @@ export interface ContractAttemptState {
   readonly id: string;
   readonly label: string;
   readonly driverId: string;
+  readonly sessionId?: string | undefined;
+  readonly model?: string | undefined;
+  /** The start of the answer. */
   readonly summary: string;
+  /** All it said at the end, or the error it ended with. */
+  readonly answer?: string | undefined;
+  readonly unifiedDiff?: string | undefined;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+  /** Why its result was refused. */
+  readonly failureReason?: string | undefined;
   readonly isPaused?: boolean | undefined;
+  readonly score?: number | undefined;
   readonly winner: boolean;
 }
 
 /** How far an attempt is, in a word. */
 export function attemptState({ winner, isPaused, verificationStatus }: ContractAttemptState): string {
   return winner ? 'winner' : isPaused ? 'paused' : verificationStatus ?? '';
+}
+
+/** What two attempts are compared by: what they changed or, where that is nothing, what they said. */
+export const comparableText = ({ unifiedDiff, answer, summary }: Pick<ContractAttemptState, 'unifiedDiff' | 'answer' | 'summary'>): string =>
+  (unifiedDiff?.trim() ? unifiedDiff : answer ?? summary);
+
+/** What the marks before the lines of two compared attempts mean. */
+export const comparedLine = (left: string, right: string, isSame: boolean): string =>
+  (isSame ? 'Both are the same.' : `Lines with - are only in ${left}, lines with + only in ${right}.`);
+
+export interface JudgeVerdict {
+  readonly evaluatedBy: string;
+  readonly satisfied: boolean;
+  readonly reason?: string | undefined;
+  /** How many characters of a very long answer the decision model did not get. */
+  readonly leftOut?: number | undefined;
+}
+
+/** What the Judge says about an attempt. */
+export function judgeLine(label: string, { evaluatedBy, satisfied, reason, leftOut }: JudgeVerdict): string {
+  if (evaluatedBy !== 'system-one') return reason ?? 'No decision model is set up, so look at this one yourself.';
+  const left = leftOut === undefined ? '' : ` The answer is too long for the decision model: it read the beginning and the end, without ${leftOut.toLocaleString()} characters between them.`;
+  return `${label} ${satisfied ? 'does what the contract asks' : 'needs a look from you'}.${left}`;
+}
+
+/** Why an attempt can't be taken, or can't any more. Undefined when it can. `status` is that of the contract. */
+export function whyNotTaken(
+  attempt: { readonly id: string; readonly winner: boolean; readonly hasFailed: boolean },
+  attempts: readonly { readonly id: string; readonly label: string; readonly winner: boolean }[],
+  status: string | undefined,
+): string | undefined {
+  if (attempt.winner) return 'It is taken already.';
+  const taken = attempts.find(({ winner }) => winner);
+  if (taken) return `${taken.label} is taken already, and the contract is finished.`;
+  if (status === 'cancelled') return 'The contract is cancelled.';
+  if (status === 'completed') return 'The contract is finished already.';
+  return attempt.hasFailed ? 'It failed, so it can\'t be taken.' : undefined;
+}
+
+const CONFLICTS_NAMED = 5;
+
+/** Takes an attempt, which merges its changes and finishes the contract. Throws when that fails. */
+export async function takeAttempt(client: Pick<GoodVibesClient, 'call'>, contractId: string, { id, label }: Pick<ContractAttemptState, 'id' | 'label'>): Promise<string> {
+  const { ok, conflicted, conflictFiles = [], error } = await client.call<{
+    readonly ok?: boolean | undefined;
+    readonly conflicted?: boolean | undefined;
+    readonly conflictFiles?: readonly string[] | undefined;
+    readonly error?: string | undefined;
+  }>('contracts.attempts.pickWinner', { contractId, attemptId: id });
+  if (ok === true) return `${label} is taken, and the contract is finished.`;
+  const more = conflictFiles.length - CONFLICTS_NAMED;
+  const files = conflicted && conflictFiles.length > 0
+    ? ` (${conflictFiles.slice(0, CONFLICTS_NAMED).join(', ')}${more > 0 ? ` and ${more} more` : ''})`
+    : '';
+  throw new Error(error?.trim() ? `${error.trim()}${files}`
+    : conflicted ? `Its changes conflict with files that changed since${files}` : `${label} could not be taken.`);
 }
 
 /** How many candidates a run can have, and what each of them can work with. */

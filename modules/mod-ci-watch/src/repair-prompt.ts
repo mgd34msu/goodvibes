@@ -73,7 +73,8 @@ export function buildCiRepairPrompt(brief: CiRepairBrief): string {
   const safeTargetLine = escapeFence(
     `Repository: ${safeRepo} (${safePrNumber !== undefined ? `PR #${safePrNumber}, ref: ${safeRef}` : `ref: ${safeRef}`}).`,
   );
-  const safeJobsLine = escapeFence(`Failing jobs: ${safeJobs.join(', ') || 'unknown'}.`);
+  const more = brief.failingJobs.length - MAX_FAILING_JOBS;
+  const safeJobsLine = escapeFence(`Failing jobs: ${safeJobs.join(', ') || 'unknown'}${more > 0 ? ` and ${more} more` : ''}.`);
   const boundedLogs = escapeFence(boundLogs(brief.logs || '(no log excerpt provided)'));
 
   const lines: string[] = [

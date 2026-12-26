@@ -318,14 +318,10 @@ export function createDaemonChannelBridge(deps: {
 
   /** The names of the failed checks, cleaned; undefined when one of them is held back. */
   const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
-    const names: string[] = [];
-    for (const rawCheckName of target.failingChecks) {
-      const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
-      if (screenedName.held) return undefined;
-      const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
-      if (cleanName) names.push(cleanName);
-    }
-    return names;
+    const names = target.failingChecks.map((name) => name.replace(/[\r\n]+/g, ' ').trim()).filter(Boolean);
+    if (names.length === 0) return names;
+    const { held } = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, names.join('\n'));
+    return held ? undefined : names;
   };
 
   const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {

@@ -87,6 +87,8 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
    * with `true` those are then loaded. Unset, messages come whole.
    */
   readonly showsFiles?: boolean | undefined;
+  /** A reply that came piece by piece doesn't come once more at its end. Listeners get with the event what is here of its text. */
+  readonly textsOnce?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly stateFlushMode?: ClientStateFlushMode | undefined;
   readonly trackPtyOutputInState?: boolean | undefined;
@@ -257,10 +259,14 @@ export function decodeIncomingWirePayload<T>(compactOption: boolean | undefined,
 
 /** The address of a socket, which tells the service what this client can do. */
 export function withWireParams(
-  { compact, showsFiles }: Pick<GoodVibesClientOptions, 'compact' | 'showsFiles'>,
+  { compact, showsFiles, textsOnce }: Pick<GoodVibesClientOptions, 'compact' | 'showsFiles' | 'textsOnce'>,
   rawUrl: string,
 ): string {
-  const wanted = { ...(compact ? { compact: '1' } : {}), ...(showsFiles !== undefined ? { files: 'later' } : {}) };
+  const wanted = {
+    ...(compact ? { compact: '1' } : {}),
+    ...(showsFiles !== undefined ? { files: 'later' } : {}),
+    ...(textsOnce ? { texts: 'once' } : {}),
+  };
   let url = rawUrl;
   for (const [name, value] of Object.entries(wanted)) {
     if (URL.canParse(url)) {
@@ -275,7 +281,7 @@ export function withWireParams(
 }
 
 export function buildRelativeSsePath(
-  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact' | 'showsFiles'>,
+  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact' | 'showsFiles' | 'textsOnce'>,
   cursor: number,
 ): string {
   const params = new URLSearchParams();
@@ -291,6 +297,7 @@ export function buildRelativeSsePath(
   }
   // Clients up to 4.4.0 don't have this one, and can't take a long event
   params.set('files', options.showsFiles === undefined ? 'whole' : 'later');
+  if (options.textsOnce) params.set('texts', 'once');
   return `/api/events?${params.toString()}`;
 }
 

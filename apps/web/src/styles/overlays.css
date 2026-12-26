@@ -195,6 +195,8 @@
   flex: 1;
   min-height: 0;
 }
+/* What the settings were opened for. */
+.gv-settings-pane [data-wanted] { outline: 1px solid var(--accent); outline-offset: 4px; border-radius: var(--radius-xs); }
 
 .gv-shortcuts-grid { display: flex; flex-direction: column; gap: 8px; }
 .gv-shortcut-row { padding: 7px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
@@ -204,6 +206,7 @@
   right: 16px;
   bottom: 16px;
   z-index: 1200;
+  max-width: calc(100vw - 32px);
 }
 
 .gv-toast-stack,
@@ -426,6 +429,11 @@
   padding: 0;
   border: 0;
   min-width: 0;
+}
+
+.gv-option-search {
+  width: calc(100% - 20px);
+  margin: 2px 10px 6px;
 }
 
 .gv-option-group:disabled .gv-option-row,

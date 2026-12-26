@@ -116,6 +116,10 @@
       "types": "./src/text-language.ts",
       "default": "./src/text-language.ts"
     },
+    "./texts-once": {
+      "types": "./src/texts-once.ts",
+      "default": "./src/texts-once.ts"
+    },
     "./usage": {
       "types": "./src/usage.ts",
       "default": "./src/usage.ts"

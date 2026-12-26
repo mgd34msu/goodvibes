@@ -766,8 +766,8 @@ describe('keybindings and composer', () => {
 
     const cancelText = ctrl!.getLastFrame()!.historyLines.map((r) => r.map((c) => c.char).join('')).join('\n');
     expect(cancelText).toContain('Partial before cancel');
-    expect(cancelText).toContain('[Turn cancelled]');
-    expect(cancelText.indexOf('Partial before cancel')).toBeLessThan(cancelText.indexOf('[Turn cancelled]'));
+    expect(cancelText).toContain('[Stopped]');
+    expect(cancelText.indexOf('Partial before cancel')).toBeLessThan(cancelText.indexOf('[Stopped]'));
 
     // Stream partial text WITHOUT trailing newline, then emit turn.failed
     harness.emitEvent({

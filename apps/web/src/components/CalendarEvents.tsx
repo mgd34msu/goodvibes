@@ -5,9 +5,11 @@ import {
   answeringAddress, answerInvitation, answerOf, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, exportIcs, invitedLines,
   loadCalendarEvents, repeatProblem, type CalendarEvent, type EventAnswer, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { EventForm } from './EventForm.tsx';
 import { WARNING } from './FormField.tsx';
@@ -55,8 +57,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   readonly ownerEmail: string;
   readonly onNotify: Notify;
 }) {
-  const [view, setView] = useState<'agenda' | 'month'>('month');
-  const [monthOffset, setMonthOffset] = useState(0);
+  const [view, setView] = usePlaceState<'agenda' | 'month'>('calendar.view', 'month');
+  const [monthOffset, setMonthOffset] = usePlaceState('calendar.month', 0);
   /** The events of each stretch of time that was looked at, so that it is there at once when it is shown again. */
   const [seen, setSeen] = useState<Readonly<Record<string, readonly CalendarEvent[]>>>({});
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
@@ -64,8 +66,8 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
   const [typedAddress, setTypedAddress] = useState('');
   const [toDelete, setToDelete] = useState<CalendarEvent>();
   /** The event that is being changed, as it was when that began. */
-  const [changing, setChanging] = useState<CalendarEvent>();
-  const typedChange = useRef<EventDraft>(undefined);
+  const [changing, setChanging] = usePlaceState<CalendarEvent | undefined>('typed.calendar.changing', undefined);
+  const typedChange = useTypedRef<EventDraft>('calendar.change');
   const change = (ev?: CalendarEvent): void => {
     typedChange.current = undefined;
     setChanging(ev);
@@ -97,7 +99,7 @@ export function CalendarEvents({ client, isConnected, changes, news, accounts, o
     changesRead.current = changes;
     if (isConnected) void load();
   }, [isConnected, changes]);
-  useEffect(() => { setDrawn(LIST_PAGE_ROWS); }, [client, asked]);
+  useOnChange([client, asked], () => setDrawn(LIST_PAGE_ROWS));
 
   const events = seen[asked] ?? NO_EVENTS;
   const rows = events.slice(0, drawn);

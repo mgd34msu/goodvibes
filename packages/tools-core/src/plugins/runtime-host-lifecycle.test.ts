@@ -12,8 +12,6 @@ import {
 } from './runtime-host.ts';
 import {
   loadLimitedPluginInSandbox,
-  MAX_PLUGIN_HOST_FETCH_BYTES,
-  MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS,
   type PluginHostFetchInit,
 } from './sandbox-worker.ts';
 import { PluginTrustStore } from './trust.ts';
@@ -251,22 +249,22 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     try {
       // Direct predicate unit coverage
       expect(
-        matchesHookPackPredicate(
+        await matchesHookPackPredicate(
           { tool: 'write_file', path: 'src/**/*.ts', regex: '/secret/i' },
-          { toolName: 'write_file', path: 'src/app/config.ts', summary: 'Write SECRET value' },
+          { toolName: 'write_file', path: 'src/app/config.ts', summary: `${'Much before it. '.repeat(10_000)}Write SECRET value` },
           'pre-tool',
           'write_file',
         ),
       ).toBe(true);
       expect(
-        matchesHookPackPredicate(
+        await matchesHookPackPredicate(
           { tool: 'write_file', path: 'src/**/*.ts' },
           { toolName: 'write_file', path: 'docs/readme.md' },
           'pre-tool',
           'write_file',
         ),
       ).toBe(false);
-      const isProd = (path: string): boolean => matchesHookPackPredicate(
+      const isProd = (path: string): Promise<boolean> => matchesHookPackPredicate(
         { tool: 'write', path: 'config/prod.yml' },
         { cwd: root, input: { path } },
         'pre-tool',
@@ -274,9 +272,9 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
         () => ['/srv/attached'],
       );
       for (const path of ['config/prod.yml', './config/prod.yml', 'src/../config/prod.yml', join(root, 'config/prod.yml'), '/srv/attached/config/prod.yml']) {
-        expect(isProd(path), path).toBe(true);
+        expect(await isProd(path), path).toBe(true);
       }
-      for (const path of ['config/dev.yml', 'src/config/prod.yml', '/srv/other/config/prod.yml']) expect(isProd(path), path).toBe(false);
+      for (const path of ['config/dev.yml', 'src/config/prod.yml', '/srv/other/config/prod.yml']) expect(await isProd(path), path).toBe(false);
 
       installBundle(
         ecosystemDir,
@@ -764,7 +762,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     }
   });
 
-  test('custom callbacks.hostFetch enforces SSRF, domain allowlist, HTTP method allowlist, header stripping, secret-ref rejection, and body/timeout caps', async () => {
+  test('custom callbacks.hostFetch enforces SSRF, domain allowlist, HTTP method allowlist, header stripping, and secret-ref rejection', async () => {
     const { root, ecosystemDir, trustStorePath } = setupEcosystem();
     const workspaceRoot = join(root, 'workspace');
     mkdirSync(workspaceRoot, { recursive: true });
@@ -864,7 +862,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
 
       expect(received).toHaveLength(0);
 
-      // 5. Safe public URL on allowed domain passes through with normalized method, stripped sensitive/hop-by-hop/CRLF headers, and clamped timeoutMs
+      // 5. Safe public URL on allowed domain passes through with normalized method, stripped sensitive/hop-by-hop/CRLF headers, and its own timeoutMs
       const okRes = await host.invokeCommand(
         'fetch-url',
         JSON.stringify({
@@ -891,7 +889,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       expect(received).toHaveLength(1);
       expect(received[0]?.url).toBe('https://api.example.com/v1/items');
       expect(received[0]?.init?.method).toBe('POST');
-      expect(received[0]?.init?.timeoutMs).toBe(MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS);
+      expect(received[0]?.init?.timeoutMs).toBe(999_999);
       expect(received[0]?.init?.body).toBe('{"ok":true}');
       expect(received[0]?.init?.headers).toEqual({
         'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
@@ -905,20 +903,14 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
     }
   });
 
-  test('normalizeAndValidatePluginFetchRequest and quickjs-host-api enforce fetch method allowlist, SSRF, body cap, and timeout clamping directly', async () => {
-    // Direct helper coverage (body cap, timeout clamping, header stripping, SSRF, domain allowlist, method allowlist)
+  test('normalizeAndValidatePluginFetchRequest and quickjs-host-api enforce fetch method allowlist and SSRF directly', async () => {
+    // Direct helper coverage (timeout, header stripping, SSRF, domain allowlist, method allowlist)
     expect(() =>
       normalizeAndValidatePluginFetchRequest('plug-x', 'http://127.0.0.1:4242/rpc'),
     ).toThrow(/private or metadata|Blocked/i);
     expect(() =>
       normalizeAndValidatePluginFetchRequest('plug-x', 'https://example.com/x', { method: 'TRACE' }),
     ).toThrow(/method/i);
-    expect(() =>
-      normalizeAndValidatePluginFetchRequest('plug-x', 'https://example.com/x', {
-        method: 'POST',
-        body: 'a'.repeat(MAX_PLUGIN_HOST_FETCH_BYTES + 1),
-      }),
-    ).toThrow(/byte limit/i);
     expect(() =>
       normalizeAndValidatePluginFetchRequest('plug-x', 'https://other.example.org/x', {
         allowedDomains: ['api.example.com'],
@@ -939,7 +931,7 @@ describe('PluginRuntimeHost unregister closures, unloadPlugin deactivate, and ho
       allowedDomains: ['api.example.com'],
     });
     expect(normalizedGet.method).toBe('GET');
-    expect(normalizedGet.timeoutMs).toBe(100);
+    expect(normalizedGet.timeoutMs).toBe(10);
     expect(normalizedGet.body).toBeUndefined();
     expect(normalizedGet.headers).toEqual({
       'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,

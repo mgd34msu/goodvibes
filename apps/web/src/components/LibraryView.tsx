@@ -4,6 +4,7 @@ import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@g
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -28,6 +29,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -45,6 +47,8 @@ interface SkillItem {
   readonly enabled?: boolean | undefined;
   readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
   readonly sourceTier?: string | undefined;
+  /** Why some of its triggers don't bring it up. */
+  readonly problem?: string | undefined;
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
@@ -87,7 +91,7 @@ export function LibraryView(props: {
   readonly onInsertPrompt: (text: string) => void;
 }) {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
-  const [tab, setTab] = useState<LibraryTab>('memory');
+  const [tab, setTab] = usePlaceState<LibraryTab>('library', 'memory');
 
   const [memQuery, setMemQuery] = useState('');
   const [memTitle, setMemTitle] = useState('');
@@ -98,7 +102,7 @@ export function LibraryView(props: {
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
   /** The entry open in the place of the list, after those it was reached through. */
-  const [openedEntries, setOpenedEntries] = useState<readonly string[]>([]);
+  const [openedEntries, setOpenedEntries] = usePlaceState<readonly string[]>('knowledge.opened', []);
   const openedEntry = openedEntries.at(-1);
   const entriesRef = useRef<HTMLDivElement | null>(null);
   const { columnRef, backRef, comeFrom } = useInPlaceOfList(openedEntry, (id) => buttonOfRow(entriesRef.current, id));
@@ -192,6 +196,7 @@ export function LibraryView(props: {
   const bookmarkList = bookmarks.list;
   const { readings, load, read } = useReadings(client);
   const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
+  const shown = client && isTabOff ? undefined : tab;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -223,10 +228,12 @@ export function LibraryView(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       hostGenRef.current += 1;
       skillReadGenRef.current += 1;
       renderModalGenRef.current += 1;
+      if (isFirst) return;
       renderingTplRef.current = false;
       setRenderingTpl(false);
       setConfirmAction(null);
@@ -362,7 +369,7 @@ export function LibraryView(props: {
         </div>
       </div>
 
-      {client && isTabOff ? (
+      {client && isTabOff && (
         <SwitchedOff
           key={tab}
           client={client}
@@ -373,9 +380,9 @@ export function LibraryView(props: {
         >
           {WHEN_OFF[tab]}
         </SwitchedOff>
-      ) : (
+      )}
         <>
-          {tab === 'memory' && (
+          {shown === 'memory' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Memory</strong>
@@ -423,7 +430,7 @@ export function LibraryView(props: {
             </div>
           )}
 
-          {tab === 'knowledge' && (
+          <Tab id="knowledge" shown={shown}>{shown === 'knowledge' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Write an Entry</strong>
@@ -540,9 +547,9 @@ export function LibraryView(props: {
                 </>
               )}
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'skills' && (
+          <Tab id="skills" shown={shown}>{shown === 'skills' && (
             <div className="gv-dest-stack">
               <div className="gv-card">
                 <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
@@ -580,6 +587,7 @@ export function LibraryView(props: {
                               </span>
                             </div>
                             <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
+                            {s.problem && <div style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{s.problem}</div>}
                             {isDbBacked ? <div className="gv-muted" style={{ fontSize: 12 }}>Kept in GoodVibes</div> : <code style={{ fontSize: 11 }}>{s.path}</code>}
                           </div>
                           <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -718,12 +726,12 @@ export function LibraryView(props: {
                 </div>
               )}
               <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
+                <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
-          )}
+          )}</Tab>
 
-          {tab === 'templates' && (
+          {shown === 'templates' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Save a Prompt to Use Again</strong>
@@ -808,7 +816,7 @@ export function LibraryView(props: {
             </div>
           )}
 
-          {tab === 'bookmarks' && (
+          {shown === 'bookmarks' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Add Bookmark</strong>
@@ -851,7 +859,6 @@ export function LibraryView(props: {
             </div>
           )}
         </>
-      )}
 
       {renderModalTpl && renderInModalPortal(
         <div

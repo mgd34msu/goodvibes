@@ -27,6 +27,7 @@ import {
   parseContractCriteria,
   readUpdate,
   setupJobLine,
+  stateWords,
   versionLine,
   withNewestVersion,
   type ProgramRpcCall,
@@ -57,7 +58,7 @@ import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, typ
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
-import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { detectWhatConfines, endSignals, stripDynamicLinkerEnv, type SandboxBackend } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
@@ -279,6 +280,11 @@ async function collectDoctorDbDiagnostics(
   }
 }
 
+/** What keeps the commands of the agent apart from the rest of the computer. */
+const SANDBOX_NAMES: Readonly<Record<SandboxBackend, string>> = {
+  bwrap: 'Bubblewrap', seatbelt: 'Seatbelt', landlock: 'Landlock', none: 'none',
+};
+
 export async function handleDoctorCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
@@ -364,7 +370,7 @@ export async function handleDoctorCommand(input: {
     const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason };
     out(parsed.output === 'json'
       ? `${JSON.stringify(result, null, 2)}\n`
-      : `Policy Explain (${sanitizeDisplayText(mode)}):\n  Target:   ${sanitizeDisplayText(targetExpr)}\n  Tool:     ${sanitizeDisplayText(toolName)} (${sanitizeDisplayText(riskClass)})\n  Decision: ${sanitizeDisplayText(dec.action).toUpperCase()} (${sanitizeDisplayText(dec.decidedBy)})\n  Reason:   ${sanitizeDisplayText(reason)}\n`);
+      : `${sanitizeDisplayText(targetExpr)}\n  ${{ allow: 'It runs without asking you.', deny: 'It is refused.', ask: 'You are asked first.' }[dec.action]}\n  Why: ${sanitizeDisplayText(reason)}\n  Permission mode: ${sanitizeDisplayText(mode)}\n`);
     return 0;
   }
 
@@ -423,19 +429,16 @@ export async function handleDoctorCommand(input: {
     ...(usedBy === undefined ? {} : { dataUsedBy: usedBy, problem: newerData.join(' ') }),
     ...(subView ? { view: subView } : {}),
   };
+  const acpAgents = acpPresets.filter((p) => p.installed).map((p) => sanitizeDisplayText(p.displayName)).join(', ') || 'none installed';
   if (parsed.output === 'json') {
     out(`${JSON.stringify(report, null, 2)}\n`);
   } else if (subView === 'routing') {
-    const presetSummary = acpPresets
-      .map((p) => `${p.id} (${p.installed ? 'installed' : 'missing'})`)
-      .join(', ');
     out([
-      'Driver & Provider Routing:',
-      '  Default unmapped providers: GoodVibes Native',
-      `  Env-configured providers:   ${configuredProviders.length > 0 ? configuredProviders.join(', ') : '(none in process env; check encrypted store via `goodvibes auth`)'}`,
-      `  CLI harnesses installed:    ${Object.entries(report.driversInstalled).filter(([, v]) => v === true).map(([k]) => k).join(', ')}`,
-      `  Antigravity (agy):          ${agyInstalled ? 'installed' : 'not installed'}`,
-      `  ACP presets:                ${presetSummary}`,
+      'Who can answer:',
+      `  Programs installed: ${Object.entries(report.driversInstalled).filter(([, isThere]) => isThere).map(([id]) => nameOfProgram(id)).join(', ')}`,
+      `  Agents over ACP:    ${acpAgents}`,
+      `  Providers with a key in the environment: ${configuredProviders.join(', ') || 'none'}`,
+      '  `goodvibes auth` shows the keys GoodVibes keeps itself.',
       '',
     ].join('\n'));
   } else if (subView === 'hooks') {
@@ -483,35 +486,28 @@ export async function handleDoctorCommand(input: {
         } catch { /* ignore */ }
       }
     }
-    out(`Hooks: ${hookCount} (${sanitizeDisplayText(dataDir)}). \`goodvibes hooks\` shows, adds and removes them.\n`);
+    out(`Hooks: ${hookCount} (${sanitizeDisplayText(dataDir)}). \`goodvibes hooks\` shows and removes them. A new one is added in the apps, under Hooks.\n`);
   } else {
-    const dbLine = !dbDiagnostics || dbDiagnostics.source === 'absent'
-      ? `  Database:  not initialized yet (${sanitizeDisplayText(join(dataDir, 'goodvibes.db'))})`
-      : dbDiagnostics.healthy
-        ? `  Database:  ${dbDiagnostics.quickCheck === null ? 'being checked, since GoodVibes was not closed the last time' : 'ok'} (source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')}${dbDiagnostics.synchronousMode ? `, sync=${sanitizeDisplayText(dbDiagnostics.synchronousMode)}` : ''}${dbDiagnostics.runtimeEpoch !== null && dbDiagnostics.runtimeEpoch !== undefined ? `, epoch=${dbDiagnostics.runtimeEpoch}` : ''})`
-        : `  Database:  INTEGRITY ISSUE (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'check failed')}; source=${dbDiagnostics.source}, journal=${sanitizeDisplayText(dbDiagnostics.journalMode ?? 'unknown')})`;
-    const acpPresetSummary = acpPresets
-      .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
-      .join(', ');
+    const isDamaged = dbDiagnostics !== undefined && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null);
+    const database = !dbDiagnostics || dbDiagnostics.source === 'absent'
+      ? 'none yet'
+      : isDamaged
+        ? `damaged (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'the check failed')})`
+        : dbDiagnostics.quickCheck === null ? 'being checked, since GoodVibes was not closed the last time' : 'in order';
     const lines = [
-      `GoodVibes Doctor (${report.version})`,
-      `  Runtime:   ${report.runtime} (${report.platform})`,
-      `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', waiting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `GoodVibes ${report.version} on ${report.platform} with ${report.runtime}`,
+      `  Your data: ${sanitizeDisplayText(report.stateDir)}`,
+      `  Service:   ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', waiting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
       ...(waitsFor === undefined ? [] : [`             ${sanitizeDisplayText(waitsFor)}`]),
-      `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
-      `  ACP presets: ${acpPresetSummary}`,
-      `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
+      `  Providers: ${report.providersCount} known, ${configuredProviders.length} with a key in the environment`,
+      `  Agents over ACP: ${acpAgents}`,
+      `  Sandbox:   ${SANDBOX_NAMES[report.sandbox.preferredBackend]}`,
       ...(report.sandbox.problem === undefined ? [] : [`             ${sanitizeDisplayText(report.sandbox.problem)}`]),
-      dbLine,
+      `  Database:  ${database}`,
+      ...(isDamaged ? ['             To repair it: goodvibes service stop, then goodvibes db salvage'] : []),
       ...newerData.map((line, i) => `  ${i === 0 ? 'WARNING:  ' : '          '} ${sanitizeDisplayText(line)}`),
+      '',
     ];
-    if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
-      lines.push(
-        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). To repair it: goodvibes service stop, then goodvibes db salvage`,
-      );
-    }
-    lines.push('');
     out(lines.join('\n'));
   }
   if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || usedBy !== undefined || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
@@ -613,9 +609,7 @@ export async function handleDaemonManagementCommand(input: {
       const driverModel = defaultDriver === 'native' ? undefined : await read(modelSettingKey(defaultDriver));
       out(parsed.output === 'json'
         ? `${JSON.stringify({ defaultModel, defaultDriver, ...(driverModel !== undefined ? { driverModel } : {}) })}\n`
-        : `Default model: ${sanitizeDisplayText(String(defaultModel ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(defaultDriver)}${
-          driverModel !== undefined ? ` (model: ${sanitizeDisplayText(String(driverModel ?? 'its own default'))})` : ''
-        }\n`);
+        : `Model for new chats: ${sanitizeDisplayText(String((driverModel === undefined ? defaultModel : driverModel) ?? 'chosen by itself'))}\nProgram for new chats: ${sanitizeDisplayText(nameOfProgram(defaultDriver))}\n`);
       return 0;
     }
     if (sub === 'use') {
@@ -623,7 +617,7 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes providers use <model>', parsed.output, out, errOut);
       }
       await client.call('settings.set', { key: 'model.default', value: parsed.subArgs[1] });
-      out(`Default model set to ${sanitizeDisplayText(parsed.subArgs[1])}.\n`);
+      out(`New chats use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
       return 0;
     }
     if (sub === 'discover') {
@@ -705,13 +699,13 @@ export async function handleDaemonManagementCommand(input: {
     for (const d of res.drivers) {
       const setup = setups.find(({ driverId }) => driverId === d.id);
       const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}\n`);
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ', signed in' : ''}\n`);
     }
     if (acpPresets.length > 0) {
-      out('\nACP Presets:\n');
+      out('\nAgents that speak ACP:\n');
       for (const preset of acpPresets) {
         const cmd = [preset.binary, ...preset.args].join(' ');
-        out(`${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'missing'}]\n`);
+        out(`${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'not installed'}]\n`);
       }
     }
     return 0;
@@ -726,7 +720,7 @@ export async function handleDaemonManagementCommand(input: {
     });
     const noSession = async (sessionId: string): Promise<number> => {
       const where = dataDir ? (await import('./cli/default-host.ts')).onlyLookedHere(dataDir, wsUrl) : '';
-      return emitUsageError(`Session not found: ${sessionId}${where}`, parsed.output, out, errOut);
+      return emitUsageError(`There is no chat ${sessionId}${where}`, parsed.output, out, errOut);
     };
     if (sub === 'resume') {
       const targetId = parsed.subArgs[1];
@@ -739,7 +733,7 @@ export async function handleDaemonManagementCommand(input: {
         return { resumeTui: targetId };
       } else {
         const safeTargetId = sanitizeDisplayText(targetId);
-        out(`Session ${safeTargetId} ready. Resume in an interactive terminal with: goodvibes --resume ${safeTargetId}\n`);
+        out(`The chat is there. To go on in it, run this in a terminal: goodvibes --resume ${safeTargetId}\n`);
         return 0;
       }
     }
@@ -769,7 +763,7 @@ export async function handleDaemonManagementCommand(input: {
         writeRestrictedExportFile(dest, `${res.content}\n`);
         out(parsed.output === 'json'
           ? `${JSON.stringify({ ok: true, sessionId: parsed.subArgs[1], format, path: dest })}\n`
-          : `Exported session ${sanitizeDisplayText(parsed.subArgs[1])} (${format}) to ${sanitizeDisplayText(dest)}\n`);
+          : `The chat is written to ${sanitizeDisplayText(dest)}\n`);
         return 0;
       }
       const exportIsTty = options.isTty ?? Boolean(process.stdout.isTTY);
@@ -783,7 +777,7 @@ export async function handleDaemonManagementCommand(input: {
     const sessions = snapshot.sessions;
     if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
     for (const s of sessions) {
-      out(`${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.status).padEnd(8)}  ${sanitizeDisplayText(s.title)}\n`);
+      out(`${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(stateWords(s.status)).padEnd(8)}  ${sanitizeDisplayText(s.title)}\n`);
     }
     return 0;
   }
@@ -798,7 +792,7 @@ export async function handleDaemonManagementCommand(input: {
         moduleId: parsed.subArgs[1],
         enabled: sub === 'enable',
       });
-      out(parsed.output === 'json' ? `${JSON.stringify(res)}\n` : `Module "${sanitizeDisplayText(parsed.subArgs[1])}" ${sub}d.\n`);
+      out(parsed.output === 'json' ? `${JSON.stringify(res)}\n` : `${sanitizeDisplayText(parsed.subArgs[1])} is switched ${sub === 'enable' ? 'on' : 'off'}.\n`);
       return 0;
     }
     if (sub !== undefined && sub !== 'list') {
@@ -815,7 +809,7 @@ export async function handleDaemonManagementCommand(input: {
     if (sub === 'set') {
       if (!parsed.subArgs[1]) {
         return emitUsageError(
-          'Usage: goodvibes secrets set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)',
+          'Usage: goodvibes secrets set <KEY> [--stdin]. In a terminal you are asked for the value.',
           parsed.output,
           out,
           errOut,
@@ -835,7 +829,7 @@ export async function handleDaemonManagementCommand(input: {
       }
       if (!val) {
         return emitUsageError(
-          'Usage: goodvibes secrets set <KEY> [--stdin] (or omit <VALUE> for a hidden TTY prompt)',
+          'Usage: goodvibes secrets set <KEY> [--stdin]. In a terminal you are asked for the value.',
           parsed.output,
           out,
           errOut,
@@ -845,7 +839,7 @@ export async function handleDaemonManagementCommand(input: {
       out(
         parsed.output === 'json'
           ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
-          : `Stored encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`,
+          : `"${sanitizeDisplayText(parsed.subArgs[1])}" is stored encrypted.\n`,
       );
       return 0;
     }
@@ -860,14 +854,14 @@ export async function handleDaemonManagementCommand(input: {
         stdin: options.stdin,
         out,
         errOut,
-        prompt: `Delete encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}"?`,
+        prompt: `Delete "${sanitizeDisplayText(parsed.subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
       const note = await deleteStoredKey(client, parsed.subArgs[1]);
       out(
         parsed.output === 'json'
           ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1], ...(note ? { note } : {}) })}\n`
-          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`,
+          : `"${sanitizeDisplayText(parsed.subArgs[1])}" is deleted.${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`,
       );
       return 0;
     }
@@ -886,7 +880,7 @@ export async function handleDaemonManagementCommand(input: {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
-      out(`Updated setting "${sanitizeDisplayText(parsed.subArgs[1])}".\n`);
+      out(`${sanitizeDisplayText(parsed.subArgs[1])} is changed.\n`);
       return 0;
     }
     if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {
@@ -969,11 +963,11 @@ export async function handleDaemonManagementCommand(input: {
       try {
         const u = new URL(rawVal);
         if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) {
-          return { ok: false, error: `Invalid --origin "${rawVal}" (expected http:// or https:// URL without credentials)` };
+          return { ok: false, error: `--origin takes an address that starts with https:// or http:// and holds no name and password, not "${rawVal}".` };
         }
         origin = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
       } catch {
-        return { ok: false, error: `Invalid --origin "${rawVal}" (expected http:// or https:// URL)` };
+        return { ok: false, error: `--origin takes an address that starts with https:// or http://, not "${rawVal}".` };
       }
     }
     return { ok: true, ...(origin ? { origin } : {}) };
@@ -1088,7 +1082,7 @@ export async function handleDaemonManagementCommand(input: {
       const outJson = `${JSON.stringify(res.bundle, null, 2)}\n`;
       const dest = resolve(cwd, parsed.subArgs[1]);
       writeRestrictedExportFile(dest, outJson);
-      out(`Exported redacted support bundle to ${sanitizeDisplayText(dest)}\n`);
+      out(`The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
     }
     if (sub === 'inspect' || sub === 'import') {
@@ -1555,9 +1549,7 @@ export async function handleAcpCommand(input: {
         if (drainStarted) return;
         drainStarted = true;
         acpShuttingDown = true;
-        process.off('SIGINT', onSig);
-        process.off('SIGTERM', onSig);
-        process.off('SIGHUP', onSig);
+        for (const signal of endSignals()) process.off(signal, onSig);
         abortActiveTurns();
         const shutdownDrain = host.dispose().catch(() => {}).then(() => Promise.allSettled([...inflightLines]));
         const shutdownTimeout = new Promise<void>((r) => {
@@ -1567,9 +1559,7 @@ export async function handleAcpCommand(input: {
         void Promise.race([shutdownDrain, shutdownTimeout]).finally(resolveAcp);
       },
     });
-    process.on('SIGINT', onSig);
-    process.on('SIGTERM', onSig);
-    process.on('SIGHUP', onSig);
+    for (const signal of endSignals()) process.on(signal, onSig);
   });
   return 0;
   } finally {

@@ -13,7 +13,7 @@ import {
   type SessionWorkspaceRoot,
   firstChars,
 } from '@goodvibes/contracts';
-import { discoverAcpPresets } from '@goodvibes/driver-core';
+import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -465,6 +465,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // E3: Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
+  /** Says whether the program of an agent is on this computer. */
+  const withInstalled = <A extends { readonly binary: string }>(agent: A): A & { readonly installed: boolean } => ({
+    ...agent,
+    installed: resolveHarnessBinary(agent.binary) !== null,
+  });
+
   ctx.registerRpc({
     method: 'acp.agents.list',
     riskClass: 'read',
@@ -473,7 +479,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async () => {
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
-      const agents = execution.acpRegistry.listAgents();
+      const agents = execution.acpRegistry.listAgents().map(withInstalled);
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };
@@ -500,6 +506,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       };
     },
   });
+
+  /** Shows new agents in all open screens. */
+  const showAdded = (): void => {
+    daemon.programAccounts.agentsAdded();
+    daemon.driverStatuses.readInBackground();
+  };
 
   ctx.registerRpc({
     method: 'acp.agents.install',
@@ -533,29 +545,33 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           );
         }
         const installed = [];
-        for (const desc of selected) {
-          execution.acpRegistry.registerAgent({
-            id: desc.id,
-            displayName: desc.displayName,
-            binary: desc.binary,
-            args: desc.args,
-            addDirFlag: desc.addDirFlag,
-            description: desc.description,
-            version: desc.version,
-            homepage: desc.homepage,
-            source: 'registry',
-            capabilities: desc.capabilities,
-          });
-          const saved = sink.upsertAcpAgent({
-            id: desc.id,
-            name: desc.displayName,
-            command: desc.binary,
-            args: [...desc.args],
-            sourceUrl: p.registryUrl,
-            enabled: true,
-            updatedAt: daemon.clockNow(),
-          });
-          installed.push(saved);
+        try {
+          for (const desc of selected) {
+            execution.acpRegistry.registerAgent({
+              id: desc.id,
+              displayName: desc.displayName,
+              binary: desc.binary,
+              args: desc.args,
+              addDirFlag: desc.addDirFlag,
+              description: desc.description,
+              version: desc.version,
+              homepage: desc.homepage,
+              source: 'registry',
+              capabilities: desc.capabilities,
+            });
+            const saved = sink.upsertAcpAgent({
+              id: desc.id,
+              name: desc.displayName,
+              command: desc.binary,
+              args: [...desc.args],
+              sourceUrl: p.registryUrl,
+              enabled: true,
+              updatedAt: daemon.clockNow(),
+            });
+            installed.push(saved);
+          }
+        } finally {
+          showAdded();
         }
         return {
           ok: true,
@@ -583,7 +599,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         enabled: true,
         updatedAt: daemon.clockNow(),
       });
-      return { ok: true, agent: saved, descriptor };
+      showAdded();
+      return { ok: true, agent: saved, descriptor: withInstalled(descriptor) };
     },
   });
 
@@ -600,6 +617,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const removedFromDb = sink.removeAcpAgent(p.id.trim().toLowerCase());
       daemon.drivers.get('acp')?.forgetAccount?.({ acpAgentId: p.id.trim().toLowerCase() });
       daemon.programAccounts.forgetAgent(p.id.trim().toLowerCase());
+      daemon.driverStatuses.readInBackground();
       return { ok: true, removed: removedFromRegistry || removedFromDb };
     },
   });
@@ -670,7 +688,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           workspaceRoot: wsRoot,
           toolName: `mcp_${p.serverName}_apps_read`,
           riskClass: 'read',
-          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           rawInput: { uri: trimmedUri },
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
@@ -698,7 +716,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           workspaceRoot: wsRoot,
           toolName: `mcp_${p.serverName}_apps_read`,
           riskClass: 'read',
-          summary: `MCP Apps readResource ${p.serverName}: ${trimmedUri.slice(0, 120)}`,
+          summary: `MCP ${p.serverName}: read ${firstChars(trimmedUri, 120)}`,
           mode: effectiveMode,
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
@@ -829,7 +847,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             workspaceRoot: wsRoot,
             toolName: tool.name,
             riskClass,
-            summary: `MCP App ${p.serverName}/${p.toolName}`,
+            summary: `MCP ${p.serverName}:${p.toolName}`,
             rawInput: argsObj,
             ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
             ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
@@ -863,7 +881,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             : {}),
           toolName: tool.name,
           riskClass,
-          summary: `MCP App ${p.serverName}/${p.toolName}`,
+          summary: `MCP ${p.serverName}:${p.toolName}`,
           mode: effectiveMode,
           ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
           ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),

@@ -32,6 +32,7 @@ import {
   readRegularFileNoFollow,
   RESERVED_BUILTIN_MODEL_PREFIXES,
   RESERVED_BUILTIN_PROVIDER_IDS,
+  runForPlugin,
   runWithPluginWorkspaceRoot,
   validatePluginVirtualModelRegistration,
   type ActivatedHookPackBundle,
@@ -1434,14 +1435,14 @@ export class DaemonPluginHost {
             input && typeof input === 'object' && !Array.isArray(input)
               ? (input as Record<string, unknown>)
               : {};
-          const rawOut = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+          const rawOut = await runForPlugin(ctx.signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
             tool.execute(args, {
               sessionId: ctx.sessionId,
               ...(scopedWorkspaceRoot !== undefined
                 ? { cwd: scopedWorkspaceRoot, workspaceRoot: scopedWorkspaceRoot }
                 : {}),
             }),
-          );
+          ));
           const output = formatPluginToolOutput(rawOut);
           ctx.taintLedger?.recordRead(ctx.sessionId, 'plugin', pluginOrigin, output);
           return {
@@ -1668,8 +1669,9 @@ export class DaemonPluginHost {
     name: string,
     args = '',
     ctx?: PluginCommandInvokeContext,
+    signal?: AbortSignal,
   ): Promise<PluginCommandInvokeResult> {
-    if (!this.getCommand(name)) await this.whenLoaded(['register.command']);
+    if (!this.getCommand(name)) await this.whenLoaded(['register.command'], signal);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -1686,12 +1688,12 @@ export class DaemonPluginHost {
       sessionId: ctx?.sessionId,
       projectId: metadataProjectId,
     });
-    return runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+    return runForPlugin(signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
       this.host.invokeCommand(effectiveName, args, {
         ...ctx,
         ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
       }),
-    );
+    ));
   }
 
   getStatus(): readonly PluginRuntimeStatus[] {
@@ -1903,13 +1905,14 @@ export class DaemonPluginHost {
   async routeVirtualModel(
     modelId: string,
     ctx: Readonly<Record<string, unknown>> = {},
+    signal?: AbortSignal,
   ): Promise<{
     readonly pluginId: string;
     readonly virtualModelId: string;
     readonly targetModel: string;
     readonly raw: unknown;
   } | null> {
-    await this.whenLoaded(['register.provider']);
+    await this.whenLoaded(['register.provider'], signal);
     if (this.disposed) return null;
     const trimmed = modelId.trim();
     if (!trimmed) return null;
@@ -2042,7 +2045,8 @@ export class DaemonPluginHost {
       sessionId: typeof ctx['sessionId'] === 'string' ? ctx['sessionId'] : undefined,
       projectId: typeof ctx['projectId'] === 'string' ? ctx['projectId'] : undefined,
     });
-    const raw: unknown = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.route({ modelId: trimmed, ...ctx }));
+    const raw: unknown = await runForPlugin(signal, () =>
+      runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.route({ modelId: trimmed, ...ctx })));
     let targetModel: string | undefined;
     if (typeof raw === 'string' && raw.trim()) {
       targetModel = raw.trim();
@@ -2082,6 +2086,7 @@ export class DaemonPluginHost {
       readonly projectId?: string | undefined;
       readonly workspaceRoot?: string | undefined;
     },
+    signal?: AbortSignal,
   ): Promise<{
     readonly pluginId: string;
     readonly id: string;
@@ -2089,7 +2094,7 @@ export class DaemonPluginHost {
     readonly access: PluginRuntimeGatewayMethodRegistration['access'];
     readonly result: unknown;
   }> {
-    await this.whenLoaded(['register.gateway']);
+    await this.whenLoaded(['register.gateway'], signal);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2189,7 +2194,7 @@ export class DaemonPluginHost {
         projectId: caller?.projectId,
       })
       ?? this.resolveWorkspaceRootFromIdentifiers(args);
-    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.invoke(args ?? {}));
+    const result = await runForPlugin(signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.invoke(args ?? {})));
     return {
       pluginId: found.pluginId,
       id: found.id,
@@ -2213,18 +2218,19 @@ export class DaemonPluginHost {
       readonly projectId?: string | undefined;
       readonly workspaceRoot?: string | undefined;
     },
+    signal?: AbortSignal,
   ): Promise<PluginPanelRenderResult> {
-    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel']);
+    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel'], signal);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromTrustedHint(ctx);
-    const rendered = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+    const rendered = await runForPlugin(signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
       this.host.renderPanel(panelId, width, height, {
         ...(ctx?.sessionId !== undefined ? { sessionId: ctx.sessionId } : {}),
         ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
       }),
-    );
+    ));
     const key = `${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`;
     const page = pageOf(rendered);
     if (page) this.madePages.set(key, page);
@@ -2265,8 +2271,9 @@ export class DaemonPluginHost {
       readonly projectId?: string | undefined;
       readonly workspaceRoot?: string | undefined;
     },
+    signal?: AbortSignal,
   ): Promise<PluginPanelActionResult> {
-    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel']);
+    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel'], signal);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2284,7 +2291,8 @@ export class DaemonPluginHost {
     const scopedWorkspaceRoot =
       this.resolveWorkspaceRootFromTrustedHint(ctx)
       ?? this.resolveWorkspaceRootFromIdentifiers(payload);
-    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.onAction!(trimmedAction, payload));
+    const result = await runForPlugin(signal, () =>
+      runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () => found.onAction!(trimmedAction, payload)));
     return {
       pluginId: found.pluginId,
       panelId: found.id,
@@ -2373,13 +2381,14 @@ export class DaemonPluginHost {
   async sendChannelMessage(
     channelId: string,
     payload: Readonly<Record<string, unknown>>,
+    signal?: AbortSignal,
   ): Promise<{
     readonly pluginId: string;
     readonly id: string;
     readonly surface: string;
     readonly result: unknown;
   }> {
-    await this.whenLoaded(['register.channel']);
+    await this.whenLoaded(['register.channel'], signal);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2421,14 +2430,14 @@ export class DaemonPluginHost {
       throw new Error(`Unknown plugin channel "${channelId}".`);
     }
     const scopedWorkspaceRoot = this.resolveWorkspaceRootFromIdentifiers(payload);
-    const result = await runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
+    const result = await runForPlugin(signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, () =>
       typeof found.send === 'function'
         ? found.send(payload)
         : found.handleWebhook(
             JSON.stringify({ kind: 'outbound', ...payload }),
             { 'content-type': 'application/json', 'x-goodvibes-channel-action': 'send' },
           ),
-    );
+    ));
     return {
       pluginId: found.pluginId,
       id: found.id,

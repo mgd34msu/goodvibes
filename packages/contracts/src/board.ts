@@ -52,11 +52,14 @@ export interface IncomingItem {
   readonly body?: string | undefined;
 }
 
+/** The name under which the user takes a card. */
+export const TAKEN_BY_USER = 'You';
+
 /** Who has a card now, or nothing when it is free. */
 export function cardTakenLine({ hasActiveLease, leaseOwner, leaseExpiresAt }: BoardCard): string | undefined {
   if (!hasActiveLease || !leaseOwner) return undefined;
   const until = leaseExpiresAt === null ? '' : ` until ${new Date(leaseExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-  return `Taken by ${leaseOwner}${until}`;
+  return `Taken by ${leaseOwner === TAKEN_BY_USER ? 'you' : leaseOwner}${until}`;
 }
 
 /** Why a card is held back, by what the check of its text gave. */

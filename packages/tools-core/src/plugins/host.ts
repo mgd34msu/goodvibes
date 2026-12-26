@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
+  unusableConditions,
   type ActivatedHookPackBundle,
   type ActivatedPolicyPackBundle,
   type ActivatedSkillBundle,
@@ -10,10 +11,9 @@ import {
 } from './bundle-activation.ts';
 import {
   emitPluginEvent,
-  endHookCommands,
+  endHooks,
   invokePluginCommand,
   invokePluginPanelAction,
-  releasePluginEventReservations,
   renderPluginPanel,
   runPluginHooks,
   sendPluginChannelMessage,
@@ -100,10 +100,8 @@ export class PluginRuntimeHost {
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
-  private readonly activeEventReservationsByPlugin = new Map<string, Set<() => void>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
-  private pendingEventCount = 0;
   private disposed = false;
   private pendingOp: Promise<void> = Promise.resolve();
 
@@ -137,7 +135,7 @@ export class PluginRuntimeHost {
       callbacks: {
         ...options.callbacks,
         onDeactivateHookPackBundle: (id) => {
-          endHookCommands(this.internalCtx, `hook-pack:${id}`);
+          endHooks(this.internalCtx, `hook-pack:${id}`);
           return options.callbacks.onDeactivateHookPackBundle?.(id);
         },
       },
@@ -168,14 +166,9 @@ export class PluginRuntimeHost {
       beingLoaded: this.beingLoaded,
       hostEventListeners: this.hostEventListeners,
       pluginEventWindows: this.pluginEventWindows,
-      activeEventReservationsByPlugin: this.activeEventReservationsByPlugin,
-      hookCommands: new Map(),
+      hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
-      getPendingEventCount: () => this.pendingEventCount,
-      setPendingEventCount: (next) => {
-        this.pendingEventCount = next;
-      },
       isOsContainmentRequired: () => this.isOsContainmentRequired(),
       resolveRawWorkspaceRoot: () => this.resolveRawWorkspaceRoot(),
       getEffectiveWorkspaceRoot: () => this.getEffectiveWorkspaceRoot(),
@@ -443,24 +436,30 @@ export class PluginRuntimeHost {
    * Structured per-bundle runtime status sorted deterministically by name.
    */
   getStatus(): readonly PluginRuntimeStatus[] {
-    const withCommands = this.withHookCommands();
-    const why = this.callbacks.runHookCommand || withCommands.size === 0 ? undefined : whyHookCommandsDoNotRun();
+    const troubles = this.troublesWithHooks();
     const combined: PluginRuntimeStatus[] = [
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
-    ].map((status) => (
-      why !== undefined && status.state === 'active' && withCommands.has(`${status.kind}:${status.id}`) ? { ...status, reason: why } : status
-    ));
+    ].map((status) => {
+      const reason = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
+      return reason === undefined ? status : { ...status, reason };
+    });
     return combined.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** What has a hook that runs a command, each by its kind and name. */
-  private withHookCommands(): ReadonlySet<string> {
-    const hasOne = ({ hooks }: { readonly hooks: readonly { readonly type: string }[] }): boolean => hooks.some(({ type }) => type === 'command');
-    return new Set([
-      ...[...this.activePlugins.values()].filter(hasOne).map(({ id }) => `plugin:${id}`),
-      ...this.bundleLoader.listHookPackBundles().filter(hasOne).map(({ id }) => `hook-pack:${id}`),
-    ]);
+  /** What of the hooks of those that run doesn't work, each by its kind and name. */
+  private troublesWithHooks(): ReadonlyMap<string, string> {
+    const withHooks = [
+      ...[...this.activePlugins.values()].map(({ id, hooks }) => ({ key: `plugin:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+      ...this.bundleLoader.listHookPackBundles().map(({ id, hooks }) => ({ key: `hook-pack:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+    ];
+    const why = this.callbacks.runHookCommand || !withHooks.some(({ hasCommand }) => hasCommand) ? undefined : whyHookCommandsDoNotRun();
+    const troubles = new Map<string, string>();
+    for (const { key, hooks, hasCommand } of withHooks) {
+      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks)];
+      if (said.length > 0) troubles.set(key, said.join(' '));
+    }
+    return troubles;
   }
 
   listTools(): readonly PluginRuntimeToolRegistration[] {
@@ -622,7 +621,7 @@ export class PluginRuntimeHost {
 
   /**
    * Emit an event across the bounded plugin event bus (host callback, host listeners,
-   * and all subscribed active QuickJS plugins) with recursion depth & pending-count bounds.
+   * and all subscribed active QuickJS plugins at the same time) with a bound on the recursion depth.
    */
   async emitEvent(
     eventName: string,
@@ -630,7 +629,6 @@ export class PluginRuntimeHost {
     sourcePluginId = 'host',
     internalOpts?: {
       readonly inheritedDepth?: number | undefined;
-      readonly preReservedPending?: boolean | undefined;
       readonly sourceTrustTier?: PluginTrustTier | undefined;
       readonly isSystemSource?: boolean | undefined;
     },
@@ -657,9 +655,6 @@ export class PluginRuntimeHost {
         // ignore disposal errors during teardown
       }
       this.activePlugins.delete(pluginId);
-    }
-    for (const pluginId of [...this.activeEventReservationsByPlugin.keys()]) {
-      releasePluginEventReservations(this.internalCtx, pluginId);
     }
     this.statuses.clear();
     this.hostEventListeners.clear();

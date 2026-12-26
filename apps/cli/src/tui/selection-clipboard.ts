@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
-import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
+import { readPrivateJson, replacePrivateJson, whyNotReadable, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { wrapJoinOf, type CopySource, type Line, type TerminalBuffer } from './cell-grid.ts';
 import { TranscriptRows } from './transcript-rows.ts';
@@ -570,6 +570,11 @@ interface BookmarkFileShape {
   readonly items: BookmarkRecord[];
 }
 
+function bookmarksIn(value: unknown): BookmarkFileShape | undefined {
+  const file = value as BookmarkFileShape | null;
+  return file?.version === 1 && Array.isArray(file.items) ? file : undefined;
+}
+
 /**
  * Per-block Bookmark & Save-to-File store keyed strictly by `collapseKey` so opening a bookmark
  * always opens the exact saved file (never ambiguous label lookup).
@@ -581,21 +586,20 @@ export class BookmarkStore {
   ) {}
 
   private load(): BookmarkFileShape {
-    const raw = readRegularPrivateFile(this.indexFilePath);
-    if (raw === null) return { version: 1, items: [] };
-    try {
-      const parsed = JSON.parse(raw) as BookmarkFileShape;
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) return parsed;
-    } catch { /* ignore corrupt bookmark file */ }
-    return { version: 1, items: [] };
+    return readPrivateJson(this.indexFilePath, bookmarksIn).value ?? { version: 1, items: [] };
   }
 
   private save(data: BookmarkFileShape): void {
-    writePrivateJsonAtomic(this.indexFilePath, `${JSON.stringify(data, null, 2)}\n`, 'bookmarks');
+    replacePrivateJson(this.indexFilePath, `${JSON.stringify(data, null, 2)}\n`, 'bookmarks', bookmarksIn);
   }
 
   list(): readonly BookmarkRecord[] {
     return this.load().items;
+  }
+
+  /** What is said when they can't be read. */
+  problem(): string | undefined {
+    return whyNotReadable(this.indexFilePath, bookmarksIn);
   }
 
   savedFileFor(key: string): string | undefined {

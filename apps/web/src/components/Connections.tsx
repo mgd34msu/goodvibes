@@ -29,6 +29,7 @@ import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address'
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { AS_TYPED, COLUMN, Field, KeyField, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
@@ -291,7 +292,7 @@ function ConnectionRow({ client, connection, onEdit, onRemove }: {
     : connectionStateLine(connection);
 
   return (
-    <div style={COLUMN}>
+    <div style={COLUMN} data-row={id}>
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ minWidth: 0, fontSize: 12 }}>
           <strong>{name}</strong>
@@ -327,7 +328,7 @@ export function Connections(props: {
   const { readings, read } = useReadings(client);
   const [edited, setEdited] = useState<Connection | 'new'>();
   const [removing, setRemoving] = useState<Connection>();
-  useEffect(() => () => setList(undefined), [client]);
+  useOnChange([client], () => setList(undefined));
 
   const load = (why?: WhyRead): Promise<void> => read<ConnectionList>('connections', 'providers.connections.list', {}, setList, why);
   useReadingByItself(client, state.connection === 'connected', state.connectionChanges, (why) => {

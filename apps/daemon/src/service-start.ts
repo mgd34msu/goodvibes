@@ -6,7 +6,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from '@goodvibes/kernel/home-lock';
-import { endProgram, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
+import { endProgram, endSignals, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
 import {
   CRASH_LOOP_FAILED_START_THRESHOLD,
   failedStarts,
@@ -24,11 +24,12 @@ import { START_AGAIN } from './supervised.ts';
 import { readPlan } from './whole-checkout.ts';
 
 const BUNDLED_WATCH = '/$bunfs/root/apps/daemon/src/start-watch-worker-entry.js';
-const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 
 export interface ServiceStart {
   /** It counts as failed until something else is noted. */
   readonly isNoted: boolean;
+  /** The version before was to come back, and could not. It is not tried again, and the user is not asked again, before the next start. */
+  readonly hasTriedToGoBack: boolean;
   /** For the service, once it has the data folder itself. */
   handOver(): void;
   /**
@@ -57,20 +58,46 @@ function endBy(signal: NodeJS.Signals, dataDir: string): void {
   process.kill(process.pid, signal);
 }
 
-/** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. */
-async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<void> {
-  if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
+/**
+ * Does work that can take any time. The signal comes when the program is asked to end meanwhile, which it does after the work:
+ * what that waits with, such as a program that shows a window, must not stay behind.
+ */
+async function endAfter<T>(dataDir: string, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ending = new AbortController();
+  const done = work(ending.signal);
+  const endWithIt = (signal: NodeJS.Signals): void => {
+    ending.abort();
+    const endNow = (): void => {
+      for (const one of endSignals()) process.off(one, endWithIt);
+      endBy(signal, dataDir);
+    };
+    done.then(endNow, endNow);
+  };
+  for (const signal of endSignals()) process.on(signal, endWithIt);
+  try {
+    return await done;
+  } finally {
+    // Nothing is to follow while it ends.
+    if (ending.signal.aborted) await new Promise(() => {});
+    for (const signal of endSignals()) process.off(signal, endWithIt);
+  }
+}
+
+/** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. True when it could not. */
+async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<boolean> {
+  if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return false;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why) => {
+    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why, work) => {
       console.warn(`[goodvibes-daemon] ${why}`);
       lock.noteService('waiting', why);
+      return endAfter(dataDir, work);
     });
     lock.noteService('starting');
   } catch (err) {
     logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
-  if (message === undefined) return;
+  if (message === undefined) return true;
   console.error(`[goodvibes-daemon] ${message}`);
   lock.release();
   relaunchWhenUnwatched();
@@ -105,7 +132,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     return undefined;
   }
   const file = lifecycleFile(dataDir);
-  await goBackWhenDue(dataDir, readLifecycle(file, GOODVIBES_VERSION), lock);
+  const hasTriedToGoBack = await goBackWhenDue(dataDir, readLifecycle(file, GOODVIBES_VERSION), lock);
   let thread: Worker | undefined;
   const begin = (): boolean => {
     try {
@@ -133,7 +160,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     }
   };
   const end = (): void => {
-    for (const signal of SIGNALS) process.off(signal, onSignal);
+    for (const signal of endSignals()) process.off(signal, onSignal);
     process.off('uncaughtException', onError);
     process.off('unhandledRejection', onError);
     isUp();
@@ -148,39 +175,28 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
   const onError = (err: unknown): void => {
     if (isDiskFull(err) || whyNoRoom(dataDir) !== undefined) drop();
   };
-  for (const signal of SIGNALS) process.on(signal, onSignal);
+  for (const signal of endSignals()) process.on(signal, onSignal);
   if (isNoted) {
     process.prependListener('uncaughtException', onError);
     process.prependListener('unhandledRejection', onError);
   }
 
   const mayWait: ServiceStart['mayWait'] = async (work) => {
-    const ending = new AbortController();
     let isWaiting = false;
-    const done = work(ending.signal, () => {
-      if (isWaiting || !isNoted) return;
-      isWaiting = true;
-      isUp();
-      drop();
-    });
-    // What it waits with, such as a program that shows a window, must not stay behind.
-    const endWithIt = (signal: NodeJS.Signals): void => {
-      ending.abort();
-      const endNow = (): void => {
-        for (const one of SIGNALS) process.off(one, endWithIt);
-        endBy(signal, dataDir);
-      };
-      done.then(endNow, endNow);
-    };
-    for (const signal of SIGNALS) process.on(signal, endWithIt);
     try {
-      return await done;
+      return await endAfter(dataDir, (signal) => work(signal, () => {
+        if (isWaiting || !isNoted) return;
+        isWaiting = true;
+        isUp();
+        drop();
+      }));
     } finally {
-      if (!ending.signal.aborted) {
-        for (const signal of SIGNALS) process.off(signal, endWithIt);
-        if (isWaiting) begin();
+      if (isWaiting) {
+        // While it goes back to another version, that one is noted.
+        if (isSameVersion(readLifecycle(file, GOODVIBES_VERSION).version, GOODVIBES_VERSION)) begin();
+        else thread = watch();
       }
     }
   };
-  return { isNoted, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
+  return { isNoted, hasTriedToGoBack, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
 }

@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
@@ -25,6 +25,7 @@ import {
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
+import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -41,8 +42,6 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
-  SCHEDULES_AND_WATCHERS,
-  scheduleTimeText,
   shownMessage,
   toBranchName,
   toolCountText,
@@ -51,17 +50,19 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
-  type ListedSchedule,
+  type ListedHook,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
+  type ScheduleList,
   type SessionRecord,
+  type StageResult,
   worktreeName,
   type WorktreeLoss,
-  firstChars,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
+import { isGitDir } from '@goodvibes/sandbox';
 import { commitAndKeep } from './begun-commits.ts';
 import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
@@ -69,11 +70,45 @@ import {
   CliMultiHostController,
   formatCliHostList,
   loadSavedHostProfiles,
+  savedHostsProblem,
   type CliHostsListResult,
   type CliHostSwitchResult,
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import {
+  changedLine,
+  changedSkillLine,
+  channelLines,
+  endedRunLines,
+  foundSkillsLine,
+  hookLines,
+  knowledgeLines,
+  machineForTaskLine,
+  machineLines,
+  memoryLines,
+  pageLines,
+  scheduleLines,
+  sentLine,
+  skillLines,
+  sshHostLines,
+  startedRunLine,
+  tailscaleDeviceLines,
+  tailscaleLine,
+  withProject,
+  workflowLines,
+  workflowRunLines,
+  type ChangedSkill,
+  type ListedChannel,
+  type ListedMachine,
+  type ListedMemory,
+  type ListedRun,
+  type ListedSkill,
+  type ListedSshHost,
+  type ListedWorkflow,
+  type OpenPage,
+  type TailscaleDevice,
+} from './list-lines.ts';
 import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
@@ -416,11 +451,6 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
     masked[pos] = '[REDACTED]';
   }
   return masked.join(' ');
-}
-
-function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
-  const project = ctx.client.getState().projects.find((p) => p.id === projectId);
-  return project ? `  in ${sanitizeDisplayText(project.name)}` : '';
 }
 
 async function callWithAutoEnable<T>(
@@ -1708,12 +1738,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const content = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !content) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
           const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title, content });
-          ctx.write(`Saved memory ${sanitizeDisplayText(saved.id)}.\n`);
+          ctx.write(changedLine('memory', saved.id, true, 'saved'));
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-memory', 'memory.delete', { id: args[1] });
-          ctx.write(`Deleted memory ${sanitizeDisplayText(args[1])}.\n`);
+          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-memory', 'memory.delete', { id: args[1] });
+          ctx.write(changedLine('memory', args[1], deleted, 'deleted'));
           return;
         }
         const q = args[0] === 'search' ? args.slice(1).join(' ').trim() : (args[0] === 'list' ? '' : args.join(' ').trim());
@@ -1722,14 +1752,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const memories = await readWholeList(async (offset) => {
-          const res = await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+          const res = await callWithAutoEnable<{ memories: ListedMemory[]; total?: number }>(
             ctx, 'mod-memory', q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
           );
           // A daemon up to 4.4.0 gives no total, and only the first ones
           return { items: res.memories, total: res.total ?? 0 };
         });
-        if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${firstChars(sanitizeDisplayText(m.content), 100)}\n`);
+        ctx.write(memoryLines(memories, q !== ''));
       },
     }),
     defineCommand({
@@ -1746,12 +1775,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
           const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
-          ctx.write(`Saved the entry ${sanitizeDisplayText(n.id)}.\n`);
+          ctx.write(changedLine('entry', n.id, true, 'saved'));
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
-          ctx.write(`Deleted the entry ${sanitizeDisplayText(args[1])}.\n`);
+          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
+          ctx.write(changedLine('entry', args[1], deleted, 'deleted'));
           return;
         }
         const query = args[0] === 'search' ? args.slice(1).join(' ').trim() : args.join(' ').trim();
@@ -1760,8 +1789,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
-        if (nodes.length === 0) { ctx.write('No entries found.\n'); return; }
-        for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
+        ctx.write(knowledgeLines(nodes, query !== ''));
       },
     }),
     defineCommand({
@@ -1774,7 +1802,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const project = projectFolder(ctx);
         if (args[0] === 'discover') {
           const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
-          ctx.write(`Found ${res.skills.length} ${res.skills.length === 1 ? 'skill' : 'skills'}.\n`);
+          ctx.write(foundSkillsLine(res.skills));
           return;
         }
         if (args[0] === 'read') {
@@ -1795,15 +1823,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
                 : act === 'enable'
                   ? { id: skillId, enabled: true }
                   : { id: skillId, enabled: false };
-          const updated = await callWithAutoEnable<{ id?: string; reviewState?: string; enabled?: boolean }>(
+          const updated = await callWithAutoEnable<ChangedSkill>(
             ctx,
             'mod-skills',
             'skills.governance',
             { ...patch, project },
           );
-          const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'reject' ? 'rejected' : 'approved'));
-          const en = updated.enabled === false ? 'off' : 'on';
-          ctx.write(`${sanitizeDisplayText(updated.id ?? skillId)}: ${rev}, switched ${en}.\n`);
+          ctx.write(changedSkillLine(updated));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1814,16 +1840,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]\n');
           return;
         }
-        const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
-        }>(ctx, 'mod-skills', 'skills.list', { project });
-        if (res.skills.length === 0) { ctx.write('There are no skills yet. `/skills discover` looks for them.\n'); return; }
-        for (const s of res.skills) {
-          const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
-          const en = s.enabled === false ? 'off' : 'on';
-          const where = s.project ? 'this project' : 'all projects';
-          ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
-        }
+        const { skills } = await callWithAutoEnable<{ skills: ListedSkill[] }>(ctx, 'mod-skills', 'skills.list', { project });
+        ctx.write(skillLines(skills, '/skills discover'));
       },
     }),
     defineCommand({
@@ -1834,8 +1852,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
-          ctx.write(`The hook ${sanitizeDisplayText(args[1])} is removed.\n`);
+          const { removed } = await callWithAutoEnable<{ removed?: boolean }>(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
+          ctx.write(changedLine('hook', args[1], removed, 'removed'));
           return;
         }
         if (args[0] === 'add') {
@@ -1912,16 +1930,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('hooks');
           return;
         }
-        const res = await callWithAutoEnable<{
-          rules?: Array<{ id: string; stage: string; toolPattern: string; action: string; runner?: string }>;
-          hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string; runner?: string }>;
-        }>(ctx, 'mod-hooks', 'hooks.list', {});
-        const rules = res.rules ?? res.hooks ?? [];
-        if (rules.length === 0) { ctx.write('There are no hooks yet.\n'); return; }
-        for (const h of rules) {
-          const runnerTag = h.runner && h.runner !== 'pattern' ? ` (${sanitizeDisplayText(h.runner)})` : '';
-          ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}]${runnerTag} ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
-        }
+        const { rules } = await callWithAutoEnable<{ rules: ListedHook[] }>(ctx, 'mod-hooks', 'hooks.list', {});
+        ctx.write(hookLines(rules));
       },
     }),
     defineCommand({
@@ -1946,31 +1956,28 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             { workflowId, from: { sessionId: ctx.sessionId } },
           );
           if (!wait) {
-            ctx.write(`The workflow has started (${sanitizeDisplayText(started.runId)}). /workflows runs shows how it goes.\n`);
+            ctx.write(startedRunLine(started.runId, '/workflows runs'));
             return;
           }
-          const finalRun = await waitForWorkflowRunCompletion(ctx.client, started.runId, started);
-          ctx.write(`The workflow's run ${sanitizeDisplayText(finalRun.runId)}: ${sanitizeDisplayText(stateWords(finalRun.status))}\n`);
+          ctx.write(endedRunLines(await waitForWorkflowRunCompletion(ctx.client, started.runId, started)));
           return;
         }
         if (args[0] === 'runs') {
           const runs = await readWholeList(async (offset) => {
-            const page = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }>; total?: number }>(
+            const page = await callWithAutoEnable<{ runs: ListedRun[]; total?: number }>(
               ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
             );
             return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
           });
-          if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(stateWords(r.status))}]\n`);
+          ctx.write(workflowRunLines(runs));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('workflows');
           return;
         }
-        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string; projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
-        if (res.workflows.length === 0) { ctx.write('There are no workflows yet.\n'); return; }
-        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}${inProject(ctx, w.projectId)}\n`);
+        const { workflows } = await callWithAutoEnable<{ workflows: Array<ListedWorkflow & { projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
+        ctx.write(workflowLines(withProject(workflows, ctx.client.getState().projects)));
       },
     }),
     defineCommand({
@@ -1981,27 +1988,22 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'toggle' && args[1] && args[2]) {
-          await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled: args[2] === 'on' });
-          ctx.write(`The schedule ${sanitizeDisplayText(args[1])} is switched ${args[2] === 'on' ? 'on' : 'off'}.\n`);
+          const enabled = args[2] === 'on';
+          const { ok } = await callWithAutoEnable<{ ok?: boolean }>(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled });
+          ctx.write(changedLine('schedule', args[1], ok, enabled ? 'switched on' : 'switched off'));
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
-          ctx.write(`The schedule ${sanitizeDisplayText(args[1])} is deleted.\n`);
+          const { deleted } = await callWithAutoEnable<{ deleted?: boolean }>(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
+          ctx.write(changedLine('schedule', args[1], deleted, 'deleted'));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{
-          schedules: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
-          defaultTimeZone?: string;
-          areOn?: boolean;
-        }>(ctx, 'mod-schedules', 'schedules.list', {});
-        if (res.schedules.length === 0) { ctx.write('There are no schedules yet.\n'); return; }
-        if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
+        const listed = await callWithAutoEnable<ScheduleList>(ctx, 'mod-schedules', 'schedules.list', {});
+        ctx.write(scheduleLines({ ...listed, schedules: withProject(listed.schedules, ctx.client.getState().projects) }));
       },
     }),
     defineCommand({
@@ -2013,16 +2015,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
           await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], args.slice(2).join(' '));
-          ctx.write(`Sent to ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(sentLine(args[1]));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('channels');
           return;
         }
-        const res = await callWithAutoEnable<{ profiles: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(ctx, 'mod-channels', 'channels.listProfiles', {});
-        if (res.profiles.length === 0) { ctx.write('There are no channels yet.\n'); return; }
-        for (const c of res.profiles) ctx.write(`  [${c.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(c.id)} (${sanitizeDisplayText(c.kind)}) ${sanitizeDisplayText(c.label)}\n`);
+        const { profiles } = await callWithAutoEnable<{ profiles: ListedChannel[] }>(ctx, 'mod-channels', 'channels.listProfiles', {});
+        ctx.write(channelLines(profiles));
       },
     }),
     defineCommand({
@@ -2091,22 +2092,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'open', 'close'] : []),
       async run(args, ctx) {
         if (args[0] === 'open' && args[1]) {
-          const p = await callWithAutoEnable<{ pageId: string; title: string; url: string }>(ctx, 'mod-browser', 'browser.open', { url: args[1], sessionId: ctx.sessionId });
-          ctx.write(`Opened ${sanitizeDisplayText(p.pageId)}: ${sanitizeDisplayText(p.title)} (${sanitizeDisplayText(p.url)})\n`);
+          ctx.write(pageLines([await callWithAutoEnable<OpenPage>(ctx, 'mod-browser', 'browser.open', { url: args[1], sessionId: ctx.sessionId })]));
           return;
         }
         if (args[0] === 'close' && args[1]) {
-          await callWithAutoEnable(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
-          ctx.write(`Closed browser page ${sanitizeDisplayText(args[1])}.\n`);
+          const { closed } = await callWithAutoEnable<{ closed?: boolean }>(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
+          ctx.write(changedLine('page', args[1], closed, 'closed'));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('browser');
           return;
         }
-        const res = await callWithAutoEnable<{ pages: Array<{ pageId: string; title: string; url: string }> }>(ctx, 'mod-browser', 'browser.list', {});
-        if (res.pages.length === 0) { ctx.write('No open browser pages.\n'); return; }
-        for (const p of res.pages) ctx.write(`  ${sanitizeDisplayText(p.pageId)}  ${sanitizeDisplayText(p.title)} (${sanitizeDisplayText(p.url)})\n`);
+        const { pages } = await callWithAutoEnable<{ pages: OpenPage[] }>(ctx, 'mod-browser', 'browser.list', {});
+        ctx.write(pageLines(pages));
       },
     }),
     defineCommand({
@@ -2117,12 +2116,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['status', 'peers'] : []),
       async run(args, ctx) {
         if (args[0] === 'peers') {
-          const res = await callWithAutoEnable<{ peers: Array<{ hostName?: string; dnsName?: string; online?: boolean }> }>(ctx, 'mod-tailscale', 'tailscale.peers', {});
-          for (const p of res.peers) ctx.write(`  ${sanitizeDisplayText(p.hostName ?? p.dnsName ?? 'peer')} (${p.online ? 'online' : 'offline'})\n`);
+          const { peers } = await callWithAutoEnable<{ peers: TailscaleDevice[] }>(ctx, 'mod-tailscale', 'tailscale.peers', {});
+          ctx.write(tailscaleDeviceLines(peers));
           return;
         }
-        const st = await callWithAutoEnable<{ backendState?: string; self?: { dnsName?: string; online?: boolean } }>(ctx, 'mod-tailscale', 'tailscale.status', {});
-        ctx.write(`Tailscale: ${sanitizeDisplayText(st.backendState ?? 'unknown')} | Online: ${String(Boolean(st.self?.online))} | DNS: ${sanitizeDisplayText(st.self?.dnsName ?? '—')}\n`);
+        ctx.write(tailscaleLine(await callWithAutoEnable<TailscaleState>(ctx, 'mod-tailscale', 'tailscale.status', {})));
       },
     }),
     defineCommand({
@@ -2151,9 +2149,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('ssh');
           return;
         }
-        const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
-        if (res.hosts.length === 0) { ctx.write('There are none yet. Add one in the web app under Places, Machines, SSH Hosts.\n'); return; }
-        for (const h of res.hosts) ctx.write(`  ${sanitizeDisplayText(h.id)}  ${sanitizeDisplayText(h.label)} (${sanitizeDisplayText(h.username)}@${sanitizeDisplayText(h.host)}:${h.port})\n`);
+        const { hosts } = await callWithAutoEnable<{ hosts: ListedSshHost[] }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+        ctx.write(sshHostLines(hosts));
       },
     }),
     defineCommand({
@@ -2164,19 +2161,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
         if (args[0] === 'route') {
-          const res = await callWithAutoEnable<{ node: { id: string; label: string; endpoint: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+          const { node } = await callWithAutoEnable<{ node: { label: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
-          ctx.write(res.node ? `The task would go to ${sanitizeDisplayText(res.node.label)}.\n` : 'No machine can take such a task now.\n');
+          ctx.write(machineForTaskLine(node));
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('cluster');
           return;
         }
-        const res = await callWithAutoEnable<{ nodes: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
-        if (res.nodes.length === 0) { ctx.write('No machine shares the work yet.\n'); return; }
-        for (const n of res.nodes) ctx.write(`  ${sanitizeDisplayText(n.id)}  ${sanitizeDisplayText(n.label)}: ${n.online ? 'can be reached' : "can't be reached"}${n.draining ? ', takes no work from the others' : ''}\n`);
+        const { nodes } = await callWithAutoEnable<{ nodes: ListedMachine[] }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
+        ctx.write(machineLines(nodes));
       },
     }),
     defineCommand({
@@ -2371,6 +2367,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('hosts');
             return;
           }
+          const problem = ctx.dataDir === undefined ? undefined : savedHostsProblem(ctx.dataDir);
+          if (problem !== undefined) ctx.write(`${sanitizeDisplayText(problem)}\n`);
           if (ctx.listHosts) {
             const listRes = await ctx.listHosts();
             ctx.write(formatCliHostList(listRes));
@@ -2458,8 +2456,8 @@ function isInsideGitRepo(cwd: string): boolean {
   let cur = resolve(cwd);
   for (;;) {
     const dotGit = join(cur, '.git');
-    // Git passes over an empty folder of this name, as Codex leaves one in /tmp. In a worktree it is a file
-    if (existsSync(join(dotGit, 'HEAD')) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
+    // Codex leaves an empty folder of this name in /tmp. In a worktree it is a file
+    if (isGitDir(dotGit) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
     const parent = dirname(cur);
     if (parent === cur) return false;
     cur = parent;
@@ -2600,15 +2598,22 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     return;
   }
   try {
-    const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[]; dirty?: boolean }>('git.status', { cwd: ctx.cwd });
-    const files = Array.isArray(status?.files) ? status.files : [];
+    const readFiles = async (): Promise<readonly WriteQuitStatusFile[]> => {
+      const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[] }>('git.status', { cwd: ctx.cwd });
+      return Array.isArray(status?.files) ? status.files : [];
+    };
+    const files = await readFiles();
     if (files.length === 0) {
       ctx.write('Nothing has changed, so there is nothing to commit.\n');
       ctx.exit();
       return;
     }
-    if (files.some((f) => f.worktreeStatus !== ' ')) await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
-    const changes = collectWriteQuitChanges(files);
+    const leftOut = files.some((f) => f.worktreeStatus !== ' ')
+      ? (await ctx.client.call<StageResult>('git.stage', { cwd: ctx.cwd, paths: ['.'] })).leftOut
+      : undefined;
+    const toCommit = leftOut ? (await readFiles()).filter((f) => f.indexStatus !== ' ' && f.indexStatus !== '?') : files;
+    if (leftOut && toCommit.length === 0) throw new Error(leftOut);
+    const changes = collectWriteQuitChanges(toCommit);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`Committing ${changes.length} ${changes.length === 1 ? 'file' : 'files'}: ${sanitizeDisplayText(message)}\n`);
     const result = await commitBeforeQuit(ctx, message);
@@ -2619,10 +2624,11 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       return;
     }
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    const done = `${commitDoneLine(result, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
+    const all = leftOut ? { ...result, leftOut: sanitizeDisplayText(leftOut) } : result;
+    const done = `${commitDoneLine(all, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
     if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
     ctx.write(done);
-    ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
+    ctx.exit(leftOut || result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.

@@ -1,10 +1,22 @@
 /** Installing and updating outside programs from the drivers screen. */
 import { beginProgramSetup, followProgramSetup, loadProgramSetups, withNewestVersion, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { DriverId, ProgramSetup } from '@goodvibes/contracts';
+import type { DriverId, DriverStatusRecord, ProgramSetup } from '@goodvibes/contracts';
 import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type DriversScreen = Extract<ActiveWorkspaceModal, { kind: 'drivers' }>;
+
+function showStatuses(screen: DriversScreen, statuses: readonly DriverStatusRecord[]): void {
+  screen.drivers = screen.drivers.map((driver) => {
+    const now = statuses.find(({ id }) => id === driver.id);
+    return now ? { ...driver, installed: now.installed, authenticated: now.authenticated, signInUnknown: now.signInUnknown } : driver;
+  });
+}
+
+/** The service says what the programs are like now: something was added, removed or signed in, here or elsewhere. */
+export function noteDriverStatuses({ activeWorkspaceModal: open }: TuiSessionState, statuses: readonly DriverStatusRecord[]): void {
+  if (open?.kind === 'drivers') showStatuses(open, statuses);
+}
 
 /** One visit to the screen; it has ended when another screen or another host is shown. */
 class Visit {
@@ -43,14 +55,9 @@ class Visit {
       if (setup.job?.status === 'running') void this.follow(setup).catch((err) => this.say(err));
       else if (setup.isLooking) void this.askForNewest(setup).catch(() => {});
     }
-    const { drivers } = await this.client.call<{
-      drivers: ReadonlyArray<{ id: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean }>;
-    }>('drivers.status', { refresh: true });
+    const { drivers } = await this.client.call<{ drivers: readonly DriverStatusRecord[] }>('drivers.status', { refresh: true });
     if (this.isOver()) return;
-    this.screen.drivers = this.screen.drivers.map((driver) => {
-      const now = drivers.find(({ id }) => id === driver.id);
-      return now ? { ...driver, installed: now.installed, authenticated: now.authenticated, signInUnknown: now.signInUnknown } : driver;
-    });
+    showStatuses(this.screen, drivers);
     this.actions.renderNow();
   }
 

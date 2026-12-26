@@ -56,6 +56,10 @@ async function reasonOf(resp: Response): Promise<string> {
   return reason ? `${reason} (HTTP ${resp.status})` : `HTTP ${resp.status}`;
 }
 
+export const notGiven = async (who: string, what: string, resp: Response): Promise<Error> => (
+  new Error(`${who} did not send ${what}: ${await reasonOf(resp)}`)
+);
+
 const refusal = async (who: string, what: string, resp: Response): Promise<Error> => (
   new Error(`${who} did not take ${what}: ${await reasonOf(resp)}`)
 );

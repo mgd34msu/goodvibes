@@ -798,7 +798,13 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         'git.status': () => ({ branch: 'main', dirty: false, totalAdditions: 0, totalDeletions: 0, files: [] }),
         'git.diff': () => ({ diff: '' }),
         'git.worktree.list': () => ({ worktrees: [] }),
-        'github.pr.review': () => ({ id: 99, state: 'APPROVED', url: 'https://github.com/acme/repo/pull/7' }),
+        'git.remotes': () => ({
+          repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, owner: 'acme', repo: 'repo' }],
+        }),
+        'github.pr.list': () => ({ pullRequests: [{ number: 7, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/repo/pull/7' }] }),
+        'github.issues.list': () => ({ issues: [] }),
+        'github.checks': () => ({ checks: [] }),
+        'github.pr.review': () => ({ id: 99,state: 'APPROVED', url: 'https://github.com/acme/repo/pull/7' }),
       },
       fleetState,
     );
@@ -876,15 +882,16 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         await flushMicrotasks();
       });
 
-      const repoInput = rootEl.querySelector('input[placeholder="owner/name"]')!;
+      await act(async () => { await flushMicrotasks(); });
+      await act(async () => findByAriaLabel(rootEl, 'Review #7').click());
       await act(async () => {
-        fireChange(repoInput, 'acme/repo');
-        fireChange(findByAriaLabel(rootEl, 'Number of the pull request'), '7');
         fireChange(findByAriaLabel(rootEl, 'What the review says'), 'APPROVE');
         fireChange(findByAriaLabel(rootEl, 'Text of the review'), 'LGTM!');
       });
+      const reviewForm = rootEl.querySelector('form[data-testid="forge-review-form"]')!;
+      const submit = getReactProps(reviewForm)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        findButtonByText(rootEl, 'Send Review').click();
+        submit({ preventDefault: () => {} });
         await flushMicrotasks();
       });
       expect(client.calls.find((c) => c.method === 'github.pr.review')?.params).toEqual({

@@ -648,6 +648,7 @@ export class ModelCatalogService {
   private readonly providerCaches = new Map<string, ProviderModelsCacheFile>();
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
+  private isDisposed = false;
   private inFlightFullRefresh: Promise<ModelCatalogRefreshResult> | null = null;
   private inFlightModelsDev: Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> | null = null;
   private modelsDevRefreshSeq = 0;
@@ -868,11 +869,18 @@ export class ModelCatalogService {
       ...(list.account ? { account: list.account } : {}),
     };
     this.providerCaches.set(pid, entry);
-    const path = this.getProviderCachePath(pid);
-    if (path) {
-      try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
-    }
+    this.save(this.getProviderCachePath(pid), entry);
     return entry;
+  }
+
+  /** What is still on its way isn't saved any more: with the service, its folder can be gone or belong to the next one. */
+  dispose(): void {
+    this.isDisposed = true;
+  }
+
+  private save(path: string | undefined, saved: ProviderModelsCacheFile | ModelsDevCacheFile): void {
+    if (!path || this.isDisposed) return;
+    try { atomicWriteJson(path, saved); } catch { /* it is fetched again */ }
   }
 
   /** Takes over a list that was just read, so that its models are there at once. */
@@ -1226,10 +1234,7 @@ export class ModelCatalogService {
           fetchedAt: this.now(),
         };
         this.modelsDevCache = renewed;
-        const path = this.getModelsDevCachePath();
-        if (path) {
-          try { atomicWriteJson(path, renewed); } catch { /* non-fatal */ }
-        }
+        this.save(this.getModelsDevCachePath(), renewed);
         return 'not-modified';
       }
       if (!resp.ok) {
@@ -1259,10 +1264,7 @@ export class ModelCatalogService {
         hasInputs: true,
       };
       this.modelsDevCache = nextCache;
-      const path = this.getModelsDevCachePath();
-      if (path) {
-        try { atomicWriteJson(path, nextCache); } catch { /* non-fatal */ }
-      }
+      this.save(this.getModelsDevCachePath(), nextCache);
       return 'fetched';
     } catch {
       return this.modelsDevCache ? 'cache' : 'unavailable';

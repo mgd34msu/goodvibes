@@ -14,7 +14,6 @@ import {
   type RepositoryFinder,
   sayMorePages,
   serviceMoved,
-  ServiceRefusedError,
   signInFor,
   SignInNeededError,
 } from '@goodvibes/contracts';
@@ -30,6 +29,7 @@ import {
   readBoundedJsonStrict,
   requestFromService,
   resolveSafeServiceDestination,
+  serviceRefusal,
   whyServiceFailed,
   type DnsLookupFn,
   type FailedJobMeans,
@@ -230,10 +230,7 @@ export class GitLabForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('GitLab', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('GitLab', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('GitLab', resp, (said) => redactKnownValues(said, [token]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {

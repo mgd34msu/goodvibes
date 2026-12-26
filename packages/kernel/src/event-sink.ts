@@ -40,9 +40,9 @@ import {
   sessionsWithTitle,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
-  type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
+import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
@@ -52,7 +52,7 @@ import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
-import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
@@ -999,11 +999,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
-  }
-
-  getOldestRetainedSeq(): number {
-    const row = this.db.query<{ seq: number | null }, []>('SELECT MIN(seq) AS seq FROM events').get();
-    return row?.seq ?? 0;
   }
 
   private emitLiveEnvelope(liveEnv: EventEnvelope): void {
@@ -2148,49 +2143,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   // Queries & Snapshots
   // -------------------------------------------------------------------------
 
-  readEventsSince(sinceSeq: number, sessionId?: string): { readonly gap: boolean; readonly events: EventEnvelope[] } {
+  readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): ReadEventsSinceResult {
     this.flushStreamingDeltas();
-    const current = this.getCurrentSeq();
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
-      return { gap: true, events: [] };
-    }
-    const archivedThrough = this.getArchivedThroughSeq();
-    if (archivedThrough > 0 && sinceSeq < archivedThrough) {
-      return { gap: true, events: [] };
-    }
-    const oldest = this.getOldestRetainedSeq();
-    if (oldest > 1 && sinceSeq < oldest - 1) {
-      return { gap: true, events: [] };
-    }
-    if (oldest === 0 && current > 0 && sinceSeq < current) {
-      return { gap: true, events: [] };
-    }
-    const rows = sessionId
-      ? this.db.query<
-          { seq: number; event_id: string; ts: number; session_id: string | null; payload_json: string },
-          [number, string]
-        >('SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? AND (session_id IS NULL OR session_id = ?) ORDER BY seq ASC LIMIT 1001')
-          .all(sinceSeq, sessionId)
-      : this.db.query<
-          { seq: number; event_id: string; ts: number; session_id: string | null; payload_json: string },
-          [number]
-        >('SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 1001')
-          .all(sinceSeq);
-
-    if (rows.length > 1000) {
-      return { gap: true, events: [] };
-    }
-
-    return {
-      gap: false,
-      events: rows.map((r) => ({
-        seq: r.seq,
-        eventId: r.event_id,
-        ts: r.ts,
-        ...(r.session_id ? { sessionId: r.session_id } : {}),
-        event: storedEvent(this.db, r.payload_json),
-      })),
-    };
+    return readEventsSince(this.db, sinceSeq, sessionId, mostMissed);
   }
 
   listProjects(): ProjectRecord[] {
@@ -2771,17 +2726,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    * Off-main-thread WAL async cursor replay (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
-  async readEventsSinceAsync(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
+  async readEventsSinceAsync(sinceSeq: number, sessionId?: string, mostMissed?: number): Promise<ReadEventsSinceResult> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
     if (!this.readWorker) {
-      return this.readEventsSince(sinceSeq, sessionId);
+      return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
     try {
-      return await this.readWorker.readEventsSince(sinceSeq, sessionId);
+      return await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
     } catch (err) {
       if (this.closed) throw err;
-      return this.readEventsSince(sinceSeq, sessionId);
+      return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
   }
 

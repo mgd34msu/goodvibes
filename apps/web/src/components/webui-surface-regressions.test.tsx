@@ -1127,29 +1127,40 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
   });
 });
 
-describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR button', () => {
-  test('clicking Load while github.pr.create is in-flight still resets Creating… and notifies on completion', async () => {
+describe('M14: GitHub on the repository of the open project', () => {
+  test('lists load by themselves, also while a pull request is created, and the form is empty once it is there', async () => {
     const { doc, rootEl } = installMiniDom();
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     let resolveCreate!: () => void;
     const createDeferred = new Promise<void>((res) => {
       resolveCreate = res;
     });
-    let listCalls = 0;
+    const pullRequest = { number: 42, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/app/pull/42' };
+    const listed: unknown[] = [];
+    let created: unknown;
 
-    const client = makeMockClient(async (method) => {
+    const client = makeMockClient(async (method, params) => {
       if (method === 'git.status') return { branch: 'feat/test', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] };
       if (method === 'git.diff') return { diff: '' };
       if (method === 'git.worktree.list') return { worktrees: [] };
       if (method === 'git.checkpoint.list') return { checkpoints: [] };
+      if (method === 'git.remotes') {
+        return {
+          branch: 'feat/test',
+          repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, mainBranch: 'trunk', owner: 'acme', repo: 'app' }],
+        };
+      }
       if (method === 'github.pr.create') {
+        created = params;
         await createDeferred;
-        return { number: 42 };
+        return pullRequest;
       }
       if (method === 'github.pr.list') {
-        listCalls += 1;
-        return { pullRequests: [{ number: 42, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/app/pull/42' }] };
+        listed.push(params);
+        return { pullRequests: created ? [pullRequest] : [] };
       }
+      if (method === 'github.issues.list') return { issues: [{ number: 5, title: 'Widget is askew', state: 'open', url: 'https://github.com/acme/app/issues/5' }] };
+      if (method === 'github.checks') return { checks: [{ name: 'build', status: 'completed', conclusion: 'success' }] };
       return {};
     });
 
@@ -1170,38 +1181,33 @@ describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR but
         await flushMicrotasks();
       });
 
-      const repoInput = findInputByPlaceholder(doc.body, 'owner/name');
-      const titleInput = findInputByPlaceholder(doc.body, 'New pull request: title');
-      await act(async () => {
-        fireInputChange(repoInput, 'acme/app');
-        fireInputChange(titleInput, 'Fix widget');
-      });
+      await act(async () => { await flushMicrotasks(); });
+      expect(findInputByPlaceholder(doc.body, 'owner/name').value).toBe('acme/app');
+      expect(doc.body.textContent).toContain('No pull requests.');
+      expect(doc.body.textContent).toContain('#5 Widget is askew');
+      expect(doc.body.textContent).toContain('1 passed');
+      expect(listed).toEqual([{ owner: 'acme', repo: 'app', cursor: '' }]);
 
-      // Start Create PR (stays in-flight)
-      const createBtn = findButton(doc.body, 'Create');
+      const titleInput = findInputByPlaceholder(doc.body, 'New pull request: title');
+      await act(async () => fireInputChange(titleInput, 'Fix widget'));
+      const form = doc.body.querySelector('form[data-testid="forge-new-pull-request"]');
+      const submit = getReactProps(form!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        createBtn.click();
+        submit({ preventDefault: noop });
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain('Creating…');
+      expect(created).toEqual({ owner: 'acme', repo: 'app', title: 'Fix widget', head: 'feat/test', base: 'trunk' });
 
-      // Click Load while Create PR is still in-flight
-      const loadBtn = findButton(doc.body, 'Load');
-      await act(async () => {
-        loadBtn.click();
-        await flushMicrotasks();
-      });
-      expect(listCalls).toBe(1);
-
-      // Now complete Create PR — button MUST reset to "Create PR" and emit success toast!
       await act(async () => {
         resolveCreate();
         await flushMicrotasks();
       });
+      await act(async () => { await flushMicrotasks(); });
       expect(doc.body.textContent).not.toContain('Creating…');
-      expect(findButton(doc.body, 'Create').disabled).toBe(true); // disabled only because title cleared to ''
       expect(titleInput.value).toBe('');
-      expect(notifications.some((n) => n.msg.includes('The pull request is on GitHub') && n.tone === 'success')).toBe(true);
+      expect(doc.body.textContent).toContain('#42 Fix widget');
+      expect(notifications).toEqual([{ msg: 'Created the pull request #42: Fix widget', tone: 'success' }]);
     } finally {
       act(() => root.unmount());
     }
@@ -1327,13 +1333,9 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         return { issues: [...linearIssues] };
       }
       if (method === 'jira.issues.create') {
-        jiraIssues.push({
-          id: 'jira-1',
-          key: 'ENG-202',
-          summary: String(params?.['summary'] ?? ''),
-          status: 'Open',
-        });
-        return { id: 'jira-1' };
+        const issue = { id: 'jira-1', key: 'ENG-202', summary: String(params?.['summary'] ?? ''), status: 'Open' };
+        jiraIssues.push(issue);
+        return issue;
       }
       if (method === 'jira.issues.search') {
         return { issues: [...jiraIssues] };
@@ -1376,13 +1378,16 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         await flushMicrotasks();
       });
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Project, such as'), 'ENG');
+        fireInputChange(findInputByPlaceholder(doc.body, 'Project, as ENG'), 'ENG');
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
       });
+      const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes('New Issue on Jira'));
+      const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        findButton(doc.body, 'Create Issue').click();
+        submit({ preventDefault: noop });
         await flushMicrotasks();
       });
+      await act(async () => { await flushMicrotasks(); });
       expect(doc.body.textContent).toContain('ENG-202');
       expect(doc.body.textContent).toContain('Audit mobile layout');
     } finally {
@@ -1554,6 +1559,9 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
       if (method === 'git.diff') return { diff: '' };
       if (method === 'git.worktree.list') return { worktrees: [] };
       if (method === 'git.checkpoint.list') return { checkpoints: [] };
+      if (method === 'git.remotes') {
+        return { repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, owner: 'acme', repo: 'app' }] };
+      }
       if (method === 'github.pr.list') {
         return { pullRequests: [{ number: 7, title: 'Improve a11y', state: 'open', url: 'https://github.com/acme/app/pull/7' }] };
       }
@@ -1599,14 +1607,9 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
         );
         await flushMicrotasks();
       });
-      await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'owner/name'), 'acme/app');
-      });
-      await act(async () => {
-        findButton(doc.body, 'Load').click();
-        await flushMicrotasks();
-      });
-      expect(doc.body.querySelector('button[aria-label="Open pull request #7"]')).not.toBeNull();
+      await act(async () => { await flushMicrotasks(); });
+      expect(findButton(doc.body, '#7 Improve a11y')).toBeDefined();
+      expect(doc.body.querySelector('button[aria-label="Review #7"]')).not.toBeNull();
     } finally {
       act(() => root.unmount());
     }

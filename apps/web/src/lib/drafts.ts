@@ -1,7 +1,19 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
-import { isOfService, keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, withBrowserStore } from './safe-browser.ts';
+import {
+  alsoForget,
+  EDITED_PREFIX,
+  forgetDraft,
+  hasSignedOutSince,
+  SENT_PREFIX,
+  SERVICE_PREFIX,
+  serviceOf,
+  storedIn,
+  TEXT_PREFIX,
+  withFiles,
+} from './kept-drafts.ts';
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export interface DraftFile {
   readonly id: string;
@@ -33,11 +45,22 @@ export interface FilesOnTheWay {
   readonly stop: () => void;
 }
 
+/** A message of the conversation or of its queue that is being changed. */
+export interface Edited {
+  readonly text: string;
+  /** It waited in the queue when that was begun. It has the same id there and in the conversation. */
+  readonly isQueued: boolean;
+  /** It is on its way into a branch. */
+  readonly isBusy?: boolean | undefined;
+}
+
 /** What was written in a session and isn't in the conversation yet. */
 interface Draft {
   /** What stands in the message box. */
   readonly text: string;
   readonly files: readonly DraftFile[];
+  /** By the ids of the messages. */
+  readonly edited: Readonly<Record<string, Edited>>;
   /** What was sent off. Each goes out once the one before it has arrived. */
   readonly sending: readonly Sending[];
   /** How far the first of them is. */
@@ -65,12 +88,9 @@ interface Conversation {
   readonly queued: readonly Pick<QueuedMessageRecord, 'id' | 'content'>[];
 }
 
-const TEXT_PREFIX = 'gv_draft:';
-const SENT_PREFIX = 'gv_sent:';
-const SERVICE_PREFIX = 'gv_draft_for:';
 /** Begins the key of what is typed while there is no session yet. */
 const BEFORE_SESSION = 'new:';
-const NOTHING: Draft = { text: '', files: [], sending: [] };
+const NOTHING: Draft = { text: '', files: [], edited: {}, sending: [] };
 
 const joined = (texts: readonly string[]): string => texts.filter(Boolean).join('\n');
 /** The text of all of it. What was sent off is kept as well until it has arrived. */
@@ -87,20 +107,25 @@ const notShownIn = new Map<string, readonly string[]>();
 const begun = new WeakSet<Sending>();
 const listeners = new Set<() => void>();
 
-/** Runs one request on the kept files. Undefined where the browser keeps none. */
-function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
-  return withBrowserStore('goodvibes-drafts', 'files', mode, run);
-}
-
 function put(key: string, draft: Draft): void {
   drafts.set(key, draft);
   for (const listener of listeners) listener();
 }
 
+/** Nothing is under way any more on a page that has just been loaded. */
+function editedIn(key: string): Draft['edited'] {
+  const kept = JSON.parse(safeGetLocalStorage(EDITED_PREFIX + key) ?? '{}') as Draft['edited'];
+  return Object.fromEntries(Object.entries(kept).map(([id, { text, isQueued }]) => [id, { text, isQueued }]));
+}
+
 function draftOf(key: string): Draft {
   const known = drafts.get(key);
   if (known) return known;
-  const draft: Draft = { ...NOTHING, text: safeGetLocalStorage(TEXT_PREFIX + key) ?? '' };
+  const draft: Draft = {
+    ...NOTHING,
+    text: safeGetLocalStorage(TEXT_PREFIX + key) ?? '',
+    edited: editedIn(key),
+  };
   drafts.set(key, draft);
   const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((files) => {
     if (files?.length && loads.get(key) === load) change(key, (now) => ({ ...now, files: [...files, ...now.files] }));
@@ -109,13 +134,17 @@ function draftOf(key: string): Draft {
   return draft;
 }
 
+/** Nothing is left of what was kept before when it can't be written. */
+function keep(name: string, text: string): void {
+  if (text === '' || !safeSetLocalStorage(name, text)) safeRemoveLocalStorage(name);
+}
+
 function change(key: string, next: (now: Draft) => Draft): void {
   const before = draftOf(key);
   const draft = next(before);
   const text = allText(draft);
-  if (text !== allText(before) && (text === '' || !safeSetLocalStorage(TEXT_PREFIX + key, text))) {
-    safeRemoveLocalStorage(TEXT_PREFIX + key);
-  }
+  if (text !== allText(before)) keep(TEXT_PREFIX + key, text);
+  if (draft.edited !== before.edited) keep(EDITED_PREFIX + key, Object.keys(draft.edited).length > 0 ? JSON.stringify(draft.edited) : '');
   const files = allFiles(draft);
   const kept = allFiles(before);
   if (files.length !== kept.length || files.some((file, i) => file !== kept[i])) {
@@ -128,7 +157,7 @@ function change(key: string, next: (now: Draft) => Draft): void {
 }
 
 /** What was sent off stands in the box again, before what was typed since. */
-const takeBack = (draft: Draft): Draft => ({ text: allText(draft), files: allFiles(draft), sending: [], failure: draft.failure });
+const takeBack = (draft: Draft): Draft => ({ ...draft, text: allText(draft), files: allFiles(draft), sending: [], onTheWay: undefined });
 
 /** What was written before there was a session goes on in the one that is there now. */
 function moveDraft(from: string, to: string, service: string | undefined): void {
@@ -137,6 +166,7 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
   noteService(to, service);
   change(from, () => NOTHING);
   change(to, (now) => ({
+    ...now,
     text: joined([now.text, draft.text]),
     files: [...now.files, ...draft.files],
     sending: [...now.sending, ...draft.sending],
@@ -150,11 +180,13 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
  * that nothing of it is lost, before what was written there.
  * @param sessionId none when no session could be made for it
  */
-export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure }: {
+export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure, sentAt }: {
   readonly text: string;
   readonly files?: readonly DraftFile[] | undefined;
   readonly failure: string | undefined;
+  readonly sentAt: number;
 }): void {
+  if (hasSignedOutSince(sentAt)) return;
   const key = sessionId ?? `${BEFORE_SESSION}${hostId}`;
   if (sessionId !== undefined) noteService(sessionId, service);
   // What got no answer stays the first, so that it is still known as the message it was
@@ -198,7 +230,13 @@ export function endSending(sending: Sending, done: 'message' | 'command' | undef
     if (!done) return { ...takeBack(now), failure };
     const behind = now.sending.filter((one) => one !== sending);
     if (behind[0] && !behind.some((one) => begun.has(one))) begun.add(next = behind[0]);
-    return { text: now.text, files: done === 'command' ? [...sending.files, ...now.files] : now.files, sending: behind };
+    return {
+      ...now,
+      files: done === 'command' ? [...sending.files, ...now.files] : now.files,
+      sending: behind,
+      onTheWay: undefined,
+      failure: undefined,
+    };
   });
   return next;
 }
@@ -264,25 +302,17 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   })));
 }
 
-function forgetDraft(sessionId: string): void {
-  loads.delete(sessionId);
-  unanswered.set(sessionId, undefined);
-  for (const prefix of [TEXT_PREFIX, SENT_PREFIX, SERVICE_PREFIX]) safeRemoveLocalStorage(prefix + sessionId);
-  void withFiles('readwrite', (store) => store.delete(sessionId));
-  put(sessionId, NOTHING);
-}
-
-/** What the names that begin with `prefix` go on with. */
-function storedIn(prefix: string): readonly string[] {
-  try {
-    return Object.keys(window.localStorage).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-  } catch {
-    // No storage, so nothing is kept in it.
-    return [];
+alsoForget((sessionId) => {
+  if (sessionId === undefined) {
+    loads.clear();
+    unanswered.clear();
+    for (const key of [...drafts.keys()]) put(key, NOTHING);
+  } else {
+    loads.delete(sessionId);
+    unanswered.set(sessionId, undefined);
+    put(sessionId, NOTHING);
   }
-}
-
-const serviceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
+});
 
 /** Notes the service whose session something was written in. */
 function noteService(sessionId: string, service: string | undefined): void {
@@ -291,15 +321,10 @@ function noteService(sessionId: string, service: string | undefined): void {
   else safeSetLocalStorage(SERVICE_PREFIX + sessionId, service);
 }
 
-/** The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of. */
-export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean): void {
-  if (isOfService(client.getState().serviceId, { service: serviceOf(sessionId) }, hasOthers)) forgetDraft(sessionId);
-}
-
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
-  const kept = new Set([...storedIn(TEXT_PREFIX), ...storedIn(SENT_PREFIX), ...withFile].filter((key) => !key.startsWith(BEFORE_SESSION)));
+  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
   for (const sessionId of storedIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) noteService(sessionId, undefined);
   try {
     const all = [...kept].map((sessionId) => ({ sessionId, service: serviceOf(sessionId) }));
@@ -307,15 +332,6 @@ export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' |
   } catch {
     // An older service can't say.
   }
-}
-
-/** For a sign-out. */
-export function forgetAllDrafts(): void {
-  loads.clear();
-  unanswered.clear();
-  for (const prefix of [TEXT_PREFIX, SENT_PREFIX, SERVICE_PREFIX]) for (const key of storedIn(prefix)) safeRemoveLocalStorage(prefix + key);
-  void withFiles('readwrite', (store) => store.clear());
-  for (const key of [...drafts.keys()]) put(key, NOTHING);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -330,6 +346,10 @@ export interface SessionDraft extends Draft {
   readonly startSending: (how: Omit<Sending, 'id' | 'text' | 'files'>) => Sending | undefined;
   /** Why a message came back, once. */
   readonly takeFailure: () => string | undefined;
+  /** Keeps what a message is changed to, until that is done. */
+  readonly setEdited: (messageId: string, edited: Edited) => void;
+  /** @param sent what was done with it, so that anything typed since stays */
+  readonly endEdited: (messageId: string, sent?: string) => void;
 }
 
 let messageCount = 0;
@@ -380,8 +400,8 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
     const write = (next: (now: Draft) => Draft): void => {
       const before = draftOf(key);
       change(key, next);
-      const { text, files } = draftOf(key);
-      if (sessionId !== undefined && (text !== before.text || files !== before.files)) noteService(sessionId, service);
+      const { text, files, edited } = draftOf(key);
+      if (sessionId !== undefined && (text !== before.text || files !== before.files || edited !== before.edited)) noteService(sessionId, service);
     };
     return {
       setText: (action: SetStateAction<string>) => write((now) => ({ ...now, text: valueOf(action, now.text) })),
@@ -402,6 +422,11 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
         const { failure } = draftOf(key);
         if (failure !== undefined) change(key, (now) => ({ ...now, failure: undefined }));
         return failure;
+      },
+      setEdited: (messageId: string, one: Edited): void => write((now) => ({ ...now, edited: { ...now.edited, [messageId]: one } })),
+      endEdited: (messageId: string, sent?: string): void => {
+        const { [messageId]: one, ...others } = draftOf(key).edited;
+        if (one && (sent === undefined || one.text === sent)) write((now) => ({ ...now, edited: others }));
       },
     };
   }, [key, sessionId, service]);

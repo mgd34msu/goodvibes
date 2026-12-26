@@ -406,13 +406,14 @@ export class InboundMailSupervisor {
     return trimmed;
   }
 
-  startPolling(intervalMs: number, tick: (signal: AbortSignal) => Promise<void>): void {
+  /** The first time comes with `whenStarted`, without it only after `intervalMs`. */
+  startPolling(intervalMs: number, tick: (signal: AbortSignal) => Promise<void>, whenStarted?: Promise<void>): void {
     this.stop();
     this.stopped = false;
     const gen = ++this.pollGen;
     const clamped = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
     let inFlight = false;
-    this.pollTimer = setInterval(() => {
+    const poll = (): void => {
       if (inFlight || this.stopped || gen !== this.pollGen) return;
       inFlight = true;
       const tickAc = new AbortController();
@@ -435,8 +436,10 @@ export class InboundMailSupervisor {
           }
           inFlight = false;
         });
-    }, clamped);
+    };
+    this.pollTimer = setInterval(poll, clamped);
     unrefTimer(this.pollTimer);
+    void whenStarted?.then(poll, () => {});
   }
 
   stop(): void {

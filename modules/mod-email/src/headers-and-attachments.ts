@@ -89,6 +89,8 @@ export interface EmailTransportOptions {
   /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
   readonly onMailsChanged?: (() => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
+  /** Resolves when the start is over. The mailboxes are asked for the first time then. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;

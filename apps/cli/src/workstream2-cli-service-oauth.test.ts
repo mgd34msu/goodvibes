@@ -630,7 +630,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       return { ok: true };
     });
 
-    // 1. Default loopback daemon emits clear warning on stdout + stderr
+    // 1. Default loopback daemon emits a clear warning once, on stderr
     let loopOut = '';
     let loopErr = '';
     const resLoop = await handleDaemonManagementCommand({
@@ -643,10 +643,10 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       errOut: (s) => { loopErr += s; },
     });
     expect(resLoop).toEqual({ kind: 'handled', exitCode: 0 });
-    expect(loopOut).toContain('Warning:');
-    expect(loopOut).toContain('works only on this computer');
-    expect(loopOut).toContain('goodvibes daemon --hostname 0.0.0.0');
-    expect(loopErr).toContain('works only on this computer');
+    expect(loopOut).toContain('PAIR-1234');
+    expect(loopOut).not.toContain('Warning:');
+    expect(loopErr.match(/works only on this computer/g)).toHaveLength(1);
+    expect(loopErr).toContain('goodvibes daemon --hostname 0.0.0.0');
 
     // 2. JSON output includes `warning` field when loopback
     let jsonOut = '';

@@ -1028,9 +1028,9 @@ export async function handleDaemonManagementCommand(input: {
       out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
     } else {
       if (loopbackWarning) {
-        errOut(`${loopbackWarning}\n`);
+        errOut(`${loopbackWarning}\n\n`);
       }
-      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n${loopbackWarning ? `\n${loopbackWarning}\n` : ''}\n${stripAllAnsi(qr.ascii)}\n`);
+      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
     }
     return 0;
   }

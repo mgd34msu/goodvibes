@@ -46,6 +46,7 @@ export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, re
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
+export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
@@ -208,13 +209,13 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
-export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
-export { forgetOpenFile, makeOpenFile } from './open-file.ts';
+export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+export { forgetOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
   stillRunning, withChildren, type SeenProcess,

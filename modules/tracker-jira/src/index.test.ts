@@ -239,7 +239,7 @@ describe('tracker-jira', () => {
       },
     );
     await svcVaultPat.searchIssues({ jql: 'project = OPS' });
-    expect(capturedAuthHeaders[0]).toBe(`Bearer ${vaultPat}`);
+    expect(new Set(capturedAuthHeaders)).toEqual(new Set([`Bearer ${vaultPat}`]));
 
     // Vault Basic Auth uses vault JIRA_EMAIL and ignores ambient JIRA_EMAIL
     const svcVaultBasic = new JiraTrackerService(
@@ -257,7 +257,7 @@ describe('tracker-jira', () => {
       },
     );
     await svcVaultBasic.searchIssues({ jql: 'project = OPS' });
-    expect(capturedAuthHeaders[1]).toBe(`Basic ${Buffer.from(`owner@corp.example:${vaultPat}`).toString('base64')}`);
+    expect(capturedAuthHeaders.at(-1)).toBe(`Basic ${Buffer.from(`owner@corp.example:${vaultPat}`).toString('base64')}`);
   });
 
   test('hasVaultKey fails closed on unresolved JIRA_BASE_URL and jira_issues enforces caller/known session checks without polluting exposure', async () => {

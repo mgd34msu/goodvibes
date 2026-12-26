@@ -2950,8 +2950,8 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
       ctx.registerRpc({
         method: 'secrets.setAll',
         riskClass: 'admin',
-        description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to',
-        inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1)) }),
+        description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to. null removes one.',
+        inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1).nullable()) }),
         handler: async ({ secrets }) => {
           store.setAll(secrets);
           const keys = Object.keys(secrets);

@@ -1619,7 +1619,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     const queuedTrayAfterEdit = rootEl.querySelector('section[aria-label="Messages waiting to be sent"]')!;
-    const queueInput = queuedTrayAfterEdit.querySelector('input')!;
+    const queueInput = queuedTrayAfterEdit.querySelector('textarea')!;
     await act(async () => {
       changeInput(queueInput, 'Updated follow-up prompt');
       await flushMicrotasks();

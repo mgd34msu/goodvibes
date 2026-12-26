@@ -3,7 +3,6 @@ import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
   DriverId,
-  EventEnvelope,
   FleetNodeRecord,
   MessageRecord,
   PermissionMode,
@@ -15,6 +14,7 @@ import type {
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } from '@goodvibes/contracts/search-text';
 import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandbox';
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
+import type { ReadEventsSinceResult } from './events-since.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 import type { TornText } from './torn-texts.ts';
 import { matchOfWord, type NextWord } from './word-index.ts';
@@ -26,11 +26,6 @@ export interface SearchSessionsAndMessagesResult {
     readonly sessionTitle: string;
     readonly message: MessageRecord;
   }>;
-}
-
-export interface ReadEventsSinceResult {
-  readonly gap: boolean;
-  readonly events: EventEnvelope[];
 }
 
 export interface WorkerShellSnapshotData {
@@ -77,6 +72,7 @@ export type ReadWorkerRequest =
       readonly dbPath: string;
       readonly sinceSeq: number;
       readonly sessionId?: string | undefined;
+      readonly mostMissed?: number | undefined;
     }
   | {
       readonly kind: 'sessionDetail';
@@ -458,14 +454,8 @@ export class SqliteReadWorkerClient {
     return resp;
   }
 
-  async readEventsSince(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
-    const resp = await this.dispatch((id) => ({
-      kind: 'readEventsSince',
-      id,
-      dbPath: this.dbPath,
-      sinceSeq,
-      ...(sessionId !== undefined ? { sessionId } : {}),
-    }));
+  async readEventsSince(sinceSeq: number, sessionId?: string, mostMissed?: number): Promise<ReadEventsSinceResult> {
+    const resp = await this.dispatch((id) => ({ kind: 'readEventsSince', id, dbPath: this.dbPath, sinceSeq, sessionId, mostMissed }));
     if (resp.kind !== 'readEventsSince') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }

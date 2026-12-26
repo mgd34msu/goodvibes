@@ -1,10 +1,22 @@
+import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+/** Vite calls a function of its own around each `import()`, with the files that it needs. Here it calls `importPart`. */
+const partFiles: Plugin = {
+  name: 'goodvibes:part-files',
+  apply: 'build',
+  enforce: 'pre',
+  load: {
+    filter: { id: /^\0vite\/preload-helper\.js$/ },
+    handler: () => `export { importPart as __vitePreload } from ${JSON.stringify(fileURLToPath(new URL('src/lib/part-files.ts', import.meta.url)))};`,
+  },
+};
 
 export default defineConfig({
   // The page finds its files next to it, so that it also opens under an address with a path.
   base: './',
-  plugins: [react()],
+  plugins: [partFiles, react()],
   server: {
     host: '127.0.0.1',
     port: 4879,
@@ -15,6 +27,8 @@ export default defineConfig({
     sourcemap: true,
     target: 'es2022',
     assetsInlineLimit: 0,
+    // Vite leaves a part that needs no other file without a list
+    modulePreload: { resolveDependencies: (part, needed) => (needed.length > 0 ? needed : [part]) },
     rolldownOptions: {
       output: {
         codeSplitting: {

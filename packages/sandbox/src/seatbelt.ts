@@ -260,7 +260,7 @@ export function buildSeatbeltRules(
     ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
     ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
   ].map((e) => e.path);
-  const runLater = runLaterPlaces(realHome, 'macos');
+  const runLater = runLaterPlaces(realHome, 'macos', extra?.extraRwBinds);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     // RubyGems puts everything into `~/.gem` as soon as that is there, and no longer where it has it so far. So that one can't

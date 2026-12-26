@@ -318,7 +318,7 @@ export function buildLandlockWrappedCommand(
     ...collectRelocatedSensitiveEnvPaths(realHome || rawHome),
     ...otherBrowserFolders(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])]),
   ];
-  const runLater = runLaterPlaces(realHome, 'linux');
+  const runLater = runLaterPlaces(realHome, 'linux', options.extraRwBinds);
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
     ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),

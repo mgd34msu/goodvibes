@@ -292,7 +292,7 @@ export function wrapContainedCommand(
     // Only the start files that aren't closed as a whole: a cover to read from would open them again.
     const closed = new Set(expandedDeniedTargets);
     const isClosed = (path: string): boolean => isInOneOf(path, closed);
-    const runLater = runLaterPlaces(realHome, seatbelt ? 'macos' : 'linux').filter(({ path }) => !isClosed(path));
+    const runLater = runLaterPlaces(realHome, seatbelt ? 'macos' : 'linux', options.extraRwBinds).filter(({ path }) => !isClosed(path));
     const expandedWriteDeniedTargets = [...expandedDeniedTargets, ...expandBwrapTargets(runLater.map(({ path }) => path))];
     const isWorktreeExemptProductHome = (d: string, target: string, isV4Wt: boolean): boolean =>
       isV4Wt
@@ -702,7 +702,7 @@ export function wrapContainedCommand(
           existingNestedRoDirSet.add(roPath);
         }
       }
-      const isInsideExistingNestedRoDir = (candidate: string): boolean => isInOneOf(candidate, existingNestedRoDirSet);
+      const isInsideExistingNestedRoDir = remembered((candidate) => isInOneOf(candidate, existingNestedRoDirSet));
       const isStrictlyInsideExistingNestedRoDir = (candidate: string): boolean => isStrictlyInsideAnyRoot(candidate, existingNestedRoDirSet);
       const nonexistentNestedRoPaths = [...new Set(
         safeExtraRoPaths.filter((roPath) =>
@@ -854,7 +854,7 @@ export function wrapContainedCommand(
           sensitiveDirCoverSet.add(spec.target);
         }
       }
-      const isInsideSensitiveDirCover = (candidate: string): boolean => isInOneOf(candidate, sensitiveDirCoverSet);
+      const isInsideSensitiveDirCover = remembered((candidate) => isInOneOf(candidate, sensitiveDirCoverSet));
 
       const overlayDirs = new Map<string, string | null>();
       // Folders on the way to something that is read-only for this command, which all exist: a mount of the folder on itself
@@ -943,11 +943,10 @@ export function wrapContainedCommand(
         let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
-          const source = ancSt ? resolveOverlaySourceDir(anc) : null;
-          if (canNotBeCovered(nextStep) || canNotBeCovered(ancSt) || source === null) {
-            if (!overlayDirs.has(anc)) overlayDirs.set(anc, source);
-          } else {
-            foldersOnTheWay.add(anc);
+          if (!overlayDirs.has(anc)) {
+            const source = ancSt ? resolveOverlaySourceDir(anc) : null;
+            if (canNotBeCovered(nextStep) || canNotBeCovered(ancSt) || source === null) overlayDirs.set(anc, source);
+            else foldersOnTheWay.add(anc);
           }
           nextStep = ancSt;
         }

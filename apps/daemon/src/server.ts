@@ -63,6 +63,7 @@ import {
   shortenCrashFile,
   StandInFolders,
   untilSandboxIsKnown,
+  useAgentFolders,
   verifyHomeCustody,
   whyNoRoom,
   writeFileAtomic,
@@ -1275,6 +1276,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    cleanupRefs.forgetAgentFolders = useAgentFolders(() => programAccounts.agentFolders());
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
       programAccounts.noteWhatReferencesAreFor();

@@ -8,10 +8,12 @@ import {
   hasLineBreak,
   isNotReadable,
   type ListPage,
+  nameRepository,
   notEncrypted,
   notEntered,
   readListPage,
   RefusedError,
+  type RepositoryFinder,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
@@ -566,6 +568,7 @@ export interface GitLabModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
 }
 
 export function createGitLabForgeModule(
@@ -697,15 +700,17 @@ export function createGitLabForgeModule(
       });
       ctx.registerTool?.({
         name: 'gitlab_mrs',
-        description: 'List GitLab merge requests for a project path (group/repo), 100 at a time.',
+        description: 'List GitLab merge requests, 100 at a time: of the project you work in, or of another one with projectPath (group/repo).',
         riskClass: 'network',
         inputSchema: z.object({
-          projectPath: z.string().min(3).max(256),
+          projectPath: z.string().min(3).max(256).optional(),
           state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`.slice(0, 120),
+        activityLabel: (i) => {
+          const { projectPath } = i as { readonly projectPath?: string };
+          return `Listing GitLab MRs${projectPath ? ` (${projectPath})` : ''}`.slice(0, 120);
+        },
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -728,12 +733,13 @@ export function createGitLabForgeModule(
               isError: true,
             };
           }
-          const p = i as { projectPath: string; state?: GitLabMergeRequestState; cursor?: string };
-          const page = await service.pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor ?? '');
+          const p = i as { projectPath?: string; state?: GitLabMergeRequestState; cursor?: string };
+          const { projectPath } = await nameRepository('gitlab', p, ['projectPath'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
           const mrs = page.items;
           const output = (mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)') + sayMorePages(page);
           if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `gitlab:${p.projectPath.trim()}`, output);
+            recordRead(effectiveSessionId, `gitlab:${projectPath.trim()}`, output);
           }
           return { output, detail: `${mrs.length} MRs` };
         },

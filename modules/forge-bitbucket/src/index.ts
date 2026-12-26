@@ -9,10 +9,12 @@ import {
   hasLineBreak,
   KEEPS_NO_KEYS,
   type ListPage,
+  nameRepository,
   notEncrypted,
   notEntered,
   readListPage,
   RefusedError,
+  type RepositoryFinder,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
@@ -421,7 +423,14 @@ export interface BitbucketModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
 }
+
+/** What the call of a tool says it works on, when the repository is named. */
+const labelOf = (what: string, input: unknown): string => {
+  const { workspace, repoSlug } = input as { readonly workspace?: string; readonly repoSlug?: string };
+  return `Listing Bitbucket ${what}${workspace && repoSlug ? ` (${workspace}/${repoSlug})` : ''}`.slice(0, 120);
+};
 
 export function createBitbucketForgeModule(
   service = new BitbucketForgeService(),
@@ -573,17 +582,15 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_prs',
-        description: 'List Bitbucket pull requests for workspace/repoSlug, 50 at a time.',
+        description: 'List Bitbucket pull requests, 50 at a time: of the project you work in, or of another one with workspace and repoSlug.',
         riskClass: 'network',
         inputSchema: z.object({
-          workspace: z.string().min(1).max(100),
-          repoSlug: z.string().min(1).max(100),
+          workspace: z.string().min(1).max(100).optional(),
+          repoSlug: z.string().min(1).max(100).optional(),
           state: z.enum(['OPEN', 'MERGED', 'DECLINED', 'SUPERSEDED', 'ALL']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Bitbucket PRs (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => labelOf('PRs', i),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -606,28 +613,27 @@ export function createBitbucketForgeModule(
               isError: true,
             };
           }
-          const p = i as { workspace: string; repoSlug: string; state?: BitbucketPullRequestState; cursor?: string };
-          const page = await service.pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
+          const p = i as { workspace?: string; repoSlug?: string; state?: BitbucketPullRequestState; cursor?: string };
+          const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfPullRequests(workspace, repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:${workspace.trim()}/${repoSlug.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });
 
       ctx.registerTool?.({
         name: 'bitbucket_issues',
-        description: 'List Bitbucket issues for workspace/repoSlug, 50 at a time.',
+        description: 'List Bitbucket issues, 50 at a time: of the project you work in, or of another one with workspace and repoSlug.',
         riskClass: 'network',
         inputSchema: z.object({
-          workspace: z.string().min(1).max(100),
-          repoSlug: z.string().min(1).max(100),
+          workspace: z.string().min(1).max(100).optional(),
+          repoSlug: z.string().min(1).max(100).optional(),
           state: z.enum(['new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Bitbucket issues (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => labelOf('issues', i),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -650,11 +656,12 @@ export function createBitbucketForgeModule(
               isError: true,
             };
           }
-          const p = i as { workspace: string; repoSlug: string; state?: string; cursor?: string };
-          const page = await service.pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor ?? '');
+          const p = i as { workspace?: string; repoSlug?: string; state?: string; cursor?: string };
+          const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfIssues(workspace, repoSlug, p.state ?? 'open', p.cursor ?? '');
           const issues = page.items;
           const output = (issues.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:issues:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:issues:${workspace.trim()}/${repoSlug.trim()}`, output);
           return { output, detail: `${issues.length} issues` };
         },
       });

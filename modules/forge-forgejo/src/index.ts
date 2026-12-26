@@ -10,10 +10,12 @@ import {
   isBranchName,
   isNotReadable,
   type ListPage,
+  nameRepository,
   notEncrypted,
   notEntered,
   readListPage,
   RefusedError,
+  type RepositoryFinder,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
@@ -419,6 +421,7 @@ export interface ForgejoModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
 }
 
 export function createForgejoModule(
@@ -554,17 +557,18 @@ export function createForgejoModule(
       });
       ctx.registerTool?.({
         name: 'forgejo_prs',
-        description: 'List Forgejo/Gitea pull requests for owner/repo, 50 at a time.',
+        description: 'List Forgejo/Gitea pull requests, 50 at a time: of the project you work in, or of another one with owner and repo.',
         riskClass: 'network',
         inputSchema: z.object({
-          owner: z.string().min(1).max(100),
-          repo: z.string().min(1).max(100),
+          owner: z.string().min(1).max(100).optional(),
+          repo: z.string().min(1).max(100).optional(),
           state: z.enum(['open', 'closed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => {
+          const { owner, repo } = i as { readonly owner?: string; readonly repo?: string };
+          return `Listing Forgejo PRs${owner && repo ? ` (${owner}/${repo})` : ''}`.slice(0, 120);
+        },
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -587,12 +591,13 @@ export function createForgejoModule(
               isError: true,
             };
           }
-          const p = i as { owner: string; repo: string; state?: ForgejoListState; cursor?: string };
-          const page = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor ?? '');
+          const p = i as { owner?: string; repo?: string; state?: ForgejoListState; cursor?: string };
+          const { owner, repo } = await nameRepository('forgejo', p, ['owner', 'repo'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfPullRequests(owner, repo, p.state ?? 'open', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) {
-            recordRead(effectiveSessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, output);
+            recordRead(effectiveSessionId, `forgejo:${owner.trim()}/${repo.trim()}`, output);
           }
           return { output, detail: `${prs.length} PRs` };
         },

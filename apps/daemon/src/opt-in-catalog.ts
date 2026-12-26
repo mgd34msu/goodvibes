@@ -15,6 +15,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type ProjectResolver,
+  type RepositoryFinder,
   type SecretChanges,
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
@@ -622,6 +623,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
   readonly githubForge?: GitHubForgeService | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
@@ -1842,6 +1844,7 @@ export function createDefaultOptInCatalog(deps: {
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
@@ -1855,6 +1858,7 @@ export function createDefaultOptInCatalog(deps: {
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
@@ -1868,6 +1872,7 @@ export function createDefaultOptInCatalog(deps: {
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),
@@ -1881,6 +1886,7 @@ export function createDefaultOptInCatalog(deps: {
           isNonOwnerSession: deps.isNonOwnerSession,
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId,
+          findRepository: deps.findRepository,
         },
       ));
     }),

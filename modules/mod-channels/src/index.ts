@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { actingChat, type ActingChat, defineModule, type GoodVibesModule, RefusedError, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -27,13 +27,13 @@ import {
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { errorText, movedText, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { errorText, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
-import { extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs,validateExtendedChannelTarget, type ExtendedChannelKind } from './extended-adapters.ts';
+import { extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget, type ExtendedChannelKind, type ExtendedChannelSecretStorePort } from './extended-adapters.ts';
 import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
@@ -252,6 +252,8 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
 const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
 
 const notReadFromManager = (key: string): Error => new Error(`${key} points to an entry in a password manager, and that entry could not be read.`);
+
+const noAppSecret = (): Error => new Error(noneSaved('app secret for WhatsApp', 'WHATSAPP_APP_SECRET'));
 
 const CHANNEL_IS_GONE = 'This channel no longer exists.';
 
@@ -2061,10 +2063,8 @@ export class ChannelManager implements MessageTaker {
       options?.resolvedAppSecret?.trim()
       || this.lookupSecret('WHATSAPP_APP_SECRET')
       || this.lookupSecret('whatsapp.appSecret');
-    if (!appSecret) throw new Error('WHATSAPP_APP_SECRET is not configured');
-    if (isUnresolvedSecretRef(appSecret)) {
-      throw new Error('WHATSAPP_APP_SECRET is an external secret reference; use ingestWhatsAppWebhookAsync or supply resolvedAppSecret');
-    }
+    if (!appSecret) throw noAppSecret();
+    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const { id, sender, content, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -2091,11 +2091,7 @@ export class ChannelManager implements MessageTaker {
     if (!profile || profile.kind !== 'whatsapp') throw new Error(CHANNEL_IS_GONE);
     if (!profile.enabled) throw switchedOff(profile);
     let appSecret = options?.resolvedAppSecret?.trim();
-    if (appSecret) {
-      if (isUnresolvedSecretRef(appSecret)) {
-        throw new Error('WHATSAPP_APP_SECRET contains an unresolved secret reference');
-      }
-    } else {
+    if (!appSecret) {
       let lastErr: unknown;
       for (const key of ['WHATSAPP_APP_SECRET', 'whatsapp.appSecret'] as const) {
         try {
@@ -2112,10 +2108,8 @@ export class ChannelManager implements MessageTaker {
         throw lastErr;
       }
     }
-    if (!appSecret) throw new Error('WHATSAPP_APP_SECRET is not configured');
-    if (isUnresolvedSecretRef(appSecret)) {
-      throw new Error('WHATSAPP_APP_SECRET contains an unresolved secret reference');
-    }
+    if (!appSecret) throw noAppSecret();
+    if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
     for (const message of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
@@ -2983,8 +2977,8 @@ export class ChannelManager implements MessageTaker {
   }
 
   /**
-   * Replay a dead-lettered message. Enforces destination-changed guard: if the channel's target
-   * changed since the original failure, requires explicit `toCurrent: true`.
+   * Sends a message that did not arrive once more. When the channel has another address than when it was written, it
+   * goes there only with `toCurrent`: the person may have meant it for whoever was at the former one.
    */
   async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
     if (this.disposed) {
@@ -3000,9 +2994,7 @@ export class ChannelManager implements MessageTaker {
     const profile = this.getRawProfile(item.channelId);
     if (!profile) throw new Error(CHANNEL_IS_GONE);
     if (hashChannelTarget(profile.target) !== item.originalTargetHash && !options?.toCurrent) {
-      throw new Error(
-        `Refused DLQ replay for "${dlqId}": destination target for channel "${item.channelId}" changed since original failure. Pass toCurrent: true to confirm sending to the new destination.`,
-      );
+      throw new RefusedError('CHANNEL_MOVED', `"${profile.label}" has had another address since this message was written.`);
     }
     this.dlqReplayInFlight.add(dlqId);
     try {
@@ -3084,7 +3076,7 @@ export function createChannelsModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-    readonly secretStore?: ChannelSecretStorePort | undefined;
+    readonly secretStore?: (ChannelSecretStorePort & ExtendedChannelSecretStorePort) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly ircTransport?: IrcTransportFn | undefined;
@@ -3147,28 +3139,15 @@ export function createChannelsModule(
       });
       options?.onReady?.(getManager());
       void getManager().restoreEnabledListeners().catch(() => {});
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        // Fail closed: ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner channels.`,
-          );
-        }
-        if (effectiveSessionId && getManager().hasSessionVerifier() && !getManager().isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
+      const chatFor = (sessionId: string | undefined): ActingChat => actingChat(sessionId, {
+        caller: options?.resolveCallerSessionId?.(),
+        isLedFromChannel: options?.isNonOwnerSession,
+        isKnown: (id) => !getManager().hasSessionVerifier() || getManager().isVerifiedSession(id),
+      }, 'your channels');
+      const assertOwnerSession = (sessionId?: string): string | undefined => {
+        const chat = chatFor(sessionId);
+        if (chat.refusal !== undefined) throw new Error(chat.refusal);
+        return chat.sessionId;
       };
       ctx.registerRpc({
         method: 'channels.upsertProfile',
@@ -3188,7 +3167,7 @@ export function createChannelsModule(
           quarantineNonOwner: z.boolean().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('channels.upsertProfile');
+          assertOwnerSession();
           return getManager().upsertProfile(p);
         },
       });
@@ -3198,7 +3177,7 @@ export function createChannelsModule(
         description: 'List configured messaging channel profiles (with webhook/bot secrets masked)',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerSession('channels.listProfiles');
+          assertOwnerSession();
           return { profiles: getManager().listProfiles() };
         },
       });
@@ -3208,7 +3187,7 @@ export function createChannelsModule(
         description: 'Remove a messaging channel profile and its encrypted target secret',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.removeProfile');
+          assertOwnerSession();
           return { removed: getManager().removeProfile(p.id) };
         },
       });
@@ -3218,7 +3197,7 @@ export function createChannelsModule(
         description: 'Create the one-time code that adds the account it is sent from to a Slack, Discord or open WhatsApp channel (replaces an earlier code)',
         inputSchema: z.object({ channelId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.createAccountCode');
+          assertOwnerSession();
           return getManager().createAccountCode(p.channelId);
         },
       });
@@ -3234,7 +3213,7 @@ export function createChannelsModule(
           externalMessageId: z.string().max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('channels.receiveInbound', p.sessionId);
+          assertOwnerSession(p.sessionId);
           try {
             return getManager().receiveInbound(p);
           } catch (err) {
@@ -3254,7 +3233,7 @@ export function createChannelsModule(
           allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.pollTelegram', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           return {
             messages: await getManager().pollTelegramUpdates(p.channelId, cleanSessionId, {
               quarantineNonOwner: p.quarantineNonOwner,
@@ -3269,7 +3248,7 @@ export function createChannelsModule(
         description: 'Send a text of any length through an enabled channel profile, in as many messages as it needs. What does not arrive is kept in the dead letters.',
         inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1) }),
         handler: async (p, call) => {
-          assertOwnerSession('channels.send');
+          assertOwnerSession();
           return outcomeOf(await getManager().send(p.channelId, p.text, { stop: call?.signal }));
         },
       });
@@ -3284,7 +3263,7 @@ export function createChannelsModule(
           offset: z.number().int().min(0).optional(),
         }).optional(),
         handler: async (p) => {
-          assertOwnerSession('channels.dlq.list');
+          assertOwnerSession();
           const { dlq } = getManager();
           return { items: dlq.list(p?.status, p?.channelId, p?.limit, p?.offset), total: dlq.count(p?.status, p?.channelId) };
         },
@@ -3292,10 +3271,10 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.dlq.replay',
         riskClass: 'admin',
-        description: 'Replay a dead-lettered channel message (requires toCurrent: true if target changed)',
+        description: 'Send a message that did not arrive once more (with toCurrent: true, when the channel has another address by now)',
         inputSchema: z.object({ id: z.string().min(1), toCurrent: z.boolean().optional() }),
         handler: async (p, call) => {
-          assertOwnerSession('channels.dlq.replay');
+          assertOwnerSession();
           return outcomeOf(await getManager().replayDeadLetter(p.id, { toCurrent: p.toCurrent, stop: call?.signal }));
         },
       });
@@ -3305,7 +3284,7 @@ export function createChannelsModule(
         description: 'Inspect per-channel health status and consecutive failure counters',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerSession('channels.health.list');
+          assertOwnerSession();
           return { health: getManager().health.listAll() };
         },
       });
@@ -3322,7 +3301,7 @@ export function createChannelsModule(
           offset: z.number().int().min(0).optional(),
         }).optional(),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.delegated.list', p?.sessionId);
+          const cleanSessionId = assertOwnerSession(p?.sessionId);
           const manager = getManager();
           return {
             reviews: manager.listDelegatedReviews(p?.state, cleanSessionId, p),
@@ -3340,7 +3319,7 @@ export function createChannelsModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.delegated.resolve', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           return getManager().resolveDelegatedReview(p.id, p.decision, cleanSessionId);
         },
       });
@@ -3356,7 +3335,7 @@ export function createChannelsModule(
           allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.telegram.startPolling', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           getManager().startTelegramPolling(p.channelId, { ...p, sessionId: cleanSessionId });
           return { started: true };
         },
@@ -3367,7 +3346,7 @@ export function createChannelsModule(
         description: 'Stop a background Telegram polling loop',
         inputSchema: z.object({ channelId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.telegram.stopPolling');
+          assertOwnerSession();
           return { stopped: getManager().stopTelegramPolling(p.channelId) };
         },
       });
@@ -3381,7 +3360,7 @@ export function createChannelsModule(
           signatureHeader: z.string().min(1),
         }),
         handler: async (p) => {
-          assertOwnerSession('channels.slack.verifyWebhook');
+          assertOwnerSession();
           return { valid: await getManager().verifySlackRequestAsync(p.timestampSec, p.rawBody, p.signatureHeader) };
         },
       });
@@ -3395,7 +3374,7 @@ export function createChannelsModule(
           challenge: z.string().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('channels.whatsapp.verifyChallenge');
+          assertOwnerSession();
           const challenge = await getManager().verifyWhatsAppGetChallengeAsync(p.mode, p.token, p.challenge);
           return { valid: challenge !== null, ...(challenge !== null ? { challenge } : {}) };
         },
@@ -3432,7 +3411,7 @@ export function createChannelsModule(
           allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.slack.startSocket', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startSlackSocketMode(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
           return { started: true };
         },
@@ -3443,7 +3422,7 @@ export function createChannelsModule(
         description: 'Stop an active Slack Socket Mode listener for a configured Slack channel',
         inputSchema: z.object({ channelId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.slack.stopSocket');
+          assertOwnerSession();
           return { stopped: getManager().stopSlackSocketMode(p.channelId) };
         },
       });
@@ -3457,7 +3436,7 @@ export function createChannelsModule(
           allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.discord.startGateway', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startDiscordGateway(p.channelId, cleanSessionId, { allowedSenderIds: p.allowedSenderIds });
           return { started: true };
         },
@@ -3468,7 +3447,7 @@ export function createChannelsModule(
         description: 'Stop an active Discord Gateway v10 WebSocket listener for a configured Discord channel',
         inputSchema: z.object({ channelId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.discord.stopGateway');
+          assertOwnerSession();
           return { stopped: getManager().stopDiscordGateway(p.channelId) };
         },
       });
@@ -3478,7 +3457,7 @@ export function createChannelsModule(
         description: 'Start ntfy NDJSON stream subscriber for a configured ntfy channel',
         inputSchema: z.object({ channelId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.ntfy.startSubscriber', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           await getManager().startNtfySubscriber(p.channelId, cleanSessionId);
           return { started: true };
         },
@@ -3489,7 +3468,7 @@ export function createChannelsModule(
         description: 'Stop an active ntfy NDJSON stream subscriber for a configured ntfy channel',
         inputSchema: z.object({ channelId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('channels.ntfy.stopSubscriber');
+          assertOwnerSession();
           return { stopped: getManager().stopNtfySubscriber(p.channelId) };
         },
       });
@@ -3504,7 +3483,7 @@ export function createChannelsModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('channels.whatsapp.ingestWebhook', p.sessionId);
+          const cleanSessionId = assertOwnerSession(p.sessionId);
           return {
             messages: await getManager().ingestWhatsAppWebhookAsync(p.channelId, p.rawBody, p.signatureHeader, cleanSessionId),
           };
@@ -3518,27 +3497,8 @@ export function createChannelsModule(
         inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).describe('Of any length. A long text arrives as several messages.') }),
         activityLabel: (input) => `Sending message to channel ${(input as { channelId?: string }).channelId ?? ''}`,
         execute: async (input, toolCtx) => {
-          const toolSessionId = (toolCtx?.sessionId ?? '').trim();
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-          if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused channel_send: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const sid = toolSessionId || callerSessionId;
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused channel_send: non-owner / peer-exposed session cannot send messages on owner channels.',
-              isError: true,
-            };
-          }
-          if (sid && getManager().hasSessionVerifier() && !getManager().isVerifiedSession(sid)) {
-            return {
-              output: `Refused channel_send: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
+          const { refusal } = chatFor(toolCtx?.sessionId?.trim() || undefined);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const p = input as { channelId: string; text: string };
           const { delivered, error, isStopped } = await getManager().send(p.channelId, p.text, { stop: toolCtx?.signal });
           if (delivered) return { output: `Delivered to ${p.channelId}`, isError: false };

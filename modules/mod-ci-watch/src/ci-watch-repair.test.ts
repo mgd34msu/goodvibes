@@ -10,7 +10,6 @@ import {
   CiWatchService,
   createCiWatchModule,
   formatFailingCheckSummary,
-  parseGitHubRemoteSlug,
 } from './index.ts';
 
 /** The first push that a command in `/repo` shows. */
@@ -42,10 +41,6 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     expect(detectCiPushInCommand('git push --dry-run origin main')).toBeNull();
     // The folder that a subshell goes to doesn't count for what comes after it
     expect(detectCiPushInCommand('(cd unknown) && git push origin main')).toEqual({ kind: 'push', remote: 'origin', branch: 'main' });
-
-    expect(parseGitHubRemoteSlug('git@github.com:acme/goodvibes.git')).toEqual({ owner: 'acme', repo: 'goodvibes' });
-    expect(parseGitHubRemoteSlug('https://github.com/acme/goodvibes')).toEqual({ owner: 'acme', repo: 'goodvibes' });
-    expect(parseGitHubRemoteSlug('https://gitlab.com/acme/other.git')).toBeNull();
   });
 
   test('buildCiRepairPrompt frames untrusted CI evidence, bounds huge logs, and scopes to contract goal', () => {
@@ -513,22 +508,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     }
   });
 
-  test('regression: parseGitHubRemoteSlug rejects . and .. path segments so autoMintFromCommand fails closed without throwing', async () => {
-    for (const invalidUrl of [
-      'https://github.com/../repo',
-      'https://github.com/./repo',
-      'https://github.com/owner/..',
-      'https://github.com/owner/.',
-      'https://github.com/owner/..git',
-      'https://github.com/owner/...git',
-      'git@github.com:../repo.git',
-      'git@github.com:./repo.git',
-      'ssh://git@github.com/owner/..',
-      'ssh://git@github.com/../repo',
-    ]) {
-      expect(parseGitHubRemoteSlug(invalidUrl)).toBeNull();
-    }
-
+  test('a push to an address that leads out of its owner is not watched', async () => {
     const db = new Database(':memory:');
     const repoDir = mkdtempSync(join(tmpdir(), 'gv-ci-a5r5-'));
     try {
@@ -546,47 +526,7 @@ describe('mod-ci-watch auto-mint, hardened repair prompt, and continuation ledge
     }
   });
 
-  test('regressions: parseGitHubRemoteSlug blocks URL authority confusion/query/fragment/backslash/traversal and isSafeRemoteName rejects . and .. remotes', async () => {
-    // 1. Finding 4 [P2]: HTTP/HTTPS/SSH authority confusion, query, fragment, backslash, non-default port, traversal, and malformed paths MUST return null
-    for (const maliciousUrl of [
-      'https://evil.com?@github.com/owner/repo',
-      'https://evil.com#@github.com/owner/repo',
-      'https://evil.com\\@github.com/owner/repo',
-      'http://evil.com?@github.com/owner/repo.git',
-      'ssh://git@evil.com?@github.com/owner/repo.git',
-      'ssh://git@evil.com#@github.com/owner/repo.git',
-      'ssh://git@evil.com\\@github.com/owner/repo.git',
-      'https://github.com/owner/repo?foo=1',
-      'https://github.com/owner/repo#frag',
-      'https://github.com/owner/repo?',
-      'https://github.com/owner/repo#',
-      'https://github.com/owner/repo/../other',
-      'https://github.com/owner/./repo',
-      'https://github.com/owner/repo/extra',
-      'https://github.com/owner',
-      'https://github.com:8443/owner/repo',
-      'https://github.com/owner/repo\\evil',
-      'ssh://other@github.com/owner/repo.git',
-      'ssh://git:pass@github.com/owner/repo.git',
-      'git@github.com:owner/repo?foo=1',
-      'git@github.com:owner/repo#frag',
-      'git@github.com:owner/repo\\evil',
-      'git@github.com:/owner/repo.git',
-    ]) {
-      expect(parseGitHubRemoteSlug(maliciousUrl)).toBeNull();
-    }
-
-    // Legitimate GitHub remotes continue to parse cleanly
-    expect(parseGitHubRemoteSlug('git@github.com:acme/widgets.git')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('git@github.com:acme/widgets')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('ssh://git@github.com/acme/widgets.git')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('ssh://git@github.com/acme/widgets')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('https://github.com/acme/widgets.git')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('https://github.com/acme/widgets/')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('https://user@github.com/acme/widgets.git/')).toEqual({ owner: 'acme', repo: 'widgets' });
-    expect(parseGitHubRemoteSlug('http://GITHUB.COM/Acme/Widgets.git')).toEqual({ owner: 'Acme', repo: 'Widgets' });
-
-    // 2. Finding 8 [P3]: `.` and `..` are local paths, not remote names, so local pushes are skipped cleanly
+  test('a push to a local folder is not taken for one to a remote', async () => {
     expect(detectCiPushInCommand('git push . HEAD:main && git push origin main')).toEqual({
       kind: 'push',
       remote: 'origin',

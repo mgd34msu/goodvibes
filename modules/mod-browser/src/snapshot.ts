@@ -369,7 +369,8 @@ const NAME_HELPER = `function cssEscapeIdent(val) {
     const parentLabel = el.closest && el.closest('label');
     if (parentLabel && parentLabel.textContent) pushPart(parentLabel.textContent);
 
-    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+    const isEmpty = el.firstChild === null;
+    const txt = isEmpty ? '' : (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
     if (txt) pushPart(txt.slice(0, 120));
 
     const tag = (el.tagName || '').toLowerCase();
@@ -382,7 +383,7 @@ const NAME_HELPER = `function cssEscapeIdent(val) {
     const selfAlt = el.getAttribute('alt');
     if (selfAlt) pushPart(selfAlt);
 
-    if (typeof el.querySelectorAll === 'function') {
+    if (!isEmpty && el.firstElementChild !== null && typeof el.querySelectorAll === 'function') {
       try {
         const imgs = el.querySelectorAll('img[alt], input[type="image"][alt]');
         for (const img of imgs) {
@@ -457,22 +458,24 @@ export const collectPageScript = (maxChars: number): string => `(() => {
   }
 
   // Each element is looked at once for all the controls in it, so that a page with thousands of them is read quickly.
+  // Which one of its kind an element is in the one around it, or 0 for the only one.
   const siblingNumbers = new Map();
   function selectorPart(el) {
     const tag = el.tagName.toLowerCase();
     const container = el.parentElement || (el.parentNode && el.parentNode.children ? el.parentNode : null);
     if (!container) return tag;
-    let known = siblingNumbers.get(container);
-    if (!known) {
-      known = { count: new Map(), number: new Map() };
-      for (const child of Array.from(container.children)) {
-        const number = (known.count.get(child.tagName) || 0) + 1;
-        known.count.set(child.tagName, number);
-        known.number.set(child, number);
+    if (container.children.length > 1 && !siblingNumbers.has(el)) {
+      const first = new Map();
+      const count = new Map();
+      for (const child of container.children) {
+        const number = (count.get(child.tagName) || 0) + 1;
+        count.set(child.tagName, number);
+        if (number === 1) first.set(child.tagName, child);
+        if (number === 2) siblingNumbers.set(first.get(child.tagName), 1);
+        siblingNumbers.set(child, number === 1 ? 0 : number);
       }
-      siblingNumbers.set(container, known);
     }
-    const part = known.count.get(el.tagName) > 1 ? tag + ':nth-of-type(' + known.number.get(el) + ')' : tag;
+    const part = siblingNumbers.get(el) ? tag + ':nth-of-type(' + siblingNumbers.get(el) + ')' : tag;
     // At the top of a shadow root, where nothing above it can be named.
     return !el.parentElement && container.nodeType === 11 && container.host ? part + ':not(* > *)' : part;
   }
@@ -597,8 +600,6 @@ export const collectPageScript = (maxChars: number): string => `(() => {
     if (!root) return;
     const nodes = root.querySelectorAll('*');
     for (const el of nodes) {
-      if (visited.has(el)) continue;
-      visited.add(el);
       if (el.shadowRoot) {
         const shadowText = view.hidden ? '' : textInShadow(el.shadowRoot);
         if (shadowText) shadowTexts.push(shadowText);

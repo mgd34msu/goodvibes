@@ -388,6 +388,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'git.commit.state': SCOPED_READ_FORBIDDEN,
   'git.commit.stop': SCOPED_WRITE_FORBIDDEN,
   'git.diff': SCOPED_READ_FORBIDDEN,
+  'git.remotes': SCOPED_READ_FORBIDDEN,
   'git.revertFile': SCOPED_WRITE_FORBIDDEN,
   'git.revertHunk': SCOPED_WRITE_FORBIDDEN,
   'git.stage': SCOPED_WRITE_FORBIDDEN,

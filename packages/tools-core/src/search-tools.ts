@@ -149,7 +149,7 @@ export async function grepFiles(input: GrepInput, search: (glob: string | undefi
 /** When there is enough, the others are only counted, for as long again as it took and at least so long. */
 export const COUNTED_ON_MS = 100;
 
-class Enough {
+export class Enough {
   private readonly began = performance.now();
   private since: number | undefined;
 
@@ -162,7 +162,7 @@ class Enough {
   }
 }
 
-interface SearchedFolder {
+export interface SearchedFolder {
   /** The folder of the workspace it is in, and its own real path. */
   readonly root: string;
   readonly dir: string;
@@ -182,7 +182,7 @@ interface NotReached {
 }
 
 /** The folder that is asked for, or all of the workspace. One that can't be reached is noted. */
-function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined, { unreadable, missing }: NotReached, closed: readonly string[] = []): readonly SearchedFolder[] {
+export function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined, { unreadable, missing }: NotReached, closed: readonly string[] = []): readonly SearchedFolder[] {
   const first = assertWithinWorkspace(roots.primaryRoot, '.');
   const inRoot = (root: string, asked: string, file?: string): SearchedFolder => {
     const at = file === undefined ? asked : dirname(asked);
@@ -218,10 +218,10 @@ function foldersOf(roots: ResolvedWorkspaceRoots, dir: string | undefined, { unr
   }
 }
 
-const shownIn = (folder: SearchedFolder, path: string): string => (path === '.' ? folder.shownAs.replace(/(?<=.)\/$/, '') || '.' : folder.shownAs + path);
+export const shownIn = (folder: SearchedFolder, path: string): string => (path === '.' ? folder.shownAs.replace(/(?<=.)\/$/, '') || '.' : folder.shownAs + path);
 
 /** One that may not be opened is noted. */
-function openedFolder(folder: SearchedFolder, unreadable: string[]): HeldFolder | undefined {
+export function openedFolder(folder: SearchedFolder, unreadable: string[]): HeldFolder | undefined {
   try {
     return openFolder(folder.dir);
   } catch (err) {
@@ -240,7 +240,7 @@ function isFolder(path: string): boolean {
   }
 }
 
-const OFFSET = z.number().int().nonnegative().optional();
+export const OFFSET = z.number().int().nonnegative().optional();
 
 async function findHere({ pattern, dir, offset = 0, maxResults = FILES_AT_ONCE }: GlobInput, ctx: ToolExecutionContext): Promise<FoundFiles | string> {
   const roots = resolveWorkspaceRoots(ctx);
@@ -311,12 +311,15 @@ interface Search {
 }
 
 /** Whether a file is known to hold passwords or keys, or is in a place that commands can't read either. */
-function isSensitiveIn(folder: SearchedFolder, path: string): boolean {
+export function isSensitiveIn(folder: SearchedFolder, path: string): boolean {
   const real = join(folder.dir, path);
   return isSensitiveWorkspaceFilePath(relative(folder.root, real).replaceAll('\\', '/')) || (folder.closed.size > 0 && isInOneOf(real, folder.closed));
 }
 
-const openIn = (folder: SearchedFolder, path: string) => (): number => openInPlace(join(folder.dir, path));
+/** Whether what is asked for may be read at all. */
+export const mayBeSearched = (folder: SearchedFolder): boolean => (!folder.file && folder.dir === folder.root) || !isSensitiveIn(folder, folder.file ?? '_');
+
+export const openIn = (folder: SearchedFolder, path: string) => (): number => openInPlace(join(folder.dir, path));
 
 /** Searches the file that `open` gives, which is certain to be the one with this path. */
 async function searchIn(folder: SearchedFolder, file: SearchedFile, open: () => number, wanted: Wanted, search: Search, pace: SearchPace): Promise<void> {
@@ -501,7 +504,7 @@ async function searchHere(program: string | null, input: GrepInput, named: strin
     const found = new Found({ offset, maxResults: maxMatches });
     return {
       found,
-      folders: folders.filter((folder) => (!folder.file && folder.dir === folder.root) || !isSensitiveIn(folder, folder.file ?? '_')),
+      folders: folders.filter(mayBeSearched),
       unreadable: [...unreached],
       partlySearched: [],
       isAtLeast: false,

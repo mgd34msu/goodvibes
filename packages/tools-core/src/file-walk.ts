@@ -158,6 +158,8 @@ export interface LeftOut {
   readonly unreadable: string[];
   /** Folders that are hidden, or hold what is made or installed, unless the pattern names them. */
   readonly unnamed: string[];
+  /** Is told of each file and folder that isn't searched because it is hidden or ignored. */
+  readonly onIgnored?: (() => void) | undefined;
 }
 
 export const UNNAMED_AT_MOST = 1_000;
@@ -229,7 +231,7 @@ function isToSearch(name: string, path: string, isFolder: boolean, fits: boolean
 export async function* walkFiles(
   top: HeldFolder,
   pattern: PathPattern,
-  { unreadable, unnamed }: LeftOut,
+  { unreadable, unnamed, onIgnored }: LeftOut,
   signal: AbortSignal,
   isLeftOut: (path: string) => boolean = () => false,
   rules?: TextRules,
@@ -255,7 +257,8 @@ export async function* walkFiles(
         const path = at ? `${at}/${name}` : name;
         if (isFolder ? below.length > 0 : fits) {
           const isSearched = !ignored || !rules || isToSearch(name, path, isFolder, fits, ignored, rules.named);
-          if (isSearched && !isLeftOut(isFolder ? `${path}/` : path)) left.push(isFolder ? { name, path, below } : { name, path });
+          if (!isSearched) onIgnored?.();
+          else if (!isLeftOut(isFolder ? `${path}/` : path)) left.push(isFolder ? { name, path, below } : { name, path });
         } else if (isUnnamed && unnamed.length < UNNAMED_AT_MOST) {
           unnamed.push(path);
         }

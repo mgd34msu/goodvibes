@@ -1,7 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   assertSafePublicHttpsUrlResolved,
-  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
@@ -9,6 +8,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { movedText, refusalOf, refusalSaid } from './refusals.ts';
+import { socketAddress } from './socket-address.ts';
 
 export interface SlackSocketEnvelope {
   readonly envelope_id?: string | undefined;
@@ -223,23 +223,7 @@ export class SlackSocketModeClient {
         const { text } = refusalSaid('Slack', said);
         throw said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said) ? new SlackFatalAuthError(text) : new Error(text);
       }
-      const parsed = new URL(data.url);
-      if (parsed.username || parsed.password) {
-        throw new Error('Refused Slack Socket Mode URL containing embedded credentials');
-      }
-      if (parsed.protocol !== 'wss:') throw new Error(`Refused non-TLS Slack Socket Mode URL: ${parsed.protocol}`);
-      if (isRestrictedHost(parsed.hostname)) {
-        throw new Error(`Refused restricted host in Slack Socket Mode URL: ${parsed.hostname}`);
-      }
-      const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
-      if (
-        host !== 'slack-msgs.com'
-        && !host.endsWith('.slack-msgs.com')
-        && host !== 'slack.com'
-        && !host.endsWith('.slack.com')
-      ) {
-        throw new Error(`Refused non-Slack Socket Mode hostname: ${parsed.hostname}`);
-      }
+      const parsed = socketAddress('Slack', data.url, ['slack-msgs.com', 'slack.com']);
       if (!this.options.webSocketFactory || this.options.dnsLookupFn !== undefined) {
         const httpsEquivalent = `https://${parsed.host}${parsed.pathname}${parsed.search}`;
         await assertSafePublicHttpsUrlResolved(httpsEquivalent, this.options.dnsLookupFn);

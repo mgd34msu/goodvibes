@@ -343,16 +343,32 @@ export class Ignored {
     const tops = [workspace, ...(repository && !repository.isOfHome ? [repository.top] : [])].filter((top) => isPathAtOrInside(folder, top));
     let at = tops.reduce((highest, one) => (one.length < highest.length ? one : highest), folder);
     for (const name of relative(at, folder).split('/').filter(Boolean)) {
-      const held = openedAbove(at);
-      try {
-        place = await place.inside(basename(at), held, ['.git', ...IGNORE_LISTS].filter((list) => held?.has(list)).map((list) => ({ name: list })), pace);
-      } finally {
-        held?.close();
-      }
+      place = await place.into(at, pace);
       at = join(at, name);
     }
     return place;
   }
+
+  /** `inside`, for a folder that is not open. */
+  async into(folder: string, pace: SearchPace): Promise<Ignored> {
+    const held = openedAbove(folder);
+    try {
+      return await this.inside(basename(folder), held, ['.git', ...IGNORE_LISTS].filter((list) => held?.has(list)).map((list) => ({ name: list })), pace);
+    } finally {
+      held?.close();
+    }
+  }
+}
+
+/** Whether a file below a folder is left out, or a folder on the way to it. */
+export async function isFileIgnored(folder: string, path: string, pace: SearchPace): Promise<boolean> {
+  let place = await Ignored.above(folder, folder, pace);
+  const names = path.split('/');
+  for (const [i, name] of names.entries()) {
+    place = await place.into(join(folder, ...names.slice(0, i)), pace);
+    if (place.leavesOut(name, i < names.length - 1)) return true;
+  }
+  return false;
 }
 
 /** What is in a folder that can't be opened may be searched all the same. */

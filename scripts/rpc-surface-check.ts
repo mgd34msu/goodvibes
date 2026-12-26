@@ -329,6 +329,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'git.commit.state': 'ui',
   'git.commit.stop': 'ui',
   'git.diff': 'ui',
+  'git.remotes': 'agent',
   'git.revertFile': 'ui',
   'git.revertHunk': 'ui',
   'git.stage': 'ui',

@@ -640,6 +640,8 @@ export interface RpcAuthPolicy {
 export interface RpcCall {
   /** Aborted when the person stops the call. Only a call whose handler has asked for it can be stopped. */
   readonly signal: AbortSignal;
+  /** From here on what was asked for is done, and stopping comes too late. */
+  readonly goesThrough: () => void;
 }
 
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
@@ -681,6 +683,8 @@ export interface ModuleToolRegistration {
       readonly workspaceRoot: string;
       readonly sessionId: string;
       readonly signal?: AbortSignal | undefined;
+      /** Shows at the call, in one line, how far the tool is, and since when, where the time matters. */
+      readonly onProgress?: ((said: string, since?: number) => void) | undefined;
       /** Puts a new file into the project, wherever the session may write. */
       readonly saveFile?: ((path: string, bytes: Uint8Array) => { readonly ok: true } | { readonly ok: false; readonly error: string }) | undefined;
     },

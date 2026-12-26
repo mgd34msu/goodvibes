@@ -31,6 +31,8 @@ import {
   RPC_PARTS_PATH,
   RPC_RESEND_WITHIN_MS,
   SOCKET_FILES_CHARS,
+  STOPPED_CODE,
+  StoppedError,
   unrefTimer,
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   WsClientFrameSchema,
@@ -937,7 +939,7 @@ export class ModuleRegistry {
       } catch (error) {
         return {
           ok: false,
-          code: 'INTERNAL_ERROR',
+          code: error instanceof StoppedError ? STOPPED_CODE : 'INTERNAL_ERROR',
           message: error instanceof Error ? error.message : String(error),
           status: 500,
         };

@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { writeFileAtomic } from './fs-safety.ts';
 import { openFolder } from './held-folder.ts';
 import { listStandInRoots, pathEntryLstat, resolveRealOrParent } from './paths.ts';
 import { processName } from './process-start.ts';
@@ -22,7 +23,7 @@ function currentStart(): string {
 /** Tells a folder from another one of the same name. The number of its disk can change when the computer is started again. */
 const idOf = (st: BigIntStats): string => `${st.ino}:${st.birthtimeNs}`;
 
-/** Makes a folder where nothing is, and says which one it is. What a program would make for its owner only is made that way. */
+/** Makes a folder and says which one it is, or nothing when it is there by now. What a program would make for its owner only is made that way. */
 function makeFolder(path: string): string | undefined {
   const above = openFolder(resolveRealOrParent(dirname(path)));
   try {
@@ -39,6 +40,60 @@ function makeFolder(path: string): string | undefined {
   }
 }
 
+/** Where a file for one command goes, or nothing when no folder is there for it. */
+function nextFile(homeDir: string, kind: string): string | undefined {
+  const root = listStandInRoots(homeDir)[0];
+  ownName ??= processName(process.pid);
+  if (!root || !ownName) return undefined;
+  nextNumber += 1;
+  return join(root, `${ownName}${kind}${nextNumber}`);
+}
+
+function isWritten(file: string, text: string): boolean {
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Makes these folders, and gives back the ones that it couldn't make. What is to be made is noted before, so that the empty ones
+ * don't stay for ever, whenever GoodVibes or the computer stops. Without a note none is made.
+ */
+function makeFolders(homeDir: string, folders: readonly string[]): readonly string[] {
+  const note = nextFile(homeDir, MADE);
+  const start = currentStart();
+  if (note === undefined || !start) return folders;
+  const made: Record<string, string | null> = Object.fromEntries(folders.map((folder) => [folder, null]));
+  const save = (): void => writeFileAtomic(note, JSON.stringify({ start, made }));
+  try {
+    save();
+  } catch {
+    return folders;
+  }
+  const failed: string[] = [];
+  for (const folder of folders) {
+    let id: string | undefined;
+    try {
+      id = makeFolder(folder);
+    } catch {
+      failed.push(folder);
+    }
+    if (id === undefined) delete made[folder];
+    else made[folder] = id;
+  }
+  try {
+    if (Object.keys(made).length > 0) save();
+    else unlinkSync(note);
+  } catch {
+    // The first one still names them.
+  }
+  return failed;
+}
+
 /**
  * Gets everything ready for a command under these rules, and says how `sandbox-exec` is told about them. They are in a file:
  * macOS has one megabyte for the arguments and the environment of a program together, and the command may need all of that. The
@@ -46,40 +101,15 @@ function makeFolder(path: string): string | undefined {
  *
  * A folder above a closed place has to be there. A command can't make the closed place, but it could make the whole folder
  * somewhere else, with that place in it, and give it its name: for the rules that is the same as a new, empty one. So the ones
- * that are missing are made, and nothing can take their place.
+ * that are missing are made, and nothing can take their place. One that can't be made, such as on a full disk, is closed as a
+ * whole.
  */
 export function startSeatbelt(homeDir: string, { rules, missingAbove }: SeatbeltRules): { readonly args: readonly string[]; readonly end: () => void } {
-  const root = listStandInRoots(homeDir)[0];
-  ownName ??= processName(process.pid);
-  const write = (kind: string, text: string): string | undefined => {
-    if (!root || !ownName) return undefined;
-    nextNumber += 1;
-    const file = join(root, `${ownName}${kind}${nextNumber}`);
-    try {
-      mkdirSync(root, { recursive: true, mode: 0o700 });
-      writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
-      return file;
-    } catch {
-      return undefined;
-    }
-  };
-
-  let all = rules;
-  const made: Record<string, string> = {};
-  for (const folder of [...missingAbove].sort((a, b) => a.length - b.length)) {
-    if (pathEntryLstat(folder)) continue;
-    try {
-      const id = makeFolder(folder);
-      if (id !== undefined) made[folder] = id;
-    } catch {
-      // It is closed as a whole when it can't be made, such as on a full disk.
-      all += `\n(deny file-write* (subpath "${escapeSbplString(folder)}"))\n${denyInAnySpelling([folder]).join('\n')}`;
-    }
-  }
-  if (Object.keys(made).length > 0) write(MADE, JSON.stringify({ start: currentStart(), made }));
-
-  const file = write(RULES, all);
-  if (file === undefined) return { args: ['-p', all], end: () => {} };
+  const missing = missingAbove.filter((folder) => !pathEntryLstat(folder)).sort((a, b) => a.length - b.length);
+  const closed = missing.length > 0 ? makeFolders(homeDir, missing) : [];
+  const all = [rules, ...closed.map((folder) => `(deny file-write* (subpath "${escapeSbplString(folder)}"))`), ...denyInAnySpelling(closed)].join('\n');
+  const file = nextFile(homeDir, RULES);
+  if (file === undefined || !isWritten(file, all)) return { args: ['-p', all], end: () => {} };
   return {
     args: ['-f', file],
     end: () => {
@@ -99,8 +129,10 @@ export function startSeatbelt(homeDir: string, { rules, missingAbove }: Seatbelt
 export function removeMadeFolders(note: string): boolean {
   let start = '';
   let made: readonly (readonly [folder: string, id: unknown])[] = [];
+  let noted = 0n;
   try {
     const written: unknown = JSON.parse(readFileSync(note, 'utf8'));
+    noted = lstatSync(note, { bigint: true }).mtimeNs;
     if (typeof written !== 'object' || written === null || !('start' in written) || !('made' in written)) return true;
     if (typeof written.start === 'string') start = written.start;
     if (typeof written.made === 'object' && written.made !== null) made = Object.entries(written.made);
@@ -111,7 +143,9 @@ export function removeMadeFolders(note: string): boolean {
   if (!start || !now || start === now) return false;
   for (const [folder, id] of [...made].sort(([a], [b]) => b.length - a.length)) {
     try {
-      if (idOf(lstatSync(folder, { bigint: true })) === id) rmdirSync(folder);
+      const st = lstatSync(folder, { bigint: true });
+      // Without an ID, GoodVibes stopped before it could note which one it has made. An older folder is none of them.
+      if (id === null ? st.birthtimeNs >= noted : idOf(st) === id) rmdirSync(folder);
     } catch {
       // It is gone, or something is in it by now.
     }

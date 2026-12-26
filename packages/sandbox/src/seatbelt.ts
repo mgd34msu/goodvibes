@@ -45,29 +45,46 @@ const inEitherCase = (sign: string): string => (/[a-z]/i.test(sign) ? oneOf(sign
  * A name as a pattern that fits however it is spelled. For the disk of a Mac `.ZPROFILE` and `.zproﬁle` are `.zprofile`, `ſ` is
  * `s` and the sign for kelvin `k`, and an `é` is the same as one sign or as two. Some disks leave out signs that can't be seen.
  */
-const inAnySpelling = (name: string): string => `${OTHER}*${name.normalize('NFD').replace(/([ -~]?)[^ -~]+|[fiklst]*(?:[ks]|f[fil])[fiklst]*|[ -~]/gi, (part: string, base: string | undefined) => {
+const patternOf = (name: string): string => `${OTHER}*${name.normalize('NFD').replace(/([ -~]?)[^ -~]+|[fiklst]*(?:[ks]|f[fil])[fiklst]*|[ -~]/gi, (part: string, base: string | undefined) => {
   if (base !== undefined) return `${inEitherCase(base)}${/[a-z]/i.test(base) ? '?' : ''}${OTHER}+`;
   const plain = [...part].map((sign) => `${inEitherCase(sign)}${OTHER}*`).join('');
   return /[ks]|f[fil]/i.test(part) ? `(${plain}|${oneOf(part)}*${OTHER}(${oneOf(part)}|${OTHER})*)` : plain;
 })}`;
 
+/** Answers that stay the same while the rules for one command are made, or for longer. */
+function remembering(known: Map<string, string>, ask: (text: string) => string): (text: string) => string {
+  return (text) => {
+    let answer = known.get(text);
+    if (answer === undefined) known.set(text, answer = ask(text));
+    return answer;
+  };
+}
+
+/** Nearly all closed places have the same names for every command. */
+const patterns = new Map<string, string>();
+const MOST_PATTERNS = 2_000;
+const inAnySpelling = remembering(patterns, patternOf);
+
 /** Where something is, or would be made, in the words of the disk: with every name as it is spelled there. */
-function onDisk(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch {
-    return dirname(path) === path ? path : join(onDisk(dirname(path)), basename(path));
-  }
+function onDisk(path: string, known: Map<string, string>): string {
+  return remembering(known, (asked) => {
+    try {
+      return realpathSync.native(asked);
+    } catch {
+      return dirname(asked) === asked ? asked : join(onDisk(dirname(asked), known), basename(asked));
+    }
+  })(path);
 }
 
 /**
  * Closes places against writing under every spelling of their names. The other rules hold for a name as it is written, and what
  * isn't there yet would be made under the name that a command gives it. All those in one folder share a pattern.
  */
-export function denyInAnySpelling(places: Iterable<string>, what = 'file-write*'): readonly string[] {
+export function denyInAnySpelling(places: Iterable<string>, what = 'file-write*', known = new Map<string, string>()): readonly string[] {
+  if (patterns.size > MOST_PATTERNS) patterns.clear();
   const byFolder = new Map<string, Set<string>>();
   for (const place of places) {
-    const folder = onDisk(dirname(place));
+    const folder = onDisk(dirname(place), known);
     byFolder.set(folder, (byFolder.get(folder) ?? new Set()).add(inAnySpelling(basename(place))));
   }
   return [...byFolder].map(([folder, names]) => `(deny ${what} (regex #"^${inPattern(folder === '/' ? '' : folder)}/(${[...names].join('|')})(/|$)"))`);
@@ -212,7 +229,10 @@ export function buildSeatbeltRules(
   const lexicalCwd = resolve(cwd);
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const lexicalHome = homeDir ? resolve(homeDir) : '';
-  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  // The same places come up again and again below.
+  const realOf = remembering(new Map(), (path) => resolveRealOrParent(path));
+  const knownOnDisk = new Map<string, string>();
+  const realHome = homeDir ? realOf(homeDir) : '';
   const homeRoots = [...new Set([lexicalHome, realHome].filter(Boolean))];
   const effectivePrivateTmpDir = privateTmpDir?.trim()
     ? privateTmpDir.trim()
@@ -291,7 +311,7 @@ export function buildSeatbeltRules(
     targets.flatMap((d) => {
       const list = [d];
       try {
-        const resolved = resolveRealOrParent(d);
+        const resolved = realOf(d);
         if (resolved !== d) list.push(resolved);
       } catch {
         // ignore
@@ -301,7 +321,7 @@ export function buildSeatbeltRules(
   const expandedProductHomeTargets = expandSeatbeltTargets(productHomeTargets);
   const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
     const abs = resolve(rawPath);
-    const real = resolveRealOrParent(rawPath);
+    const real = realOf(rawPath);
     if (real === '/' || (realHome && isPathAtOrInside(realHome, real, true))) return [];
     if (isForbiddenSystemTarget(abs, allowSystemRo) || isForbiddenSystemTarget(real, allowSystemRo)) return [];
     const isV4WorktreeRo =
@@ -341,11 +361,11 @@ export function buildSeatbeltRules(
     );
   const rawOwnExecPath = extra?.ownExecPathOverride !== undefined ? extra.ownExecPathOverride : process.execPath;
   const ownExecPath = rawOwnExecPath ? resolve(rawOwnExecPath) : '';
-  const ownExecReal = ownExecPath ? resolveRealOrParent(ownExecPath) : '';
+  const ownExecReal = ownExecPath ? realOf(ownExecPath) : '';
   const expandedDeniedForFiles = deniedHomeTargets.flatMap((d) => {
     const list = [d];
     try {
-      const resolved = resolveRealOrParent(d);
+      const resolved = realOf(d);
       if (resolved !== d) list.push(resolved);
     } catch {
       // ignore
@@ -359,7 +379,7 @@ export function buildSeatbeltRules(
     );
   const filterOwnExecDir = (rawDir: string): string[] => {
     const abs = resolve(rawDir);
-    const real = resolveRealOrParent(rawDir);
+    const real = realOf(rawDir);
     if (
       real === '/'
       || abs === '/'
@@ -384,7 +404,7 @@ export function buildSeatbeltRules(
     ...new Set(
       [...(extra?.extraRoFiles ?? []), ...ownExecFallbackFiles].flatMap((rawPath) => {
         const abs = resolve(rawPath);
-        const real = resolveRealOrParent(rawPath);
+        const real = realOf(rawPath);
         const isOwnRuntime = Boolean(ownExecPath && (isPathEqual(abs, ownExecPath, true) || isPathEqual(real, ownExecReal, true)));
         if (!isOwnRuntime && (isForbiddenSystemTarget(abs, true) || isForbiddenSystemTarget(real, true))) {
           return [];
@@ -458,7 +478,7 @@ export function buildSeatbeltRules(
       const lexicalVariants = macPathVariants(rawTarget);
       let resolvedVariants: string[] = [];
       try {
-        resolvedVariants = [resolveRealOrParent(rawTarget), onDisk(rawTarget)].flatMap(macPathVariants).filter(
+        resolvedVariants = [realOf(rawTarget), onDisk(rawTarget, knownOnDisk)].flatMap(macPathVariants).filter(
           (t) => !isProtectedCoverRoot(t, true) && !isHomeAncestor(t),
         );
       } catch {
@@ -570,7 +590,7 @@ export function buildSeatbeltRules(
   ];
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
     writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
-  const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot));
+  const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot), 'file-write*', knownOnDisk);
   productHomeDenyWriteRules.push(...inAnySpellingToo(emittedProductTargets));
   otherDenyWriteRules.push(...inAnySpellingToo([...emittedOtherTargets, ...emittedWriteOnlyTargets]));
   const extraRoDenyWriteRules: string[] = [];
@@ -590,7 +610,7 @@ export function buildSeatbeltRules(
       `(allow file-write* ${variants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`,
       ...variants.map((p) => `(deny file-write-unlink (literal "${escapeSbplString(p)}"))`),
       ...fixedVariants.map((p) => `(deny file-write* (subpath "${escapeSbplString(p)}") (literal "${escapeSbplString(p)}"))`),
-      ...denyInAnySpelling(fixedVariants),
+      ...denyInAnySpelling(fixedVariants, 'file-write*', knownOnDisk),
     );
   }
 

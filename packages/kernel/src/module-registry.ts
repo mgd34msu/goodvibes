@@ -29,6 +29,7 @@ import {
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
   OUTBOX_REPLAY_CLASSES,
+  RefusedError,
   RPC_PARTS_PATH,
   RPC_RESEND_WITHIN_MS,
   SOCKET_FILES_CHARS,
@@ -959,7 +960,7 @@ export class ModuleRegistry {
       } catch (error) {
         return {
           ok: false,
-          code: error instanceof StoppedError ? STOPPED_CODE : 'INTERNAL_ERROR',
+          code: error instanceof StoppedError ? STOPPED_CODE : error instanceof RefusedError ? error.code : 'INTERNAL_ERROR',
           message: error instanceof Error ? error.message : String(error),
           status: 500,
         };

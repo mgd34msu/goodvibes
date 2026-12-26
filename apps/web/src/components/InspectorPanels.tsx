@@ -44,7 +44,7 @@ import {
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
 import type { WhyRead } from '../lib/readings.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -735,17 +735,6 @@ export function InspectorPanels(props: {
     }
   };
 
-  const isPtyAlreadyGoneError = (err: unknown): boolean => {
-    if (isRpcNotFound(err)) return false;
-    const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
-    const code = typeof rec?.['code'] === 'string' ? rec['code'].toUpperCase() : '';
-    if (code === 'PTY_NOT_FOUND' || code === 'NOT_FOUND') return true;
-    const status = typeof rec?.['status'] === 'number' ? rec['status'] : undefined;
-    const msg = errMsg(err).toLowerCase();
-    if (status === 404 && !msg.includes('method not found') && !msg.includes('unknown rpc')) return true;
-    return /\b(?:pty|terminal)\b.*\b(?:not found|does not exist|already exited|already closed)\b|\bno such pty\b/.test(msg);
-  };
-
   const killPtyTab = async (id: string): Promise<void> => {
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
@@ -753,12 +742,8 @@ export function InspectorPanels(props: {
       await reqClient.call('pty.kill', { ptyId: id });
     } catch (err) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (!isPtyAlreadyGoneError(err)) {
-        if (!isStepUpCancelledError(err)) {
-          notifyRpcErr(err);
-        }
-        return;
-      }
+      if (!isStepUpCancelledError(err)) notifyRpcErr(err);
+      return;
     }
     if (!isCurrentHost(reqClient, reqHostGen)) return;
     const fallbackId = ptyTabsRef.current.find((t) => t.ptyId !== id)?.ptyId ?? null;

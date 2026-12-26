@@ -7,6 +7,7 @@ import {
   assertNoUnconsumedSecretRefs,
   mcpFiles,
   parseToolInput,
+  ResourceTooLargeError,
   toolFailureText,
   type McpReadResourceResult,
   type McpResourceContentItem,
@@ -86,11 +87,8 @@ export async function readBoundedMcpResource(input: {
   try {
     readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
-    const msg = cleanText(err instanceof Error ? err.message : String(err));
-    if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
-      return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-    }
-    return { ok: false, code: 'UPSTREAM_ERROR', message: msg };
+    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
+    return { ok: false, code: 'UPSTREAM_ERROR', message: cleanText(err instanceof Error ? err.message : String(err)) };
   }
 
   let totalBytes = 0;

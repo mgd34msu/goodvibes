@@ -2262,10 +2262,19 @@ export class DaemonPluginHost {
     return rendered;
   }
 
-  /** The page of its own that a panel has. A client asks for the panel first, so the page made then is the one it gets. */
-  async panelPage(pluginId: string, panelId: string): Promise<string | undefined> {
+  /**
+   * The page of its own that a panel has, or `null` when there is no such panel. A client asks for the panel first, so
+   * the page made then is the one it gets.
+   */
+  async panelPage(pluginId: string, panelId: string): Promise<string | null | undefined> {
     const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
-    const made = this.madePages.get(key) ?? (await this.renderPanel(`${pluginId}:${panelId}`)).structured?.uiHtml;
+    let made = this.madePages.get(key);
+    if (made === undefined) {
+      const panel = `${pluginId}:${panelId}`;
+      if (!this.findRegisteredPanel(panel)) await this.whenLoaded(['register.panel']);
+      if (!this.findRegisteredPanel(panel)) return null;
+      made = (await this.renderPanel(panel)).structured?.uiHtml;
+    }
     this.madePages.delete(key);
     return made;
   }

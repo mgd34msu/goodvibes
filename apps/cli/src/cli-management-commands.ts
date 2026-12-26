@@ -18,8 +18,9 @@ import {
   beginProgramSetup,
   followProgramSetup,
   GoodVibesClient,
-  GoodVibesRpcError,
   groupProgramModels,
+  isRefused,
+  isUnknownMethod,
   loadProgramSetups,
   newIdempotencyKey,
   readUpdate,
@@ -121,9 +122,9 @@ async function discoverTailscale(client: GoodVibesClient): Promise<DiscoveredTai
       words: online ? `online (${host ?? 'ready'})` : (TAILSCALE_STATES[status.backendState] ?? 'offline'),
     };
   } catch (err) {
-    if (err instanceof GoodVibesRpcError && err.code === 'METHOD_NOT_FOUND') return null;
+    if (isUnknownMethod(err)) return null;
     const error = err instanceof Error ? err.message : String(err);
-    const installed = !error.includes('is not installed');
+    const installed = !isRefused(err, 'NO_TAILSCALE');
     return {
       report: { installed, online: false, host: null, state: null, error },
       words: installed ? `no answer (${error})` : 'not installed',
@@ -674,7 +675,7 @@ export async function handleDaemonManagementCommand(input: {
     const sub = parsed.subArgs[0];
     /** What the service answers about a session, or null when it has no such session. */
     const askAbout = <T>(answer: Promise<T>): Promise<T | null> => answer.catch((err: unknown) => {
-      if (err instanceof Error && err.message.startsWith('Session not found')) return null;
+      if (isRefused(err, 'SESSION_NOT_FOUND')) return null;
       throw err;
     });
     const noSession = async (sessionId: string): Promise<number> => {

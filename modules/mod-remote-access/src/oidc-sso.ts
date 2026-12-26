@@ -223,6 +223,9 @@ function verifyJwsSignatureWithKey(
   }
 }
 
+/** The service may have changed its keys since they were read. */
+class UnknownSigningKeyError extends Error {}
+
 export class OidcSsoService {
   private readonly secrets?: OidcSecretStorePort | undefined;
   private readonly nowFn: () => number;
@@ -588,7 +591,7 @@ export class OidcSsoService {
       return true;
     });
     if (candidateKeys.length === 0) {
-      throw new Error(kid ? `No matching JWKS verification key found for kid "${kid}"` : 'No matching JWKS verification key found');
+      throw new UnknownSigningKeyError('The answer of the sign-in service is signed with a key it has not published.');
     }
     const verifiedSig = candidateKeys.some((k) => verifyJwsSignatureWithKey(alg, signingInputBuf, signatureBuf, k));
     if (!verifiedSig) {
@@ -758,8 +761,7 @@ export class OidcSsoService {
       };
     } catch (err) {
       // Retry once with refreshed JWKS on key rotation (`kid` miss)
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('No matching JWKS verification key')) {
+      if (err instanceof UnknownSigningKeyError) {
         jwks = await this.fetchJwks(discovery.jwksUri, true);
         const verified = this.verifyIdToken(idToken, {
           expectedNonce: tx.nonce,

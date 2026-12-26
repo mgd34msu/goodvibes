@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -51,19 +52,31 @@ import {
   type PluginWidgetEntry,
 } from '../lib/plugin-ui-state.ts';
 import {
+  ANOTHER_COMPUTER,
+  askPageAddress,
+  keptRecords,
+  machinesOf,
+  noteAnswers,
+  PAGE_ADDRESS,
+  THIS_COMPUTER,
+  type Machine,
+} from '../lib/pooled-machines.ts';
+import {
   getPushOwnerScope,
   isPushOwnedByClient,
   PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
 import {
-  forgetRelayPairing,
-  keepRelayPairing,
+  forgetPairing,
+  keepPairing,
   onSignOutInOtherTab,
+  openWithoutPairing,
   pairingToOpen,
-  readRelayPairings,
+  readPairings,
   rememberConnection,
-  type RelayPairing,
+  type DirectPairing,
+  type Pairing,
 } from '../lib/relay-pairings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
@@ -91,9 +104,6 @@ import {
   normalizeHttpBaseUrl,
 } from './routes-and-cluster.ts';
 import type { AskForPasskey } from './useStepUpQueue.ts';
-
-const THIS_COMPUTER = 'This computer';
-const ANOTHER_COMPUTER = 'Another computer';
 
 function hasAnyStoredPhoneNodeIdentity(): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
@@ -148,6 +158,9 @@ export interface UseClientPoolParams {
 
 export interface UseClientPoolResult {
   readonly clientStore: ClientStore;
+  /** Each machine once, however many connections lead to it. */
+  readonly machines: readonly Machine[];
+  /** All connections. */
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
   readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
   /** For what a person does on any of their machines: also on one that isn't open it asks for the passkey where that is needed. */
@@ -176,26 +189,44 @@ export interface UseClientPoolResult {
 }
 
 /** What a machine is called among the others, with its id where two have the same name. */
-function machineName(machines: readonly EnvironmentPoolRecord[], envId: string): string {
-  const label = machines.find(({ environmentId }) => environmentId === envId)?.label;
-  if (!label) return envId;
-  return machines.some((one) => one.environmentId !== envId && one.label === label) ? `${label} · ${envId}` : label;
+function machineName(machines: readonly Machine[], envId: string): string {
+  const machine = machines.find(({ connections }) => connections.includes(envId));
+  if (!machine?.label) return envId;
+  return machines.some((one) => one !== machine && one.label === machine.label) ? `${machine.label} · ${envId}` : machine.label;
 }
 
+/** In a browser the page can come from anywhere, in the desktop app it is GoodVibes itself. */
+const listMachines = (records: readonly EnvironmentPoolRecord[], activeEnvId: string): readonly Machine[] =>
+  machinesOf(records, activeEnvId, isTauriDesktop());
+
 /** How the connection pool reaches the computer of a pairing. */
-function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing) {
+function reachedBy(pairing: Pairing): {
+  readonly environmentId: string;
+  readonly label: string;
+  readonly routes: readonly ClientRoute[];
+  readonly relay?: ClientRelayOptions;
+} {
+  const { environmentId, label } = pairing;
+  if (!('relay' in pairing)) return { environmentId, label, routes: buildClientRoutes(pairing.wsUrl) };
+  const { routeId, relay } = pairing;
   return {
     environmentId,
     label,
-    routes: [{ id: routeId, kind: 'relay', url: relay.relayUrl, primary: true }] satisfies ClientRoute[],
+    routes: [{ id: routeId, kind: 'relay', url: relay.relayUrl, primary: true }],
     relay: {
       relayUrl: relay.relayUrl,
       rendezvousId: relay.rendezvousId,
       daemonStaticPub: relay.daemonStaticPub,
       relayCode: relay.relayCode,
-    } satisfies ClientRelayOptions,
+    },
   };
 }
+
+/** The desktop app finds the service on its computer, and the token for it, by itself. */
+const isOwnService = (environmentId: string): boolean => isTauriDesktop() && environmentId === PAGE_ADDRESS;
+
+/** The address of a computer that isn't reached over a relay. */
+const addressOf = (pairing: Pairing): string => ('relay' in pairing ? '' : pairing.wsUrl);
 
 /** Connects in the background. At the page's own address a sign-out that is still due comes first: it would end the new sign-in. */
 function dial(pool: MultiEnvironmentConnectionPool, envId: string, routes: readonly ClientRoute[]): void {
@@ -261,6 +292,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const connection = useConnectionState(clientStore);
   const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
+  const machines = useMemo(() => listMachines(poolEnvironments, activeEnvId), [poolEnvironments, activeEnvId]);
   const [signedOut, setSignedOut] = useState(false);
   const [pluginStatuses, setPluginStatuses] = useState<readonly PluginStatusEntry[]>([]);
   const [pluginWidgets, setPluginWidgets] = useState<readonly PluginWidgetEntry[]>([]);
@@ -295,7 +327,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       poolRef.current = pool;
       poolUnsubRef.current = pool.subscribe((records) => {
         if (poolRef.current === pool) {
-          setPoolEnvironments(records);
+          noteAnswers(records);
+          setPoolEnvironments((before) => keptRecords(before, records));
         }
       });
       setPoolEnvironments(pool.listEnvironments());
@@ -310,7 +343,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const raw = poolRef.current?.getClient(envId);
     if (!raw) return null;
     const asking = askingClientsRef.current.get(raw) ?? createStepUpAwareClientProxy(raw, (ctx) => requestGlobalStepUpAssertion(ctx, {
-      name: machineName(poolRef.current?.listEnvironments() ?? [], envId),
+      name: machineName(listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current), envId),
       isCurrent: () => poolRef.current?.getClient(envId) === raw,
     }));
     askingClientsRef.current.set(raw, asking);
@@ -449,12 +482,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   ]);
 
   /** Lists the kept pairings among the connections. One is dialed only when it is chosen. */
-  const listPairings = useCallback((pairings: readonly RelayPairing[]): void => {
+  const listPairings = useCallback((pairings: readonly Pairing[]): void => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     for (const pairing of pairings) {
       if (pool.getClient(pairing.environmentId)) continue;
-      pool.registerEnvironment({ ...relayEnvironment(pairing), token: pairing.token, powerState: 'online' });
+      pool.registerEnvironment({ ...reachedBy(pairing), token: pairing.token, powerState: 'online' });
     }
   }, []);
 
@@ -474,7 +507,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || signedOutRef.current;
 
     const openPairing = async (environmentId: string): Promise<boolean> => {
-      const pairings = await readRelayPairings();
+      const pairings = await readPairings();
       if (isStaleBootstrap()) return true;
       const pairing = pairings.find((kept) => kept.environmentId === environmentId);
       if (!pairing) {
@@ -483,22 +516,26 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       }
       manualRemoteOverrideRef.current = true;
       setManualExplicitTokenForEnv(environmentId, true);
-      connectClient('', pairing.token, {
-        ...relayEnvironment(pairing),
+      connectClient(addressOf(pairing), pairing.token, {
+        ...reachedBy(pairing),
         forceReset: true,
         preserveColdStartConfirmDeny: true,
       });
       // The direct connection of this page stays in the list, to change back to it
       const direct = validateDaemonWsUrl(defaultSameOriginWsUrl());
-      if (direct.ok) {
+      const isKept = pairings.some((kept) => kept.environmentId === PAGE_ADDRESS);
+      if (direct.ok && !isKept) {
         ensurePool().registerEnvironment({
-          environmentId: 'default',
+          environmentId: PAGE_ADDRESS,
           label: isDefaultLocalDaemonTarget(direct) || isTauriDesktop() ? THIS_COMPUTER : window.location.host,
           routes: buildClientRoutes(direct.wsUrl),
           powerState: 'online',
         });
       }
       listPairings(pairings);
+      if (!isTauriDesktop() && environmentId !== PAGE_ADDRESS) {
+        void askPageAddress().then(() => setPoolEnvironments(poolRef.current?.listEnvironments() ?? []));
+      }
       return true;
     };
 
@@ -522,6 +559,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         if (await freeCookie()) await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
         if (isStaleBootstrap()) return;
       }
+      // This computer lets the page in without a token, and a page of a share link keeps to what the link gives
+      const mayBeKept = !cfg.token && !isDefaultLocalTarget && !isTauriDesktop() && !sharePageState();
+      let pairings = mayBeKept ? await readPairings() : undefined;
+      if (isStaleBootstrap()) return;
       manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
       const savedEnvId = safeGetSessionStorage('gv_env_id')?.trim();
       const savedEnvLabel = safeGetSessionStorage('gv_env_label')?.trim();
@@ -530,18 +571,21 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         : (savedEnvId && savedEnvId.toLowerCase() !== 'default'
           ? savedEnvId
           : (initialValidated.ok ? `direct:${initialValidated.httpBaseUrl.toLowerCase()}` : 'remote:custom'));
-      setManualExplicitTokenForEnv(initialEnvId, Boolean(cfg.token?.trim()));
+      const own = pairings?.find((kept) => kept.environmentId === initialEnvId && initialValidated.ok && addressOf(kept) === initialValidated.wsUrl);
+      const token = cfg.token ?? own?.token;
+      if (own) rememberConnection(initialEnvId);
+      setManualExplicitTokenForEnv(initialEnvId, Boolean(token?.trim()));
       const initialLabel = isPrimaryDefaultOrigin
         ? (isDefaultLocalTarget || isTauriDesktop() ? THIS_COMPUTER : window.location.host)
         : (savedEnvLabel || (initialValidated.ok ? initialValidated.httpBaseUrl : ANOTHER_COMPUTER));
-      connectClient(cfg.wsUrl, cfg.token, {
+      connectClient(cfg.wsUrl, token, {
         environmentId: initialEnvId,
         label: initialLabel,
         forceReset: true,
         preserveColdStartConfirmDeny: true,
       });
       const pool = poolRef.current;
-      const pairings = await readRelayPairings();
+      pairings ??= await readPairings();
       if (poolRef.current === pool) listPairings(pairings);
     })();
     return () => {
@@ -644,7 +688,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     let cancelled = false;
     /** Known once the service has told its cluster. */
     let isAlone = false;
-    const knowsOtherServices = (): boolean => !isAlone || (poolRef.current?.listEnvironments().length ?? 0) > 1;
+    const knowsOtherServices = (): boolean => !isAlone || listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current).length > 1;
     const refreshClusterMembership = (): Promise<void> =>
       loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
@@ -832,7 +876,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       return;
     }
     client.disconnect();
-    forgetRelayPairing(activeEnvId);
+    forgetPairing(activeEnvId);
     rememberConnection(undefined);
     notify('GoodVibes does not accept the pairing of this browser any more. Pair it again to connect.', 'error');
   }, [activeEnvId, isSessionRefused, notify, rawClientRef, signedOut]);
@@ -922,6 +966,20 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       });
   }, [activeClientState, activeEnvId, activeEnvIdRef, clientRef, connection, notify]);
 
+  /** What was entered to connect to another computer, until that has let this browser in. */
+  const toKeepRef = useRef<DirectPairing | undefined>(undefined);
+  useEffect(() => {
+    const entered = toKeepRef.current;
+    if (connection !== 'connected' || entered?.environmentId !== activeEnvId) return;
+    toKeepRef.current = undefined;
+    void keepPairing(entered).then((isKept) => {
+      if (signedOutRef.current) return;
+      if (isKept && activeEnvIdRef.current === entered.environmentId) rememberConnection(entered.environmentId);
+      // The address of the page itself lets it in again by a cookie
+      else if (!isKept && entered.environmentId !== PAGE_ADDRESS) notify('This browser cannot keep the sign-in. It ends when the page is closed or loaded again.', 'info');
+    });
+  }, [activeEnvId, activeEnvIdRef, connection, notify]);
+
   const handleReconnect = useCallback((wsUrl: string, token: string, shareLink = false) => {
     const validated = validateDaemonWsUrl(wsUrl);
     if (!validated.ok) {
@@ -1004,9 +1062,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       safeRemoveSessionStorage('gv_env_label');
     }
     // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
-    // same-origin exchanges for an HttpOnly `gv_session` cookie; cross-origin stays in client memory.
+    // same-origin exchanges for an HttpOnly `gv_session` cookie, and `keepPairing` keeps it encrypted.
     safeRemoveSessionStorage('gv_ws_token');
-    rememberConnection(undefined);
+    if (shareLink) openWithoutPairing();
+    else rememberConnection(undefined);
+    // Kept once it has proved right. This computer lets the page in without it.
+    toKeepRef.current = cleanToken && !shareLink && !isDefaultLocal
+      ? { environmentId: targetEnvId, label: targetLabel ?? window.location.host, token: cleanToken, wsUrl: validated.wsUrl }
+      : undefined;
     if (goesOn) {
       goOnWith({ wsUrl: validated.wsUrl, token: cleanToken });
       return;
@@ -1067,7 +1130,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     safeRemoveSessionStorage('gv_env_label');
     const cleanToken = token.trim();
     setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
-    const pairing: RelayPairing = {
+    const pairing: Pairing = {
       environmentId: targetEnvId,
       routeId: targetRouteId,
       label: targetLabel,
@@ -1076,11 +1139,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     };
     rememberConnection(cleanToken ? targetEnvId : undefined);
     if (cleanToken) {
-      void keepRelayPairing(pairing).then((isKept) => {
+      void keepPairing(pairing).then((isKept) => {
         if (!isKept) notify('This browser cannot keep the pairing. It ends when the page is closed or loaded again.', 'info');
       });
     }
-    connectClient('', cleanToken || undefined, { ...relayEnvironment(pairing), forceReset: true });
+    connectClient('', cleanToken || undefined, { ...reachedBy(pairing), forceReset: true });
     notify(`Connecting to ${targetLabel} over the relay…`, 'info');
   }, [
     connectClient,
@@ -1096,13 +1159,15 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     const rawClient = pool.getClient(envId);
-    const record = pool.listEnvironments().find((e) => e.environmentId === envId);
+    const records = pool.listEnvironments();
+    const record = records.find((e) => e.environmentId === envId);
+    const machine = listMachines(records, envId).find(({ environmentId }) => environmentId === envId);
     if (!rawClient || !record) {
       notify('This connection is not in the list any more. Connect to the computer again.', 'error');
       return;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
-      notify(`${record.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
+      notify(`${machine?.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
       return;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
@@ -1142,7 +1207,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         safeRemoveSessionStorage('gv_env_label');
       }
     }
-    rememberConnection(primaryRoute?.kind === 'relay' && rawClient.getAuthToken() ? envId : undefined);
+    rememberConnection(rawClient.getAuthToken() && !isOwnService(envId) ? envId : undefined);
     initialBootstrapAbortRef.current?.abort();
     signedOutRef.current = false;
     recentlyCreatedSessionRef.current = null;
@@ -1179,7 +1244,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientStore.setClient(rawClient);
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
-    notify(`Now on ${record.label ?? 'the other computer'}`, 'info');
+    notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
   }, [
     activeEnvIdRef,
     cancelAllGlobalStepUps,
@@ -1218,27 +1283,25 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           return true;
         }
       }
-      const machines = poolRef.current?.listEnvironments() ?? [];
-      const machine = machines.find(({ environmentId, label }) => environmentId === hostId || label === hostId)
-        ?? (hostId === 'local' ? machines.find(({ environmentId }) => environmentId === 'default') : undefined);
+      const machine = listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current)
+        .find(({ connections, label }) => connections.includes(hostId) || label === hostId || (hostId === 'local' && connections.includes(PAGE_ADDRESS)));
       if (machine) return goTo(machine.environmentId);
       notify(`“${hostId}” isn't in the list of hosts.`, 'error');
     } catch (err) {
       notify(errMsg(err), 'error');
     }
     return false;
-  }, [ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
+  }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
 
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     if (activeEnvIdRef.current === envId) return;
-    const client = pool.getClient(envId);
-    if (!client) return;
-    client.disconnect();
-    const environments = pool.listEnvironments();
-    setPoolEnvironments(environments);
-    notify(`${environments.find((e) => e.environmentId === envId)?.label ?? 'The other computer'} is disconnected.`, 'info');
+    const machine = listMachines(pool.listEnvironments(), activeEnvIdRef.current).find(({ connections }) => connections.includes(envId));
+    if (!machine) return;
+    for (const connection of machine.connections) pool.getClient(connection)?.disconnect();
+    setPoolEnvironments(pool.listEnvironments());
+    notify(`${machine.label ?? 'The other computer'} is disconnected.`, 'info');
   }, [activeEnvIdRef, notify]);
 
   const signOut = useCallback((isToldByOtherTab: boolean) => {
@@ -1328,24 +1391,27 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   const handleSignOut = useCallback(() => signOut(false), [signOut]);
 
-  // Signing out in one tab ends the pairings and the cookie in all of them. A page that a link opened has a cookie of its own.
+  // Signing out in one tab ends what is kept to sign in with, and the cookie, in all of them. A page that a link opened has a
+  // cookie of its own.
   useEffect(() => onSignOutInOtherTab(() => {
     if (signedOutRef.current) return;
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
     const environments = pool.listEnvironments();
-    const route = environments.find(({ environmentId }) => environmentId === activeEnvIdRef.current)?.routes[0];
-    if (route?.kind === 'relay' || (route && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) }))) {
+    const isEnded = ({ environmentId, routes }: EnvironmentPoolRecord): boolean =>
+      routes[0]?.kind === 'relay' || (pool.getToken(environmentId) !== undefined && !isOwnService(environmentId));
+    const shown = environments.find(({ environmentId }) => environmentId === activeEnvIdRef.current);
+    const route = shown?.routes[0];
+    if (shown && (isEnded(shown) || (route && !isSharePage() && isWithCookie({ base: normalizeHttpBaseUrl(route.url) })))) {
       signOut(true);
       return;
     }
-    for (const { environmentId, routes } of environments) {
-      if (environmentId !== activeEnvIdRef.current && routes[0]?.kind === 'relay') pool.removeEnvironment(environmentId);
-    }
+    for (const environment of environments) if (environment !== shown && isEnded(environment)) pool.removeEnvironment(environment.environmentId);
   }), [activeEnvIdRef, signOut]);
 
   return {
     clientStore,
+    machines,
     poolEnvironments,
     poolRef,
     clientOfMachine,

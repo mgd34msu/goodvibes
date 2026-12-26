@@ -513,14 +513,13 @@ export function adoptConnectedWebSocket(
     ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
-    const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!assembled || !assembled.frame || typeof assembled.frame !== 'object') return;
+    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
+    if (!frame || typeof frame !== 'object') return;
     try {
-      const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
-      ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
+      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
     } catch {
-      // A malformed, decompression-bomb, or excessively nested server frame
-      ctx.skipEvent(eventSeqIn(assembled.frame));
+      // A malformed or excessively nested server frame
+      ctx.skipEvent(eventSeqIn(frame));
     }
   });
   ws.addEventListener('close', () => {
@@ -1170,14 +1169,13 @@ function attachSocket(
     ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
-    const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!assembled || !assembled.frame || typeof assembled.frame !== 'object') return;
+    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
+    if (!frame || typeof frame !== 'object') return;
     try {
-      const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
-      ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
+      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
     } catch {
-      // A malformed, decompression-bomb, or excessively nested server frame. The listener never throws.
-      ctx.skipEvent(eventSeqIn(assembled.frame));
+      // A malformed or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(frame));
     }
   });
 

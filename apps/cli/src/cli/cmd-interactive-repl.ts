@@ -2120,12 +2120,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         },
         // That has been sent before this mode asks for a line.
         sendPrompt: () => {},
-        enter: ({ host }, { id, modeOverride, autonomyLevel }) => {
+        enter: (go) => {
+          const { host: { host }, id, modeOverride, autonomyLevel, said } = go();
           void enterHost(id);
           state.activeModeOverride = modeOverride;
           state.activeAutonomyLevel = autonomyLevel;
           void activeClient.loadSessionDetail(id).catch(() => {});
-          writeInline(`Now on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)})\n`);
+          writeInline(`Now on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)})\n${said && `${said}\n`}`);
           printStatus();
           safePrompt();
         },

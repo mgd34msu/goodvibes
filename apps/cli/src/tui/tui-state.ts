@@ -481,6 +481,16 @@ export interface FullScreenTuiController {
   readonly exit: () => void;
 }
 
+/** Another host, and the chat that is shown there. */
+export interface ChatOnHost {
+  readonly host: CliHostSwitchResult;
+  readonly id: string;
+  readonly modeOverride: PermissionMode | undefined;
+  readonly autonomyLevel: AutonomyLevel | undefined;
+  /** What the host said when the chat was opened. */
+  readonly said: string;
+}
+
 /** What a window can do that has just opened, before somebody uses it. */
 export interface OpenedWindow {
   /** Something was typed, sent, opened or chosen in it, or it is closed. */
@@ -488,11 +498,8 @@ export interface OpenedWindow {
   readonly say: (text: string) => void;
   /** Sends the message from the command line that is still in the input as it was. */
   readonly sendPrompt: () => void;
-  /** Shows another host, with this chat there. */
-  readonly enter: (
-    host: CliHostSwitchResult,
-    chat: { readonly id: string; readonly modeOverride: PermissionMode | undefined; readonly autonomyLevel: AutonomyLevel | undefined },
-  ) => void;
+  /** Has the window go to another host. It shows its name and its chat at the same time, and none of the lines that were said here. */
+  readonly enter: (go: () => ChatOnHost) => void;
   /** Where a person chooses another host in it. */
   readonly howToChoose: string;
 }
@@ -798,7 +805,8 @@ export interface TuiSessionActions {
   readonly refreshGitDirty: () => void;
   readonly followCommits: () => void;
   readonly refreshAutonomyFallback: () => void;
-  readonly resyncActiveSession: (notice?: string) => void;
+  /** Loads the chat anew. The notice comes when it is there, and so do the lines, below it. */
+  readonly resyncActiveSession: (notice?: string, lines?: string) => void;
   readonly setThemeId: (id: string) => void;
   readonly setSessionId: (id: string) => void;
   readonly executeSlashLine: (line: string) => Promise<void>;

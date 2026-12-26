@@ -62,7 +62,8 @@ export function readPairingCode(typed: string): { readonly code: string; readonl
 class CodeRefusedError extends Error {
   constructor(status: number, said?: string) {
     super(
-      status === 401
+      // 400 is for a text that is too short or too long for a code
+      status === 401 || status === 400
         ? 'This code is wrong, too old or was used already. "goodvibes pair" on the other computer shows a new one.'
         : status === 404
           ? 'GoodVibes on the other computer takes no pairing codes yet. "goodvibes pair" there switches that on and shows one.'
@@ -111,7 +112,7 @@ async function redeemOverRelay(relay: string, code: string, device: Device, sign
 /** Pairs this computer with a host. A code is good for one time: what else can fail has to be tried before. */
 async function redeemHostCode(host: SavedHost, way: { readonly code: string; readonly relay?: string | undefined }, deviceName: string, signal?: AbortSignal): Promise<HostKey> {
   const { code, relay } = way;
-  const device = { deviceName, principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
+  const device = { deviceName: deviceName.slice(0, 120), principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
   if (relay !== undefined) {
     try {
       return await redeemOverRelay(relay, code, device, signal);

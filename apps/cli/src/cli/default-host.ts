@@ -41,7 +41,8 @@ export interface ReadyOnHost extends Extract<SessionPrepOrRunResult, { readonly 
 
 /** A window that opened on this computer, and may go on on the default host as long as nobody has used it. */
 export interface WindowBeforeHost extends Omit<OpenedWindow, 'enter'> {
-  readonly goOnThere: (ready: ReadyOnHost) => void;
+  /** @param said what the host said when the chat was opened. */
+  readonly goOnThere: (ready: ReadyOnHost, said: string) => void;
 }
 
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
@@ -217,8 +218,7 @@ export class DefaultHostCall {
         await leaveHost({ ...ready, client: opened.client });
         stay();
       } else {
-        window.goOnThere(ready);
-        if (said) window.say(said.trim());
+        window.goOnThere(ready, said.trim());
       }
     } catch (err) {
       window.say(`${name} can't be used: ${asError(err).message.trim().replace(/\.$/, '')}. This window is on this computer.`);

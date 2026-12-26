@@ -358,9 +358,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         followDefaultHost: defaultHost && !onHost
           ? (window) => defaultHost.follow(start, {
               ...window,
-              goOnThere: (chat) => {
+              goOnThere: (chat, said) => {
                 onHost = chat;
-                window.goOnThere(chat);
+                window.goOnThere(chat, said);
               },
             })
           : undefined,

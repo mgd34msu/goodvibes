@@ -13,14 +13,13 @@ import {
   type SavedHost,
   type TypedHost,
 } from '@goodvibes/client-runtime/hosts';
-import { invokeTauri } from '../lib/desktop-bridge.ts';
+import { invokeTauri, isWindowUsed } from '../lib/desktop-bridge.ts';
 import {
   accessOf,
   goToHost,
   hostOfEnvironment,
   hostOfNewWindow,
   hostsView,
-  isWindowUsed,
   openHost,
   pairAgain,
   quotedHost,

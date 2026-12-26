@@ -750,6 +750,27 @@ let isOpenedToShow = typeof window !== 'undefined' && !/^(?:#\/?(?:chat)?)?$/.te
 /** Whether this window was opened to show something particular, and not just to have one. */
 export const isWindowOpenedToShow = (): boolean => isOpenedToShow;
 
+/**
+ * Whether something was typed, pressed, opened or chosen in this window of the desktop app. It is noted here, from
+ * the start of the page: for `navigator.userActivation` whatever the app itself runs in the page counts as a press.
+ */
+let isUsed = false;
+export const isWindowUsed = (): boolean => isUsed;
+
+if (isDesktopShell()) {
+  const uses = [
+    'pointerdown', 'keydown', 'paste', 'drop',
+    'goodvibes:switch-host', 'goodvibes:deep-link', 'goodvibes:open-settings', 'goodvibes:toggle-inspector',
+  ];
+  const noteUse = (event: Event): void => {
+    // Keys that also change to another window or workspace
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes((event as KeyboardEvent).key)) return;
+    isUsed = true;
+    for (const name of uses) window.removeEventListener(name, noteUse, true);
+  };
+  for (const name of uses) window.addEventListener(name, noteUse, true);
+}
+
 export async function takePendingDeepLink(): Promise<string | null> {
   if (!isTauriDesktop()) return null;
   try {

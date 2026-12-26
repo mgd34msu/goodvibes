@@ -5,6 +5,7 @@ import type { ResourceInspectorModalKind } from '../commands.ts';
 import { HookScreen } from './hook-screen.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { WorkflowScreen } from './workflow-screen.ts';
 
 /** The other lists are told of in their own way, or show nothing of a module. */
 const CHANGES: Partial<Record<ResourceInspectorModalKind, ChangingList>> = {
@@ -15,6 +16,10 @@ const CHANGES: Partial<Record<ResourceInspectorModalKind, ChangingList>> = {
   workflows: 'workflows',
   templates: 'templates',
 };
+
+/** The list a page was opened from. */
+const listBehind = (open: TuiSessionState['activeWorkspaceModal']): InspectorModal | undefined =>
+  (open instanceof HookScreen || open instanceof WorkflowScreen ? open.list : undefined);
 
 /** The lists that are being read, and whether something changed since that began. */
 const underWay = new WeakMap<InspectorModal, { isDue: boolean }>();
@@ -27,7 +32,7 @@ export function followList(
 ): void {
   if (now.listChanges === before.listChanges) return;
   const open = tui.activeWorkspaceModal;
-  const list = open?.kind === 'inspector' ? open : open instanceof HookScreen ? open.list : undefined;
+  const list = open?.kind === 'inspector' ? open : listBehind(open);
   const changes = list && CHANGES[list.resourceKind];
   if (!list || !changes || now.listChanges?.[changes] === before.listChanges?.[changes]) return;
   const running = underWay.get(list);
@@ -41,7 +46,7 @@ async function readAgain(tui: TuiSessionState, renderNow: () => void, list: Insp
   underWay.set(list, reading);
   const isShown = (): boolean => {
     const { activeWorkspaceModal: open } = tui;
-    return !tui.closed && (open === list || (open instanceof HookScreen && open.list === list));
+    return !tui.closed && (open === list || listBehind(open) === list);
   };
   while (reading.isDue && isShown()) {
     reading.isDue = false;

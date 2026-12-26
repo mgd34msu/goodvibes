@@ -26,6 +26,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
+import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
@@ -701,26 +702,29 @@ export function AutomationView(props: {
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
-                  <div key={w.id} className="gv-row-between">
-                    <div>
+                  <div key={w.id} className="gv-row-between" data-row={w.id}>
+                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                       <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
                       <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="runs in the project you start it from" />
                     </div>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={busyAction !== null}
-                      onClick={() => void runGuardedMutation(
-                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
-                        async (started) => {
-                          setStartedRuns((n) => n + 1);
-                          onNotify(`Started workflow run ${started.runId}`, 'success');
-                        },
-                        `workflow:${w.id}`,
-                      )}
-                    >
-                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
-                    </button>
+                    <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        disabled={busyAction !== null}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
+                          async (started) => {
+                            setStartedRuns((n) => n + 1);
+                            onNotify(`Started workflow run ${started.runId}`, 'success');
+                          },
+                          `workflow:${w.id}`,
+                        )}
+                      >
+                        <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
+                      </button>
+                      <DeleteWorkflow client={client} workflow={w} onDeleted={() => loadTab()} onNotify={onNotify} />
+                    </div>
                   </div>
                 ))}
                 <WorkflowRuns
@@ -729,6 +733,7 @@ export function AutomationView(props: {
                   workflows={workflows}
                   fleet={state.fleet}
                   started={startedRuns}
+                  listChanges={state.listChanges?.workflows}
                   onNotify={onNotify}
                 />
               </div>

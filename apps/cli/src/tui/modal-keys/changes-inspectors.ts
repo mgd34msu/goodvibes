@@ -27,6 +27,7 @@ import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { askToDeleteWorkflow } from '../workflow-screen.ts';
 import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
@@ -939,6 +940,10 @@ export function handleInspectorModalKey(
     }
     if (wm.resourceKind === 'worktrees') {
       void removeWorktree(tui, actions, wm, focused);
+      return;
+    }
+    if (wm.resourceKind === 'workflows') {
+      askToDeleteWorkflow(tui, actions, wm, focused);
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);

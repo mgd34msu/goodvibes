@@ -467,13 +467,14 @@ async function readResourceInspector(
         title: 'Workflows',
         emptyMessage: 'There are no workflows yet.',
         primaryHint: 'run',
+        deleteHint: 'delete',
         items: list.map((w) => ({
           id: w.id,
           label: w.name,
           desc: w.id,
           right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now.'],
+          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now, or Ctrl+D to delete it.'],
         })),
       };
     }

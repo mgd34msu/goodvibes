@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { dirname, join } from 'node:path';
-import { Pace } from '@goodvibes/sandbox';
+import { Pace, writeAllSync } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import type { StoredNotes } from './checkpoint-notes.ts';
 import { OwnBytesSchema, type OwnBytes } from './exact-files.ts';
@@ -284,11 +284,11 @@ export function changeEntries(index: string, { tooNew = [], toMark }: { readonly
         piece[markPlace(toMark[nextMark]!, hashSize) - at]! |= MARK;
         isChanged = true;
       }
-      if (isChanged) writeSync(fd, piece, 0, read, at);
+      if (isChanged) writeAllSync(fd, piece.subarray(0, read), at);
       hash.update(piece.subarray(0, read));
       at += read;
     }
-    writeSync(fd, hash.digest(), 0, hashSize, end);
+    writeAllSync(fd, hash.digest(), end);
     futimesSync(fd, time, time);
   } finally {
     closeSync(fd);

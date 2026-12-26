@@ -88,7 +88,7 @@ import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
-import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -788,7 +788,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           format,
           redactForExport: true,
         });
-        ctx.write(`${stripAllAnsi(res.content)}\n`);
+        ctx.write(`${await stripLongText(res.content)}\n`);
       },
     }),
     defineCommand({

@@ -6,6 +6,7 @@
  * extended to also strip Unicode bidirectional override/isolate controls so
  * display strings and OSC 8 URLs cannot spoof rendered text direction.
  */
+import { doInSteps } from '@goodvibes/sandbox';
 
 // VT500 Escape-state ignored/executed bytes that remain in Escape state
 // (0x00-0x17 including BEL \x07, 0x19, 0x1c-0x1f, and DEL \x7f).
@@ -294,7 +295,7 @@ export class StreamingAnsiStripper {
   private state: StripperState = 'normal';
 
   feed(chunk: string): string {
-    if (!chunk) return '';
+    if (this.state === 'normal' && !ANY_CONTROL_RE.test(chunk)) return chunk;
     let out = '';
     for (let i = 0; i < chunk.length; i += 1) {
       const ch = chunk[i]!;
@@ -399,4 +400,21 @@ export class StreamingAnsiStripper {
   reset(): void {
     this.state = 'normal';
   }
+}
+
+const PIECE_CHARS = 64 * 1024;
+
+/** `stripAllAnsi` for a text that may be many megabytes: the window goes on meanwhile. */
+export async function stripLongText(text: string): Promise<string> {
+  const clean = await doInSteps(function* () {
+    const stripper = new StreamingAnsiStripper();
+    let out = '';
+    for (let at = 0; at < text.length; at += PIECE_CHARS) {
+      out += stripper.feed(text.slice(at, at + PIECE_CHARS));
+      yield;
+    }
+    return out;
+  }());
+  // Nothing was taken out, and this one is in one piece.
+  return clean.length === text.length ? text : clean;
 }

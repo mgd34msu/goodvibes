@@ -2116,9 +2116,13 @@ function inErrorColour(s: TuiSessionState): (line: string) => string {
 function textRows(s: TuiSessionState, raw: string, isError = false): readonly TranscriptRow[] {
   if (!isLongText(raw)) return pushRenderedLines(s, raw, isError);
   const inColour = isError ? inErrorColour(s) : (line: string): string => line;
-  const text = stripDangerousAnsi(raw).replace(/\r\n?/g, '\n').replace(/\n$/, '');
   const { cols } = s.getSize();
-  return textGroups(text, 'text', { cols, width: Math.max(2, cols - 4) }, (piece) => piece.split('\n').map(inColour));
+  return textGroups(
+    raw.endsWith('\n') ? raw.slice(0, -1) : raw,
+    'text',
+    { cols, width: Math.max(2, cols - 4), text: stripDangerousAnsi },
+    (piece) => stripDangerousAnsi(piece).split('\n').map(inColour),
+  );
 }
 
 function markdownTranscriptRows(s: TuiSessionState, rows: readonly MarkdownRow[]): TranscriptRow[] {
@@ -2264,7 +2268,7 @@ export function showNote(
     s.shownNotes.add(id);
     appendTextToTranscript(s, text, isError);
   }
-  if (text.trim()) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
+  if (/\S/.test(text)) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
 }
 
 function putCommand(s: TuiSessionState, running: RunningCommand, text: string, hasEnded: boolean): void {

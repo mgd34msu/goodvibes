@@ -24,6 +24,15 @@ export function connectionKeyName(id: string, address?: string): string {
   return `provider.connection.${connectionKeyPart(id, address)}`;
 }
 
+/** An address as it was typed, whose server has not said yet how it has to be written. Kept in the file, so that a restart doesn't lose it. */
+export interface UncheckedAddress {
+  readonly address: string;
+  /** The format that was chosen; missing when it is to be recognised. */
+  readonly format?: ConnectionFormat | undefined;
+  /** The connection had this address before: while its server can't tell more, it stays as it is. */
+  readonly isKept?: boolean | undefined;
+}
+
 /** One entry of the file. */
 export interface ConnectionEntry {
   /** The id of the provider, or a mark of its own (`#…`) when the entry can't be used. */
@@ -36,6 +45,8 @@ export interface ConnectionEntry {
   /** Missing when the entry can't be used; `problem` says why. */
   readonly spec?: BuiltinProviderSpec | undefined;
   readonly problem?: string | undefined;
+  /** Its server is still to be asked. */
+  readonly unchecked?: UncheckedAddress | undefined;
 }
 
 export interface ConnectionFile {
@@ -86,6 +97,17 @@ function withoutId(model: string, id: string): string {
   return id && model.toLowerCase().startsWith(`${id}/`) ? model.slice(id.length + 1) : model;
 }
 
+function uncheckedIn(entry: Readonly<Record<string, unknown>>): UncheckedAddress | undefined {
+  const unchecked = asRecord(entry['unchecked']);
+  const address = text(unchecked?.['address']);
+  if (!unchecked || !address) return undefined;
+  return {
+    address,
+    ...(unchecked['format'] === undefined ? {} : { format: formatOf(unchecked['format']) }),
+    ...(unchecked['isKept'] === true ? { isKept: true } : {}),
+  };
+}
+
 function markOf(item: unknown): string {
   return `#${createHash('sha256').update(JSON.stringify(item) ?? '').digest('hex').slice(0, 12)}`;
 }
@@ -122,6 +144,7 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
     return {
       ...shown,
       id,
+      unchecked: uncheckedIn(entry),
       spec: {
         id,
         displayName: name,
@@ -202,6 +225,8 @@ export interface ConnectionChange {
   readonly models?: readonly string[] | undefined;
   /** It has no key any more, so the name of one goes too. */
   readonly withoutKey?: boolean | undefined;
+  /** Missing once its server was asked. */
+  readonly unchecked?: UncheckedAddress | undefined;
 }
 
 /** Puts a connection into the file and returns its id. `isTaken` knows the names that are in use elsewhere. */
@@ -220,7 +245,7 @@ export function writeConnection(path: string, change: ConnectionChange, isTaken:
       ? written
       : newId(change.name, (name) => others.has(name) || isTaken(name)));
   const isSameList = change.models === undefined || (before !== undefined && JSON.stringify(before.models) === JSON.stringify(change.models));
-  const { defaultModels: writtenModels, apiKeyEnv: keyName, ...rest } = raw;
+  const { defaultModels: writtenModels, apiKeyEnv: keyName, unchecked: _before, ...rest } = raw;
   const models = isSameList
     ? (writtenModels === undefined ? {} : { defaultModels: writtenModels })
     : (change.models ?? []).length > 0 ? { defaultModels: (change.models ?? []).map((model) => `${id}/${model}`) } : {};
@@ -232,6 +257,7 @@ export function writeConnection(path: string, change: ConnectionChange, isTaken:
     [addressField(raw)]: change.address,
     ...(keyName !== undefined && !change.withoutKey ? { apiKeyEnv: keyName } : {}),
     ...models,
+    ...(change.unchecked ? { unchecked: change.unchecked } : {}),
   };
   save(path, read, index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)));
   return id;

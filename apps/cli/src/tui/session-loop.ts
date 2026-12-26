@@ -94,7 +94,7 @@ import {
   openPluginsWorkspaceModal,
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
-import { openConnection } from './connections.ts';
+import { openConnection, refreshConnections } from './connections.ts';
 import { reloadList, searchMemories } from './modal-keys/inspector-items.ts';
 import { mustFillAgain, whatStays } from './fill-again.ts';
 import {
@@ -3037,6 +3037,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
       void fillOpenScreen();

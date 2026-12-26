@@ -815,7 +815,7 @@ export function SettingsModal(props: {
                   onSignOut={() => void signOutOf('github-copilot', 'GitHub Copilot')}
                 />
                 {client && (
-                  <Connections client={client} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
+                  <Connections client={client} state={state} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
                   <strong>Built-In Native Providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>

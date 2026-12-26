@@ -1000,7 +1000,7 @@ export class ContractEngine {
     return verifyWorktreeAttemptArtifactsImpl(this.getVerificationHost(), input);
   }
 
-  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
+  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): Promise<VerifyAttemptResult> {
     return verifyAttemptImpl(this.getVerificationHost(), attemptId, opts);
   }
 
@@ -1024,8 +1024,7 @@ export class ContractEngine {
   verifyExecutionProof(
     input: Parameters<typeof verifyExecutionProofImpl>[1],
   ): ReturnType<typeof verifyExecutionProofImpl> {
-    this.noteChange(input.contractId);
-    return verifyExecutionProofImpl(this.getVerificationHost(), input);
+    return verifyExecutionProofImpl(this.getVerificationHost(), input).finally(() => this.noteChange(input.contractId));
   }
 
   dispose(): void {

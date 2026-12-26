@@ -331,13 +331,16 @@ function assertAttemptMayBeJudged(host: ContractVerificationHost, attempt: Contr
    * Runs `verifyWorkspaceArtifacts` when artifact paths are specified (or configured on the contract),
    * or honors explicit status/evidence verification.
    */
-export function verifyAttemptImpl(
+export async function verifyAttemptImpl(
   host: ContractVerificationHost,
-  attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
+  attemptId: string, opts?: VerifyAttemptOptions): Promise<VerifyAttemptResult> {
     const attempt = host.getAttempt(attemptId);
     if (!attempt) throw new Error(`Contract attempt not found: ${attemptId}`);
     const contract = host.getContract(attempt.contractId);
     if (!contract) throw new Error(`Contract not found: ${attempt.contractId}`);
+    // Reading the files takes a while.
+    const expectedContractSnapshot = opts?.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(attempt.contractId) ?? undefined;
+    const expectedAttemptEpoch = opts?.expectedAttemptEpoch ?? host.getAttemptEpoch(attempt.id);
     if (contract.status === 'cancelled') {
       throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
     }
@@ -418,7 +421,7 @@ export function verifyAttemptImpl(
         attempt,
         opts?.workspaceRoot,
       );
-      let proof = opts?.precomputedProof ?? verifyWorkspaceArtifacts(workspaceRoot, pathsToVerify, opts?.expectedDigests);
+      let proof = opts?.precomputedProof ?? await verifyWorkspaceArtifacts(workspaceRoot, pathsToVerify, opts?.expectedDigests);
       if (proof.verified && unknownDecisionId !== undefined) {
         proof = {
           verified: false,
@@ -442,8 +445,8 @@ export function verifyAttemptImpl(
       const proofId = `prf_${randomUUID().slice(0, 10)}`;
       const now = Date.now();
       host.db.transaction(() => {
-        host.assertContractVerificationSnapshotUnchanged(attempt.contractId, opts?.expectedContractSnapshot);
-        if (opts?.expectedAttemptEpoch !== undefined && host.getAttemptEpoch(attempt.id) !== opts.expectedAttemptEpoch) {
+        host.assertContractVerificationSnapshotUnchanged(attempt.contractId, expectedContractSnapshot);
+        if (host.getAttemptEpoch(attempt.id) !== expectedAttemptEpoch) {
           throw new StaleVerificationError(
             `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
           );
@@ -508,8 +511,8 @@ export function verifyAttemptImpl(
       ? `Referenced judgment decisionId not found in local decision log: ${unknownDecisionId}`
       : evidenceSummary;
     host.db.transaction(() => {
-      host.assertContractVerificationSnapshotUnchanged(attempt.contractId, opts?.expectedContractSnapshot);
-      if (opts?.expectedAttemptEpoch !== undefined && host.getAttemptEpoch(attempt.id) !== opts.expectedAttemptEpoch) {
+      host.assertContractVerificationSnapshotUnchanged(attempt.contractId, expectedContractSnapshot);
+      if (host.getAttemptEpoch(attempt.id) !== expectedAttemptEpoch) {
         throw new StaleVerificationError(
           `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
         );
@@ -760,7 +763,7 @@ export async function onPostTurnImpl(
           }
         }
         try {
-          const verified = verifyAttemptImpl(host, attempt.id, {
+          const verified = await verifyAttemptImpl(host, attempt.id, {
             workspaceRoot,
             touchedPaths: artifactsToVerify,
             expectedDigests: input.expectedDigests,
@@ -1086,7 +1089,7 @@ export async function pickWinnerWithMergeImpl(
   /**
    * Host-side execution proof verification + atomic bounded fix-round loop accounting.
    */
-export function verifyExecutionProofImpl(
+export async function verifyExecutionProofImpl(
   host: ContractVerificationHost,
   input: {
     readonly contractId: string;
@@ -1100,12 +1103,12 @@ export function verifyExecutionProofImpl(
     readonly hasDecisionId?: ((id: string) => boolean) | undefined;
     readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
     readonly expectedAttemptEpoch?: number | undefined;
-  }): {
+  }): Promise<{
     readonly record: ContractProofRecord;
     readonly fixRounds: number;
     readonly maxFixRounds: number;
     readonly exhausted: boolean;
-  } {
+  }> {
     const digestKeyCount = input.expectedDigests ? Object.keys(input.expectedDigests).length : 0;
     if (input.touchedPaths.length > MAX_PROOF_PATHS || digestKeyCount > MAX_PROOF_PATHS) {
       throw new Error(`Execution proof input exceeds maximum allowed count (${MAX_PROOF_PATHS})`);
@@ -1127,7 +1130,10 @@ export function verifyExecutionProofImpl(
       throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
     }
     const attempt = input.attemptId !== undefined ? host.getAttempt(input.attemptId) : null;
-    const isOutOfRounds = (contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
+    // Reading the files takes a while.
+    const expectedContractSnapshot = input.expectedContractSnapshot ?? host.captureContractVerificationSnapshot(input.contractId) ?? undefined;
+    const expectedAttemptEpoch = input.expectedAttemptEpoch ?? (input.attemptId !== undefined ? host.getAttemptEpoch(input.attemptId) : undefined);
+    const isOutOfRounds =(contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
       (!attempt || attempt.verificationStatus === 'failed')
       && isFixRoundBudgetExhausted(contract.status, contract.fix_rounds, contract.max_fix_rounds);
     if (isOutOfRounds(initial)) {
@@ -1168,7 +1174,7 @@ export function verifyExecutionProofImpl(
     if (pathsToVerify.length > MAX_PROOF_PATHS) {
       throw new Error(`Combined execution proof paths exceed maximum allowed count (${MAX_PROOF_PATHS})`);
     }
-    let proof = input.precomputedProof ?? verifyWorkspaceArtifacts(authoritativeWorkspaceRoot, pathsToVerify, input.expectedDigests);
+    let proof = input.precomputedProof ?? await verifyWorkspaceArtifacts(authoritativeWorkspaceRoot, pathsToVerify, input.expectedDigests);
     const decisionIds = [...new Set((input.decisionIds ?? []).filter(Boolean))];
     if (proof.verified && input.hasDecisionId) {
       for (const did of decisionIds) {
@@ -1190,12 +1196,8 @@ export function verifyExecutionProofImpl(
     const id = `prf_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
     const committed = host.db.transaction(() => {
-      host.assertContractVerificationSnapshotUnchanged(input.contractId, input.expectedContractSnapshot);
-      if (
-        input.attemptId !== undefined
-        && input.expectedAttemptEpoch !== undefined
-        && host.getAttemptEpoch(input.attemptId) !== input.expectedAttemptEpoch
-      ) {
+      host.assertContractVerificationSnapshotUnchanged(input.contractId, expectedContractSnapshot);
+      if (input.attemptId !== undefined && host.getAttemptEpoch(input.attemptId) !== expectedAttemptEpoch) {
         throw new StaleVerificationError(
           `Attempt "${input.attemptId}" state changed concurrently while verification was in flight; re-run verification`,
         );

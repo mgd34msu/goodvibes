@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, type GoodVibesClient, type MailOnServer, type RouteKind } from '@goodvibes/client-runtime';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
@@ -371,7 +371,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
-      mails: PagedRows<Mail>;
+      mails: PagedRows<Mail, readonly MailOnServer[]>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */

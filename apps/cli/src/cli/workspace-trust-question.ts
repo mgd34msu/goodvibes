@@ -1,13 +1,16 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { getAutonomyLevelSpec, type AutonomyLevel } from '@goodvibes/contracts';
 import type { ParsedCliArgs } from '../cli-args.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import { PASTE_END, PASTE_START, type TypedAhead, type TypedKeys, type TypingStdin } from '../tui/typed-ahead.ts';
+import { foldPaste, PASTE_FLOOD_WINDOW_MS } from '../tui/composer.ts';
+import { PASTE_END, PASTE_START, type TypedAhead, type TypingStdin } from '../tui/typed-ahead.ts';
+import { hasLinesTogether, UnmarkedPastes } from '../tui/unmarked-pastes.ts';
 import { getDisplayWidth } from '../tui/width.ts';
+import { GOES_TO_CHAT, isYes, isYesNo } from '../yes-no.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import { TypedLines } from './pasted-lines.ts';
 
 /** What the chat says when it opens without the YOLO that was typed. */
 export function withoutYoloText(opensAt: AutonomyLevel): string {
@@ -38,52 +41,58 @@ export async function isFolderRefused(client: GoodVibesClient, path: string): Pr
   return (await trustOf(client, path)).status === 'untrusted';
 }
 
-/** The keyboard as the terminal gives it: whole lines, which it shows itself. */
-function lineKeys(stdin: TypingStdin): TypedKeys {
-  const ends = ['end', 'close', 'error'] as const;
-  return {
-    read: (take, onEnd) => {
-      const decoder = new StringDecoder('utf8');
-      const onData = (chunk: Buffer | string): void => take(typeof chunk === 'string' ? chunk : decoder.write(chunk), false);
-      stdin.on('data', onData);
-      for (const end of ends) stdin.once(end, onEnd);
-      stdin.resume();
-      return (rest) => {
-        stdin.off('data', onData);
-        for (const end of ends) stdin.off(end, onEnd);
-        stdin.pause();
-        if (rest) stdin.unshift(Buffer.from(rest));
-      };
-    },
-    echo: () => {},
-  };
-}
-
-const isYesNo = (line: string): boolean => /^(y|yes|n|no)?$/i.test(line.trim());
-
 type YesNoAnswer = { readonly answer: string } | 'interrupted' | 'ended';
 
+/** On a slow computer an answer can come together with what is typed after it. */
+const BEGINS_WITH_ANSWER = /^[ \t]*(y|yes|n|no)[ \t]*[\r\n]/i;
+/** What was typed before the question came up comes together too. */
+const HAS_ANSWER = new RegExp(BEGINS_WITH_ANSWER, 'im');
+
+const joinLines = (...texts: readonly string[]): string => texts.filter(Boolean).join('\n');
+
 /**
- * Asks for yes or no before the chat is open. A message typed or pasted for the chat is no answer: it reaches the chat,
- * in the order in which it was typed.
+ * Asks for yes or no before the chat is open. What is typed or pasted for the chat is no answer: it reaches the chat, in the
+ * order in which it was typed, and the question is asked again.
  */
-function askYesNo(keys: TypedKeys, question: string, out: (text: string) => void): Promise<YesNoAnswer> {
+function askYesNo(keys: TypedAhead | TypedLines, question: string, out: (text: string) => void): Promise<YesNoAnswer> {
   const { promise, resolve } = Promise.withResolvers<YesNoAnswer>();
+  const lines = keys instanceof TypedLines ? keys : undefined;
   let line = '';
   let lineAsTyped = '';
-  let isLineAhead = false;
+  /** Messages with their Enter, for a chat that takes keys. */
   let forChat = '';
+  /** Nobody has sent it yet. The next Enter does. */
+  let pasted = '';
+  /** Lines that come together. More of them may follow. */
+  let coming: { readonly text: string; readonly end: ReturnType<typeof setTimeout> } | undefined;
   let rest = '';
   let answer: YesNoAnswer | undefined;
   let isAsked = false;
-  const show = (text: string): void => { if (isAsked) keys.echo(text); };
+  let isToBeAskedAgain = false;
+  const pastes = new UnmarkedPastes();
+  const show = (text: string): void => { if (isAsked && !isToBeAskedAgain) keys.echo(text); };
   const erase = (text: string): void => show('\b \b'.repeat(getDisplayWidth(text)));
-  const moveLineToChat = (): void => {
-    forChat += lineAsTyped;
-    erase(line);
+  const askAgain = (): void => {
+    show('\n');
+    isToBeAskedAgain = true;
+  };
+  const takeLinesTogether = (from: TypedLines, text: string): void => {
+    clearTimeout(coming?.end);
+    const soFar = `${coming?.text ?? ''}${text}`;
+    const end = setTimeout(() => {
+      coming = undefined;
+      // Otherwise the answer would be written behind it, into the same line.
+      const all = `${soFar}${from.takeLine()}`;
+      pasted = joinLines(pasted, all.replace(/\n$/, ''));
+      out(`${all.endsWith('\n') ? '' : '\n'}${GOES_TO_CHAT}\n${question}`);
+    }, PASTE_FLOOD_WINDOW_MS);
+    coming = { text: soFar, end };
+  };
+  const takePaste = (text: string): void => {
+    pasted += `${lineAsTyped}${PASTE_START}${text}${PASTE_END}`;
     line = '';
     lineAsTyped = '';
-    isLineAhead = false;
+    show(`${foldPaste(text, 1).shown.replace(/\s+/g, ' ')} `);
   };
   const take = (key: string, isAhead: boolean): void => {
     if (key === '\x03') {
@@ -91,19 +100,23 @@ function askYesNo(keys: TypedKeys, question: string, out: (text: string) => void
     } else if (key === '\x04') {
       answer = 'ended';
     } else if (key.startsWith(PASTE_START)) {
-      if (isLineAhead) moveLineToChat();
-      forChat += key;
+      takePaste(key.slice(PASTE_START.length, -PASTE_END.length));
     } else if (/^[\r\n]/.test(key)) {
-      const isForChat = isLineAhead ? !isYesNo(line) : isAhead && forChat !== '';
+      const isAfterMessage = isAhead && (lines ? lines.messages.length > 0 : forChat !== '');
+      const isForChat = line.trim() === '' ? pasted !== '' || isAfterMessage : !isYesNo(line);
       if (!isForChat) {
         answer = { answer: line };
         return;
       }
-      lineAsTyped += '\r';
-      moveLineToChat();
+      const message = joinLines(pasted, line);
+      if (!lines) forChat += `${pasted}${lineAsTyped}\r`;
+      else if (message) lines.messages.push(message);
+      pasted = '';
+      line = '';
+      lineAsTyped = '';
+      if (!isAhead) askAgain();
     } else {
       lineAsTyped += key;
-      if (isAhead) isLineAhead = true;
       if (key === '\x7f' || key === '\b') {
         const last = [...line].at(-1) ?? '';
         line = line.slice(0, line.length - last.length);
@@ -120,13 +133,22 @@ function askYesNo(keys: TypedKeys, question: string, out: (text: string) => void
   let stop: ((rest: string) => void) | undefined;
   const finish = (): void => {
     if (!answer || !stop) return;
+    clearTimeout(coming?.end);
     show('\n');
+    if (lines) lines.pasted = joinLines(lines.pasted, pasted);
+    else forChat += pasted;
     stop(forChat + rest);
     stop = undefined;
     resolve(answer);
   };
   const stopReading = keys.read((typed, isAhead) => {
-    rest += typed;
+    pastes.hasMarks ||= typed.includes(PASTE_START);
+    if (lines && (coming || (hasLinesTogether(typed) && !(isAhead ? HAS_ANSWER : BEGINS_WITH_ANSWER).test(typed)))) {
+      takeLinesTogether(lines, typed);
+      return;
+    }
+    if (!lines && !isAhead && rest === '' && pastes.isPaste(typed) && !BEGINS_WITH_ANSWER.test(line + typed)) takePaste(typed);
+    else rest += typed;
     while (rest && !answer) {
       let length = /^(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1bO.|\r\n|[^])/u.exec(rest)?.[0].length ?? 1;
       if (rest.startsWith(PASTE_START)) {
@@ -137,6 +159,13 @@ function askYesNo(keys: TypedKeys, question: string, out: (text: string) => void
       const key = rest.slice(0, length);
       rest = rest.slice(length);
       take(key, isAhead);
+    }
+    if (isToBeAskedAgain) {
+      isToBeAskedAgain = false;
+      if (!answer) {
+        out(`${GOES_TO_CHAT}\n${question}`);
+        show(line);
+      }
     }
     finish();
   }, () => {
@@ -165,6 +194,8 @@ export async function askWorkspaceTrust(input: {
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly typedAhead: TypedAhead | undefined;
+  /** Where nobody has taken the keyboard from the terminal. */
+  readonly typedLines?: TypedLines | undefined;
   /** The folder is on another computer. With the window open already, nothing is asked. */
   readonly host?: { readonly label: string; readonly isWindowOpen: boolean } | undefined;
   readonly out: (s: string) => void;
@@ -196,13 +227,15 @@ export async function askWorkspaceTrust(input: {
     out(question);
     typed = 'ended';
   } else {
-    typed = await askYesNo(typedAhead ?? lineKeys(inputStream), question, out);
+    typed = await askYesNo(typedAhead ?? input.typedLines ?? new TypedLines(inputStream), question, out);
   }
   if (typed === 'interrupted') return { exitCode: 130 };
-  // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
-  const hasEnded = typed === 'ended';
-  const trusted = typed !== 'ended' && ['', 'y', 'yes'].includes(typed.answer.trim().toLowerCase());
-  if (hasEnded && !typedAhead) out('\n');
+  // Ctrl+D ends the input, so no key could reach the app any more. Nothing was said about the folder.
+  if (typed === 'ended') {
+    if (!typedAhead) out('\n');
+    return { exitCode: 0 };
+  }
+  const trusted = typed.answer.trim() === '' || isYes(typed.answer);
   await client.call('workspace.trust.set', { path: folder, trusted }).catch(() => {});
   if (!parsed.quiet) {
     out(
@@ -211,5 +244,5 @@ export async function askWorkspaceTrust(input: {
         : `GoodVibes doesn't trust ${sanitizeDisplayText(folder)}: its skills stay off, and its Git hooks don't run.\n`,
     );
   }
-  return hasEnded || inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };
+  return inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };
 }

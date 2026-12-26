@@ -69,6 +69,7 @@ import {
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
 import { opensFullScreen } from './cmd-run.ts';
 import { leaveHost, type WindowBeforeHost } from './default-host.ts';
+import type { TypedLines } from './pasted-lines.ts';
 
 export interface RunInteractiveCliSessionInput {
   readonly options: CliRunOptions;
@@ -91,6 +92,7 @@ export interface RunInteractiveCliSessionInput {
   readonly activeModeOverride: PermissionMode | undefined;
   readonly startNote?: string | undefined;
   readonly typedAhead?: TypedAhead | undefined;
+  readonly typedLines?: TypedLines | undefined;
   /** Moves the window to the default host when that answers in time. */
   readonly followDefaultHost?: ((window: WindowBeforeHost) => Promise<void>) | undefined;
   readonly out: (s: string) => void;
@@ -759,6 +761,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         ...(input.startNote ? [input.startNote] : []),
       ].join('\n'),
       typedAhead: input.typedAhead?.handOver(),
+      typedLines: input.typedLines,
       onOpen: followDefaultHost,
     });
   } finally {

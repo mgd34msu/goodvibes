@@ -608,6 +608,7 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
     const lines: LineTerminal = {
       write: () => {},
       ask: async () => undefined,
+      askYesNo: async () => undefined,
       choose: async () => undefined,
       untilStopped: (work) => work(new AbortController().signal),
       isClosed: () => true,

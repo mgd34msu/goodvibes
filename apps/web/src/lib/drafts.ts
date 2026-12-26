@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
 import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
+import { shownMessage } from '@goodvibes/contracts/own-turn';
 import {
   alsoForget,
   EDITED_PREFIX,
@@ -320,9 +321,10 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   const from = messages.findIndex(({ id }) => id === sent.after) + 1;
   // Its place isn't there any more, or far up. What is sent now is another message.
   if (from === 0 && sent.after !== undefined) return forgetUnanswered(sessionId);
-  const hasArrived = messages.slice(from).some(({ id, role, content }) => role === 'user' && content === sent.content && !sent.queued.includes(id))
-    || queued.some(({ id, content }) => content === sent.content && !sent.queued.includes(id));
-  if (!hasArrived) return;
+  // The files that it names come into it at the service
+  const written = shownMessage(sent);
+  const isIt = (message: Conversation['queued'][number]): boolean => shownMessage(message) === written && !sent.queued.includes(message.id);
+  if (!messages.slice(from).some((message) => message.role === 'user' && isIt(message)) && !queued.some(isIt)) return;
   forgetUnanswered(sessionId);
   void (loads.get(sessionId) ?? Promise.resolve()).then(() => change(sessionId, ({ text, files, ...rest }) => ({
     ...rest,

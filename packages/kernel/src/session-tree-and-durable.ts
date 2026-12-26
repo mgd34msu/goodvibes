@@ -1,25 +1,27 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type {
-  AcpAgentRecord,
-  AttachmentRecord,
-  BranchSummaryRecord,
-  CheckpointRecord,
-  CodemodeJournalEntry,
-  CodemodeRunRecord,
-  CodemodeRunStatus,
-  DriverId,
-  FleetNodeRecord,
-  MessagePart,
-  MessageRecord,
-  SessionEvent,
-  SessionRecord,
-  SessionWorkspaceRoot,
-  ToolActivitySummary,
-  TurnSignalRecord,
-  TurnSuspensionRecord,
-  TurnSuspensionStatus,
-  TurnUsage,
+import {
+  firstChars,
+  withoutFileTexts,
+  type AcpAgentRecord,
+  type AttachmentRecord,
+  type BranchSummaryRecord,
+  type CheckpointRecord,
+  type CodemodeJournalEntry,
+  type CodemodeRunRecord,
+  type CodemodeRunStatus,
+  type DriverId,
+  type FleetNodeRecord,
+  type MessagePart,
+  type MessageRecord,
+  type SessionEvent,
+  type SessionRecord,
+  type SessionWorkspaceRoot,
+  type ToolActivitySummary,
+  type TurnSignalRecord,
+  type TurnSuspensionRecord,
+  type TurnSuspensionStatus,
+  type TurnUsage,
 } from '@goodvibes/contracts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
@@ -766,14 +768,18 @@ function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTre
 
 /** With `previewChars` a message comes with the beginning of its text and without its tools, thoughts and files. */
 export function getSessionTreeInDb(db: Database, sessionId: string, previewChars?: number): SessionMessageTree {
+  const contentOf = db.query<{ content: string }, [string]>('SELECT content FROM messages WHERE id = ?');
   const rows = previewChars === undefined
     ? db.query<RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
-    : db.query<RawMessageRowWithTree, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at
+    : db.query<RawMessageRowWithTree & { readonly has_files: number }, [number, string]>(`
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at,
+        role = 'user' AND instr(content, '<file path="') > 0 AS has_files
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
-    `).all(previewChars, sessionId);
+    `).all(previewChars, sessionId).map((row) => (row.has_files
+      ? { ...row, content: firstChars(withoutFileTexts(contentOf.get(row.id)?.content ?? row.content).text, previewChars) }
+      : row));
   const allMessages = rows.map(rowToMessageWithTree);
 
   const sessRow = db.query<{ active_leaf_id: string | null }, [string]>(

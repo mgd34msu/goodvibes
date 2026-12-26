@@ -2853,7 +2853,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
       version: '4.4.0',
       kind: 'core',
       description: 'The keys, tokens and passwords GoodVibes uses, stored encrypted on this computer',
-      capabilities: ['secrets.set', 'secrets.list', 'secrets.has', 'secrets.delete'],
+      capabilities: ['secrets.set', 'secrets.setAll', 'secrets.list', 'secrets.has', 'secrets.delete'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -2869,6 +2869,18 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           const res = store.set(p.key, p.value, p.scope);
           options?.onChange?.(p.key);
           return res;
+        },
+      });
+      ctx.registerRpc({
+        method: 'secrets.setAll',
+        riskClass: 'admin',
+        description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to',
+        inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1)) }),
+        handler: async ({ secrets }) => {
+          store.setAll(secrets);
+          const keys = Object.keys(secrets);
+          for (const key of keys) options?.onChange?.(key);
+          return { keys };
         },
       });
       ctx.registerRpc({

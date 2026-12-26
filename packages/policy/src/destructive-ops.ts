@@ -458,8 +458,10 @@ export function hasCatastrophicRmInPrograms(
   const assignedMap = buildShellAssignedVarMap(collectCombinedShellAssignments(assignments, programs), process.env);
   const rawBraceTokens =
     rawCommand && rawCommand.includes('{') && rawCommand.includes('}')
-      ? rawCommand.trim().split(/\s+/).filter((tok) => tok.includes('{') && tok.includes('}'))
+      ? [...new Set(rawCommand.trim().split(/\s+/).filter((tok) => tok.includes('{') && tok.includes('}')))]
       : [];
+  // They come to the same for every program that starts in the same folder.
+  const lookedAtFrom = new Set<string>();
   for (const prog of programs) {
     if (prog.program !== 'rm') continue;
     const cwd = prog.cwd || defaultCwd;
@@ -513,7 +515,8 @@ export function hasCatastrophicRmInPrograms(
           }
         }
       }
-      if (hasRecursive && rawBraceTokens.length > 0) {
+      if (hasRecursive && !lookedAtFrom.has(cwd)) {
+        lookedAtFrom.add(cwd);
         for (const rawTok of rawBraceTokens) {
           if (targetIsCatastrophicOrUnresolvableDynamic(rawTok, false, cwd, homeDir, assignedMap)) {
             return true;

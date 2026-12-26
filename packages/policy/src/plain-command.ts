@@ -33,7 +33,12 @@ interface Reading {
   cwd: string | undefined;
   /** The command changes what its own words mean, so nothing in it is replaced. */
   asWritten: boolean;
+  /** How many characters of values can still be put in, for this text and those in it together. */
+  readonly room: { left: number };
 }
+
+/** Variables that hold each other several times would come to a text without an end. One that comes to more is read as it is written. */
+const MAX_PUT_IN_CHARS = 200_000;
 
 /** A value that is the same with quotes around it and without. */
 const PLAIN_VALUE_RE = /^[\w@%+=:,./-]+$/;
@@ -43,7 +48,7 @@ const REPLACEABLE_RE = /\$|<<|\b(?:git|gh|glab|pytest|vitest|jest|mocha|bun\s+te
 
 export function plainCommand(command: string, cwd: string | undefined): string {
   const home = process.env['HOME']?.trim() || homedir();
-  return readText(command, cwd, new Map(PLAIN_VALUE_RE.test(home) ? [['HOME', home]] : []), 0);
+  return readText(command, cwd, new Map(PLAIN_VALUE_RE.test(home) ? [['HOME', home]] : []), 0, { left: MAX_PUT_IN_CHARS });
 }
 
 /** The request with its one command in plain form. */
@@ -89,7 +94,7 @@ function withCommand(req: PolicyRequest, change: (written: string) => string): P
   return left.every((command) => command.trim() === plain.trim()) ? next : req;
 }
 
-function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number): string {
+function readText(command: string, cwd: string | undefined, values: ReadonlyMap<string, string>, depth: number, room: Reading['room']): string {
   const parsed = depth > 4 || !REPLACEABLE_RE.test(command) ? undefined : parseCommandASTBounded(command);
   if (!parsed?.ok || !parsed.ast) return command;
   const { text } = parsed;
@@ -103,6 +108,7 @@ function readText(command: string, cwd: string | undefined, values: ReadonlyMap<
     loopNames: new Set(),
     cwd: timesNamed('PWD', words) === 0 ? cwd : undefined,
     asWritten: false,
+    room,
   };
   readNode(parsed.ast, r, false);
   const edits = [
@@ -118,7 +124,7 @@ function readText(command: string, cwd: string | undefined, values: ReadonlyMap<
     from = at + raw.length;
   }
   out += text.slice(from);
-  return [out, ...r.inner.map((inner) => readText(inner, r.cwd, r.values, depth + 1))].join('\n');
+  return [out, ...r.inner.map((inner) => readText(inner, r.cwd, r.values, depth + 1, room))].join('\n');
 }
 
 const NAMED_RE = /(?<![\w${])[A-Za-z_]\w*/g;
@@ -239,6 +245,10 @@ function fill(raw: string, r: Reading, valueOf: (name: string) => string | undef
       const name = braced ?? bare;
       if (name === 'PWD') value = r.cwd !== undefined && PLAIN_VALUE_RE.test(r.cwd) ? r.cwd : undefined;
       else if (name !== undefined) value = valueOf(name);
+    }
+    if (value !== undefined && (r.room.left -= value.length) < 0) {
+      r.asWritten = true;
+      return raw;
     }
     out += value ?? piece;
     at += piece.length;

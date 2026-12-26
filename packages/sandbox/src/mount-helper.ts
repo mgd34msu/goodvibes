@@ -66,7 +66,8 @@ export const PERL_HELPER = String.raw`# ${HELPER}
 my ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-setpgrp 0, 0;
+# In a terminal, the shell below gives the command a group of its own. It can only do that from the group the terminal has.
+setpgrp 0, 0 unless ioctl STDIN, 0x540F, my $group = "\0" x 4;
 my ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
 pipe(my $said, my $say) && pipe(my $told, my $tell) or failed('pipe');
 # CHLD, and PWR: GoodVibes ends, and everything in the sandbox has its time to do that too, not only the command.
@@ -1518,7 +1519,7 @@ if (n.say) {
   becomeCommand(argv, [...environment().filter((one) => !/^(BUN_BE_BUN|PWD)=/.test(one)), "PWD=" + cwd]);
 }
 
-call("setpgid", 0, 0);
+if (!does("ioctl", 0, 0x540f, new Int32Array(1))) call("setpgid", 0, 0);
 const [said, told] = [new Int32Array(2), new Int32Array(2)];
 if (!does("pipe", said) || !does("pipe", told)) failed("pipe");
 const command = startOther(all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]));

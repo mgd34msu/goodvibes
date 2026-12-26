@@ -18,7 +18,7 @@ import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
+import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -196,6 +196,12 @@ export function wrapContainedCommand(
      * process group it starts in: a signal to that group ends the command also while the sandbox is still being set up.
      */
     readonly isDetached?: boolean | undefined;
+    /**
+     * The caller starts the command in a new terminal that belongs to nothing else. Anything else gets a session of its own
+     * from bubblewrap: otherwise it could type into the terminal GoodVibes runs in. In that session, a command can't be the
+     * one the terminal writes to.
+     */
+    readonly hasOwnTerminal?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -1315,7 +1321,7 @@ export function wrapContainedCommand(
         '--unshare-pid',
         '--unshare-ipc',
         '--unshare-uts',
-        ...(options.isDetached ? [] : ['--new-session']),
+        ...(options.isDetached || options.hasOwnTerminal ? [] : ['--new-session']),
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
@@ -1332,6 +1338,9 @@ export function wrapContainedCommand(
           })
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canWatch ? later : undefined);
+      const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
+      const command = [...before, ...effectiveArgv];
+      const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
 
       return applyPostWrapResourceLimits(
         {
@@ -1347,7 +1356,7 @@ export function wrapContainedCommand(
           cmd: helper && standIns
             ? [
                 bwrap, ...sessionArgs, ...settingsArgs, ...networkAndGroup,
-                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, [...before, ...effectiveArgv]),
+                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, inSandbox),
               ]
             : [
                 bwrap,
@@ -1370,11 +1379,10 @@ export function wrapContainedCommand(
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',
                 '--',
-                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession([...before, ...effectiveArgv]) : [...before, ...effectiveArgv]),
+                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession(inSandbox) : inSandbox),
               ],
           sandboxedWithBwrap: true,
-          // The helper in JavaScript has a shell below it.
-          processesAbove: helper?.language === 'bun' && standIns ? 3 : 2,
+          processesAbove: hasShell ? 3 : 2,
           sandboxBackend: 'bwrap',
           containmentStatus: 'active',
         },

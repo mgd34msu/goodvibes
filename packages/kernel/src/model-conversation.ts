@@ -154,7 +154,7 @@ export function* copyTurns(db: Database, from: string, to: string, keys: KeysOfT
 }
 
 /** Messages under the ids their stored messages have in another session. */
-export function withMessageIds(messages: readonly ModelMessage[], messageIds: ReadonlyMap<string, string>): ModelMessage[] {
+export function withMessageIds(messages: readonly ModelMessage[], messageIds: { readonly get: (id: string) => string | undefined }): ModelMessage[] {
   return messages.map((m) => ({
     ...m,
     ...(m.id !== undefined ? { id: messageIds.get(m.id) ?? m.id } : {}),

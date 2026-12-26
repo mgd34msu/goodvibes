@@ -9,7 +9,8 @@ import { defineModule, getEventDomain, ledFromChannel, type EventEnvelope } from
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
 import { describeSummary, NativeAgentDriver, ProviderHttpError, type CompactableMessage } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
-import { addSummary, packLeft } from './conversation-summary.ts';
+import { addSummary } from './conversation-summary.ts';
+import { packPiece } from './left-chat.ts';
 import { isValidWildcardOriginPattern, ownBrowserOrigins, startDaemon } from './server.ts';
 
 /** Let a waiting Telegram message from an account that is not added through to a session. */
@@ -1752,7 +1753,7 @@ describe('origin and transport security', () => {
         tokensBeforeEstimate: 200,
         tokensAfterEstimate: 50,
       }, before);
-      addSummary(daemon.sink, snap, packLeft({ model: before }));
+      addSummary(daemon.sink, snap, [packPiece({ model: before })]);
 
       let sawSessionUpdatedBeforeStopResolved = false;
       const unsub = daemon.sink.subscribe((env) => {

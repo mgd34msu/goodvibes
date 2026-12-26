@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord, SessionRecord } from '@goodvibes/contracts';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, removeTreeSync } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
@@ -21,7 +21,7 @@ import {
   type PackedHandoffRepository,
   type VcsContainmentOptions,
 } from '@goodvibes/vcs-git';
-import { isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
+import { isAdminPrincipal, isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { folderInWorktree } from './project-places.ts';
 import { projectOfFolder } from './work-project.ts';
@@ -381,12 +381,25 @@ interface LocalFolder extends FolderHere {
   readonly inside: string;
 }
 
+/** Without admin rights, a caller has only folders of the projects used that it may see, as with `session.workspace.attach`. */
+const isConfinedToProjects = (caller: AuthPrincipal | undefined): boolean => caller !== undefined && !isAdminPrincipal(caller);
+
+/** Whether a folder is in a project, wherever links in between lead. */
+function isInProject(project: ProjectRecord | undefined, folder: string): boolean {
+  try {
+    return project !== undefined && assertWithinWorkspace(project.path, folder) !== '';
+  } catch {
+    return false;
+  }
+}
+
 /** Finds the folders that came from another computer among the projects and folders of this one. */
 function createFolderFinder(
   daemon: Pick<DaemonContext, 'sink' | 'policy'>,
   caller: AuthPrincipal | undefined,
 ): (sent: HandoffProject, wanted: 'folder' | 'project' | 'same-project') => Promise<LocalFolder | undefined> {
   const c = containment(daemon);
+  const isConfined = isConfinedToProjects(caller);
   const projects = daemon.sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id) && existsSync(p.path));
   const lastUsed = new Map<string, number>();
   for (const s of daemon.sink.listSessions()) lastUsed.set(s.projectId, Math.max(s.updatedAt, lastUsed.get(s.projectId) ?? 0));
@@ -430,7 +443,7 @@ function createFolderFinder(
       const at: LocalFolder = { ...here, project, path: project.path, inside: '' };
       if (same) {
         const inside = below(`/${here.inRepository}`, `/${sent.inRepository}`);
-        if (inside === undefined) continue;
+        if (inside === undefined || (isConfined && !isInProject(project, join(project.path, inside)))) continue;
         const sameOrigin = here.remotes.length > 0 && here.remotes[0] === sent.remotes?.[0];
         // The project itself before one that holds it, the same origin before a fork, then what it is called and where it lies.
         const rank = 1_000 - inside.length + (inside === '' ? 5_000 : 0) + (sameOrigin ? 2_000 : 0) + (sameHome ? 200 : 0) + (sameName ? 100 : 0);
@@ -445,12 +458,15 @@ function createFolderFinder(
     const best = found[0];
     // A name alone says nothing when two projects have it.
     if (best && !(best.rank === 1 && found[1]?.rank === 1)) return best.at;
-    if (wanted !== 'folder' || !sent.inHome || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
+    if (wanted !== 'folder' || !sent.inHome) return undefined;
     const path = join(homedir(), sent.inHome);
-    if (!existsSync(path) || !statSync(path).isDirectory()) return undefined;
+    const holding = isConfined ? projects.find((project) => isInProject(project, path)) : undefined;
+    if ((isConfined && !holding) || !existsSync(path) || !statSync(path).isDirectory()) return undefined;
     const here = await look(path);
     if (await sameRepository(sent, here) === false) return undefined;
-    return { ...here, path: validateWorkspacePath(path), inside: '' };
+    return holding
+      ? { ...here, project: holding, path: holding.path, inside: relative(real(holding.path), real(path)) }
+      : { ...here, path: validateWorkspacePath(path), inside: '' };
   };
 }
 
@@ -513,8 +529,8 @@ export interface ArrivedPlace {
 }
 
 export interface ArrivedHandoffFolders {
-  /** Where something that was at `place` there is here. */
-  readonly at: (place: HandoffPlace) => ArrivedPlace;
+  /** Where something that was at `place` there is here. Undefined for a folder that isn't used here, which `warnings` name. */
+  readonly at: (place: HandoffPlace) => ArrivedPlace | undefined;
   readonly warnings: readonly string[];
   /** The sessions are there: what was made is theirs, whatever happens next. */
   readonly arrived: () => void;
@@ -534,7 +550,18 @@ const fileLacksCommits = (project: string): Error => new Error(
   `"${project}" lacks commits this session is based on, and the file doesn't have them either. Fetch them, then take in the file again.`,
 );
 
-/** Where the folders that are asked for are here. An error names those that aren't. */
+/** The same whether the folder isn't there at all or may not be used, so that nobody can find out in this way what is there. */
+const notAttached = (folder: string, isFromFile: boolean): string => (isFromFile
+  ? `"${folder}" is not attached. This device has no administrator rights, so it can use only folders of projects that are open in GoodVibes here.`
+  : `"${folder}" is not attached on the computer the session moved to. The access used for the move has no administrator rights, so it can use only folders of projects that are open there. If the session needs the folder, attach it there.`);
+
+const leadsOut = (folder: string): string =>
+  `"${folder}" leads out of its project, and work outside of it needs administrator rights. The session works in the project's own folder instead.`;
+
+/**
+ * Where the folders that are asked for are here. An error names those that aren't, except when the caller could only have
+ * folders of projects: then the attached ones among them are left out.
+ */
 async function foldersHere(
   daemon: DaemonContext,
   { projects, sessionProjects, rootProject }: Pick<Prepare, 'projects' | 'sessionProjects' | 'rootProject'>,
@@ -549,11 +576,12 @@ async function foldersHere(
   const local = new Map<string, LocalFolder>();
   const missing: string[] = [];
   for (const [key, project] of Object.entries(projects)) {
+    const isSessions = sessionProjects.includes(key);
     const at = key === rootProject && opts.picked
       ? { ...await lookAt(opts.picked.path, containment(daemon)), project: opts.picked, path: opts.picked.path, inside: '' }
-      : await find(project, sessionProjects.includes(key) ? 'project' : 'folder');
+      : await find(project, isSessions ? 'project' : 'folder');
     if (at) local.set(key, at);
-    else missing.push(`"${project.name}"`);
+    else if (isSessions || key === rootProject || !isConfinedToProjects(opts.caller)) missing.push(`"${project.name}"`);
   }
   if (missing.length > 0) {
     const [names, theirs] = [missing.join(' or '), missing.length === 1 ? 'its folder' : 'their folders'];
@@ -610,7 +638,20 @@ export async function arriveHandoffFolders(
     rootProject: rootPlace.project,
   }, { picked: opts.rootProject, caller: opts.caller, isFromFile });
 
+  const isConfined = isConfinedToProjects(opts.caller);
+  const pathOf = (here: LocalFolder, { inside }: HandoffPlace): string => join(here.path, here.inside, inside);
+  /** Whether it is here, and the caller can have it used. */
+  const isOpen = (place: HandoffPlace): boolean => {
+    const here = local.get(place.project);
+    return here !== undefined && (!isConfined || isInProject(here.project, pathOf(here, place)));
+  };
+  const nameOf = ({ project, inside }: HandoffPlace): string => join(sent.projects[project]?.name ?? '', inside);
+
   const warnings = new Set<string>();
+  for (const { place, attached } of Object.values(sent.sessions)) {
+    if (!isOpen(place)) warnings.add(leadsOut(nameOf(place)));
+    for (const one of attached) if (!isOpen(one.place)) warnings.add(notAttached(nameOf(one.place), isFromFile));
+  }
   /** The names the bundles brought along, by repository. */
   const refs = new Map<string, string[]>();
   const made = new Map<string, { readonly worktreePath: string; readonly branchName: string }>();
@@ -623,7 +664,7 @@ export async function arriveHandoffFolders(
     made.clear();
   };
 
-  const places = Object.values(sent.sessions).flatMap((s) => [s.place, ...s.attached.map((a) => a.place)]);
+  const places = Object.values(sent.sessions).flatMap((s) => [s.place, ...s.attached.map((a) => a.place).filter(isOpen)]);
   const imported = new Set<string>();
   try {
     for (const place of places) {
@@ -672,9 +713,10 @@ export async function arriveHandoffFolders(
 
   return {
     at: (place) => {
-      const here = local.get(place.project)!;
+      const here = local.get(place.project);
+      if (!here || !isOpen(place)) return undefined;
       const project = { ...(here.project ? { projectId: here.project.id } : {}), repoRoot: here.repoRoot };
-      const path = join(here.path, here.inside, place.inside);
+      const path = pathOf(here, place);
       const worktree = place.worktree && here.repoRoot ? made.get(madeKey(place.worktree, here.repoRoot)) : undefined;
       if (worktree) {
         // Git keeps no empty folders, and the project's may be one.

@@ -2066,6 +2066,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      sink.chatChanges.settleAll().catch((err: unknown) => {
+        logProblem('What is left to delete of chats, and to put into the index of the search, is done after the next start', err, dataDir);
+      });
       void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {

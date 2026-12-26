@@ -303,6 +303,8 @@ export interface SlashCommandContext extends TypedLine {
   /** Where the terminal has no screens. */
   readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
+  /** For a command that says itself which messages the chat shows from now on: it isn't said a second time while `change` runs. */
+  readonly sayingItself?: (<T>(change: () => Promise<T>) => Promise<T>) | undefined;
   /** What `/undo` took out of the chats, for `/redo`. */
   readonly takenBack?: TakenBackMessages | undefined;
   /** Keeps a message of this chat where messages are written until it has arrived. */
@@ -658,7 +660,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
         const focus = typedAfter(ctx, args);
-        const res = await ctx.client.call<{
+        const shorten = () => ctx.client.call<{
           readonly ok?: boolean | undefined;
           readonly messagesBefore: number;
           readonly messagesAfter: number;
@@ -668,6 +670,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...(focus ? { focus } : {}),
         });
+        const res = await (ctx.sayingItself?.(shorten) ?? shorten());
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
         // An outside program shortens its own conversation as a turn, which says itself how it went.

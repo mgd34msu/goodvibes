@@ -1955,7 +1955,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
+            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, await storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
             : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;

@@ -611,7 +611,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
         permissionMode: 'ask',
         turnInputParty: { party: 'other', who: 'remote:peer' },
       });
-      const forked = engine.forkSession(sess.id);
+      const forked = await engine.forkSession(sess.id);
       expect(engine.getSessionOverrides(forked.id)?.permissionMode).toBe('ask');
       expect(engine.getSessionOverrides(forked.id)?.turnInputParty).toEqual({ party: 'other', who: 'remote:peer' });
 

@@ -14,6 +14,7 @@ import { closedNamesIn } from './git-runs.ts';
 import { discoverRepoLayout, sharedGitFolder } from './hardening.ts';
 import { indexEntries, type HashSize } from './index-file.ts';
 import { execHardenedGit as git, pickContainment, readHeadCommit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
+import { clearEmptyFiles } from './leftovers.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
 import { addWithoutSubmodules } from './submodule-commits.ts';
@@ -346,6 +347,7 @@ async function storeWorktree<T>(input: FilesInput, use: (stored: StoredWorktree)
   const tmpDir = makeWorkFolder();
   let last: LastIndex | undefined;
   try {
+    await clearEmptyFiles(sharedGitFolder(top) ?? gitDir);
     last = await takeLastIndex(top, tmpDir, c, mayGoOn);
     return await use(await readWorktree({ beforeRestoring: input.beforeRestoring, cwd, top, tmpDir, last, c }));
   } catch (err) {
@@ -613,30 +615,89 @@ export async function pruneHiddenCheckpoints(
     throw new Error(`Invalid nowMs: ${String(nowMs)}`);
   }
 
-  const entries: { readonly refName: string; readonly sessionKey: string; readonly committerMs: number }[] = [];
-  await listGit(safeRepoRoot, ['for-each-ref', '--format=%(refname)%09%(committerdate:unix)', CHECKPOINT_REFS], c, (line) => {
-    const [refName = '', seconds = ''] = line.trim().split('\t');
-    if (!refName.startsWith(`${CHECKPOINT_REFS}/`) || /\s/.test(refName)) return;
+  const listed = (): Promise<readonly CheckpointRef[]> => listCheckpointRefs(safeRepoRoot, 'committerdate:unix', c);
+  const gitFolder = sharedGitFolder(safeRepoRoot);
+  const lost = gitFolder === undefined ? new Set<string>() : await clearEmptyFiles(gitFolder);
+  const deletedRefs: string[] = lost.size > 0 && !mended.has(gitFolder) ? [...await deleteBrokenRefs(safeRepoRoot, lost, c)] : [];
+  mended.add(gitFolder);
+  const entries = [...await listed().catch(async (err: unknown) => {
+    // Git tells the time of none when the commit of one is missing.
+    const broken = await deleteBrokenRefs(safeRepoRoot, lost, c);
+    if (broken.length === 0) throw err;
+    deletedRefs.push(...broken);
+    return listed();
+  })].map(({ refName, said }) => {
     const [sessionKey = '', name] = refName.slice(CHECKPOINT_REFS.length + 1).split('/');
-    entries.push({ refName, sessionKey: name === undefined ? '__default__' : sessionKey, committerMs: (Number.parseInt(seconds, 10) || 0) * 1000 });
-  }, '\n');
-  entries.sort((a, b) => (b.committerMs - a.committerMs) || b.refName.localeCompare(a.refName));
+    return { refName, sessionKey: name === undefined ? '__default__' : sessionKey, committerMs: (Number.parseInt(said, 10) || 0) * 1000 };
+  }).sort((a, b) => (b.committerMs - a.committerMs) || b.refName.localeCompare(a.refName));
 
-  const deletedRefs: string[] = [];
+  const old: string[] = [];
   const keptPerSession = new Map<string, number>();
   let keptCount = 0;
   for (const { refName, sessionKey, committerMs } of entries) {
     const sessionCount = keptPerSession.get(sessionKey) ?? 0;
     if (nowMs - committerMs > maxAgeMs || sessionCount >= maxRefsPerSession || keptCount >= maxTotalRefs) {
-      deletedRefs.push(refName);
+      old.push(refName);
     } else {
       keptPerSession.set(sessionKey, sessionCount + 1);
       keptCount += 1;
     }
   }
-  if (deletedRefs.length > 0) {
-    const res = await git(safeRepoRoot, ['update-ref', '--stdin'], { ...c, input: Buffer.from(deletedRefs.map((ref) => `delete ${ref}\n`).join('')) });
-    if (!res.ok) throw new Error(`Failed to delete old checkpoints: ${res.stderr.trim() || res.stdout.trim()}`);
+  await deleteRefs(safeRepoRoot, old, c);
+  return { deletedRefs: [...deletedRefs, ...old], keptCount };
+}
+
+interface CheckpointRef {
+  readonly refName: string;
+  readonly said: string;
+}
+
+/** The refs of all checkpoints, with something else that Git says about each. */
+async function listCheckpointRefs(top: string, what: 'committerdate:unix' | 'objectname', c: VcsContainmentOptions): Promise<readonly CheckpointRef[]> {
+  const refs: CheckpointRef[] = [];
+  await listGit(top, ['for-each-ref', `--format=%(refname)%09%(${what})`, CHECKPOINT_REFS], c, (line) => {
+    const [refName = '', said = ''] = line.trim().split('\t');
+    if (refName.startsWith(`${CHECKPOINT_REFS}/`) && !/\s/.test(refName)) refs.push({ refName, said });
+  }, '\n');
+  return refs;
+}
+
+async function deleteRefs(top: string, refs: readonly string[], c: VcsContainmentOptions): Promise<void> {
+  if (refs.length === 0) return;
+  const res = await git(top, ['update-ref', '--stdin'], { ...c, input: Buffer.from(refs.map((ref) => `delete ${ref}\n`).join('')) });
+  if (!res.ok) throw new Error(`Failed to delete old checkpoints: ${res.stderr.trim() || res.stdout.trim()}`);
+}
+
+/** The Git folders in which the checkpoints were deleted that lack what a power cut has taken. */
+const mended = new Set<string | undefined>();
+
+/**
+ * Deletes the checkpoints that can't be restored any more: their commit is missing, or they lead to one of the `lost`
+ * objects. As long as they are there, `git gc` and `git fetch` fail in the whole repository.
+ */
+async function deleteBrokenRefs(top: string, lost: ReadonlySet<string>, c: VcsContainmentOptions): Promise<readonly string[]> {
+  const refs = await listCheckpointRefs(top, 'objectname', c);
+  const missing = new Set<string>();
+  await listGit(top, ['cat-file', '--batch-check'], { ...c, input: Buffer.from([...refs.map(({ said }) => said), ...lost].map((sha) => `${sha}\n`).join('')) }, (line) => {
+    const [sha = '', what] = line.split(' ');
+    if (what === 'missing') missing.add(sha);
+  }, '\n');
+  // What a later checkpoint has stored again is there for all of them.
+  const isAnyLost = [...lost].some((sha) => missing.has(sha));
+  const broken: string[] = [];
+  for (const { refName, said } of refs) {
+    let isBroken = missing.has(said);
+    if (!isBroken && isAnyLost) {
+      const notes = (await listAllGit(top, ['rev-list', '--no-walk', '--parents', said], c, '\n')).flatMap((line) => line.split(' ').slice(1)).at(-1);
+      if (notes !== undefined && missing.has(notes)) isBroken = true;
+      else {
+        await listGit(top, ['rev-list', '--objects', '--no-walk', '--missing=print', said, ...(notes === undefined ? [] : [notes])], c, (line) => {
+          if (line.startsWith('?') && missing.has(line.slice(1))) isBroken = true;
+        }, '\n');
+      }
+    }
+    if (isBroken) broken.push(refName);
   }
-  return { deletedRefs, keptCount };
+  await deleteRefs(top, broken, c);
+  return broken;
 }

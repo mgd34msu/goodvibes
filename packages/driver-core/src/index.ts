@@ -326,6 +326,8 @@ export interface DriverRetry {
 export interface DriverTurnResult {
   readonly content: string;
   readonly cancelled: boolean;
+  /** The reply had come to its end when the turn was stopped. */
+  readonly isComplete?: boolean | undefined;
   readonly usage?: DriverTurnUsage | undefined;
   readonly hitToolRoundLimit?: boolean | undefined;
   readonly toolRoundsExecuted?: number | undefined;

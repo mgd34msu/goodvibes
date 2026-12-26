@@ -1881,7 +1881,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
             }
           }
-          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
+          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, isComplete: true, ...(usage ? { usage } : {}) };
         };
         /** OpenCode is done but its answer never came: the reply is what OpenCode has written of it. */
         const endWithoutAnswer = async (): Promise<DriverTurnResult> => {

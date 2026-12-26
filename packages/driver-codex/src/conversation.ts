@@ -703,9 +703,14 @@ export class CodexConversation implements DriverSession {
       turn.note(method, params);
       return;
     }
-    const end = turn.stopping?.as ?? turn.endOf(params, this.limits);
-    if (end === 'done' && this.goal.isActive) this.waitForNextTurn(turn);
-    else this.settle(turn, end);
+    const ended = turn.endOf(params, this.limits);
+    const end = turn.stopping?.as ?? ended;
+    if (end === 'done' && this.goal.isActive) {
+      this.waitForNextTurn(turn);
+      return;
+    }
+    turn.isComplete = ended === 'done' && !this.goal.isActive;
+    this.settle(turn, end);
   }
 
   private noteUsageOutsideTurn(usage: DriverTurnUsage): void {

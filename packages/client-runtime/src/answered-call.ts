@@ -88,6 +88,9 @@ async function within<T>(answer: Promise<T>, ms: number): Promise<T | typeof LAT
 const isNoAnswer = (err: unknown): boolean =>
   !(err instanceof GoodVibesRpcError) || (err.code === undefined && NO_ANSWER_STATUS.has(err.status ?? 0));
 
+/** The service did it, and has kept no answer so large. Only the one that is on its way can still tell what came of it. */
+const isNotKept = (outcome: RpcOutcome): boolean => !outcome.ok && outcome.code === 'DONE_ALREADY';
+
 function resultOf(outcome: RpcOutcome): unknown {
   if (outcome.ok) return outcome.result;
   throw new GoodVibesRpcError(outcome.message, { code: outcome.code, status: outcome.status });
@@ -228,6 +231,7 @@ export async function callUntilAnswered(
   /** Makes the request, and asks after it for as long as its answer isn't there. */
   const request = (connection: object | null): Promise<unknown> => withSignal(async (own) => {
     let movedAt = Date.now();
+    let hasMoved = false;
     wasSent ||= connection !== null;
     const answer = line.send({
       method,
@@ -239,6 +243,7 @@ export async function callUntilAnswered(
       signal: own,
       onMoved: () => {
         movedAt = Date.now();
+        hasMoved = true;
         onMoved();
       },
     }).then((result) => ({ result }));
@@ -249,6 +254,12 @@ export async function callUntilAnswered(
     for (let canTell = true; ;) {
       const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
+      if (hasMoved) {
+        // A large answer that is on its way would only come a second time
+        hasMoved = false;
+        showWaiting('not known');
+        continue;
+      }
       lookAfterMs = LOOK_AFTER_MS;
       if (!canTell) continue;
       const pieces = line.larger()?.pieces;
@@ -267,19 +278,22 @@ export async function callUntilAnswered(
         // An older service. Whether it is still there shows in its connection.
         canTell = false;
         showWaiting('not known');
-      } else if (fate?.state === 'done') {
+      } else if (fate?.state === 'done' && !isNotKept(fate.outcome)) {
         return resultOf(fate.outcome);
       } else if (fate?.state === 'running') {
         onRunning(fate.canStop);
       } else if (fate) {
-        // What only read has ended, and its answer may be on its way: what is small gets here before what is large
+        // It has ended, and its answer may be on its way: what is small gets here before what is large
         const larger = line.larger();
         absences = larger?.isUnfinished || larger?.pieces !== pieces ? 0 : absences + 1;
         // Or not all of the request is there yet
         const hasArrived = line.isInOrder() && line.connection() === connection
           || Date.now() - movedAt > LOOK_AFTER_MS + sendingTimeMs(JSON.stringify(params ?? null).length);
         // Its first piece can still be waiting for its turn when it is missed for the first time
-        if (hasArrived && absences > (larger ? 1 : 0)) throw new Error('The answer got lost');
+        if (hasArrived && absences > (larger ? 1 : 0)) {
+          if (fate.state === 'done') return resultOf(fate.outcome);
+          throw new Error('The answer got lost');
+        }
         showWaiting('not known');
       }
     }

@@ -8,7 +8,7 @@ import type {
   RemoteAccessService,
   StepUpMethodFacts,
 } from '@goodvibes/mod-remote-access';
-import { RELAY_VIA_HEADER } from './opt-in-ports.ts';
+import { DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, RELAY_IN_PIECES_HEADER, RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import {
   authorizePrincipalSessionScope,
@@ -24,13 +24,15 @@ import {
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
-import { rpcParts } from './http/rpc-parts.ts';
+import { MAX_HELD_BYTES, rpcParts } from './http/rpc-parts.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
-/** A larger answer goes over the relay piece by piece, so it may be of any size. One message holds about 24 MB. */
-const LARGEST_WHOLE_ANSWER_BYTES = 4 * 1024 * 1024;
+/** A larger answer goes piece by piece, so that small ones come through in between and it may be of any size. */
+const LARGEST_IN_ONE_PIECE_BYTES = 4 * 1024 * 1024;
+/** What fits into one message of the relay in base64, with its headers. An app of 4.4.0 or older takes no other. */
+const LARGEST_IN_ONE_MESSAGE_BYTES = Math.floor((DEFAULT_MAX_TUNNEL_MESSAGE_BYTES * 3) / 4) - 256 * 1024;
 
 export interface RelayReachabilityDeps {
   readonly host: string;
@@ -293,6 +295,11 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           body: new Uint8Array(0),
         };
       }
+      const takesPieces = req.headers[RELAY_IN_PIECES_HEADER] !== undefined;
+      // The answer to a call is kept and fetched in parts, which go on where they were when the line breaks
+      const mostWhole = req.headers[RPC_ANSWER_PART_HEADER] !== undefined
+        ? MAX_HELD_BYTES
+        : takesPieces ? LARGEST_IN_ONE_PIECE_BYTES : LARGEST_IN_ONE_MESSAGE_BYTES;
       const reader = resp.body.getReader();
       const chunks: Uint8Array[] = [];
       let totalBytes = 0;
@@ -306,7 +313,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       req.signal.addEventListener('abort', onAbort, { once: true });
       let isRead = false;
       try {
-        while (totalBytes <= LARGEST_WHOLE_ANSWER_BYTES) {
+        while (totalBytes <= mostWhole) {
           if (req.signal.aborted) {
             await reader.cancel().catch(() => {});
             return { status: 499, headers: {}, body: new Uint8Array(0) };
@@ -321,7 +328,19 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       } finally {
         req.signal.removeEventListener('abort', onAbort);
       }
-      if (!isRead) return inPieces(reader, chunks);
+      if (!isRead && takesPieces) return inPieces(reader, chunks);
+      if (!isRead) {
+        await reader.cancel().catch(() => {});
+        return {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({
+            ok: false,
+            code: 'RESPONSE_TOO_LARGE',
+            message: 'This is too large to come over a relay to GoodVibes 4.4.0 or older. Load the app again, or update GoodVibes on this device.',
+          })),
+        };
+      }
       reader.releaseLock();
       const respBody = new Uint8Array(totalBytes);
       let offset = 0;

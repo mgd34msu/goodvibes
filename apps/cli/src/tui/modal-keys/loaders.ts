@@ -33,6 +33,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
+import { dayOrTime } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
@@ -45,12 +46,6 @@ export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
 export function listStep(ev: ModalKeyEvent): number {
   if (ev.name === 'home' || ev.name === 'end') return Number.POSITIVE_INFINITY;
   return ev.name === 'pageup' || ev.name === 'pagedown' ? 5 : 1;
-}
-
-function safeFormatIsoTime(ts: unknown): string {
-  const d = new Date(typeof ts === 'number' || typeof ts === 'string' ? ts : NaN);
-  if (Number.isNaN(d.getTime())) return '--:--:--';
-  return d.toISOString().slice(11, 19);
 }
 
 function projectName(tui: TuiSessionState, projectId: string | undefined): string | undefined {
@@ -611,7 +606,7 @@ async function readResourceInspector(
           id: cp.id,
           label: cp.label || cp.id,
           desc: cp.commitSha.slice(0, 8),
-          right: safeFormatIsoTime(cp.createdAt),
+          right: dayOrTime(cp.createdAt),
           status: 'ok' as const,
           detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.'],
         })),

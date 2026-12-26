@@ -1266,7 +1266,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },

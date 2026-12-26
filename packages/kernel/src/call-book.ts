@@ -35,20 +35,23 @@ function roughSize(value: unknown, limit: number): number {
 /** The part of a running call that its handler sees. The signal is made when the handler asks for it. */
 class RunningCall implements RpcCall {
   private controller: AbortController | undefined;
+  private isTooLate = false;
+  readonly goesThrough = (): void => { this.isTooLate = true; };
 
   get signal(): AbortSignal {
     this.controller ??= new AbortController();
     return this.controller.signal;
   }
 
-  /** Whether the handler listens. */
+  /** Whether the handler listens, and still can stop. */
   get canStop(): boolean {
-    return this.controller !== undefined;
+    return this.controller !== undefined && !this.isTooLate;
   }
 
   stop(): boolean {
+    if (!this.canStop) return false;
     this.controller?.abort(new Error('Stopped'));
-    return this.canStop;
+    return true;
   }
 }
 

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -60,7 +60,9 @@ import {
   toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
-import { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from '@goodvibes/sandbox';
+import {
+  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, sessionFolder, shareSessionFolder,
+} from '@goodvibes/sandbox';
 import {
   createWorktree,
   removeManagedWorktree,
@@ -91,6 +93,7 @@ import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
+import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
@@ -558,6 +561,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let provisionedWorktree = false;
       let provisionedRepoRoot: string | undefined;
       let provisionedWorktreeRoot: string | undefined;
+      let folderInRepository: string | undefined;
       let worktreeWarning: string | undefined;
       const wantsWorktree =
         !callerIsPeer
@@ -591,9 +595,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
-            effectiveWorktreePath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
-            // A project's folder that is not in the last commit yet is missing in the worktree.
-            if (hasSubdir) mkdirSync(effectiveWorktreePath, { recursive: true });
+            effectiveWorktreePath = wt.path;
+            folderInRepository = hasSubdir ? relSubdir : undefined;
             effectiveBranchName = wt.branch;
             provisionedWorktree = true;
           } catch (err) {
@@ -609,6 +612,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       let createdChildId: string | undefined;
       try {
+        if (provisionedWorktreeRoot && folderInRepository) effectiveWorktreePath = folderInWorktree(provisionedWorktreeRoot, folderInRepository);
         const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
@@ -1605,6 +1609,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
+        if (!ctx.ownTurn) {
+          for (const folder of [cwd, ...(daemon.execution?.getSessionWorkspaceContext(ctx.session.id)?.additionalWorkspaceRoots ?? [])]) {
+            // Other programs are always in a sandbox where there is one.
+            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : hasOsContainment());
+          }
+        }
         const written = !goesOn && driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
         const lost = written.length > 0 ? modelChoices.lost(ctx.session, ctx.session.model, written) : [];
         /** What the user has set for the program's model, without what it no longer has. */
@@ -1755,12 +1765,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           );
         };
         let startRows = 0;
-        /** Shows that a program is still starting, when that takes longer than usual. It has all the time it needs. */
-        const showStart = (started: Promise<unknown>): void => {
+        /** Shows what the message waits for in the program when it takes longer than usual. It has all the time it needs. */
+        const showStart = (started: Promise<unknown>, label = `Starting ${programAsking(driver.id)}`): void => {
           const row: ToolActivitySummary = {
             callId: `start-${ctx.turnId}-${++startRows}`,
             toolName: 'start_program',
-            label: `Starting ${programAsking(driver.id)}`,
+            label,
             status: 'running',
             startedAt: Date.now(),
           };
@@ -2075,11 +2085,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 continue;
               }
               // The conversation is longer than what the transcript still shows of it.
-              if (
-                resume
-                && shared?.rewindTo !== undefined
-                && !(await orAborted(Promise.resolve(started.rollback?.(1, shared.rewindTo)), ctx.signal))
-              ) {
+              const goingBack = resume && shared?.rewindTo !== undefined
+                ? Promise.resolve(started.rollback?.(1, shared.rewindTo))
+                : undefined;
+              if (goingBack) showStart(goingBack, `Taking messages back in ${programAsking(driver.id)}`);
+              if (goingBack && !(await orAborted(goingBack, ctx.signal))) {
                 idleDriverSessions.forget(ctx.session.id, driver.id, attemptAcpAgentId);
                 void idleDriverSessions.end(ctx.session.id, started, driver.id, attemptAcpAgentId);
                 // Once more, for a new conversation from the transcript.

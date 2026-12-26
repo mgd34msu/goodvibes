@@ -42,6 +42,11 @@ export type RpcOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number };
 
+export const STOPPED_CODE = 'STOPPED';
+
+/** For a handler whose call was stopped, when something is to be said about what it had begun. The person reads this in the place of "Stopped". */
+export class StoppedError extends Error {}
+
 /**
  * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
  * the connection broke. The client gives each call an id of its own for this.

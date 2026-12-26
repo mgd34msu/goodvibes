@@ -38,7 +38,9 @@ export {
   verifyHomeCustody,
   writeFileAtomic,
 } from './fs-safety.ts';
-export { openFolder, openInPlace, openOrMakeFolder, removeUnfinishedFiles, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
+export { WrittenFolders } from './written-folders.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
@@ -76,6 +78,7 @@ export {
 
 export {
   assertNotGoodVibesProductHome,
+  assertSafeNewWorkspaceDir,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
@@ -94,6 +97,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,

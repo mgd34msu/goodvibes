@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { formatElapsed } from '@goodvibes/client-runtime';
 import { JoinedOutput, newLinesIn, sessionFolder } from '@goodvibes/sandbox';
 import type { ShellOutputs } from './shell-outputs.ts';
+import { RemoteCommandError } from './ssh-commands.ts';
 import { stripAllAnsi, stripDangerousAnsi } from './tui/ansi-sanitize.ts';
 
 /** What a window shows of one output, as its beginning and its end. */
@@ -34,7 +35,7 @@ export interface CommandView {
 export type CommandStarter = (
   onPiece: (piece: Uint8Array, stream: number) => Promise<void>,
   signal: AbortSignal,
-) => Promise<{ readonly exitCode: number }>;
+) => Promise<{ readonly exitCode: number | null }>;
 
 /** What a terminal shows in the end of a line that a command draws over itself, such as the bar of a download. */
 export function asDrawn(line: string): string {
@@ -123,9 +124,10 @@ export async function runTypedCommand(options: {
       exit = String(exitCode);
       if (exitCode !== 0 && !stopper.signal.aborted) notes.push(`[exit ${exit}]`);
     } catch (err) {
-      if (!stopper.signal.aborted) {
+      const mayStillRun = err instanceof RemoteCommandError && err.hasEnded !== true;
+      if (!stopper.signal.aborted || mayStillRun) {
         // It couldn't even begin.
-        if (output.text() === '') throw err;
+        if (output.text() === '' && !(err instanceof RemoteCommandError)) throw err;
         notes.push(`[${stripAllAnsi(err instanceof Error ? err.message : String(err))}]`);
       }
     }

@@ -1,10 +1,10 @@
 /** Where the files of received mails go on this computer: into the Downloads folder, or to the desktop's own app for them. */
-import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
+import { unfinishedName } from '@goodvibes/sandbox';
 
 /** What a file system takes as one name, with some room for a number. */
 const MAX_NAME_BYTES = 240;
@@ -78,7 +78,7 @@ export async function placeToOpen(
   const bytes = await read();
   await mkdir(folder, { recursive: true, mode: 0o700 });
   // Under another name until it is whole
-  const arriving = join(folder, `${randomUUID()}.part`);
+  const arriving = join(folder, unfinishedName(fileName(file.filename)));
   try {
     await writeFile(arriving, bytes, { mode: 0o600, flag: 'wx' });
     markAsFromOutside(arriving);

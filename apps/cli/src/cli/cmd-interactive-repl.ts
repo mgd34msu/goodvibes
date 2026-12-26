@@ -32,6 +32,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CLI_VERSION,
@@ -48,6 +49,7 @@ import {
   type WorkspaceModalOptions,
 } from '../commands.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
+import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -427,6 +429,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
   };
   followCommits();
+  const stopNotingFailedModules = noteFailedModules(activeClient, (text) => {
+    writeInline(`\n${text}`);
+    repaintPromptFn?.();
+  });
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -1052,8 +1058,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const res = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {}).catch(() => ({ modules: [] }));
-        writeInline(`Modules:\n${res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`).join('\n')}\n`);
+        const res = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
+        writeInline(`Modules:\n${res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`).join('\n')}\n`);
       } else if (kind === 'help') {
         const helpCmd = slashMap.get('help');
         if (helpCmd) await helpCmd.run(['all'], buildCmdContext());
@@ -1520,12 +1526,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline('Refused toggling opt-in modules while --ssh remote-only isolation is active.\n');
             return null;
           }
-          const modRes = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean; builtIn: boolean }> }>('modules.list', {});
+          const modRes = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
           const mPicked = await invokePicker({
             title: 'Toggle Opt-In Module',
             items: modRes.modules.filter((m) => !m.builtIn).map((m) => ({
               id: m.id,
-              label: `${m.enabled ? '[on ]' : '[off]'} ${m.name}`,
+              label: `${moduleMark(m)} ${moduleText(m)}`,
               category: 'Module',
               detail: m.id,
             })),
@@ -1536,8 +1542,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (mPicked) {
             const targetMod = modRes.modules.find((m) => m.id === mPicked.id);
             if (targetMod) {
-              await activeClient.call('modules.setEnabled', { moduleId: targetMod.id, enabled: !targetMod.enabled });
-              writeInline(`${targetMod.enabled ? 'Disabled' : 'Enabled'} module "${targetMod.id}".\n`);
+              const isOn = isSwitchedOn(targetMod);
+              await activeClient.call('modules.setEnabled', { moduleId: targetMod.id, enabled: !isOn });
+              writeInline(`${isOn ? 'Disabled' : 'Enabled'} module "${targetMod.id}".\n`);
             }
           }
           return null;
@@ -1924,6 +1931,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       unsubInlineEvents();
       stopNotingWaiting();
       stopFollowingCommits();
+      stopNotingFailedModules();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});

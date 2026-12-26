@@ -1,5 +1,6 @@
 import { SECRET_WANTED, secretPromptIn } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';
@@ -251,6 +252,8 @@ export interface ModuleModalEntry {
   readonly category: string;
   readonly description: string;
   readonly enabled: boolean;
+  /** Why it did not start, although it is on. */
+  readonly bootError?: string | undefined;
 }
 
 export function filterModuleModalEntries(
@@ -332,13 +335,14 @@ export function buildModulesModal(input: {
         rows.push({ header: cat });
         lastCat = cat;
       }
+      const color = m.bootError !== undefined ? tokens.error : m.enabled ? tokens.success : tokens.textFaint;
       rows.push({
         mark: m.enabled ? '●' : '○',
-        markFg: m.enabled ? tokens.success : tokens.textFaint,
+        markFg: color,
         label: m.id,
-        desc: searching ? `${m.name} · ${cat}` : m.name,
+        desc: m.bootError !== undefined ? `Does not start: ${m.bootError}` : searching ? `${m.name} · ${cat}` : m.name,
         right: m.enabled ? '● on' : '○ off',
-        rightFg: m.enabled ? tokens.success : tokens.textFaint,
+        rightFg: color,
         selected: idx === clamped,
         hitId: `module:${idx}`,
       });
@@ -359,7 +363,9 @@ export function buildModulesModal(input: {
             { text: focused.name, style: { fg: tokens.text, bold: true } },
             { text: `${focused.id} · ${focused.category}`, style: { fg: tokens.brand } },
             { text: '' },
-            { text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } },
+            ...(focused.bootError !== undefined
+              ? [{ text: `Does not start: ${focused.bootError}`, style: { fg: tokens.error } }, { text: START_AGAIN }]
+              : [{ text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } }]),
             { text: '' },
             { text: focused.description, style: { fg: tokens.textMuted } },
           ]

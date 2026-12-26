@@ -21,6 +21,8 @@ export interface GraphNode {
   readonly title: string;
   readonly revision: number;
   readonly updatedAt: number;
+  /** Always empty here: the map is read without the texts of the entries. */
+  readonly body?: string | undefined;
 }
 
 export interface GraphEdge {
@@ -276,7 +278,6 @@ export function KnowledgeMap(props: {
           />
           {showRawJson ? (
             <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto' }}>
-              {/* The map is read without the texts of the entries */}
               {JSON.stringify({ nodes: nodes.map(({ body: _, ...entry }) => entry), edges }, null, 2)}
             </pre>
           ) : (

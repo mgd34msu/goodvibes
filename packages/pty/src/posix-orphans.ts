@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
+import { sessionOnMac } from '@goodvibes/sandbox';
 
 export interface LinuxProcStatInfo {
   readonly pgrp?: number | undefined;
@@ -15,7 +16,8 @@ export interface PosixPsRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
-  readonly sess?: string | undefined;
+  /** The process that began its session. */
+  readonly sid?: number | undefined;
 }
 
 export type PosixPsRunner = (
@@ -86,23 +88,6 @@ function readLinuxProcStartTime(pid: number): string | undefined {
 function collectPosixPsRows(runPsSync: PosixPsRunner): PosixPsRow[] {
   if (process.platform === 'win32' || process.platform === 'linux') return [];
   try {
-    const withSess = runPsSync(['ps', '-axo', 'pid=,ppid=,pgid=,sess=']);
-    if (withSess && withSess.exitCode === 0) {
-      const text = new TextDecoder().decode(withSess.stdout);
-      const rows: PosixPsRow[] = [];
-      for (const rawLine of text.split(/\r?\n/)) {
-        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(rawLine);
-        if (!m) continue;
-        const pid = Number.parseInt(m[1]!, 10);
-        const ppid = Number.parseInt(m[2]!, 10);
-        const pgid = Number.parseInt(m[3]!, 10);
-        const sess = m[4]!;
-        if (Number.isInteger(pid) && pid > 1) {
-          rows.push({ pid, ppid, pgid, ...(sess && sess !== '0' ? { sess } : {}) });
-        }
-      }
-      if (rows.length > 0) return rows;
-    }
     const res = runPsSync(['ps', '-axo', 'pid=,ppid=,pgid=']);
     if (!res || res.exitCode !== 0) return [];
     const text = new TextDecoder().decode(res.stdout);
@@ -114,52 +99,13 @@ function collectPosixPsRows(runPsSync: PosixPsRunner): PosixPsRow[] {
       const ppid = Number.parseInt(m[2]!, 10);
       const pgid = Number.parseInt(m[3]!, 10);
       if (Number.isInteger(pid) && pid > 1) {
-        rows.push({ pid, ppid, pgid });
+        rows.push({ pid, ppid, pgid, sid: process.platform === 'darwin' ? sessionOnMac(pid) : undefined });
       }
     }
     return rows;
   } catch {
     return [];
   }
-}
-
-function readPosixSessionIdForPid(pid: number, runPsSync: PosixPsRunner): string | undefined {
-  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(pid) || pid <= 1) {
-    return undefined;
-  }
-  try {
-    const res = runPsSync(['ps', '-o', 'sess=', '-p', String(pid)]);
-    if (!res || res.exitCode !== 0) return undefined;
-    const token = new TextDecoder().decode(res.stdout).trim();
-    return token && token !== '0' ? token : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Accept an initial POSIX session token captured at spawn ONLY when verified distinct from
- * GoodVibes's own session ID (`ownSess`). Immediately after `Bun.spawn`, a `setsid`/`perl`
- * wrapper may not have called `setsid()` yet and still reports `ownSess`; returning `undefined`
- * defers session lookup to live `ps` rows once `setsid()` has executed.
- */
-export function resolveIsolatedPosixLeaderSessionId(
-  candidateSess: string | undefined,
-  ownSess: string | undefined,
-): string | undefined {
-  if (!candidateSess || candidateSess === '0') return undefined;
-  if (!ownSess || ownSess === '0') return undefined;
-  return candidateSess !== ownSess ? candidateSess : undefined;
-}
-
-export function readIsolatedPosixSessionIdForPid(pid: number, runPsSync: PosixPsRunner): string | undefined {
-  if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(pid) || pid <= 1) {
-    return undefined;
-  }
-  const ownSess = readPosixSessionIdForPid(process.pid, runPsSync);
-  if (!ownSess) return undefined;
-  const candidateSess = readPosixSessionIdForPid(pid, runPsSync);
-  return resolveIsolatedPosixLeaderSessionId(candidateSess, ownSess);
 }
 
 export function wrapPipeFallbackWithSetsid(
@@ -230,23 +176,10 @@ export function selectBsdSessionOrphansFromRows(
   rows: readonly PosixPsRow[],
   sessionLeaderPid: number,
   ownPid: number,
-  leaderSessionId?: string,
 ): TrackedProcess[] {
   if (rows.length === 0 || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
     return [];
   }
-  const ownSess = rows.find((r) => r.pid === ownPid)?.sess;
-  const validInitialLeaderSess =
-    leaderSessionId && leaderSessionId !== '0' && leaderSessionId !== ownSess
-      ? leaderSessionId
-      : undefined;
-  const resolvedLeaderSess =
-    validInitialLeaderSess
-    ?? rows.find((r) => r.pid === sessionLeaderPid)?.sess;
-  const safeLeaderSess =
-    resolvedLeaderSess && resolvedLeaderSess !== '0' && resolvedLeaderSess !== ownSess
-      ? resolvedLeaderSess
-      : undefined;
   const childrenByParent = new Map<number, number[]>();
   const seeds: number[] = [];
   for (const row of rows) {
@@ -256,9 +189,9 @@ export function selectBsdSessionOrphansFromRows(
       childrenByParent.set(row.ppid, list);
     }
     list.push(row.pid);
-    const matchesPgid = row.pgid === sessionLeaderPid;
-    const matchesSess = safeLeaderSess !== undefined && row.sess === safeLeaderSess;
-    if ((matchesPgid || matchesSess) && row.pid !== ownPid && row.pid !== sessionLeaderPid) {
+    // Each job of a shell has a group of its own, so the session counts as well.
+    const isOfTerminal = row.pgid === sessionLeaderPid || row.sid === sessionLeaderPid;
+    if (isOfTerminal && row.pid !== ownPid && row.pid !== sessionLeaderPid) {
       seeds.push(row.pid);
     }
   }
@@ -287,13 +220,12 @@ export function selectBsdSessionOrphansFromRows(
 function collectBsdSessionOrphans(
   sessionLeaderPid: number,
   runPsSync: PosixPsRunner,
-  leaderSessionId?: string,
 ): TrackedProcess[] {
   if (process.platform === 'win32' || process.platform === 'linux' || !Number.isInteger(sessionLeaderPid) || sessionLeaderPid <= 1) {
     return [];
   }
   const rows = collectPosixPsRows(runPsSync);
-  return selectBsdSessionOrphansFromRows(rows, sessionLeaderPid, process.pid, leaderSessionId);
+  return selectBsdSessionOrphansFromRows(rows, sessionLeaderPid, process.pid);
 }
 
 /**
@@ -356,13 +288,12 @@ export function collectSessionOrphans(
   sessionLeaderPid: number,
   runPsSync: PosixPsRunner,
   leaderStartTime?: string,
-  leaderSessionId?: string,
 ): TrackedProcess[] {
   if (process.platform === 'linux') {
     return collectLinuxSessionOrphans(sessionLeaderPid, leaderStartTime);
   }
   if (process.platform !== 'win32') {
-    return collectBsdSessionOrphans(sessionLeaderPid, runPsSync, leaderSessionId);
+    return collectBsdSessionOrphans(sessionLeaderPid, runPsSync);
   }
   return [];
 }

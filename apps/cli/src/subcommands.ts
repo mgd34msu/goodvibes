@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
@@ -17,9 +16,9 @@ import {
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
-import { runContained } from '@goodvibes/sandbox';
+import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import { LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -154,7 +153,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
       '<plist version="1.0">',
       '<dict>',
-      '  <key>Label</key><string>dev.goodvibes.daemon</string>',
+      `  <key>Label</key><string>${LAUNCHD_LABEL}</string>`,
       '  <key>ProgramArguments</key>',
       '  <array>',
       ...programArgs,
@@ -400,23 +399,12 @@ export async function handleServiceSubcommand(
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    const tmpPath = `${unitPath}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin, home), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      chmodSync(tmpPath, 0o600);
-      renameSync(tmpPath, unitPath);
-    } catch (err) {
-      try { unlinkSync(tmpPath); } catch { /* ignore */ }
-      throw err;
-    }
+    removeUnfinishedFiles(dirname(unitPath), 'project');
+    writeFileAtomic(unitPath, generateServiceConfig(kind, resolvedBin, home), { mode: 0o600, ensurePrivateParent: false });
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
-      await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
-      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', SYSTEMD_UNIT], {
-        cwd,
-        useBubblewrap: false,
-        timeoutMs: 10_000,
-      }).catch(() => null);
+      await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false }).catch(() => {});
+      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', SYSTEMD_UNIT], { cwd, useBubblewrap: false }).catch(() => null);
       if (enableRes && enableRes.exitCode === 0) {
         systemdEnabled = true;
       } else {
@@ -443,7 +431,10 @@ export async function handleServiceSubcommand(
     if (kind === 'systemd' && Bun.which('systemctl')) {
       await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
-      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
+      const { stopWithLaunchd } = await import('./launchd.ts');
+      await whileWaiting(stopWithLaunchd(unitPath)).catch((err: unknown) => {
+        errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+      });
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
     out(`Removed ${kind} service (${unitPath}).\n`);
@@ -459,22 +450,21 @@ export async function handleServiceSubcommand(
       return res.exitCode;
     }
     if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
-    if (action === 'restart') {
-      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
-      const loadRes = await run(['launchctl', 'load', '-w', unitPath]);
-      if (loadRes.stdout) out(loadRes.stdout);
-      if (loadRes.stderr) errOut(loadRes.stderr);
-      return loadRes.exitCode;
+    if (action === 'status') {
+      const res = await run(['launchctl', 'list', LAUNCHD_LABEL]);
+      if (res.stdout) out(res.stdout);
+      if (res.stderr) errOut(res.stderr);
+      return res.exitCode;
     }
-    const cmdArgs = action === 'start'
-      ? ['launchctl', 'load', '-w', unitPath]
-      : action === 'stop'
-        ? ['launchctl', 'unload', unitPath]
-        : ['launchctl', 'list', 'dev.goodvibes.daemon'];
-    const res = await (action === 'stop' ? whileWaiting(run(cmdArgs)) : run(cmdArgs));
-    if (res.stdout) out(res.stdout);
-    if (res.stderr) errOut(res.stderr);
-    return res.exitCode;
+    const { startWithLaunchd, stopWithLaunchd } = await import('./launchd.ts');
+    try {
+      if (action !== 'start') await whileWaiting(stopWithLaunchd(unitPath));
+      if (action !== 'stop') await startWithLaunchd(unitPath);
+      return 0;
+    } catch (err) {
+      errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+      return 1;
+    }
   }
   errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|refresh|uninstall)\n`);
   return 2;

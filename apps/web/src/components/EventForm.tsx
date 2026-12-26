@@ -1,5 +1,5 @@
 /** The form for a calendar event, a new one or one that is changed. */
-import { useId, useState, type RefObject } from 'react';
+import { useId, useRef, useState, type RefObject } from 'react';
 import {
   addEvent, changeEvent, draftProblem, eventDraft, eventRepeats, repeatProblem, withStart, type CalendarEvent, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -19,6 +19,8 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
   const [draft, setDraftState] = useState(() => unsaved?.current ?? eventDraft(event));
   const [scope, setScope] = useState<'date' | 'series'>('date');
   const [isSaving, setIsSaving] = useState(false);
+  const latest = useRef(draft);
+  latest.current = draft;
   const { run } = useClientCalls(client, onNotify, () => setIsSaving(false));
   const id = useId();
   const problem = draftProblem(draft);
@@ -37,13 +39,14 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
       (c) => (event ? changeEvent(c, event, draft, eventRepeats(event) ? scope : undefined) : addEvent(c, draft)),
       () => {
         onNotify(event ? `Changed ${draft.title.trim()}` : 'Created calendar event', 'success');
-        if (event) return;
+        if (event || latest.current !== draft) return;
         setDraft(eventDraft());
         if (unsaved) unsaved.current = undefined;
       },
     );
     setIsSaving(false);
-    if (isSaved) onSaved();
+    // The form of an event closes then. With something typed since, it stays.
+    if (isSaved && (!event || latest.current === draft)) onSaved();
   };
 
   return (

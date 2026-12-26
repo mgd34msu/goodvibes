@@ -1,9 +1,8 @@
 /** Files that tools read: where a path leads, and the file there, held open so that it stays the one that was found. */
-import { closeSync, fstatSync, read, realpathSync, type Stats } from 'node:fs';
+import { closeSync, fstatSync, realpathSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
-import { promisify } from 'node:util';
 import type { FoundFile, OpenedFile } from '@goodvibes/contracts';
-import { detectBubblewrapPath, isPathAtOrInside, openInPlace, temporaryPath } from '@goodvibes/sandbox';
+import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, temporaryPath } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { isNoAccessError } from './file-search.ts';
 import { ATTACHMENT_PATH, resolveToolContainment, type ToolExecutionContext } from './index.ts';
@@ -83,19 +82,6 @@ export function openRegularFile(at: PlaceOfFile, label: string, action = 'read')
   }
 }
 
-const readPiece = promisify(read);
-
-async function readAt(fd: number, from: number, to: number): Promise<Uint8Array> {
-  const bytes = Buffer.allocUnsafe(to - from);
-  let length = 0;
-  for (let isEnd = false; !isEnd && length < bytes.length;) {
-    const { bytesRead } = await readPiece(fd, bytes, length, bytes.length - length, from + length);
-    length += bytesRead;
-    isEnd = bytesRead === 0;
-  }
-  return bytes.subarray(0, length);
-}
-
 /** Opens a file for a tool of a module, by a path as `read` takes it. */
 export async function openForTool(
   ctx: ReadingContext, path: string, sessionFolder: string | undefined, files: SessionFiles | undefined,
@@ -121,7 +107,8 @@ export async function openForTool(
   const opened = openRegularFile(place, path);
   if (!opened.ok) return { error: opened.error };
   const { fd, stat } = opened;
-  return { name, sizeBytes: stat.size, read: (from, to) => readAt(fd, from, to), close: () => closeSync(fd) };
+  const changed = (): Error => new Error(`"${path}" was changed while it was being read. Try again.`);
+  return { name, sizeBytes: stat.size, read: fileAsItWas(fd, stat, { changed, mayGrow: true }), close: () => closeSync(fd) };
 }
 
 /** The file such a path leads to, for what is said of a call before it runs. */

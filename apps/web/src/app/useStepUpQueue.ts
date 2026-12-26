@@ -4,6 +4,7 @@ import {
   encodeWebAuthnStepUpAssertion,
   mintStepUpChallenge,
   nextStepUpPromptId,
+  PASSKEY_NOT_USED,
   untilRunning,
   type CallRpcWithStepUpOptions,
   type StepUpAssertionPayload,
@@ -29,7 +30,7 @@ export async function performWebAuthnStepUpAssertion(
   request: WebAuthnStepUpRequest,
 ): Promise<string> {
   if (typeof navigator === 'undefined' || !navigator.credentials?.get) {
-    throw new Error('WebAuthn passkey step-up is unavailable in this browser.');
+    throw new Error("This browser can't use passkeys here.");
   }
   const challenge = await mintStepUpChallenge(client, request);
   const challengeBytes = relayBase64UrlDecode(challenge.challenge);
@@ -51,7 +52,7 @@ export async function performWebAuthnStepUpAssertion(
     },
   });
   if (!cred || cred.type !== 'public-key') {
-    throw new Error('Passkey step-up assertion was cancelled.');
+    throw new Error(PASSKEY_NOT_USED);
   }
   const pk = cred as PublicKeyCredential;
   return encodeWebAuthnStepUpAssertion(pk);
@@ -200,7 +201,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
     for (const entry of pending) {
       entry.resolve(null);
     }
-    cancelAllAppStepUps('Connection changed before passkey step-up completed.');
+    cancelAllAppStepUps('The connection changed before the passkey was used.');
   }, [cancelAllAppStepUps]);
 
   const activeGlobalStepUpMatchesHost = activeGlobalStepUp?.isCurrent() === true;

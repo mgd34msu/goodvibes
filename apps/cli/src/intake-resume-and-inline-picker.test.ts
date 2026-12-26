@@ -434,7 +434,7 @@ describe('intake resume and inline picker', () => {
     let inlineSentQuit = false;
     const onInlineStdout = (chunk: string): void => {
       inlineStdout += chunk;
-      if (!inlineSentMenu && inlineStdout.includes('native')) {
+      if (!inlineSentMenu && inlineStdout.includes('Ctrl+K search and actions')) {
         inlineSentMenu = true;
         queueMicrotask(() => { stdinInline.write('/menu\n'); });
       } else if (pickerSeen > 0 && !inlineSentQuit && inlineStdout.includes('picker-redraw-frame')) {

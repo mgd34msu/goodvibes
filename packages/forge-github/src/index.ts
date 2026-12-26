@@ -30,6 +30,7 @@ import {
   resolveSafeServiceDestination,
   runContained,
   spawnContainedProcess,
+  untilSandboxIsKnown,
   type DnsLookupFn,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
@@ -742,6 +743,7 @@ export class GitHubForgeService {
         ? Boolean(this.requireOsContainment())
         : Boolean(this.requireOsContainment);
     const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
+    if (effectiveUseBubblewrap) await untilSandboxIsKnown();
     const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
     const gitEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env), { allowHttpsProtocol });
     let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };

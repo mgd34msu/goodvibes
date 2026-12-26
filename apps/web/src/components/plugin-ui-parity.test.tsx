@@ -646,7 +646,7 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+      expect(rootEl.textContent).toContain('The page tried to go to another address, so it is closed.');
 
       await act(async () => { root.unmount(); });
     } finally {

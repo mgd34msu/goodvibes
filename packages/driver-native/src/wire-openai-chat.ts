@@ -460,7 +460,7 @@ export async function callOpenAiCompatible(
             pendingTools.set(idx, entry);
           }
         }
-      });
+      }, { isWhole: () => finishReason !== undefined && pendingTools.size === 0 });
       const hasAnswer = text !== '' || pendingTools.size > 0;
       if (!sawDone && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
         throw new ProviderHttpError(`Provider ${endpoint.kind} stream ended prematurely before completion`, { statusCode: 502 });

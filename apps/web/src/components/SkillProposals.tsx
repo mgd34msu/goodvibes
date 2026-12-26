@@ -7,6 +7,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
 import { isRead, useListReading } from '../lib/readings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -101,10 +102,13 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
                   type="button"
                   className="gv-btn"
                   disabled={busyId !== undefined}
-                  onClick={() => void settle(proposal, async () => {
-                    await rejectSkillProposal(call, proposal.id, reason.trim() || undefined);
-                    setReason((now) => (now === reason ? '' : now));
-                  }, `Turned down "${proposal.name}".`)}
+                  onClick={() => {
+                    const emptied = emptiedSince();
+                    void settle(proposal, async () => {
+                      await rejectSkillProposal(call, proposal.id, reason.trim() || undefined);
+                      setReason(emptied(reason));
+                    }, `Turned down "${proposal.name}".`);
+                  }}
                 >
                   <XCircle size={12} /> Turn it down
                 </button>

@@ -44,10 +44,11 @@ const WITH_WEB_VIEW = ['com.kagi.kagimacOS', 'com.duckduckgo.macos.browser', 'co
 
 /** By the folder that they lie in. '' is the home folder itself. */
 const PLACES: Readonly<Record<string, readonly string[]>> = {
-  '': ['.mozilla', '.librewolf', '.zen', '.waterfox', '.floorp', '.firedragon', '.moonchild productions', '.mullvad/mullvadbrowser', '.local/opt/tor-browser'],
+  '': ['.mozilla', '.librewolf', '.zen', '.waterfox', '.floorp', '.firedragon', '.moonchild productions', '.mullvad'],
+  '.local/opt': ['tor-browser'],
   '.config': IN_CONFIG,
   '.local/share': IN_DATA,
-  '.cache': [...new Set([...IN_CONFIG, ...IN_DATA, 'waterfox', 'floorp', 'firedragon', 'moonchild productions', 'mullvad/mullvadbrowser'])],
+  '.cache': [...new Set([...IN_CONFIG, ...IN_DATA, 'waterfox', 'floorp', 'firedragon', 'moonchild productions', 'mullvad'])],
   // The web browsers on Flathub.
   '.var/app': [
     'org.mozilla.firefox', 'io.gitlab.librewolf-community', 'app.zen_browser.zen', 'net.waterfox.waterfox', 'one.ablaze.floorp',
@@ -94,7 +95,7 @@ export function browserFoldersIn(real: string, from = '', allOf?: 'macos' | 'lin
     if (from !== '' && folder !== from) return [];
     const inside = folder.slice(from.length);
     const usual = allOf && (folder === '' || folder.startsWith('Library') === (allOf === 'macos')) ? names
-      : allOf === 'macos' ? names.filter((name) => LIKE_ON_LINUX.has(name)) : [];
+      : allOf === 'macos' && ['.config', '.cache'].includes(folder) ? names.filter((name) => LIKE_ON_LINUX.has(name)) : [];
     const hasFolder = usual.length < names.length && (inside === '' || isThere(join(real, inside)));
     return names.flatMap((name) => {
       const path = within(inside, name);

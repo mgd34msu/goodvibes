@@ -5,7 +5,7 @@
 import { lstatSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseSearchPath, pathMatchesSensitivePattern, pathRunsByItself } from '@goodvibes/policy';
-import { assertWithinAnyWorkspace, isPathAtOrInside, newFolderBehindLink } from '@goodvibes/sandbox';
+import { assertWithinAnyWorkspace, foldCase, isPathAtOrInside, newFolderBehindLink } from '@goodvibes/sandbox';
 import {
   canonicalizeRootBestEffort,
   escapesWorkspaceRelative,
@@ -76,7 +76,7 @@ function follow(root: string, path: string): BehindLinks | undefined {
  * link round in between, so such a place has to be named itself.
  */
 function countsByItsName(root: string, path: string): boolean {
-  return path.split('/').some((name) => ['.git', '.goodvibes'].includes(name.toLowerCase()))
+  return path.split('/').some((name) => ['.git', '.goodvibes'].includes(foldCase(name)))
     || isSensitiveWorkspaceFilePath(path)
     || pathMatchesSensitivePattern(path)
     || pathRunsByItself(join(root, path), parseSearchPath(process.env['PATH']), [root]);

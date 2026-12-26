@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { ensurePrivateDir, finishHomeReplacement, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
+import { ensurePrivateDir, finishHomeReplacement, stopCommand, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -134,8 +134,11 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
   return bestFsType;
 }
 
-/** `copying`: it is starting, and keeps a copy of the data from before an update first. */
-const SERVICE_STATES = ['starting', 'copying', 'running', 'ending'] as const;
+/**
+ * `copying`: it is starting, and keeps a copy of the data from before an update first. `waiting`: it is starting, and goes on
+ * as soon as something outside of GoodVibes lets it, such as a keychain that is locked.
+ */
+const SERVICE_STATES = ['starting', 'copying', 'waiting', 'running', 'ending'] as const;
 export type ServiceState = (typeof SERVICE_STATES)[number];
 
 /**
@@ -153,12 +156,14 @@ export interface HomeOwnerClaim {
   readonly claimedAt: number;
   /** How far the service is that holds it. A command that works on the data, or a service older than this, says nothing. */
   readonly service?: ServiceState | undefined;
+  /** For `waiting`: for what, as a sentence. */
+  readonly why?: string | undefined;
 }
 
 export interface HeldHomeLock {
   readonly lockPath: string;
   readonly claimPath: string;
-  noteService(state: ServiceState): void;
+  noteService(state: ServiceState, why?: string): void;
   release(): void;
 }
 
@@ -169,16 +174,7 @@ export class HomeLockBusyError extends Error {
     readonly holderPid: number,
     readonly claimedAt: number,
   ) {
-    const ownerLine = holderPid > 0
-      ? `  owner pid: ${holderPid}${claimedAt > 0 ? ` (claimed ${new Date(claimedAt).toISOString()})` : ''}`
-      : '  owner pid: starting in another process';
-    super([
-      'Refusing to start: this GoodVibes v4 state directory is already owned by a live daemon process.',
-      `  home: ${dataDir}`,
-      ownerLine,
-      'Two processes writing one state directory can corrupt sessions and active turn state.',
-      holderPid > 0 ? `Use the running daemon, or stop pid ${holderPid} before starting another.` : 'Stop the other daemon before starting another.',
-    ].join('\n'));
+    super(`GoodVibes already runs with the data in ${dataDir}${holderPid > 0 ? ` (process ${holderPid})` : ''}. To end it: ${stopCommand(dataDir)}`);
     this.name = 'HomeLockBusyError';
   }
 }
@@ -202,6 +198,7 @@ function readAdvisoryClaim(claimPath: string): HomeOwnerClaim | null {
         pid: parsed.pid,
         claimedAt: typeof parsed.claimedAt === 'number' && Number.isFinite(parsed.claimedAt) ? parsed.claimedAt : 0,
         ...(service ? { service } : {}),
+        ...(typeof parsed.why === 'string' ? { why: parsed.why } : {}),
       };
     }
   } catch {
@@ -212,8 +209,8 @@ function readAdvisoryClaim(claimPath: string): HomeOwnerClaim | null {
 
 export class HomeLockUnavailableError extends Error {
   readonly code = 'HOME_LOCK_UNAVAILABLE';
-  constructor(readonly dataDir: string, readonly detail: string) {
-    super(`Unable to acquire GoodVibes v4 single-writer home lock in "${dataDir}": ${detail}`);
+  constructor(readonly dataDir: string, readonly detail: string, message = `GoodVibes can't use its data folder ${dataDir}: ${detail}`) {
+    super(message);
     this.name = 'HomeLockUnavailableError';
   }
 }
@@ -284,7 +281,7 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
   const resolvedDir = resolve(dataDir);
   const custodyRefusal = verifyHomeCustody(resolvedDir);
   if (custodyRefusal) {
-    throw new HomeLockUnavailableError(resolvedDir, custodyRefusal);
+    throw new HomeLockUnavailableError(resolvedDir, custodyRefusal, custodyRefusal);
   }
   try {
     ensurePrivateDir(resolvedDir);
@@ -293,7 +290,7 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
   }
   const postCreateCustodyRefusal = verifyHomeCustody(resolvedDir);
   if (postCreateCustodyRefusal) {
-    throw new HomeLockUnavailableError(resolvedDir, postCreateCustodyRefusal);
+    throw new HomeLockUnavailableError(resolvedDir, postCreateCustodyRefusal, postCreateCustodyRefusal);
   }
   const canonicalDir = (() => {
     try { return realpathSync(resolvedDir); } catch { return resolvedDir; }
@@ -351,8 +348,8 @@ function holdOf(lockPath: string, record: ActiveLocalClaim): HeldHomeLock {
   return {
     lockPath,
     claimPath: record.claimPath,
-    noteService(service) {
-      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service });
+    noteService(service, why) {
+      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service, ...(why === undefined ? {} : { why }) });
     },
     release() {
       if (released) return;

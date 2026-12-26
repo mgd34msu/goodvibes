@@ -7,7 +7,7 @@ import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
 import type { DriverChoice } from './model-choice.ts';
-import type { DriverOwnTurn } from './own-turns.ts';
+import type { DriverOwnTurn, DriverTypedMessage } from './own-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
@@ -70,7 +70,8 @@ export {
   STOPPED_ON_FAILURE_NOTE,
   type DriverBackgroundWork,
 } from './background-work.ts';
-export { type DriverOwnTurn, type DriverOwnTurnContent } from './own-turns.ts';
+export { type DriverOwnTurn, type DriverOwnTurnContent, type DriverTypedMessage } from './own-turns.ts';
+export { SILENCE_LIMIT_MS, watchReply, type WatchedReply } from './reply-watch.ts';
 export { folderAfter, ShellCommands, type DriverShellCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export {
@@ -118,7 +119,7 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
+export { endWholeProgram, markForProgram,PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
 export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
@@ -266,6 +267,8 @@ export interface DriverTurnCallbacks {
   readonly onSignOfLife?: (() => void) | undefined;
   /** Text the program hands over for the conversation after the reply has ended. */
   readonly onLateReply?: ((text: string) => void) | undefined;
+  /** The user wrote something in the program's own app that the program has taken into this reply. */
+  readonly onTyped?: ((message: DriverTypedMessage) => void) | undefined;
   /** What the user is to know beside the reply, such as what the model did not get. */
   readonly onNote?: ((note: string) => void) | undefined;
   /** What came with the prompt, for an outside program the prompt already names the file of each. */
@@ -327,6 +330,8 @@ export interface DriverRetry {
 export interface DriverTurnResult {
   readonly content: string;
   readonly cancelled: boolean;
+  /** The reply had come to its end when the turn was stopped. */
+  readonly isComplete?: boolean | undefined;
   readonly usage?: DriverTurnUsage | undefined;
   readonly hitToolRoundLimit?: boolean | undefined;
   readonly toolRoundsExecuted?: number | undefined;

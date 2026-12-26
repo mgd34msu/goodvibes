@@ -231,7 +231,7 @@ export function buildPluginsManagerModal(input: {
           mark: b.quarantined ? '▲' : '◆',
           markFg: b.quarantined ? tokens.warning : tokens.info,
           label: `${safeId}@${safeVer}`,
-          desc: b.quarantined ? `${safeKind} · quarantined` : safeKind,
+          desc: b.quarantined ? `${safeKind} · does not run` : safeKind,
           right: safeTier,
           rightFg: trustTierColor(safeTier, tokens),
           selected: idx === clamped,
@@ -441,7 +441,7 @@ function buildRenderedPanelContentLines(input: {
   }
 
   const s = rendered.structured;
-  const titleText = sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Plugin Panel');
+  const titleText = sanitizeDisplayText(s?.title || rendered.title || rendered.id || 'Page of a Plugin');
   lines.push({ text: clipText(titleText, w), style: { fg: tokens.text, bold: true } });
 
   const targets = extractPanelInteractiveTargets(rendered);
@@ -479,7 +479,7 @@ function buildRenderedPanelContentLines(input: {
   // 3. Metrics widget
   if (s && Array.isArray(s.metrics) && s.metrics.length > 0) {
     renderedAnyWidget = true;
-    lines.push({ text: '✦ metrics', style: { fg: tokens.primary, bold: true } });
+    lines.push({ text: '✦ figures', style: { fg: tokens.primary, bold: true } });
     for (const m of s.metrics) {
       const label = sanitizeDisplayText(m.label);
       const val = sanitizeDisplayText(m.value);
@@ -655,7 +655,7 @@ function buildRenderedPanelContentLines(input: {
   if (s && typeof s.uiHtml === 'string' && s.uiHtml.trim().length > 0) {
     renderedAnyWidget = true;
     lines.push({
-      text: clipText('[Sandboxed HTML widget available in WebUI/Desktop view]', w),
+      text: clipText('The rest of this page is only shown in the web app.', w),
       style: { fg: tokens.textFaint },
     });
   }
@@ -773,7 +773,7 @@ export function buildPanelsModal(input: {
   } else {
     let curTop = bodyTop;
     if (activePanel && curTop <= frame.bottom) {
-      const headerLabel = `Panel ${clampedPanelIdx + 1}/${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
+      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
       frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
       curTop += 1;
     }

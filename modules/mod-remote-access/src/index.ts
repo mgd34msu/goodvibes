@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, runStatements, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
@@ -46,7 +46,7 @@ import {
   probeRelayReachability,
   type RelayReachabilitySnapshot,
 } from './relay-reachability.ts';
-import { StepUpService } from './step-up-service.ts';
+import { PASSKEY_NOT_OFFERED, PASSKEY_NOT_OVER_RELAY, StepUpService } from './step-up-service.ts';
 import { decodeCosePublicKey } from './step-up-webauthn.ts';
 
 export * from './handoff-posture.ts';
@@ -845,7 +845,7 @@ export class RemoteAccessService {
     readonly passkey?: { readonly credentialId: string; readonly publicKeyCoseBase64Url: string; readonly label?: string | undefined } | undefined;
   }): { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly passkeyRegistered: boolean } {
     if (input.passkey && input.viaRelay) {
-      throw new Error('Refused passkey registration during relayed pairing handoff — register passkeys on a direct local connection only.');
+      throw new Error(PASSKEY_NOT_OVER_RELAY);
     }
     // Validate passkey inputs up front BEFORE consuming the pairing code or writing to SQLite
     if (input.passkey) {
@@ -1691,20 +1691,20 @@ export function createRemoteAccessModule(
   const assertOwnerOnly = (action: string): void => {
     const caller = getCallerPrincipal?.();
     if (caller && caller.kind !== 'owner') {
-      throw new Error(`Forbidden: only the local owner may ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: only the local owner may ${action}`);
     }
   };
   const requireCallerDeviceId = (caller: RemoteAccessCallerPrincipal): string => {
     const callerDeviceId = caller.deviceId?.trim();
     if (!callerDeviceId || callerDeviceId === 'owner') {
-      throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+      throw new RefusedError('FORBIDDEN', 'Forbidden: paired device caller lacks a valid deviceId');
     }
     return callerDeviceId;
   };
   const assertNonContinuationCaller = (action: string): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
     if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-      throw new Error(`Forbidden: short-lived or continuation credentials cannot ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: short-lived or continuation credentials cannot ${action}`);
     }
     return caller;
   };
@@ -1716,7 +1716,7 @@ export function createRemoteAccessModule(
     if (caller && caller.kind !== 'owner') {
       const callerDeviceId = requireCallerDeviceId(caller);
       if (callerDeviceId !== targetDeviceId.trim()) {
-        throw new Error(`Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
+        throw new RefusedError('FORBIDDEN', `Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
       }
     }
     return caller;
@@ -2154,7 +2154,7 @@ export function createRemoteAccessModule(
           if (caller && caller.kind !== 'owner') {
             const callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+              throw new Error(PASSKEY_NOT_OFFERED);
             }
             return svc.stepUp.mintRegistrationChallenge({
               principalId: callerDeviceId,
@@ -2194,7 +2194,7 @@ export function createRemoteAccessModule(
           if (isNonOwner && caller) {
             callerDeviceId = requireCallerDeviceId(caller);
             if (!svc.stepUp.hasValidRegistrationOffer(callerDeviceId)) {
-              throw new Error('Forbidden: paired device does not have a valid passkey registration offer');
+              throw new Error(PASSKEY_NOT_OFFERED);
             }
           }
           const policy = options?.resolveWebAuthnPolicy?.();

@@ -7,13 +7,15 @@ import {
   defineModule,
   type GoodVibesModule,
   hasLineBreak,
+  KEEPS_NO_KEYS,
   type ListPage,
   notEncrypted,
   notEntered,
   readListPage,
   sayMorePages,
+  type SecretChanges,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -49,7 +51,7 @@ export interface AzureDevOpsWorkItem {
 
 export interface AzureDevOpsSecretStorePort {
   get?(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  setAll(changes: SecretChanges): void;
 }
 
 type AzureDevOpsPullRequestStatus = 'active' | 'abandoned' | 'completed' | 'all';
@@ -182,29 +184,15 @@ export class AzureDevOpsForgeService {
     readonly apiBase?: string | undefined;
   }): { readonly configuredPat: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
-    let configuredPat = false;
-    let configuredWebhookSecret = false;
-    if (input.pat !== undefined) {
-      const cleanPat = assertResolvedToken(input.pat, 'AZURE_DEVOPS_PAT');
-      if (!secrets) throw new Error('Vault secretStore is required to persist AZURE_DEVOPS_PAT');
-      secrets.set('AZURE_DEVOPS_PAT', cleanPat, 'daemon-needed');
-      configuredPat = true;
-    }
-    if (input.webhookSecret !== undefined) {
-      const cleanSecret = assertResolvedToken(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
-      if (!secrets) throw new Error('Vault secretStore is required to persist AZURE_DEVOPS_WEBHOOK_SECRET');
-      secrets.set('AZURE_DEVOPS_WEBHOOK_SECRET', cleanSecret, 'daemon-needed');
-      configuredWebhookSecret = true;
-    }
-    if (input.apiBase !== undefined) {
-      const cleanApiBase = validateAzureDevOpsBaseUrl(input.apiBase);
-      if (!secrets) throw new Error('Vault secretStore is required to persist AZURE_DEVOPS_API_BASE');
-      secrets.set('AZURE_DEVOPS_API_BASE', cleanApiBase, 'daemon-needed');
-      this.configuredApiBase = cleanApiBase;
-    }
+    if (!secrets) throw new Error(KEEPS_NO_KEYS);
+    const pat = input.pat === undefined ? undefined : assertResolvedToken(input.pat, 'AZURE_DEVOPS_PAT');
+    const webhookSecret = input.webhookSecret === undefined ? undefined : assertResolvedToken(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
+    const apiBase = input.apiBase === undefined ? undefined : validateAzureDevOpsBaseUrl(input.apiBase);
+    secrets.setAll({ AZURE_DEVOPS_PAT: pat, AZURE_DEVOPS_WEBHOOK_SECRET: webhookSecret, AZURE_DEVOPS_API_BASE: apiBase });
+    this.configuredApiBase = apiBase ?? this.configuredApiBase;
     return {
-      configuredPat,
-      configuredWebhookSecret,
+      configuredPat: pat !== undefined,
+      configuredWebhookSecret: webhookSecret !== undefined,
       ...(this.configuredApiBase ? { apiBase: this.configuredApiBase } : {}),
     };
   }
@@ -309,7 +297,7 @@ export class AzureDevOpsForgeService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('Azure DevOps', resp.status));
+        throw new ServiceRefusedError('Azure DevOps', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
       return readPage ? readPage(json, baseUrl) : json as T;

@@ -894,7 +894,7 @@ describe('ssh overrides and acp', () => {
     await ctrl!.openWorkspaceModal('changes');
     ctrl!.feedInput('c'); // enter comment draft mode
     ctrl!.feedInput('\x1b[200~fix\nedge case\x1b[201~');
-    expect(getModalText()).toContain('Comment draft: fix edge case');
+    expect(getModalText()).toContain('Comment: fix edge case');
     ctrl!.feedInput('\x1b'); // cancel comment draft
     ctrl!.feedInput('g'); // enter commit draft mode
     ctrl!.feedInput('\x1b[200~feat: clean\npaste\x1b[201~');
@@ -1112,7 +1112,7 @@ describe('ssh overrides and acp', () => {
     expect(passthroughChunks.join('')).toBe('hello\x1b');
   });
 
-  test('SelectionManager.getSelectedText includes leading wide glyph when selection starts on its continuation cell', () => {
+  test('SelectionManager.getSelectedText includes leading wide glyph when selection starts on its continuation cell', async () => {
     const sel = new SelectionManager();
     // Row has leading chrome gutter (2 cols) + "漢a" -> cols 0,1 chrome, col 2='漢', col 3='' (continuation), col 4='a'
     const row = stringToLine('  漢a', { width: 10 });
@@ -1122,7 +1122,7 @@ describe('ssh overrides and acp', () => {
     // Start drag directly on the continuation cell (col 3) through col 5 -> must pull in '漢' at col 2!
     sel.startDrag(3, 0);
     sel.endDrag(5, 0);
-    expect(sel.getSelectedText([row])).toBe('漢a');
+    expect(await sel.getSelectedText([row])).toBe('漢a');
 
     // Chrome wide glyph before colStart must NOT be pulled in
     const chromeWide = stringToLine('漢ok', { width: 10 });
@@ -1130,7 +1130,7 @@ describe('ssh overrides and acp', () => {
     chromeWide[1]!.chrome = true;
     sel.startDrag(1, 0);
     sel.endDrag(4, 0);
-    expect(sel.getSelectedText([chromeWide])).toBe('ok');
+    expect(await sel.getSelectedText([chromeWide])).toBe('ok');
   });
 
   test('all 4 edge-case fixes (InlineViewportRenderer empty clear, Ctrl+C leader cancel, tight terminal composer preservation, Changes hunk revert no-escalation)', async () => {

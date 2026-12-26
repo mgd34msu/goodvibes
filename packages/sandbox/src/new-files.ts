@@ -28,6 +28,7 @@ import { freeNameBeside, moveToFreeName } from './move-entry.ts';
 import { isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
+import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
 import { WorktreeCheck } from './worktree-check.ts';
 
 /**
@@ -871,7 +872,11 @@ export class StandInFolders {
       for (const id of namesIn(root)) {
         if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
-        if (id.endsWith(`-${GATES}`)) {
+        if (id.includes(MADE)) {
+          if (removeMadeFolders(dir)) removeIfPossible(dir);
+          continue;
+        }
+        if (id.endsWith(`-${GATES}`) || id.includes(RULES)) {
           removeIfPossible(dir);
           continue;
         }

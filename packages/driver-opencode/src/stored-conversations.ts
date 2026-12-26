@@ -1,9 +1,8 @@
 /** The conversations OpenCode has stored, asked of one server that runs for that alone. */
-import { titleFrom, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
+import { titleFrom, type ProgramConversation } from '@goodvibes/contracts';
 import {
   CannotListConversationsError,
   describeTaskList,
-  readDataUrl,
   readTaskList,
   storedAttachment,
   StoredMessages,
@@ -20,6 +19,7 @@ import {
   type OpenCodeAnswer,
   type OpenCodeMessage,
 } from './message-pages.ts';
+import { writtenIn, writtenInV2 } from './own-messages.ts';
 import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
 import { openCodeToolOutput } from './tool-display.ts';
@@ -132,13 +132,7 @@ function putMessage(said: StoredMessages, info: Fields, parts: readonly Fields[]
   const times = record(info['time']);
   const createdAt = time(times['created']);
   if (info['role'] === 'user') {
-    // What OpenCode added itself, such as the content of a named file, is marked.
-    const own = parts.flatMap((part) => {
-      if (part['type'] === 'subtask') return words(part['command']) ? `/${String(part['command'])}` : words(part['prompt']) ?? [];
-      return part['type'] === 'text' && part['synthetic'] !== true && part['ignored'] !== true ? words(part['text']) ?? [] : [];
-    });
-    said.user(own.join('\n'), createdAt, parts.flatMap((part) =>
-      (part['type'] === 'file' ? attachment(part['id'], part['filename'], part['url']) ?? [] : [])));
+    putUser(said, writtenIn(parts), createdAt);
     return;
   }
   // A summary only shortens the conversation for the model.
@@ -187,9 +181,8 @@ function putPlan(said: StoredMessages, callId: string, steps: unknown, at: numbe
   said.result(callId, { status: 'done', ...shown.result }, undefined);
 }
 
-function attachment(id: unknown, name: unknown, url: unknown): AttachmentRecord | undefined {
-  const read = readDataUrl(String(url ?? ''));
-  return read && storedAttachment(words(id) ?? crypto.randomUUID(), words(name) ?? 'file', read.mimeType, read.dataBase64);
+function putUser(said: StoredMessages, { text, files }: ReturnType<typeof writtenIn>, createdAt: number | undefined): void {
+  said.user(text, createdAt, files.flatMap(({ name, mimeType, dataBase64 }) => storedAttachment(crypto.randomUUID(), name, mimeType, dataBase64) ?? []));
 }
 
 class SecondGeneration {
@@ -260,10 +253,7 @@ function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, pl
   const times = record(message['time']);
   const createdAt = time(times['created']);
   if (message['type'] === 'user') {
-    said.user(String(message['text'] ?? ''), createdAt, list(message['files']).flatMap((file) => {
-      const { uri, name } = record(file);
-      return attachment(undefined, name, uri) ?? [];
-    }));
+    putUser(said, writtenInV2(message), createdAt);
     return;
   }
   // The rest is OpenCode's own: reminders, changes of the model or agent, summaries.

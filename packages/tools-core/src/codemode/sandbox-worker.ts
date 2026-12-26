@@ -93,6 +93,8 @@ export interface CodemodeRunParams {
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
   readonly callTool: CodemodeToolCaller;
+  /** Everything the script needs is there, and its time begins. */
+  readonly onBegun?: (() => void) | undefined;
 }
 
 const MAX_PRINTED_STRING_CHARS = 2 * 1024 * 1024;
@@ -238,7 +240,8 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  let deadline = Date.now() + Math.max(50, params.timeoutMs);
+  /** Set when the script begins: on a busy computer, what is loaded and set up for it can take longer than the script may. */
+  let deadline = Number.POSITIVE_INFINITY;
   let clockStoppingCalls = 0;
   let isClockStopped = false;
   let timedOut = false;
@@ -1098,6 +1101,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     // 6. Evaluate guest code and pump async microtasks / host tool promises until settled
+    deadline = Date.now() + Math.max(50, params.timeoutMs);
+    params.onBegun?.();
     const evalRes = ctx.evalCode(params.jsCode, '<codemode>');
     if (evalRes.error) {
       hostCallbacksLocked = true;
@@ -1318,6 +1323,7 @@ if (isWorkerRuntime) {
             pendingCalls.set(callId, { resolve, reject });
             workerPostMessage({ type: 'tool-call', callId, name, args });
           }),
+        onBegun: () => workerPostMessage({ type: 'begun' }),
       }).then(
         (result) => workerPostMessage({ type: 'done', result }),
         (err: unknown) =>

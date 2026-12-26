@@ -10,7 +10,9 @@ import {
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
+import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -237,9 +239,10 @@ function NewCard({ isBusy, onAdd }: {
           className="gv-btn gv-btn-accent"
           disabled={isBusy || !title.trim()}
           onClick={async () => {
+            const emptied = emptiedSince();
             if (!await onAdd({ title: title.trim(), description: description.trim(), status })) return;
-            setTitle((now) => (now === title ? '' : now));
-            setDescription((now) => (now === description ? '' : now));
+            setTitle(emptied(title));
+            setDescription(emptied(description));
           }}
         >
           <Plus size={12} /> Add
@@ -259,21 +262,24 @@ function Incoming({ isBusy, onPut }: {
   const [forge, setForge] = useState<BoardSource>('github');
   const [kind, setKind] = useState<IncomingItem['kind']>('pr');
   const [typed, setTyped] = useState(NO_ITEM);
-  const field = (key: keyof typeof NO_ITEM, label: string, width: number | undefined) => (
-    <input
-      className="gv-input"
-      style={width ? { width } : { flex: 1, minWidth: 160 }}
-      aria-label={label}
-      placeholder={label}
-      value={typed[key]}
-      onChange={(event) => setTyped((now) => ({ ...now, [key]: event.target.value }))}
-    />
+  const field = (key: keyof typeof NO_ITEM, label: string, width: number | undefined, example?: string) => (
+    <div style={width ? { width } : { flex: 1, minWidth: 160 }}>
+      <Field label={label}>
+        <input
+          className="gv-input"
+          style={{ width: '100%' }}
+          placeholder={example}
+          value={typed[key]}
+          onChange={(event) => setTyped((now) => ({ ...now, [key]: event.target.value }))}
+        />
+      </Field>
+    </div>
   );
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
       <strong>Put a pull request or an issue on the board</strong>
       <span className="gv-muted" style={{ fontSize: 12 }}>Its text is checked first. When it looks like instructions to an agent, the card is held back until you move it.</span>
-      <div className="gv-row-wrap">
+      <div className="gv-row-wrap" style={{ alignItems: 'flex-end' }}>
         <select className="gv-select" aria-label="Where it comes from" value={forge} onChange={(event) => setForge(event.target.value as BoardSource)}>
           {Object.entries(BOARD_SOURCES).map(([id, called]) => <option key={id} value={id}>{called}</option>)}
         </select>
@@ -281,7 +287,7 @@ function Incoming({ isBusy, onPut }: {
           <option value="pr">Pull request</option>
           <option value="issue">Issue</option>
         </select>
-        {field('repo', 'Repository, owner/name', undefined)}
+        {field('repo', 'Repository', undefined, 'owner/name')}
         {field('number', 'Number', 90)}
       </div>
       <div className="gv-row-wrap">

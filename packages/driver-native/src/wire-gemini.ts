@@ -383,7 +383,7 @@ export async function callGemini(
           const parsedRec = asRecord(rawParsed);
           if (!parsedRec) return;
           consumeChunk(parsedRec, false);
-        });
+        }, { isWhole: () => finishReason !== undefined && toolCalls.length === 0 });
         if (!sawTerminalResponse && !((text !== '' || toolCalls.length > 0) && mayLackFinalEvent(endpoint))) {
           throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
         }

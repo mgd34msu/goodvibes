@@ -197,10 +197,10 @@ EOF
   fi
 
   # From here on things only get other names, which takes a moment. The note says what is to be done: after a power cut the
-  # next start of the service finishes it (apps/daemon/src/program-places.ts).
+  # next start of the service finishes it, and one meanwhile waits for this script (apps/daemon/src/program-places.ts).
   trap '' HUP INT TERM
   trap 'put_kept_back; rm -rf "$WORK_DIR"' EXIT
-  printf '{"from":"%s","to":"%s","at":%s000,"work":"%s"}\n' "${OLD_VERSION:-$NEW_VERSION}" "$NEW_VERSION" "$(date +%s)" "${WORK_DIR##*/}" > "${WORK_DIR}/note"
+  printf '{"from":"%s","to":"%s","at":%s000,"work":"%s","by":"installer"}\n' "${OLD_VERSION:-$NEW_VERSION}" "$NEW_VERSION" "$(date +%s)" "${WORK_DIR##*/}" > "${WORK_DIR}/note"
   if [ -n "$OLD_VERSION" ] && [ -z "$UNFINISHED" ]; then
     mkdir "${WORK_DIR}/before"
     for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do

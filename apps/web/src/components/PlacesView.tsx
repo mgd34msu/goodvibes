@@ -22,6 +22,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
 import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -427,6 +428,11 @@ export function PlacesView(props: {
   const hostChangedSinceEffect = prevClientRef.current !== client;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  /** Keys leave their field at once and are put back when they weren't taken, unless the tab has been left. */
+  const whileHere = (): (() => boolean) => {
+    const reqHostGen = hostGenRef.current;
+    return () => isCurrentHost(client, reqHostGen) && activeTabRef.current === tab;
+  };
 
   const clearPairingSecret = (): void => {
     if (pairingTimerRef.current !== null) {
@@ -887,6 +893,7 @@ export function PlacesView(props: {
                       onNotify('The header is there, but no key.', 'error');
                       return;
                     }
+                    const emptied = emptiedSince();
                     try {
                       const added = await callWithStepUp<{ id: string }>('mcp.servers.add', {
                         id: mcpId.trim(),
@@ -907,12 +914,12 @@ export function PlacesView(props: {
                             }),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMcpId('');
-                      setMcpCmd('');
-                      setMcpUrl('');
-                      setMcpKey('');
-                      setMcpKeyHeader('');
-                      setMcpVariables([]);
+                      setMcpId(emptied(mcpId));
+                      setMcpCmd(emptied(mcpCmd));
+                      setMcpUrl(emptied(mcpUrl));
+                      setMcpKey(emptied(mcpKey));
+                      setMcpKeyHeader(emptied(mcpKeyHeader));
+                      setMcpVariables((now) => (now === mcpVariables ? [] : now));
                       await loadTab();
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(`The MCP server "${added.id}" is saved and is being started.`, 'success');
@@ -1137,11 +1144,12 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       await callWithStepUp('secrets.set', { key: secKey.trim(), value: typedSecret(secVal) });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setSecKey('');
-                      setSecVal('');
+                      setSecKey(emptied(secKey));
+                      setSecVal(emptied(secVal));
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Encrypted and stored secret', 'success');
                     } catch (err) {
@@ -1293,6 +1301,7 @@ export function PlacesView(props: {
                       const reqClient = client;
                       if (!reqClient) return;
                       const reqHostGen = hostGenRef.current;
+                      const emptied = emptiedSince();
                       try {
                         await callWithStepUp('channels.upsertProfile', {
                           kind: chKind,
@@ -1302,9 +1311,9 @@ export function PlacesView(props: {
                           ...(chProjectId.trim() ? { projectId: chProjectId.trim() } : {}),
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        setChLabel('');
-                        setChTarget('');
-                        setChProjectId('');
+                        setChLabel(emptied(chLabel));
+                        setChTarget(emptied(chTarget));
+                        setChProjectId(emptied(chProjectId));
                         await loadTab();
                         if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
                       } catch (err) {
@@ -1793,10 +1802,11 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       await callWithStepUp('remote.registerPush', { deviceId: pushDeviceId.trim(), endpoint: pushEndpoint.trim() });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setPushEndpoint('');
+                      setPushEndpoint(emptied(pushEndpoint));
                       onNotify('Registered push notification endpoint', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -1847,7 +1857,10 @@ export function PlacesView(props: {
                                 const nextName = renameDeviceDraft.trim();
                                 if (!nextName) return;
                                 setRenamingDeviceId(null);
-                                await runStepUpAwareRemoteRpc('remote.renameDevice', { deviceId: d.id, name: nextName }, `Renamed device to ${nextName}`);
+                                const isHere = whileHere();
+                                const isRenamed = await runStepUpAwareRemoteRpc('remote.renameDevice', { deviceId: d.id, name: nextName }, `Renamed device to ${nextName}`);
+                                // The new name is still typed there
+                                if (!isRenamed && isHere()) setRenamingDeviceId((now) => now ?? d.id);
                               }}
                             >
                               Save
@@ -1973,13 +1986,14 @@ export function PlacesView(props: {
                       if (!reqClient || registeringPasskey) return;
                       const reqHostGen = hostGenRef.current;
                       setRegisteringPasskey(true);
+                      const emptied = emptiedSince();
                       try {
                         const created = await registerBrowserPasskey({
                           callRpc: (method, params) => callWithStepUp(method, params),
                           label: passkeyLabel.trim() || 'Local Passkey',
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        setPasskeyLabel('');
+                        setPasskeyLabel(emptied(passkeyLabel));
                         await readPasskeys({ isChanged: true });
                         if (isCurrentHost(reqClient, reqHostGen)) {
                           onNotify(`Registered passkey "${created.label}"`, 'success');
@@ -2203,6 +2217,7 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       const res = await callWithStepUp<{ token: string; record: CompanionTokenView }>('pairing.companion.mint', {
                         surface: companionSurface.trim(),
@@ -2212,7 +2227,7 @@ export function PlacesView(props: {
                       if (activeTabRef.current === 'remote') {
                         setMintedCompanionToken(res.token);
                       }
-                      setCompanionPeerId('');
+                      setCompanionPeerId(emptied(companionPeerId));
                       await readCompanionTokens({ isChanged: true });
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Minted companion operator token', 'success');
                     } catch (err) {
@@ -2313,7 +2328,8 @@ export function PlacesView(props: {
                   onClick={async () => {
                     const pem = apnsPrivateKeyPem.trim();
                     setApnsPrivateKeyPem('');
-                    await runStepUpAwareRemoteRpc(
+                    const isHere = whileHere();
+                    const isSaved = await runStepUpAwareRemoteRpc(
                       'remote.push.configureApns',
                       {
                         teamId: apnsTeamId.trim(),
@@ -2324,6 +2340,7 @@ export function PlacesView(props: {
                       },
                       'Saved encrypted APNs push credentials',
                     );
+                    if (!isSaved && isHere()) setApnsPrivateKeyPem((now) => now || pem);
                   }}
                 >
                   Save APNs Credentials
@@ -2344,11 +2361,13 @@ export function PlacesView(props: {
                   onClick={async () => {
                     const saJson = fcmServiceAccountJson.trim();
                     setFcmServiceAccountJson('');
-                    await runStepUpAwareRemoteRpc(
+                    const isHere = whileHere();
+                    const isSaved = await runStepUpAwareRemoteRpc(
                       'remote.push.configureFcm',
                       { serviceAccountJson: saJson },
                       'Saved encrypted FCM push credentials',
                     );
+                    if (!isSaved && isHere()) setFcmServiceAccountJson((now) => now || saJson);
                   }}
                 >
                   Save FCM Credentials
@@ -2441,18 +2460,21 @@ export function PlacesView(props: {
                               const reqHostGen = hostGenRef.current;
                               const customKey = meshGroupJoinKey.trim();
                               setMeshGroupJoinKey('');
+                              const emptied = emptiedSince();
                               try {
                                 const res = await callWithStepUp<{ groupId: string; name: string; joinKey: string }>('cluster.group.create', {
                                   name: meshGroupName.trim(),
                                   ...(customKey ? { joinKey: customKey } : {}),
                                 });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                setMeshGroupName('');
+                                setMeshGroupName(emptied(meshGroupName));
                                 if (activeTabRef.current === 'infra') setCreatedGroupJoinKey(res.joinKey);
                                 await loadTab('infra');
                                 if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Created cluster group "${res.name}"`, 'success');
                               } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                if (activeTabRef.current === 'infra') setMeshGroupJoinKey((now) => now || customKey);
+                                notifyRpcErr(err);
                               }
                             }}
                           >
@@ -2557,6 +2579,7 @@ export function PlacesView(props: {
                                             if (!reqClient) return;
                                             const reqHostGen = hostGenRef.current;
                                             const reason = forgetReason.trim();
+                                            const emptied = emptiedSince();
                                             try {
                                               const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
                                                 'cluster.group.forget',
@@ -2570,7 +2593,7 @@ export function PlacesView(props: {
                                                 onNotify(res.reason ?? `Failed to forget member ${m.nodeId}`, 'error');
                                                 return;
                                               }
-                                              setForgetReason('');
+                                              setForgetReason(emptied(forgetReason));
                                               await loadTab('infra');
                                               if (isCurrentHost(reqClient, reqHostGen)) {
                                                 onNotify(
@@ -2625,6 +2648,7 @@ export function PlacesView(props: {
                                       const reqClient = client;
                                       if (!reqClient) return;
                                       const reqHostGen = hostGenRef.current;
+                                      const emptied = emptiedSince();
                                       try {
                                         const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
                                           'cluster.group.forget',
@@ -2638,8 +2662,8 @@ export function PlacesView(props: {
                                           onNotify(res.reason ?? `Failed to forget member ${targetNodeId}`, 'error');
                                           return;
                                         }
-                                        setForgetTargetNodeId('');
-                                        setForgetReason('');
+                                        setForgetTargetNodeId(emptied(forgetTargetNodeId));
+                                        setForgetReason(emptied(forgetReason));
                                         await loadTab('infra');
                                         if (isCurrentHost(reqClient, reqHostGen)) {
                                           onNotify(
@@ -2701,13 +2725,14 @@ export function PlacesView(props: {
                             onClick={async () => {
                               const peerId = meshConnectPeerId.trim();
                               const url = meshConnectPeerUrl.trim();
-                              await runStepUpAwareRemoteRpc(
+                              const emptied = emptiedSince();
+                              if (!await runStepUpAwareRemoteRpc(
                                 'cluster.mesh.connectPeer',
                                 { peerId, url },
                                 `Connected mesh peer ${peerId}`,
-                              );
-                              setMeshConnectPeerId('');
-                              setMeshConnectPeerUrl('');
+                              )) return;
+                              setMeshConnectPeerId(emptied(meshConnectPeerId));
+                              setMeshConnectPeerUrl(emptied(meshConnectPeerUrl));
                             }}
                           >
                             Connect Peer
@@ -2777,6 +2802,10 @@ export function PlacesView(props: {
                               }
                               const jk = admitJoinKey.trim();
                               setAdmitJoinKey('');
+                              const emptied = emptiedSince();
+                              const putBack = (): void => {
+                                if (activeTabRef.current === 'infra') setAdmitJoinKey((now) => now || jk);
+                              };
                               try {
                                 const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
                                   candidateNodeId: admitNodeId.trim(),
@@ -2787,19 +2816,22 @@ export function PlacesView(props: {
                                 });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 if (!res.ok) {
+                                  putBack();
                                   onNotify(res.reason ?? 'Peer admission rejected', 'error');
                                   return;
                                 }
                                 if (activeTabRef.current === 'infra') {
                                   setAdmittedBundleJson(JSON.stringify(res.bundle, null, 2));
                                 }
-                                setAdmitNodeId('');
-                                setAdmitLabel('');
-                                setAdmitPubKeysJson('');
+                                setAdmitNodeId(emptied(admitNodeId));
+                                setAdmitLabel(emptied(admitLabel));
+                                setAdmitPubKeysJson(emptied(admitPubKeysJson));
                                 await loadTab('infra');
                                 if (isCurrentHost(reqClient, reqHostGen)) onNotify('Admitted peer & generated admission bundle', 'success');
                               } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                putBack();
+                                notifyRpcErr(err);
                               }
                             }}
                           >
@@ -2849,11 +2881,15 @@ export function PlacesView(props: {
                             }
                             setJoinNodeKeysJson('');
                             setJoinBundleJson('');
-                            await runStepUpAwareRemoteRpc(
+                            const isHere = whileHere();
+                            const hasJoined = await runStepUpAwareRemoteRpc(
                               'cluster.group.join',
                               { nodeKeys: parsedKeys, bundle: parsedBundle },
                               'Joined cluster mesh group',
                             );
+                            if (hasJoined || !isHere()) return;
+                            setJoinNodeKeysJson((now) => now || joinNodeKeysJson);
+                            setJoinBundleJson((now) => now || joinBundleJson);
                           }}
                         >
                           Join Mesh Group
@@ -2873,7 +2909,8 @@ export function PlacesView(props: {
                             disabled={!meshWorkerNodeId.trim() || !meshWorkerLabel.trim() || !meshWorkerEndpoint.trim()}
                             onClick={async () => {
                               const caps = meshWorkerCaps.split(',').map((s) => s.trim()).filter(Boolean);
-                              await runStepUpAwareRemoteRpc(
+                              const emptied = emptiedSince();
+                              if (!await runStepUpAwareRemoteRpc(
                                 'cluster.registerNode',
                                 {
                                   id: meshWorkerNodeId.trim(),
@@ -2882,10 +2919,10 @@ export function PlacesView(props: {
                                   capabilities: caps,
                                 },
                                 `Registered worker ${meshWorkerNodeId.trim()}`,
-                              );
-                              setMeshWorkerNodeId('');
-                              setMeshWorkerLabel('');
-                              setMeshWorkerEndpoint('');
+                              )) return;
+                              setMeshWorkerNodeId(emptied(meshWorkerNodeId));
+                              setMeshWorkerLabel(emptied(meshWorkerLabel));
+                              setMeshWorkerEndpoint(emptied(meshWorkerEndpoint));
                             }}
                           >
                             Register Worker

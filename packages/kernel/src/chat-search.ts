@@ -8,8 +8,9 @@ import {
   type FoundChat,
   type FoundChats,
 } from '@goodvibes/contracts/search-text';
-import { UNINDEXED_ROWS } from './search-index.ts';
+import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { buildFts5MatchQuery, isFts5StructuralCorruptionError } from './sqlite-read-worker.ts';
+import type { NextWord } from './word-index.ts';
 
 export interface ChatSearch {
   readonly query: string;
@@ -49,9 +50,12 @@ const BY_WORDS = {
 };
 const BY_CHARACTERS = { from: 'messages m WHERE INSTR(LOWER(m.content), ?) > 0', row: 'm.rowid', score: '-m.created_at' };
 
-/** Reads with the index of words, and without it when that can't answer. `onBroken` is told when it is broken for good. */
-function withSource<T>(query: string, isIndexed: boolean, onBroken: () => void, read: (source: Source, isByWords: boolean) => T): T {
-  const match = isIndexed ? buildFts5MatchQuery(query) : null;
+/**
+ * Reads with the index of words, and without it when there is none, so no `words` of it, or when it can't answer.
+ * `onBroken` is told when it is broken for good.
+ */
+function withSource<T>(query: string, words: NextWord | undefined, onBroken: () => void, read: (source: Source, isByWords: boolean) => T): T {
+  const match = words ? buildFts5MatchQuery(query, words) : null;
   if (match !== null) {
     try {
       return read({ ...BY_WORDS, param: match }, true);
@@ -76,8 +80,8 @@ interface Hits extends Fit {
   readonly row: number;
 }
 
-function hitsPerChat(all: ReadAll, query: string, isIndexed: boolean, onBroken: () => void): Map<string, Hits> {
-  return withSource(query, isIndexed, onBroken, ({ from, row, score, param }, isByWords) => {
+function hitsPerChat(all: ReadAll, query: string, words: NextWord | undefined, onBroken: () => void): Map<string, Hits> {
+  return withSource(query, words, onBroken, ({ from, row, score, param }, isByWords) => {
     // The other columns are those of the message with the lowest score
     const chats = new Map(all<Hits & { readonly session_id: string }>(`
       WITH found AS MATERIALIZED (SELECT m.session_id, ${row} AS row, m.created_at AS at, ${score} AS score FROM ${from})
@@ -98,12 +102,12 @@ export function chatsInOrder<T extends { readonly isTitle: boolean; readonly upd
 }
 
 /** The chats whose title or messages hold all words of the search. */
-export function findChats(all: ReadAll, { query: typed, limit, offset, sessionIds }: ChatSearch, isIndexed: boolean, onBroken: () => void): FoundChats {
+export function findChats(all: ReadAll, { query: typed, limit, offset, sessionIds }: ChatSearch, words: NextWord | undefined, onBroken: () => void): FoundChats {
   const query = typed.trim();
   const terms = foldedSearchTerms(query);
   if (terms.length === 0) return { chats: [], total: 0 };
   const allowed = sessionIds && new Set(sessionIds);
-  const hits = hitsPerChat(all, query, isIndexed, onBroken);
+  const hits = hitsPerChat(all, query, words, onBroken);
   const chats = chatsInOrder(all<{ id: string; title: string; updated_at: number }>('SELECT id, title, updated_at FROM sessions', [])
     .flatMap(({ id, title, updated_at: updatedAt }) => {
       const best = hits.get(id);
@@ -133,10 +137,10 @@ export interface FoundTexts {
 const TEXTS_PER_PIECE = 200;
 
 /** The texts of the messages that hold all words of a search, piece by piece, for the caller who gets to see them only cleaned. */
-export function foundTexts(all: ReadAll, typed: string, after: number, isIndexed: boolean, onBroken: () => void): FoundTexts {
+export function foundTexts(all: ReadAll, typed: string, after: number, words: NextWord | undefined, onBroken: () => void): FoundTexts {
   const query = typed.trim();
   if (!query) return { texts: [] };
-  return withSource(query, isIndexed, onBroken, ({ from, row, score, param }, isByWords) => {
+  return withSource(query, words, onBroken, ({ from, row, score, param }, isByWords) => {
     const rows = all<TextRow>(`
       SELECT m.session_id, ${row} AS row, m.created_at AS at, ${score} AS score, m.content
       FROM ${from} AND ${row} > ? ORDER BY ${row} LIMIT ${TEXTS_PER_PIECE}`, [param, after]);

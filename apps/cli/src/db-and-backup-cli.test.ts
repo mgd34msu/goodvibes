@@ -166,7 +166,8 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
       });
       expect(lockExit).toBe(1);
       expect(lockOut).toBe('');
-      expect(lockErr).toMatch(/single-writer lock|stop the daemon/i);
+      // Without the folder, it would end the GoodVibes of the usual one.
+      expect(lockErr).toContain(`GOODVIBES_HOME='${dataDir}' goodvibes service stop`);
     } finally {
       try { externalLockDb.exec('ROLLBACK;'); } catch { /* ignore */ }
       externalLockDb.close();
@@ -631,7 +632,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
           stderr: (s) => { err += s; },
         });
         expect(code).toBe(2);
-        expect(err).toContain('Refused transient -c "events.retention.maxEvents"');
+        expect(err).toContain('-c events.retention.maxEvents is refused here');
         expect(out).toBe('');
       } finally {
         if (prevHome === undefined) delete process.env['GOODVIBES_HOME'];

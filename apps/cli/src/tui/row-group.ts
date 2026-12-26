@@ -1,4 +1,4 @@
-import type { FoldedCode, FullTable, Line } from './cell-grid.ts';
+import { wrapJoinOf, type FoldedCode, type FullTable, type Line } from './cell-grid.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrappedTranscriptRow } from './wrap-cache.ts';
 
 /**
@@ -71,6 +71,26 @@ interface Drawn extends Made {
 
 const NO_LINKS: readonly GroupLink[] = [];
 
+/** Whether two rows show the same line of the text, or the same row of a table. */
+const goesOn = (before: Line, line: Line): boolean =>
+  wrapJoinOf(line) !== undefined || (line[0]?.copyAs !== undefined && line[0].copyAs === before[0]?.copyAs);
+
+/** The row in which `query` begins among those that show one line, or -1. It can stand across two of them. */
+function rowOfMatch(rows: readonly WrappedTranscriptRow[], query: string): number {
+  const at = rows.findIndex((row) => row.plainLower.includes(query));
+  if (at >= 0 || rows.length < 2) return at;
+  const starts: number[] = [];
+  let text = '';
+  for (const { line } of rows) {
+    const content = line.flatMap((cell) => (cell.chrome === true ? [] : [cell.char])).join('').trimEnd().toLowerCase();
+    if (starts.length > 0) text += wrapJoinOf(line) ?? ' ';
+    starts.push(text.length);
+    text += content;
+  }
+  const found = text.indexOf(query);
+  return found < 0 ? -1 : starts.findLastIndex((start) => start <= found);
+}
+
 export class RowGroup {
   private drawn: Drawn | undefined;
   private measured: { readonly cols: number; readonly rows: number } | undefined;
@@ -127,6 +147,11 @@ export class RowGroup {
       oldest.release();
     }
     return this.drawn.rows;
+  }
+
+  /** Its rows for reading them once. What it draws for that isn't kept. */
+  readRows(cols: number): readonly WrappedTranscriptRow[] {
+    return this.drawn?.cols === cols ? this.drawn.rows : this.make(cols).rows;
   }
 
   protected make(cols: number): Made {
@@ -224,9 +249,15 @@ export class RowGroup {
   /** Which of its rows shows the `nth` line that has `query` in it. */
   rowWith(query: string, nth: number, cols: number): number {
     const rows = this.rows(cols);
-    const hits = rows.flatMap((row, i) => (row.plainLower.includes(query) ? [i] : []));
+    const hits: number[] = [];
+    for (let from = 0, to = 0; from < rows.length; from = to) {
+      to = from + 1;
+      while (to < rows.length && goesOn(rows[to - 1]!.line, rows[to]!.line)) to += 1;
+      const at = rowOfMatch(rows.slice(from, to), query);
+      if (at >= 0) hits.push(from + at);
+    }
     const lines = this.countLinesWith(query);
-    // Text that is spread over two rows, or marked up in between, is near its place in the text.
+    // Text that is marked up in between is near its place in the text.
     return hits[Math.min(nth, hits.length - 1)] ?? Math.min(rows.length - 1, Math.floor((nth / Math.max(1, lines)) * rows.length));
   }
 
@@ -249,10 +280,9 @@ class PlacedRowGroup extends RowGroup {
 
   protected override make(cols: number): Made {
     // The rows inside are as wide as they were made to be.
-    const sources = this.inner.rows(this.inner.cols).map(({ line }) => line);
+    const sources = this.inner.readRows(this.inner.cols).map(({ line }) => line);
     const rows = sources.map((line, at) => computeWrappedTranscriptRows(this.place(line, at, false), cols)[0]!);
     this.joinFirst(rows);
-    this.inner.release();
     return { rows, sources };
   }
 

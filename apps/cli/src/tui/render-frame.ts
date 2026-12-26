@@ -54,6 +54,7 @@ import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
+  blockStarts,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -805,7 +806,7 @@ function drawFrame(s: TuiSessionState): void {
   const effectiveStatusMessage =
     s.statusMessage
     ?? (activePluginPrompt
-      ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
+      ? `The plugin ${sanitizeDisplayText(activePluginPrompt.pluginId)} waits for your answer${s.pendingPluginPrompts.length > 1 ? `, and ${s.pendingPluginPrompts.length - 1} more` : ''}: ${firstChars(sanitizeDisplayText(activePluginPrompt.prompt), 80)}`
       : undefined);
 
   const program = programOf(cur);
@@ -869,6 +870,7 @@ function drawFrame(s: TuiSessionState): void {
       noColor: s.deps.noColor,
     },
     transcriptLines: displayLines,
+    transcriptBlocks: () => blockStarts(s),
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,

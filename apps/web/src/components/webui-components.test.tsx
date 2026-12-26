@@ -93,9 +93,9 @@ describe('MarkdownMessage security guards & highlight auto-detect', () => {
         ].join('\n\n')}
       />,
     );
-    expect(html).toContain('Blocked image');
-    expect(html).toContain('Remote image blocked for privacy (cdn.example)');
-    expect(html).toContain('Load image');
+    expect(html).toContain('A picture is not shown');
+    expect(html).toContain('A picture from cdn.example.');
+    expect(html).toContain('Load Picture');
     expect(html).toContain('data:image/png;base64,AAAA');
     expect(html).not.toContain('src="https://cdn.example/pic.png"');
   });
@@ -374,7 +374,7 @@ describe('component parity & defect regression proofs', () => {
       />,
     );
     expect(blockedHtml).toContain('Blocked unconfirmed external daemon URL');
-    expect(blockedHtml).toContain('Dismiss &amp; Keep Current Daemon');
+    expect(blockedHtml).toContain('Don&#x27;t Connect');
 
     const dismissedHtml = renderToStaticMarkup(
       <ConnectionGate
@@ -426,7 +426,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(singleBranchHtml).toContain('No sibling conversation branches found for this session');
+    expect(singleBranchHtml).toContain('This chat has no branches yet.');
     expect(singleBranchHtml).not.toContain('- [user] Hello');
   });
 
@@ -493,7 +493,7 @@ describe('component parity & defect regression proofs', () => {
 
     const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} />);
     expect(mapHtml).toContain('Knowledge Map (0 entries');
-    expect(mapHtml).toContain('Raw JSON');
+    expect(mapHtml).toContain('As JSON');
 
     const packetHtml = renderToStaticMarkup(
       <KnowledgePacketPanel client={null} onInsertPrompt={noop} onNotify={noop} />,
@@ -530,7 +530,7 @@ describe('component parity & defect regression proofs', () => {
         onReconnect={noop}
       />,
     );
-    expect(authGateHtml).toContain('Disconnected from local daemon');
+    expect(authGateHtml).toContain('You are not signed in');
     expect(authGateHtml).not.toContain('SSE connection failed (401)');
   });
 
@@ -582,13 +582,13 @@ describe('component parity & defect regression proofs', () => {
         onOpenInspectorTab={noop}
       />,
     );
-    expect(chatUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(chatUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(chatUnavailableHtml).toContain('api.github.com');
     expect(chatUnavailableHtml).toContain('Approve Once');
     expect(chatUnavailableHtml).not.toContain('Approve Once (Offline)');
     expect(chatUnavailableHtml).not.toContain('Approve Once Offline');
     expect(chatUnavailableHtml).not.toContain('Approve Once (With Network)');
-    expect(chatUnavailableHtml).not.toContain('Network isolated by default');
+    expect(chatUnavailableHtml).not.toContain('This command runs without the network.');
 
     const workUnavailableHtml = renderToStaticMarkup(
       <WorkView
@@ -601,12 +601,12 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(workUnavailableHtml).toContain('External agent / unconfined host — GoodVibes cannot isolate network for this command');
+    expect(workUnavailableHtml).toContain('GoodVibes can&#x27;t keep this command off the network.');
     expect(workUnavailableHtml).toContain('api.github.com');
     expect(workUnavailableHtml).toContain('Approve Once');
     expect(workUnavailableHtml).not.toContain('Approve Once (Offline)');
     expect(workUnavailableHtml).not.toContain('Approve Once (With Network)');
-    expect(workUnavailableHtml).not.toContain('Network isolated by default');
+    expect(workUnavailableHtml).not.toContain('This command runs without the network.');
 
     const isolatedState = {
       ...createInitialClientState(),
@@ -640,7 +640,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(workIsolatedHtml).toContain('Network isolated by default');
+    expect(workIsolatedHtml).toContain('This command runs without the network.');
     expect(workIsolatedHtml).toContain('registry.npmjs.org');
     expect(workIsolatedHtml).toContain('Approve Once (With Network)');
     expect(workIsolatedHtml).toContain('Approve Once (Offline)');

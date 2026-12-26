@@ -876,15 +876,15 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         await flushMicrotasks();
       });
 
-      const repoInput = rootEl.querySelector('input[placeholder="owner/repo"]')!;
+      const repoInput = rootEl.querySelector('input[placeholder="owner/name"]')!;
       await act(async () => {
         fireChange(repoInput, 'acme/repo');
-        fireChange(findByAriaLabel(rootEl, 'PR number for review'), '7');
-        fireChange(findByAriaLabel(rootEl, 'PR review verdict'), 'APPROVE');
-        fireChange(findByAriaLabel(rootEl, 'PR review body'), 'LGTM!');
+        fireChange(findByAriaLabel(rootEl, 'Number of the pull request'), '7');
+        fireChange(findByAriaLabel(rootEl, 'What the review says'), 'APPROVE');
+        fireChange(findByAriaLabel(rootEl, 'Text of the review'), 'LGTM!');
       });
       await act(async () => {
-        findButtonByText(rootEl, 'Submit PR Review').click();
+        findButtonByText(rootEl, 'Send Review').click();
         await flushMicrotasks();
       });
       expect(client.calls.find((c) => c.method === 'github.pr.review')?.params).toEqual({

@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
+import { fileAsItWas } from '@goodvibes/sandbox';
 import { collapseHome } from './splash.ts';
 
 const isWindows = process.platform === 'win32';
@@ -95,7 +96,7 @@ export function entriesLike(entries: readonly FolderEntry[], start: string): rea
 export interface OpenFile {
   readonly name: string;
   readonly sizeBytes: number;
-  /** The bytes from one place up to another, in Base64. Fewer when the file has become smaller. */
+  /** The bytes from one place up to another, in Base64. Throws when the file has changed since it was opened. */
   readonly read: (from: number, to: number) => Promise<string>;
   readonly close: () => Promise<void>;
 }
@@ -109,19 +110,13 @@ async function openFile(path: string): Promise<OpenFile> {
   try {
     const info = await file.stat();
     if (!info.isFile()) throw new Error(`${path} is ${info.isDirectory() ? 'a folder' : 'not a file'}`);
+    const name = basename(path);
+    const changed = (): Error => new Error(`"${name}" was changed while it was being added. Add it again.`);
+    const read = fileAsItWas(file.fd, info, { changed, mayGrow: false });
     return {
-      name: basename(path),
+      name,
       sizeBytes: info.size,
-      read: async (from, to) => {
-        const bytes = Buffer.allocUnsafe(to - from);
-        let length = 0;
-        for (let isEnd = false; !isEnd && length < bytes.length;) {
-          const { bytesRead } = await file.read(bytes, length, bytes.length - length, from + length);
-          length += bytesRead;
-          isEnd = bytesRead === 0;
-        }
-        return bytes.toString('base64', 0, length);
-      },
+      read: async (from, to) => (await read(from, to)).toString('base64'),
       close: () => file.close(),
     };
   } catch (err) {

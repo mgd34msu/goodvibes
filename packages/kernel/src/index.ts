@@ -153,7 +153,7 @@ export {
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
 export { keepTextsWhole } from './whole-texts.ts';
-export { rowsWithWord, searchedWords, type IndexedTexts } from './word-index.ts';
+export { matchOfWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts } from './word-index.ts';
 export {
   encodeWebSocketMessage,
   sweepStaleWebSocketOutboxes,

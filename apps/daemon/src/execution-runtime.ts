@@ -307,8 +307,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
         ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
-        sandboxed: daemon.hasOsContainment() && !daemon.isSandboxOff(),
-        canIsolateNetwork: daemon.hasOsContainment(),
+        sandboxed: await daemon.hasOsContainment() && !daemon.isSandboxOff(),
+        canIsolateNetwork: await daemon.hasOsContainment(),
         autonomous: isAutonomousSession(req.sessionId),
         signal: req.signal,
       });

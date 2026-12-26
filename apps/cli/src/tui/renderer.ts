@@ -11,7 +11,7 @@ import {
   type QueuedMessageRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
+import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -127,23 +127,23 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
   const autonomySpec = AUTONOMY_LEVEL_SPECS.find((s) => s.level === effectiveAutonomy);
   const autonomyLabel = autonomySpec?.label ?? effectiveAutonomy;
   const autonomyColor = effectiveAutonomy === 'yolo' ? theme.danger : effectiveAutonomy === 'high' || effectiveAutonomy === 'max' ? theme.warning : theme.accent;
-  const safeDriver = sanitizeDisplayText(info.driverId);
-  const safeModel = info.model ? sanitizeDisplayText(info.model) : '';
+  const program = info.driverId === 'native' ? undefined : nameOfProgram(info.driverId);
+  const answers = sanitizeDisplayText([program, info.model].filter(Boolean).join(', '));
   const safeBranch = info.gitBranch ? sanitizeDisplayText(info.gitBranch) : '';
   const parts = [
     ansiWrap(theme.accent, '◆ GoodVibes v4'),
-    ansiBold(`${safeDriver}${safeModel ? `:${safeModel}` : ''}`, colorOn),
-    `autonomy:${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
-    `mode:${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
-    ...(safeBranch ? [`git:${ansiWrap(theme.success, safeBranch)}`] : []),
-    ...(info.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
-    ...(info.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
-    ...(info.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
+    ...(answers ? [ansiBold(answers, colorOn)] : []),
+    `autonomy: ${ansiWrap(autonomyColor, sanitizeDisplayText(autonomyLabel))}`,
+    `mode: ${ansiWrap(theme.warning, sanitizeDisplayText(info.permissionMode))}`,
+    ...(safeBranch ? [`branch ${ansiWrap(theme.success, safeBranch)}`] : []),
+    ...(info.activeFleetCount > 0 ? [`agents at work: ${ansiWrap(theme.accent, String(info.activeFleetCount))}`] : []),
+    ...(info.pendingApprovals > 0 ? [`waits for you: ${ansiWrap(theme.danger, String(info.pendingApprovals))}`] : []),
+    ...(info.queuedCount > 0 ? [`queued: ${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
   ];
   const bar = parts.join(ansiWrap(theme.border, ' │ '));
   const hints = info.pendingApprovals > 0
-    ? ansiWrap(theme.warning, 'Keys: y once · a session · w workspace · n deny · Ctrl+K palette')
-    : ansiWrap(theme.muted, 'Ctrl+K Palette · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · /help');
+    ? ansiWrap(theme.warning, 'Keys: y once · a this chat · w this project · n deny · Ctrl+K search and actions')
+    : ansiWrap(theme.muted, 'Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · /help');
   return `${ansiWrap(theme.border, '─'.repeat(width))}\n${bar}\n${hints}\n${ansiWrap(theme.border, '─'.repeat(width))}\n`;
 }
 
@@ -191,8 +191,8 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
   const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
   const safeToolName = sanitizeDisplayText(approval.toolName);
-  const safeRiskClass = sanitizeDisplayText(approval.riskClass);
-  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeRiskClass}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeRiskClass.length - 4)))}`;
+  const safeKind = sanitizeDisplayText(approvalKind(approval));
+  const headerLine = `│ ${ansiWrap(theme.warning, `[${safeKind}]`)} ${ansiWrap(theme.warning, truncateDisplay(safeToolName, Math.max(12, innerW - safeKind.length - 4)))}`;
   // A question card lists its first question; the next ones follow as each is answered.
   const question = approval.questions?.[0];
   const summaryWrapped = wrapApprovalTextLines(
@@ -223,21 +223,11 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   ]) {
     detailBlock += `${wrapApprovalTextLines(extra, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`;
   }
-  let networkBlock = '';
-  const destSuffix = approval.detectedDestinations && approval.detectedDestinations.length > 0
-    ? ` · Destinations: ${approval.detectedDestinations.join(', ')}`
+  const networkText = approvalNetworkText(approval);
+  const networkColor = approval.networkIsolated ? theme.accent : theme.warning;
+  const networkBlock = networkText
+    ? `${wrapApprovalTextLines(networkText, innerW, 4).lines.map((line) => `│ ${ansiWrap(networkColor, line)}`).join('\n')}\n`
     : '';
-  if (approval.networkIsolated) {
-    const netWrapped = wrapApprovalTextLines(`Network isolated by default${destSuffix}`, innerW, 4);
-    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.accent, line)}`).join('\n')}\n`;
-  } else if (approval.networkIsolationUnavailable) {
-    const netWrapped = wrapApprovalTextLines(
-      `External agent / unconfined host — GoodVibes cannot isolate network for this command${destSuffix}`,
-      innerW,
-      4,
-    );
-    networkBlock = `${netWrapped.lines.map((line) => `│ ${ansiWrap(theme.warning, line)}`).join('\n')}\n`;
-  }
   const coversBlock = approval.covers
     ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
@@ -245,11 +235,11 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const choices = approvalChoices(approval);
   const keys = question ? `│ ${questionHint}` : `│ ${[
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
-    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] session`] : []),
-    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] workspace`] : []),
+    ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] this chat`] : []),
+    ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] this project`] : []),
     ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),
     `[${ansiWrap(theme.danger, 'n')}] deny`,
-  ].join('  ')}  (instant keypress)`;
+  ].join('  ')}`;
   return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
 }
 
@@ -257,7 +247,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
 export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: TuiThemePalette = resolveTuiTheme()): string {
   if (items.length === 0) return '';
   const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${firstChars(sanitizeDisplayText(shownMessage(q)), 100)}`);
-  return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
+  return `\n${ansiWrap(theme.accent, `▸ Waiting to Be Sent (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
 /** Lightweight linear-time ANSI syntax highlighter for fenced code lines (delegates to O(N) scanner). */
@@ -720,7 +710,7 @@ export function renderAgentCockpitPane(
   const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
     ? '│ No agent is at work.\n'
-    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(n.status)}] (${sanitizeDisplayText(n.driverId ?? n.kind)})`).join('\n') + '\n';
+    : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${sanitizeDisplayText(n.label)} [${sanitizeDisplayText(stateWords(n.status))}] (${sanitizeDisplayText(n.driverId ? nameOfProgram(n.driverId) : AGENT_WORDS[n.kind])})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
     ? `│ ${ansiWrap(theme.warning, `Waiting for your answer (${approvals.length}):`)} ${approvals.map((a) => `${sanitizeDisplayText(a.id)}:${sanitizeDisplayText(a.toolName)}`).join(', ')}\n`

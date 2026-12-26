@@ -8,6 +8,7 @@ import {
   contractRounds,
   draftOfCriteria,
   LostAnswerError,
+  nameOfProgram,
   newIdempotencyKey,
   unchangeableReason,
   type ChangeableContract,
@@ -61,11 +62,11 @@ function runRows(screen: ContractChangeScreen): PageRow[] {
   const { contract, candidates, isLaunching } = screen;
   if (!contract || contract.status === 'completed' || contract.status === 'cancelled') return [];
   return [
-    { id: 'candidates', label: 'Candidates', right: `${candidates}` },
-    ...contractCandidates(candidates, screen.drivers).map(({ driverId }, idx): PageRow => ({ id: `driver:${idx}`, label: `Candidate ${idx + 1}`, right: driverId })),
+    { id: 'candidates', label: 'Number of attempts', right: `${candidates}` },
+    ...contractCandidates(candidates, screen.drivers).map(({ label, driverId }, idx): PageRow => ({ id: `driver:${idx}`, label, right: nameOfProgram(driverId) })),
     {
       id: 'run',
-      label: isLaunching ? 'Launching…' : `Run Best-of-${candidates}`,
+      label: isLaunching ? 'Starting…' : `Start ${candidates} Attempts`,
       ...(hasChanges(screen) ? { detail: 'by the criteria that are saved' } : {}),
       isMuted: isLaunching,
     },
@@ -78,7 +79,7 @@ function rowsOf(screen: ContractChangeScreen): PageRow[] {
     ...runRows(screen),
     ...attempts.map((attempt): PageRow => ({
       id: `attempt:${attempt.id}`,
-      label: `${attempt.label} (${attempt.driverId})`,
+      label: `${attempt.label} (${nameOfProgram(attempt.driverId)})`,
       detail: attempt.summary.replace(/\s+/g, ' ').trim(),
       right: attemptState(attempt),
     })),
@@ -313,7 +314,7 @@ function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScree
     else if (!tui.closed && tui.hostGen === hostGen) tellAfterLeaving(tui, actions, `${contract?.title ?? contractId}: ${text}`, mark);
   };
   void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }, { idempotencyKey: newIdempotencyKey() }).then(
-    () => end(`Launched Best-of-${candidates} contract run`, doneNotice),
+    () => end(`Started ${candidates} attempts`, doneNotice),
     (err: unknown) => end(messageOf(err), failedNotice),
   );
 }

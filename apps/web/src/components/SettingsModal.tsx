@@ -28,7 +28,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { speechServiceDoes, speechServiceName, speechServiceStands, type SpeechService } from '../lib/speech-services.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptied } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import {
@@ -975,6 +975,7 @@ export function SettingsModal(props: {
                           onNotify('Open a chat session first to add a session-scoped rule', 'error');
                           return;
                         }
+                        const emptied = emptiedSince();
                         try {
                           const res = await callWithStepUp<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
                             scope: ruleScope,
@@ -1053,6 +1054,7 @@ export function SettingsModal(props: {
                         const reqClient = client;
                         if (!reqClient) return;
                         const reqHostGen = hostGenRef.current;
+                        const emptied = emptiedSince();
                         try {
                           const res = await callWithStepUp<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', {
                             pattern: neverRunInput.trim(),

@@ -21,6 +21,7 @@ import {
   type SessionWorkspaceRoot,
   type TurnUsage,
 } from '@goodvibes/contracts';
+import { UNINDEXED_ROWS } from '@goodvibes/sandbox';
 import { readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts } from './chat-search.ts';
 import {
@@ -35,7 +36,6 @@ import {
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import { tornTexts } from './torn-texts.ts';
-import { UNINDEXED_ROWS } from './search-index.ts';
 import { storedEvent } from './stored-events.ts';
 import {
   readArchivedThroughSeqFromDb,
@@ -52,6 +52,7 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
 
@@ -204,9 +205,9 @@ function executeSearch(
 
     let ftsCorrupt = false;
     let msgRows: RawSearchMsgRow[] = [];
-    const ftsQuery = buildFts5MatchQuery(trimmed);
+    const ftsQuery = fts5Enabled ? buildFts5MatchQuery(trimmed, wordsOf(db, 'messages_fts')) : null;
 
-    if (fts5Enabled && ftsQuery !== null) {
+    if (ftsQuery !== null) {
       try {
         msgRows = queryAllFinalize<RawSearchMsgRow>(
           db,
@@ -497,8 +498,14 @@ if (isWorkerRuntime) {
       activePath = null;
     }
     const db = new Database(dbPath, { readonly: true });
-    db.exec('PRAGMA query_only = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
+    try {
+      // The first look at the words makes the table for them, which can't be made any more after this
+      wordsOf(db, 'messages_fts')('');
+    } catch {
+      // There is no index
+    }
+    db.exec('PRAGMA query_only = ON;');
     activeDb = db;
     activePath = dbPath;
     return db;
@@ -584,9 +591,10 @@ if (isWorkerRuntime) {
           let ftsCorrupt = false;
           const onBroken = (): void => { ftsCorrupt = true; };
           const all = <Row>(sql: string, params: readonly SQLQueryBindings[]): Row[] => queryAllFinalize<Row>(db, sql, params);
+          const words = req.fts5Enabled ? wordsOf(db, 'messages_fts') : undefined;
           workerPostMessage(withReadSnapshot(db, (): ReadWorkerResponse => (req.kind === 'searchChats'
-            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, req.fts5Enabled, onBroken), ftsCorrupt }
-            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, req.fts5Enabled, onBroken), ftsCorrupt })));
+            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, words, onBroken), ftsCorrupt }
+            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, words, onBroken), ftsCorrupt })));
           break;
         }
         case 'readEventsSince': {

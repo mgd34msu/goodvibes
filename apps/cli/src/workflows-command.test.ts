@@ -58,19 +58,19 @@ describe('/workflows slash command non-blocking start and --wait flag', () => {
     const out1: string[] = [];
     await wfCmd.run(['run', 'release-check'], makeCtx(client, out1));
     expect(calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'release-check', from: { sessionId: 'sess_1' } } });
-    expect(out1.join('')).toContain('Started workflow run wfrun_start_1 [running]');
+    expect(out1.join('')).toContain('The workflow has started (wfrun_start_1).');
 
     // 2. `/workflows run <id> --wait` calls workflows.start + workflows.runDetail (never blocking workflows.run)
     const out2: string[] = [];
     await wfCmd.run(['run', 'release-check', '--wait'], makeCtx(client, out2));
     expect(calls.some((c) => c.method === 'workflows.run')).toBe(false);
     expect(calls.some((c) => c.method === 'workflows.runDetail' && c.params['runId'] === 'wfrun_start_1')).toBe(true);
-    expect(out2.join('')).toContain('Workflow run wfrun_start_1: completed');
+    expect(out2.join('')).toContain("The workflow's run wfrun_start_1: completed");
 
     // 3. `/workflows run --wait <id>` also works
     const out3: string[] = [];
     await wfCmd.run(['run', '--wait', 'release-check'], makeCtx(client, out3));
-    expect(out3.join('')).toContain('Workflow run wfrun_start_1: completed');
+    expect(out3.join('')).toContain("The workflow's run wfrun_start_1: completed");
 
     // 4. `/workflows run` with no workflow ID prints usage and makes no RPC call
     const callsBeforeUsage = calls.length;

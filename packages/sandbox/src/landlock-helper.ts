@@ -239,9 +239,9 @@ sub wait_for_command {
       $command = unpack 'l', $number;
     }
     if ($signal && syscall($n{read}, $ended, $which, 128) == 128) {
-      # What the terminal sends to the whole group, the command gets by itself.
-      my ($kind, undef, $from) = unpack 'L l l', $which;
-      kill $kind, $command if $command && $kind != 17 && $from <= 0;
+      # What the terminal or GoodVibes sends to the whole group, the command gets by itself.
+      my ($kind, undef, $from, $sender) = unpack 'L l l L', $which;
+      kill $kind, $command if $command && $kind != 17 && $from <= 0 && $sender != getppid;
     }
   }
 }
@@ -1462,6 +1462,9 @@ export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, 
   const hasWindows = Boolean(process.env['DISPLAY']) && !/(?:^|\/)git$/.test(argv[0] ?? '');
   return [...(!isAsked ? (hasWindows ? alone : quick ?? alone) : onlySearches(argv) ? reading : before), String(parts.length), ...parts, ...argv];
 }
+
+/** How many processes of a helper stand above a command, one below the other. When nothing is asked, it becomes the command. */
+export const processesOfHelper = ({ quick }: LandlockHelper, argv: readonly string[]): number => (quick?.every((one, i) => one === argv[i]) ? 0 : 2);
 
 let found: LandlockHelper | null | undefined;
 

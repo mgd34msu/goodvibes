@@ -12,6 +12,7 @@ import { homeHolder } from '@goodvibes/kernel';
 import { programOnMac } from '@goodvibes/sandbox';
 import {
   isSpawnedPidAlive,
+  keyBringer,
   readLiveDiscovery,
   resolveDetachedDaemonCommand,
   runningService,
@@ -137,13 +138,22 @@ export async function noteModules(dataDir: string, service: DiscoveryFile, versi
 /** The service that runs now, once it answers. Undefined when it does not come up. */
 export async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number, say: Say): Promise<DiscoveryFile | undefined> {
   const tell = waitingLines(say);
-  while (true) {
-    const service = await readLiveDiscovery(dataDir);
-    if (service && service.pid !== oldPid) return service;
-    if (!await isComing()) return undefined;
-    const holder = homeHolder(dataDir);
-    if (holder) tell(whyWaiting(holder));
-    await pause(lookMs);
+  const isOver = new AbortController();
+  const bringKey = keyBringer(dataDir, isOver.signal);
+  try {
+    while (true) {
+      const service = await readLiveDiscovery(dataDir);
+      if (service && service.pid !== oldPid) return service;
+      if (!await isComing()) return undefined;
+      const holder = homeHolder(dataDir);
+      if (holder) {
+        if (holder.pid !== oldPid) bringKey(holder);
+        tell(whyWaiting(holder));
+      }
+      await pause(lookMs);
+    }
+  } finally {
+    isOver.abort();
   }
 }
 

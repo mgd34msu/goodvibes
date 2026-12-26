@@ -193,7 +193,7 @@ export interface GivenServerConversation {
   readonly open: (sessionId: () => string, signal?: AbortSignal) => Promise<readonly string[]>;
   /** Before each message: gives those OpenCode did not get to work, or has forgotten because the user has started it again. */
   readonly ensure: () => Promise<void>;
-  /** The user has stopped the reply: calls that OpenCode does not wait for at the moment end as well. */
+  /** The reply is over: calls that OpenCode does not wait for at the moment end as well. */
   readonly stopCalls: () => void;
   /** Why it has none of the servers, when they could not be brought to where OpenCode runs. */
   readonly problem: string | undefined;

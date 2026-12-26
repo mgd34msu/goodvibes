@@ -41,6 +41,7 @@ import {
   ProgramNotInstalledError,
   SteerNotPossibleError,
   usableChoice,
+  watchReply,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverChoice,
@@ -604,6 +605,7 @@ export class MuseAgentDriver implements AgentDriver {
       usage?: DriverTurnUsage | undefined;
       /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
       readonly isCompaction: boolean;
+      readonly begunAt: number;
       resolve: (res: DriverTurnResult) => void;
       reject: (err: Error) => void;
     }
@@ -742,6 +744,42 @@ export class MuseAgentDriver implements AgentDriver {
       unrefTimer(timer);
       hardCancelTimersByTurnId.set(turnId, timer);
       void request('turn/interrupt', { sessionId: museSessionId, turnId }, 2_000).catch(() => {});
+    };
+
+    const readSession = async (excludeItems: boolean): Promise<Record<string, unknown> | null> =>
+      asRecord(await request('session/read', { sessionId: museSessionId, excludeItems }, SIDE_REQUEST_MS));
+
+    /** Undefined when Muse doesn't say, as an older one. */
+    const isMuseAtWork = async (): Promise<boolean | undefined> => {
+      const session = asRecord((await readSession(true))?.['session']);
+      if (!session) return undefined;
+      return typeof session['activeTurnId'] === 'string' || !['idle', 'notLoaded'].includes(String(session['status']));
+    };
+
+    /** Muse is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
+    const endUnsaid = async (turn: ActiveTurn): Promise<void> => {
+      const read = await readSession(false).catch(() => null);
+      if (activeTurn !== turn || turn.turnAbort.signal.aborted) return;
+      const history = asRecord(read?.['history'])?.['items'];
+      const items = Array.isArray(history) ? history.map((item) => asRecord(item)).filter((item) => item !== null) : [];
+      if (turn.isCompaction) {
+        const item = items.findLast(({ kind, recordedAt }) => kind === 'compaction' && Date.parse(String(recordedAt)) >= turn.begunAt);
+        if (item && item['status'] !== 'inProgress') handleNotification('item/completed', { item });
+        return;
+      }
+      const turnId = activeTurnId;
+      // What came before the newest item that is known has been shown.
+      const known = items.findLastIndex(({ itemId }) => itemRevisions.has(String(itemId)));
+      for (const [at, item] of turnId ? items.entries() : []) {
+        const { itemId, revision, status } = item;
+        const seen = itemRevisions.get(String(itemId));
+        if (typeof item['turnId'] !== 'string' || !isInTurn(item['turnId']) || status === 'inProgress' || seen === revision) continue;
+        if (seen === undefined && at < known) continue;
+        if (seen === undefined) handleNotification('item/started', { item });
+        handleNotification('item/completed', { item });
+      }
+      const lastTurn = asRecord(read?.['lastTurn']);
+      handleNotification('turn/completed', lastTurn && lastTurn['turnId'] === turnId ? lastTurn : { ...(turnId ? { turnId } : {}) });
     };
 
     const readModels = async (): Promise<void> => {
@@ -1653,6 +1691,7 @@ export class MuseAgentDriver implements AgentDriver {
           signal.removeEventListener('abort', onAbort);
           if (activeTurnInterruptFn === onAbort) activeTurnInterruptFn = null;
           clearTimeout(cancelFallbackTimer);
+          endWatch();
         };
         const myTurn: ActiveTurn = {
           callbacks,
@@ -1660,9 +1699,15 @@ export class MuseAgentDriver implements AgentDriver {
           turnAbort,
           output: '',
           isCompaction: false,
+          begunAt: Date.now(),
           resolve: (result) => { cleanup(); resolve(result); },
           reject: (error) => { cleanup(); reject(error); },
         };
+        const endWatch = watchReply({
+          isAtWork: isMuseAtWork,
+          hasBegun: () => true,
+          onDone: () => { void endUnsaid(myTurn); },
+        });
         const onAbort = (): void => {
           if (turnAbort.signal.aborted) return;
           lastCallbacks = null;
@@ -1696,7 +1741,10 @@ export class MuseAgentDriver implements AgentDriver {
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         const isCompaction = isCompactCommand(prompt);
         // Muse does not shorten the conversation while it writes in it.
-        if (isCompaction) await doneOrAborted(ownReplies.over(), AbortSignal.any([signal, sessionAbort.signal]));
+        if (isCompaction) {
+          const endWatch = watchReply({ isAtWork: isMuseAtWork, hasBegun: () => true, onDone: () => { ownReplies.noteOver(); } });
+          await doneOrAborted(ownReplies.over(), AbortSignal.any([signal, sessionAbort.signal])).finally(endWatch);
+        }
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1721,6 +1769,7 @@ export class MuseAgentDriver implements AgentDriver {
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;
           let turnStartSettled = false;
+          let hasMuseAccepted = false;
           let countedAbortedStart = false;
           let turnStartRpcId: number | undefined;
           let trackedAsUntrackedAbort = false;
@@ -1735,6 +1784,7 @@ export class MuseAgentDriver implements AgentDriver {
               clearTimeout(cancelFallbackTimer);
               cancelFallbackTimer = null;
             }
+            endWatch();
           };
           let hardCancelTimerBucket: 'pending-start' | 'untracked' | 'turn-id' | null = null;
           let hardCancelTimerTurnId: string | undefined;
@@ -1781,9 +1831,15 @@ export class MuseAgentDriver implements AgentDriver {
             turnAbort,
             output: '',
             isCompaction,
+            begunAt: Date.now(),
             resolve: (r) => { if (!r.cancelled) completedTurns += 1; activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); resolve(r); },
             reject: (e) => { activeTurnId = undefined; turnAbort.abort('turn-ended'); cleanup(); reject(e); },
           };
+          const endWatch = watchReply({
+            isAtWork: isMuseAtWork,
+            hasBegun: () => hasMuseAccepted,
+            onDone: () => { void endUnsaid(myTurn); },
+          });
           const onAbort = (): void => {
             if (abortRequested) return;
             abortRequested = true;
@@ -1865,6 +1921,7 @@ export class MuseAgentDriver implements AgentDriver {
               },
               onResolveSync: (res) => {
                 clearAbortedStartCounter();
+                hasMuseAccepted = true;
                 const r = asRecord(res);
                 const t = asRecord(r?.['turn']);
                 const startedTurnId = typeof r?.['turnId'] === 'string'

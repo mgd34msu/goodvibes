@@ -5,6 +5,7 @@ import {
   firstChars,
   GuestAccessRoleSchema,
   PermissionModeSchema,
+  RefusedError,
   type DriverId,
   type ModuleContext,
   type PermissionMode,
@@ -660,7 +661,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
         if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
-          throw new Error('Forbidden: only owner or admin principals may list share links');
+          throw new RefusedError('FORBIDDEN', 'Forbidden: only owner or admin principals may list share links');
         }
         const all = (await getShareStore()).listShareLinks(p);
         const links = caller?.kind === 'user' && caller.workspaceIds !== undefined
@@ -842,7 +843,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const loaded = loadRoomRecord(p.roomId);
         if (!loaded) throw new Error(`Room not found: ${p.roomId}`);
         if (!canPrincipalAccessRoom(caller, loaded.room)) {
-          throw new Error(`Forbidden: principal cannot access room "${p.roomId}"`);
+          throw new RefusedError('FORBIDDEN', `Forbidden: principal cannot access room "${p.roomId}"`);
         }
         const limit = p.limit ?? 200;
         const newestFirst = daemon.sink.db

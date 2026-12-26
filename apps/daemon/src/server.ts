@@ -50,6 +50,7 @@ import {
   ensurePrivateDir,
   hasOsContainmentBackend,
   isDiskFull,
+  isSandboxBeingTried,
   keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
@@ -57,10 +58,11 @@ import {
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
+  untilSandboxIsKnown,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { clearBackupLeftovers, EncryptedSecretsStore } from '@goodvibes/secrets';
+import { clearBackupLeftovers, EncryptedSecretsStore, KeyOutOfReachError, type KeychainWait } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -177,7 +179,7 @@ import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
-import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
@@ -233,7 +235,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
     );
   }
-  const hasOsContainment = (): boolean => hasOsContainmentBackend();
+  const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
     if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
       const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
@@ -328,7 +330,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   /** A trial start and one that keeps nothing never bring the version before back. */
   const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof NoRoomForCopyError || isDiskFull(err)) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -349,7 +351,20 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   /** Has the next start go back, and says so; not when there is nothing to go back to. */
   let noteGoingBack: ((err: ModuleStartError | NoRoomForCopyError) => Promise<string | undefined>) | undefined;
 
+  let saidWaiting: string | undefined;
+  /** Says wherever a person may look for what the start waits. */
+  const sayWaiting = (why: string): void => {
+    if (why === saidWaiting) return;
+    saidWaiting = why;
+    cleanupRefs.homeLock?.noteService('waiting', why);
+    console.warn(`[goodvibes-daemon] ${why}`);
+    if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = why;
+    else cleanupRefs.startNotice = new StartNotice(host, requestedPort, why);
+  };
+
   try {
+    // Beside the rest: whatever needs the sandbox waits for it, and the start itself doesn't.
+    void untilSandboxIsKnown();
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
@@ -408,7 +423,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             const notice = new StartNotice(host, requestedPort, KEEPS_COPY);
             cleanupRefs.startNotice = notice;
             await write();
-            notice.message = 'GoodVibes is starting…';
+            notice.message = IS_STARTING;
             cleanupRefs.homeLock?.noteService('starting');
           },
         });
@@ -422,11 +437,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
 
     bootTimer.startPhase('vaultMs');
-    const secrets = await EncryptedSecretsStore.open(dataDir, {
+    const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
+      ...(wait ? { wait } : {}),
     });
+    const secrets = await (options.start
+      ? options.start.mayWait((signal, onWaiting) => openVault({ signal, onWaiting: (why) => { onWaiting(); sayWaiting(why); } }))
+      : openVault());
+    if (saidWaiting !== undefined) {
+      cleanupRefs.homeLock?.noteService('starting');
+      if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = IS_STARTING;
+    }
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
@@ -554,7 +577,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
     policyRef = policy;
     const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
-    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    // Until it is known whether there is a sandbox, nothing is done in a folder that leads somewhere else now.
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && (isSandboxBeingTried() || hasOsContainmentBackend()) && !isSandboxOff());
     cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
@@ -741,6 +765,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+      dataDir,
     );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
@@ -1290,7 +1315,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
-      let answering: DriverId | undefined;
+      let answering: DriverId;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1299,15 +1324,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           sessionId: session.id,
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
-        assertDriverAllowedByManagedPolicy(driver.id);
         answering = driver.id;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Managed policy (')) {
-          throw err;
-        }
+      } catch {
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
+        return;
       }
-      if (answering === undefined || answering === 'native') return;
+      assertDriverAllowedByManagedPolicy(answering);
+      if (answering === 'native') return;
       const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
@@ -1922,6 +1945,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       void sink.mendTexts().then((hasMended) => {
         if (hasMended) hub.startAllOver();
       });
+      void sink.fillSearchIndex();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {

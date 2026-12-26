@@ -1,6 +1,6 @@
 import {
   assertSafeServiceBaseUrl,
-  NoAnswerError,
+  BlockedAddressError,
   pinnedHttpRequestAnyAddress,
   resolveSafeServiceDestination,
   type ResolvedDestination,
@@ -151,14 +151,7 @@ export async function requestWithoutDeadline(
       );
     } catch (err) {
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
-      const msg = err instanceof Error ? err.message : '';
-      if (
-        !(err instanceof NoAnswerError)
-        && !/DNS resolution failed/i.test(msg)
-        && /Blocked\b.*(?:metadata|private|restricted|loopback)/i.test(msg)
-      ) {
-        throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
-      }
+      if (err instanceof BlockedAddressError) throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');
       throw new APIConnectionError("the name of the decision model's server was not found", { cause: err });
     }
   }

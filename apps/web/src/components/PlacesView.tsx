@@ -3,6 +3,7 @@ import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Shie
 import {
   deletedKeyNote,
   isMcpServerConnected,
+  isMcpServerLeaving,
   isSigningIn,
   mcpNotKeptLine,
   mcpServerAfterCallsLine,
@@ -906,6 +907,14 @@ export function PlacesView(props: {
                   <ReadingLine reading={readings['mcp']} what="The MCP servers" onLoad={() => void readMcpServers({ isByPerson: true })} />
                 )}
                 {mcpServers.map((s) => {
+                  if (isMcpServerLeaving(s)) {
+                    return (
+                      <div key={s.id}>
+                        <strong>{s.id}</strong> ({s.transport}) <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(s)}</span>
+                        <div className="gv-muted" role="status" style={{ fontSize: 11 }}>{mcpServerNextLine(s)}</div>
+                      </div>
+                    );
+                  }
                   const isConnected = isMcpServerConnected(s);
                   const isStarting = s.isStarting === true && !isConnected;
                   const pillClass = mcpServerNeedLabel(s) || isStarting || (!isConnected && s.nextRetryAt !== undefined)

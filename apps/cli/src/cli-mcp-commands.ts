@@ -43,7 +43,15 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { handleMcpAddCommand } from './cli-mcp-add.ts';
-import { mcpImportText, mcpServerListText, tellMcpServerStarts, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import {
+  mcpImportText,
+  mcpRemovalText,
+  mcpServerListText,
+  tellMcpServerStarts,
+  type ListedMcpServer,
+  type McpImport,
+  type McpRemoval,
+} from './mcp-server-lines.ts';
 import { confirmDestructiveCliAction } from './subcommands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -818,8 +826,8 @@ export async function handleMcpSubcommand(input: {
       prompt: `Remove the MCP server "${sanitizeDisplayText(serverId)}" and delete its keys and sign-in?`,
     });
     if (!confirmed) return 2;
-    const res = await client.call('mcp.servers.remove', { id: serverId });
-    out(`${JSON.stringify(res, null, 2)}\n`);
+    const res = await client.call<McpRemoval>('mcp.servers.remove', { id: serverId });
+    out(parsed.output === 'text' ? mcpRemovalText(serverId, res) : `${JSON.stringify(res, null, 2)}\n`);
     return 0;
   }
   if (sub === 'repin') {

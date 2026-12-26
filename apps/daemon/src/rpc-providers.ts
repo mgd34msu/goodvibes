@@ -11,6 +11,7 @@ import {
   MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
   type DriverId,
+  type McpServerAfterCalls,
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
@@ -60,6 +61,7 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
+import { deleteMcpServerSecrets, forgetLeavingMcpServer, keepUntilCallsHaveEnded, leavingMcpServers } from './leaving-mcp-servers.ts';
 import { placeOf, savedValues, shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
@@ -523,8 +525,8 @@ export function registerProviderRpcs(
         readonly key?: McpServerKey | undefined;
         /** The variables of a program. */
         readonly variables?: readonly McpServerVariable[] | undefined;
-        /** It connects anew when its running calls have ended, for a change or because the user wants that. */
-        readonly afterCalls?: 'change' | 'reconnect' | undefined;
+        /** What becomes of it when its running calls have ended. */
+        readonly afterCalls?: McpServerAfterCalls | undefined;
         /** It is being started, or tried with changed settings while it is connected. */
         readonly isStarting?: true | undefined;
         /** It was stopped, but a program of it is still there: why. */
@@ -587,36 +589,46 @@ export function registerProviderRpcs(
           digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
       }
+      for (const { id, transport, command_json: command, url, project } of leavingMcpServers(sink)) {
+        servers.push({
+          id,
+          transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
+          target: formatRedactedTarget(url, savedCommand(command)),
+          ...(project ? { project } : {}),
+          status: 'offline',
+          afterCalls: 'remove',
+          attemptCount: 0,
+          toolCount: 0,
+          tools: [],
+          digest: '',
+        });
+      }
 
       return { servers };
     },
   });
 
-  const removeMcpServer = (id: string, isRenamed = false): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+  /** No call goes there from now on. Those that run come to their end, and then what was stored for the server is deleted. */
+  const removeMcpServer = (id: string, isRenamed = false): Promise<{ readonly removed: boolean; readonly afterCalls?: true }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }
-    // Before the calls that wait for it go on: they find it gone, and none begins at a connection that ends now.
+    // Before the calls that wait for it go on: they find it gone.
     const entry = mcpClients.get(id);
+    if (!entry && leavingMcpServers(sink).some((server) => server.id === id)) return { removed: true, afterCalls: true };
     mcpClients.delete(id);
     for (const name of entry?.toolNames ?? []) tools.unregister(name);
     daemon.cancelMcpReconnect?.(id);
     daemon.mcpServerStates?.delete(id);
     endPendingMcpSignIns(pendingMcpOAuthFlows, id, 'The server was removed.');
     await harnessProviderService?.signIns.drop(mcpSignInKey(id));
-    const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
-    const headersDeleted = secrets.delete(`mcp.${id}.headers`);
-    const envDeleted = secrets.delete(`mcp.${id}.env`);
-    const oauthDeleted = secrets.delete(mcpOAuthSecretKey(id));
-    const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-    if (!entry) return { removed: dbDeleted || secretsDeleted };
-    // A removed server goes at once, also from a program whose turn is left running.
-    daemon.execution?.mcpGateway.revokeByServer(id);
+    const goesAfterCalls = entry !== undefined && !isRenamed && daemon.hasCallsAt(entry.client) && keepUntilCallsHaveEnded(sink, id);
+    const wasSaved = goesAfterCalls || sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
+    const hadSecrets = !goesAfterCalls && deleteMcpServerSecrets(secrets, id);
+    if (!entry) return { removed: wasSaved || hadSecrets };
     await daemon.evictExternalDriverSessionsForMcpChange();
-    // Calls that run under the old name of a server come to their end.
-    if (isRenamed) await daemon.stopMcpClient(entry.client);
-    else await entry.client.stop().catch(() => {});
-    return { removed: true };
+    await daemon.stopMcpClient(entry.client, () => forgetLeavingMcpServer({ sink, secrets }, id));
+    return { removed: true, ...(goesAfterCalls ? { afterCalls: true } : {}) };
   });
 
   const waitForStartSchema = z.boolean().optional()
@@ -1045,7 +1057,6 @@ export function registerProviderRpcs(
             throw reconnectErr;
           }
         }
-        daemon.execution?.mcpGateway.revokeByServer(p.id);
         return { ok: true, ...pin, reconnected: false };
       }),
   });

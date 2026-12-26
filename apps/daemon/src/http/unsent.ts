@@ -1,60 +1,97 @@
 /**
  * How much of an answer is still on its way. Bun takes over whatever a stream gives it, keeps it until the reader takes it,
- * and tells nobody how much that is. So a long answer is given to it in portions, the next when the last has arrived.
+ * and tells nobody how much that is. So a long answer is given to it in portions, the next when the last has mostly arrived.
  */
-import { readFile } from 'node:fs/promises';
 import { unrefTimer } from '@goodvibes/contracts';
+import { unsentTo } from '@goodvibes/sandbox';
 import type { HttpRequestContext } from './loopback-uid.ts';
+
+type Connection = Pick<HttpRequestContext, 'remoteAddress' | 'remotePort'>;
 
 /** What may be on its way at most, and can't be taken back when the reader loses its rights. */
 const PORTION_BYTES = 65_536;
+/** The same for a file, which nobody takes back: a fast connection has more under way at any time. */
+const FILE_PORTION_BYTES = 8 * 1024 * 1024;
 /** When to look again, at first and at most. */
 const LOOK_AGAIN_MS = 1;
 const LOOK_AGAIN_MAX_MS = 500;
 
-const hexPort = (port: number): string => port.toString(16).toUpperCase().padStart(4, '0');
-
-/** What the system still holds of what was written to a connection. Undefined where that can't be told, as on macOS. */
-async function unsentBytes(localPort: number, remotePort: number): Promise<number | undefined> {
-  const tables = await Promise.all(['/proc/net/tcp', '/proc/net/tcp6'].map((path) => readFile(path, 'latin1').catch(() => '')));
-  const row = new RegExp(`: [0-9A-F]+:${hexPort(localPort)} [0-9A-F]+:${hexPort(remotePort)} [0-9A-F]{2} ([0-9A-F]+):`, 'g');
-  const found = tables.flatMap((table) => [...table.matchAll(row)]);
-  // Two computers may use the same port of their own.
-  return found.length === 1 ? Number.parseInt(found[0]?.[1] ?? '', 16) : undefined;
-}
+const pause = (ms: number): Promise<void> => new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
 
 export class AnswerPortions {
   private givenBytes = 0;
   private isLooking = false;
   private isOver = false;
+  /** Only looked for once an answer is long. */
+  private unsent: (() => number | undefined) | undefined;
 
   /** `goOn` is called when there is room again. */
-  constructor(private readonly connection: Pick<HttpRequestContext, 'boundPort' | 'remotePort'>, private readonly goOn: () => void) {}
+  constructor(private readonly connection: Connection, private readonly goOn: () => void, private readonly portionBytes = PORTION_BYTES) {}
 
   hasRoom(): boolean {
-    const { boundPort, remotePort } = this.connection;
-    // Without a port it is read by a part of GoodVibes itself, which takes one piece after the other.
-    if (remotePort === undefined || this.givenBytes < PORTION_BYTES) return true;
-    if (!this.isLooking) void this.untilRead(boundPort, remotePort);
-    return false;
+    return this.givenBytes < this.portionBytes;
   }
 
   give(bytes: number): void {
+    const { remoteAddress, remotePort } = this.connection;
+    // Without a port it is read by a part of GoodVibes itself, which takes one piece after the other.
+    if (remotePort === undefined) return;
     this.givenBytes += bytes;
+    // In time, so that a fast reader never has to wait.
+    if (this.isLooking || this.givenBytes < this.portionBytes / 2) return;
+    this.unsent ??= unsentTo(remoteAddress, remotePort);
+    void this.untilRead(this.unsent);
   }
 
   end(): void {
     this.isOver = true;
   }
 
-  private async untilRead(localPort: number, remotePort: number): Promise<void> {
+  private async untilRead(unsent: () => number | undefined): Promise<void> {
     this.isLooking = true;
-    for (let ms = LOOK_AGAIN_MS; await unsentBytes(localPort, remotePort); ms = Math.min(2 * ms, LOOK_AGAIN_MAX_MS)) {
-      await new Promise<void>((resolve) => unrefTimer(setTimeout(resolve, ms)));
-      if (this.isOver) return;
+    let most = 0;
+    // The system is given more as soon as it has room. Half empty, nothing waits in front of it.
+    const isMostlyRead = (): boolean => {
+      const bytes = unsent() ?? 0;
+      most = Math.max(most, bytes);
+      return bytes <= most / 2;
+    };
+    // What was given last is with the system only after this.
+    await pause(0);
+    for (let ms = LOOK_AGAIN_MS; !this.isOver && !isMostlyRead(); ms = Math.min(2 * ms, LOOK_AGAIN_MAX_MS)) {
+      await pause(ms);
+      // Then Bun may still have some, which it hands over now.
+      if (isMostlyRead()) await pause(0);
     }
     this.isLooking = false;
     this.givenBytes = 0;
     if (!this.isOver) this.goOn();
   }
+}
+
+/** A large answer, made no faster than the client reads it. */
+export function heldForSlowClient(answer: Response, connection: Connection): Response {
+  if (!answer.body) return answer;
+  const reader = answer.body.getReader();
+  let goOn = (): void => {};
+  const portions = new AnswerPortions(connection, () => goOn(), FILE_PORTION_BYTES);
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (!portions.hasRoom()) await new Promise<void>((resolve) => { goOn = resolve; });
+        const { done, value } = await reader.read();
+        if (done) return controller.close();
+        portions.give(value.byteLength);
+        controller.enqueue(value);
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      portions.end();
+      goOn();
+      await reader.cancel(reason);
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, answer);
 }

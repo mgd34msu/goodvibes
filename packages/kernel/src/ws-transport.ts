@@ -161,7 +161,12 @@ export interface WebSocketOutboxOptions {
   readonly highWaterBytes?: number | undefined;
   /** How long the client may read nothing at all. */
   readonly maxStallMs?: number | undefined;
+  /** Called when `hasRoom` may be true again. */
+  readonly onRoom?: (() => void) | undefined;
 }
+
+/** With less than that in the socket, the client has nearly caught up. The system holds some megabytes as well. */
+const ROOM_BYTES = 65_536;
 
 /** Messages that wait on the disk, one behind the other. */
 interface OnDisk {
@@ -187,6 +192,7 @@ export class WebSocketOutbox {
   private readonly mostInMemory: number;
   private readonly highWaterBytes: number;
   private readonly maxStallMs: number;
+  private readonly onRoom: (() => void) | undefined;
   private waitingCount = 0;
   private charsInMemory = 0;
   private running = false;
@@ -194,13 +200,19 @@ export class WebSocketOutbox {
 
   constructor(
     private readonly socket: BackpressureSocketLike,
-    { folder, onDropped, mostInMemory = 32 * 1024 * 1024, highWaterBytes = 4 * 1024 * 1024, maxStallMs = 60_000 }: WebSocketOutboxOptions = {},
+    { folder, onDropped, mostInMemory = 32 * 1024 * 1024, highWaterBytes = 4 * 1024 * 1024, maxStallMs = 60_000, onRoom }: WebSocketOutboxOptions = {},
   ) {
     this.disk = folder === undefined ? undefined : new WaitingOnDisk(folder);
     this.onDropped = onDropped;
     this.mostInMemory = mostInMemory;
     this.highWaterBytes = highWaterBytes;
     this.maxStallMs = maxStallMs;
+    this.onRoom = onRoom;
+  }
+
+  /** Whether nearly all of what was sent has left GoodVibes. What the client can get later waits for that, outside. */
+  hasRoom(): boolean {
+    return !this.running && this.waitingCount === 0 && this.getSocketBuffered() < ROOM_BYTES;
   }
 
   /** Called by the host WebSocket `drain` callback when socket send buffers free up. */
@@ -212,6 +224,8 @@ export class WebSocketOutbox {
       wake();
     } else if (!this.running && this.waitingCount > 0) {
       void this.drain();
+    } else {
+      this.onRoom?.();
     }
   }
 
@@ -325,6 +339,7 @@ export class WebSocketOutbox {
     } finally {
       this.running = false;
       if (this.waitingCount === 0) this.disk?.clear();
+      if (!this.lifetime.signal.aborted) this.onRoom?.();
     }
   }
 

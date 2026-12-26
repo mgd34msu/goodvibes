@@ -132,7 +132,11 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   /** How often something could not be sent without a sign-in. Its fields are below the lists, so they are brought into view. */
   const [refusals, setRefusals] = useState(0);
   useEffect(() => {
-    if (refusals > 0) signInPart.current?.scrollIntoView({ block: 'nearest' });
+    const part = signInPart.current;
+    if (refusals === 0 || !part) return;
+    // The button that was pressed would get the focus back, and the view would go with it.
+    if (!document.activeElement?.matches('input, textarea, select')) part.querySelector('summary')?.focus({ preventScroll: true });
+    part.scrollIntoView({ block: 'nearest' });
   }, [refusals]);
   const [isReviewBegun, setReviewBegun] = useState(false);
   const { act, isBusy } = useAct(client, onNotify);

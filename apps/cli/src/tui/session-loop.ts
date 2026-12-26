@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections, loadDecisionModel } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -30,11 +30,13 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
+  type ResourceInspectorModalKind,
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
@@ -61,7 +63,8 @@ import {
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
-import { failureText } from '../waiting-note.ts';
+import type { CommandView } from '../typed-command.ts';
+import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
@@ -71,6 +74,7 @@ import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
+import type { EnteredLine, LineKind } from './entered-lines.ts';
 import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
@@ -81,6 +85,7 @@ import {
   openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
+import { refreshChanges } from './modal-keys/changes-inspectors.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -89,7 +94,8 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { openConnection } from './connections.ts';
-import { searchMemories } from './modal-keys/inspector-items.ts';
+import { reloadList, searchMemories } from './modal-keys/inspector-items.ts';
+import { mustFillAgain, whatStays } from './fill-again.ts';
 import {
   filterProviderModalEntries,
   newConnectionEntry,
@@ -110,7 +116,7 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
-import { answered, doneNotice, failedNotice } from './modals/notice.ts';
+import { answered, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { DecisionModelState } from './modals/settings.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
@@ -136,7 +142,9 @@ import {
   keepSessionView,
   restoreSessionView,
   setReplyDetails,
+  showEndedCommand,
   showNote,
+  showRunningCommand,
   dropArrivedDrafts,
   dropSentPrompt,
   showSentPrompt,
@@ -174,7 +182,9 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
+import { openCalendarScreen } from './calendar-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
+import { tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -183,6 +193,9 @@ export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
 
 const AUTOMATIC_LANGUAGE = 'Automatic';
+
+/** How often what a running command writes is drawn at most. */
+const COMMAND_REFRESH_MS = 100;
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
@@ -239,6 +252,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
       })
       .catch(() => {});
+  };
+
+  let stopFollowingCommits = (): void => {};
+  /** For the commits on this computer whose app was closed before they ended. */
+  const followCommits = (): void => {
+    stopFollowingCommits();
+    if (tui.deps.sshActive) return;
+    stopFollowingCommits = followBegunCommits(tui.dataDir, tui.client, (note, isError) => {
+      if (tui.closed) return;
+      showNote(tui, note, isError);
+      refreshGitDirty();
+      renderNow();
+    });
   };
 
   /** Use the saved choice of what replies show, unless the command line made it. */
@@ -300,7 +326,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.spinnerInterval = null;
     }
     // The line about what takes long counts the seconds
-    if (!tui.client.getState().waitingCalls || running || tui.closed) {
+    const isCounting = tui.client.getState().waitingCalls !== undefined || tui.typedCommands.has(tui.activeSessionId);
+    if (!isCounting || running || tui.closed) {
       clearInterval(waitingInterval);
       waitingInterval = undefined;
     } else if (!waitingInterval) {
@@ -729,7 +756,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             : failedNotice('Stale daemon: restart dev:daemon for live models.dev catalog');
           return;
         }
-        if (force) wm.statusNotice = failedNotice('Offline or unavailable — using cached model catalog');
+        const isEmpty = wm.models.length === 0;
+        if (force || isEmpty) wm.statusNotice = failure(whyNotLoaded(err), `The models could not be ${isEmpty ? 'loaded' : 'refreshed'}`);
       })
       .finally(() => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -1026,6 +1054,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'cluster',
     'work',
     'mail',
+    'calendar',
     'purchases',
     'import',
   ]);
@@ -1034,7 +1063,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const reader = () => {
     const notRead = new Map<string, string>();
     const ask = <T>(row: string, asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
-      notRead.set(row, `This could not be loaded: ${(err instanceof Error ? err.message : String(err)).replace(/[.\s]+$/, '')}.`);
+      notRead.set(row, `This could not be loaded: ${whyNotLoaded(err).replace(/[.\s]+$/, '')}.`);
       return undefined;
     });
     return {
@@ -1044,7 +1073,51 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
   };
 
-  const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions): Promise<void> => {
+  /** The lists that are read again on every change, and when the connection is back. */
+  const FOLLOWED_LISTS: ReadonlySet<ResourceInspectorModalKind> = new Set(['channels', 'schedules', 'work']);
+  let opened: {
+    readonly screen: ActiveWorkspaceModal;
+    readonly kind: WorkspaceModalKind;
+    readonly opts: WorkspaceModalOptions | undefined;
+    /** There was no connection to fill it with. */
+    readonly isUnfilled: boolean;
+  } | undefined;
+  const isAway = (): boolean => tui.client.getState().connection !== 'connected';
+
+  /** `before` is the same screen as it is open now. It stays until there is something to show in its place. */
+  const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
+    const wasAway = isAway();
+    const building = buildWorkspaceModal(kind, opts, before);
+    const { modalGen } = tui;
+    await building;
+    if (tui.closed || tui.modalGen !== modalGen) return;
+    const screen = tui.activeWorkspaceModal;
+    opened = screen ? { screen, kind, opts, isUnfilled: wasAway || isAway() } : undefined;
+    if (wasAway && !isAway()) await fillOpenScreen();
+  };
+
+  /** Reads what the open screen shows again, now that the connection is back. The other screens do that themselves. */
+  const fillOpenScreen = async (): Promise<void> => {
+    const screen = tui.activeWorkspaceModal;
+    if (screen?.kind === 'changes') {
+      void refreshChanges(tui, { renderNow }, screen);
+      return;
+    }
+    if (screen?.kind === 'inspector') {
+      if (FOLLOWED_LISTS.has(screen.resourceKind)) return;
+      if (await reloadList(tui, screen, () => !tui.closed && tui.activeWorkspaceModal === screen)) renderNow();
+      return;
+    }
+    if (!screen || opened?.screen !== screen || !mustFillAgain(screen, opened.isUnfilled)) return;
+    const { kind, opts } = opened;
+    await openWorkspaceModal(kind, { initialQuery: opts?.initialQuery, initialTab: opts?.initialTab }, screen);
+    const filled = tui.activeWorkspaceModal;
+    if (tui.closed || !filled || filled === screen || filled.kind !== screen.kind) return;
+    Object.assign(filled, whatStays(screen));
+    renderNow();
+  };
+
+  const buildWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions, before?: ActiveWorkspaceModal): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
     if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
@@ -1061,17 +1134,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       || tui.hostGen !== hostGen
       || tui.modalGen !== modalGen
       || tui.sessionSwitchGen !== switchGen
-      || tui.activeSessionId !== openSessionId;
-    cancelActiveOAuthIfAny();
-    if (tui.modalResolve) {
-      const prev = tui.modalResolve;
-      tui.modalResolve = null;
-      prev(null);
+      || tui.activeSessionId !== openSessionId
+      || (before !== undefined && tui.activeWorkspaceModal !== before);
+    if (!before) {
+      cancelActiveOAuthIfAny();
+      if (tui.modalResolve) {
+        const prev = tui.modalResolve;
+        tui.modalResolve = null;
+        prev(null);
+      }
+      // Clear any active modal immediately before awaiting async RPCs so masked input submodes
+      // or zombie pickers can never remain live while the replacement modal is loading.
+      tui.activeWorkspaceModal = null;
+      tui.modal = null;
     }
-    // Clear any active modal immediately before awaiting async RPCs so masked input submodes
-    // or zombie pickers can never remain live while the replacement modal is loading.
-    tui.activeWorkspaceModal = null;
-    tui.modal = null;
 
     if (kind === 'help') {
       openShortcutsModal();
@@ -1180,6 +1256,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
+    if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -1462,7 +1539,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:mail',
           category: 'Workspace',
           label: 'Mail',
-          description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          description: 'Read, answer and write mail with your email accounts, and open or save the files that came with it.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:calendar',
+          category: 'Workspace',
+          label: 'Calendar',
+          description: 'See your events by days, add and change them, answer invitations, and connect other calendars.',
           kind: 'action',
           value: 'Open',
         },
@@ -2087,17 +2172,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  const ioHooks = {
-    out: (s: string) => {
-      showNote(tui, s);
-      renderNow();
-    },
-    errOut: (s: string) => {
-      showNote(tui, s, true);
-      renderNow();
-    },
-    messageHooks: { onFailed: (err: unknown) => messageHooksFor().onFailed(err) },
-    getSessionId: () => tui.activeSessionId,
+  let isClosing = (): void => {};
+  const untilClosed = new Promise<void>((resolve) => { isClosing = resolve; });
+  const screenHooks = {
+    untilClosed,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
@@ -2149,7 +2227,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       rebuildTranscriptLines(tui);
       renderNow();
     },
-    getModeOverride: () => tui.activeModeOverride,
     setModeOverride: (m: PermissionMode | undefined) => {
       tui.activeModeOverride = m;
       tui.explicitAutonomyOverride = m ? permissionModeToAutonomyLevel(m) : undefined;
@@ -2257,11 +2334,81 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       syncSpinner();
       refreshAutonomyFallback();
       refreshGitDirty();
+      followCommits();
       renderNow();
     },
     exitTui: () => {
       tui.finishLoop?.();
     },
+  };
+
+  /** A line for the chat on screen. */
+  const newLine = (): EnteredLine => ({ sessionId: tui.activeSessionId, modeOverride: tui.activeModeOverride });
+
+  /** Shows a command typed with `!` in the chat it was entered in, while it runs and when it has ended. */
+  const commandViewFor = (line: EnteredLine, hasBegun: () => void): CommandView => {
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let waitMs = COMMAND_REFRESH_MS;
+    const show = (): void => {
+      refresh = undefined;
+      if (tui.closed || line.sessionId !== tui.activeSessionId) return;
+      const from = performance.now();
+      showRunningCommand(tui);
+      // What takes longer to draw is drawn less often.
+      waitMs = Math.max(COMMAND_REFRESH_MS, 10 * (performance.now() - from));
+      scheduleRender('frame');
+    };
+    return {
+      onStart: (running) => {
+        tui.typedCommands.set(line.sessionId, running);
+        if (tui.closed) running.stop();
+        hasBegun();
+        show();
+        syncSpinner();
+      },
+      onOutput: () => { refresh ??= setTimeout(show, waitMs); },
+      onEnd: (running, note) => {
+        clearTimeout(refresh);
+        tui.typedCommands.delete(line.sessionId);
+        showEndedCommand(tui, line.sessionId, running, note);
+        if (tui.closed) return;
+        syncSpinner();
+        renderNow();
+      },
+    };
+  };
+
+  /** What a line does to the screen and to its chat, which need not be the one on screen when its turn comes. */
+  const hooksFor = (line: EnteredLine, hasBegun = (): void => {}): Parameters<FullScreenTuiDeps['executeLine']>[1] => {
+    const isOnScreen = (): boolean => line.sessionId === tui.activeSessionId;
+    const write = (text: string, isError: boolean): void => {
+      showNote(tui, text, isError, undefined, line.sessionId);
+      renderNow();
+    };
+    return {
+      ...screenHooks,
+      out: (s) => write(s, false),
+      errOut: (s) => write(s, true),
+      messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      commandView: commandViewFor(line, hasBegun),
+      getSessionId: () => line.sessionId,
+      setSessionId: (id) => {
+        tui.lines.moveTo(line, id);
+        screenHooks.setSessionId(id);
+      },
+      getModeOverride: () => (isOnScreen() ? tui.activeModeOverride : line.modeOverride),
+      setModeOverride: (mode) => {
+        line.modeOverride = mode;
+        if (isOnScreen()) screenHooks.setModeOverride(mode);
+      },
+      setAutonomyLevel: (level, mode) => screenHooks.setAutonomyLevel(level, isOnScreen() ? mode : undefined),
+      clearTranscript: () => { if (isOnScreen()) screenHooks.clearTranscript(); },
+    };
+  };
+
+  const executeSlashLine = (text: string): Promise<void> => {
+    const line = newLine();
+    return tui.lines.add(line, () => deps.executeLine(text, hooksFor(line)));
   };
 
   const openBlockActionsModal = async (): Promise<void> => {
@@ -2328,7 +2475,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
-      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read, answer and write mail, and open or save the files that came with it' },
+      { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
@@ -2370,6 +2518,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
+    if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
@@ -2464,8 +2613,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.composer.setValue(`/${cmdName} `);
         renderNow();
       } else {
-        void tui.lines
-          .add(() => deps.executeLine(`/${cmdName}`, ioHooks))
+        void executeSlashLine(`/${cmdName}`)
           .catch((err) => {
             if (tui.closed) return;
             showNote(tui, failureText(err), true);
@@ -2563,15 +2711,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  /** What happens when a message written in the session on screen can't be sent. */
-  const messageHooksFor = (draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
-    const sessionId = tui.activeSessionId;
+  /** What happens when a message can't be sent. */
+  const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
     return {
       onFiles: (files) => {
-        tui.sentFiles = files && { sessionId, files };
+        tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
+        const { sessionId } = line;
         if (draft) putBackDraft(sessionId, draft, sent);
         if (tui.closed) return;
         if (err instanceof SendingStoppedError) {
@@ -2677,16 +2825,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    const line = newLine();
     if (isVimQuitShortcut(trimmed)) {
       const targetLine = trimmed === ':wq' ? ':wq' : '/quit';
+      // A command that still runs can change the files that `:wq` commits.
       void tui.lines
-        .add(() => deps.executeLine(targetLine, ioHooks))
+        .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            showNote(tui, `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+            const reason = `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
+            showNote(tui, reason, true, undefined, line.sessionId);
             renderNow();
           } else {
-            ioHooks.exitTui();
+            screenHooks.exitTui();
           }
         });
       return;
@@ -2696,14 +2847,24 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    const sending = !trimmed.startsWith('/') && !trimmed.startsWith('!') ? showSending(trimmed) : undefined;
+    const isShellCommand = trimmed.startsWith('!');
+    const sending = !trimmed.startsWith('/') && !isShellCommand ? showSending(trimmed) : undefined;
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
-    const isMessage = sending !== undefined || command === 'steer' || (command !== undefined && !tui.slashMap.has(command));
-    const messageHooks = messageHooksFor(isMessage ? draft : undefined, sending?.sent);
+    const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
+    const messageHooks = messageHooksFor(line, isMessage || isShellCommand || command === 'steer' ? draft : undefined, sending?.sent);
+    const kindOf = (): LineKind => {
+      if (isShellCommand) return 'command';
+      const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
+      return isMessage && !isAnswer ? 'after-commands' : 'at-once';
+    };
     renderNow();
     void tui.lines
-      .add(() => deps.executeLine(trimmed, { ...ioHooks, ...(sending ? { onSend: sending.onSend } : {}), messageHooks }, images))
+      .add(line, (hasBegun) => deps.executeLine(trimmed, {
+        ...hooksFor(line, hasBegun),
+        ...(sending ? { onSend: sending.onSend } : {}),
+        messageHooks,
+      }, images), kindOf)
       .catch(messageHooks.onFailed);
   };
 
@@ -2789,11 +2950,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     openInBrowser: openUrlInBrowserBestEffort,
     lendTerminal,
     refreshGitDirty,
+    followCommits,
     refreshAutonomyFallback,
     resyncActiveSession,
-    setThemeId: ioHooks.setThemeId,
-    setSessionId: ioHooks.setSessionId,
-    executeSlashLine: (line: string) => deps.executeLine(line, ioHooks),
+    setThemeId: screenHooks.setThemeId,
+    setSessionId: screenHooks.setSessionId,
+    executeSlashLine,
     runWithSuspendedTty: suspendTtyForChild,
     completeComposerToken,
     submitPromptText,
@@ -2844,9 +3006,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
-    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
+    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
+    tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
-    if (reconnectedNow) refreshDecisionModel(tui, actions);
+    if (reconnectedNow) {
+      refreshDecisionModel(tui, actions);
+      void fillOpenScreen();
+    }
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -2991,7 +3157,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.finishLoop = (): void => {
       if (tui.closed) return;
       tui.closed = true;
-    frameScheduler.dispose();
+      isClosing();
+      frameScheduler.dispose();
       resolveLoop();
     };
 
@@ -3034,6 +3201,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     loadReplyDetails();
     refreshGitDirty();
+    followCommits();
     void refreshPluginCommands();
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
@@ -3055,35 +3223,37 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (deps.initialPrompt?.trim()) {
       const promptText = deps.initialPrompt.trim();
-      const targetSid = tui.activeSessionId;
+      const line = newLine();
+      const { sessionId } = line;
+      const { errOut } = hooksFor(line);
       const cleanHist = redactCommandLineForHistory(promptText, tui.slashMap);
       tui.liveHistory.unshift(cleanHist);
       if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
-      const { onFailed } = messageHooksFor({ text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
+      const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
       // `:wq` git commits, or accidental `y`/`a`/`w`/`n` approval resolution).
       void tui.lines
-        .add(async () => {
+        .add(line, async () => {
           if (tui.closed) return;
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
             if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              ioHooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
             }
           } else {
             const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
             for (const w of expanded.warnings) {
-              ioHooks.errOut(`${stripAllAnsi(w)}\n`);
+              errOut(`${stripAllAnsi(w)}\n`);
             }
             contentToSend = expanded.expanded;
           }
           onSend(contentToSend);
-          await sendMessage(tui.client, 'turn.send', { sessionId: targetSid, content: contentToSend }, {
+          await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
             onSent: (messageId) => onSend(contentToSend, messageId),
             onFailed,
           });
@@ -3113,6 +3283,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const unanswered = tui.pendingPluginPrompts.shift()!;
       void tui.client.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
     }
+    stopFollowingCommits();
     unsubEvents();
     unsubState();
     unsubSyntax();
@@ -3134,9 +3305,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.compositor.leave();
     keepSessionView(tui);
     try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
+    tui.lines.close();
+    for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
+    await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
     keepSessionView(tui);
   });
 }

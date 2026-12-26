@@ -9,6 +9,7 @@ export {
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  ONLY_TO_SAVE,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
@@ -38,8 +39,11 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
-export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
+export { canCloneIn, cloneFile } from './clone-file.ts';
+export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
+export { runStatements } from './sql-statements.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -88,6 +92,7 @@ export {
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
+  startIn,
 } from './paths.ts';
 export {
   buildSanitizedEnv,
@@ -173,7 +178,7 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

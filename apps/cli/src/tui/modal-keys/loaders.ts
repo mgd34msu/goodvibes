@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -84,7 +84,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
   }
 }
 
@@ -168,22 +168,27 @@ function mapRpcMcpServerEntry(
   };
 }
 
-export async function callAutoEnableRpc<T>(
+export function callAutoEnableRpc<T>(
   tui: TuiSessionState,
   moduleId: string,
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  return withModule(tui, moduleId, () => tui.client.call<T>(method, params));
+}
+
+/** Asks a module, and turns it on first when it is off. */
+export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
     throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
   }
   try {
-    return await tui.client.call<T>(method, params);
+    return await ask();
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
       await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return tui.client.call<T>(method, params);
+      return ask();
     }
     throw err;
   }
@@ -317,7 +322,7 @@ export interface ResourceInspectorList {
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
   const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
-    problem = err instanceof Error ? err.message : String(err);
+    problem = whyNotLoaded(err);
     return value;
   });
   return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };

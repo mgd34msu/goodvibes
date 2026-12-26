@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { runStatements } from '@goodvibes/kernel';
 import {
   MAX_RELAY_CODES,
   RELAY_CODE_ID_PREFIX,
@@ -39,7 +40,7 @@ export class RelayCodeStore {
     options?: RelayCodeStoreOptions,
   ) {
     this.beforeQuery = options?.beforeQuery;
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_relay_codes (
         id TEXT PRIMARY KEY,
         device_id TEXT NOT NULL,

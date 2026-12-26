@@ -86,6 +86,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Ctrl+K` or `Ctrl+P` | Open Command Palette |
 | `Esc` or `Ctrl+C` (while a reply runs) | Stop the reply; again ends another program at once |
 | `Esc` (after the reply) | Stop what another program still does in the background, or what GoodVibes works on for more than a few seconds, such as an MCP server that starts slowly. The line above the message box says what that is |
+| `Esc` or `Ctrl+C` (while a command typed with `!` runs) | Stop the command. While a reply runs too, `Esc` stops the command and `Ctrl+C` the reply |
 | `Shift+Tab` | Cycle Autonomy Slider / permission mode |
 | `Ctrl+R` | Reverse history search |
 | `Ctrl+F` | Search transcript |
@@ -128,7 +129,9 @@ Every modal with a live search box routes **all printable characters directly in
 
 ## Inline Shell Commands, `@file` Mentions & `--ssh` Isolation
 
-- **`!<command>`** — Runs `<command>` directly, as your own shell would, displays its output, and attaches a bounded `<shell_context>` block to your next prompt (when `--ssh` is active, executes on the remote SSH host).
-- **`!!<command>`** — Runs `<command>` locally without attaching its output to the next prompt.
+- **`!<command>`** — Runs `<command>` directly, as your own shell would (on the remote host with `--ssh`), and shows its output as it comes. It runs until it ends. A line says what runs and for how long, and `Esc` stops it with everything it started (`Ctrl+C` with `--inline` and `--accessible`). Leaving GoodVibes stops it too. A message or another command that you enter meanwhile waits for it.
+  - The output goes along with your next message in the same chat, also when you leave that chat or GoodVibes before you write it. The agent gets a short output whole. Of a long one it gets the beginning and the end, with how much is left out and the file that holds all of it. When several long outputs go with one message, each is shortened further, and GoodVibes says so.
+  - The screen shows up to 256 KB of an output, with the beginning and the end of a longer one.
+- **`!!<command>`** — The same, but the output doesn't go to the agent.
 - **`@path/to/file`** — Autocompletes workspace paths on `Tab` and expands safe in-workspace file contents into the turn.
-- **`--ssh <destination>` Remote-Only Isolation** — Restricts sessions to the `native` driver so all tools run remotely over SSH and disables local-only actions (`/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts`, `/reload`) that would otherwise touch the local machine.
+- **`--ssh <destination>` Remote-Only Isolation** — Restricts sessions to the `native` driver so all tools run remotely over SSH and disables local-only actions (`/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts`, `/reload`) that would otherwise touch the local machine. A command there runs until it is done, however long that takes. When you stop it, it ends there with everything it started, and you are told if that could not be made sure. An output that is too long to be shown is kept on that machine until you leave GoodVibes, and the agent can read all of it.

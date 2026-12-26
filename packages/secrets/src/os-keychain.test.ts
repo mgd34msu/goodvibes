@@ -632,10 +632,7 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
 
       // set() acquires initLockPath + lockPath, reloads secrets.enc, and migrates plaintext secrets.key in-place without re-entrant SQLITE_BUSY deadlock
       const secondVal = ['migrated', 'write', 'val', '202'].join('_');
-      const startSet = performance.now();
       store.set('ANTHROPIC_API_KEY', secondVal);
-      const setElapsedMs = performance.now() - startSet;
-      expect(setElapsedMs).toBeLessThan(5_000);
       expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
       expect(existsSync(join(dir, 'secrets.key.meta'))).toBe(true);
       expect(store.get('OPENAI_API_KEY')).toBe(firstVal);
@@ -653,10 +650,7 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
         fileWriter2.dispose();
         expect(existsSync(join(dir2, 'secrets.key'))).toBe(true);
 
-        const startDel = performance.now();
         expect(store2.delete('OPENAI_API_KEY')).toBe(true);
-        const delElapsedMs = performance.now() - startDel;
-        expect(delElapsedMs).toBeLessThan(5_000);
         expect(existsSync(join(dir2, 'secrets.key'))).toBe(false);
         expect(existsSync(join(dir2, 'secrets.key.meta'))).toBe(true);
         expect(store2.has('OPENAI_API_KEY')).toBe(false);

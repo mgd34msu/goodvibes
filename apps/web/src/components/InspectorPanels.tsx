@@ -47,10 +47,12 @@ import {
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeListRows } from './ForgeListRows.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -402,6 +404,7 @@ export function InspectorPanels(props: {
         mode,
         diff: typeof d?.diff === 'string' ? d.diff : '',
         ...(Array.isArray(d?.counts) ? { counts: d.counts } : {}),
+        ...(Array.isArray(d?.unreadable) ? { unreadable: d.unreadable } : {}),
         status: Array.isArray(status?.files) ? status.files : [],
       });
       setGitChangesError('');
@@ -472,6 +475,8 @@ export function InspectorPanels(props: {
   changedFilesRef.current = changedFiles;
   const gitChangesRef = useRef(gitChanges);
   gitChangesRef.current = gitChanges;
+  const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
+  useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
   /** Files of `of` that did not fit in with the others and were asked for by themselves. */
   const [loadedFiles, setLoadedFiles] = useState<{ readonly of: GitChangesView | null; readonly files: ReadonlyMap<string, ChangedFile> }>({ of: null, files: new Map() });
   const refreshGitRef = useRef(refreshGit);
@@ -531,7 +536,9 @@ export function InspectorPanels(props: {
     const of = gitChangesRef.current;
     const file = changedFilesRef.current.find((f) => f.path === filePath);
     if (!of || !file) return;
-    void reqClient.call<GitChanges>('git.diff', { cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath })
+    void reqClient.call<GitChanges>('git.diff', {
+      cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath, ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+    })
       .then((changes) => {
         if (!isCurrentHost(reqClient, reqHostGen) || gitChangesRef.current !== of) return;
         setLoadedFiles((prev) => ({
@@ -1240,7 +1247,7 @@ export function InspectorPanels(props: {
                     : gitChanges.mode === 'staged' ? 'No staged changes.' : gitChanges.mode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
                 </div>
               ) : (
-                changedFiles.map((changed) => {
+                changedFiles.slice(0, drawnFiles).map((changed) => {
                   const file = (loadedFiles.of === gitChanges ? loadedFiles.files.get(changed.path) : undefined) ?? changed;
                   return (
                     <DiffFileCard
@@ -1268,6 +1275,7 @@ export function InspectorPanels(props: {
                   );
                 })
               )}
+              <ListEnd shown={drawnFiles} hasMore={drawnFiles < changedFiles.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
             </div>
 
             {/* Worktrees */}

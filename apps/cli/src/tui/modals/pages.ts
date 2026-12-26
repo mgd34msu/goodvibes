@@ -30,6 +30,8 @@ export interface PageLine {
 
 export interface PageRow {
   readonly id: string;
+  /** Stands above it, over this row and those that follow without one. */
+  readonly heading?: string | undefined;
   readonly label: string;
   readonly detail?: string | undefined;
   readonly right?: string | undefined;
@@ -157,10 +159,11 @@ function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
 
   const written = view.written && !editor ? textRows(view.written, view.written.text, width) : [];
   const writtenRows = view.written && !editor ? LEAST_WRITTEN_ROWS + 1 : 0;
-  const listRows = Math.min(view.rows.length, LEAST_ROWS_SHOWN);
+  const allRows = view.rows.reduce((sum, { heading }) => sum + (heading === undefined ? 1 : 2), 0);
+  const listRows = Math.min(allRows, LEAST_ROWS_SHOWN);
   const noteRows = lines.length === 0 ? 0 : Math.min(rowsOf(lines) + INSET_ROWS, Math.max(INSET_ROWS + 1, room - writtenRows - (editor ? 0 : listRows + 1)));
   const top = frame.top + (noteRows > 0 ? noteRows + 1 : 0);
-  const listBottom = writtenRows > 0 ? Math.min(top + view.rows.length - 1, frame.bottom - writtenRows) : frame.bottom;
+  const listBottom = writtenRows > 0 ? Math.min(top + allRows - 1, frame.bottom - writtenRows) : frame.bottom;
   const writtenTop = view.rows.length > 0 ? listBottom + 2 : top;
   const writtenRoom = Math.max(1, frame.bottom - writtenTop + 1);
   return {
@@ -192,15 +195,18 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
   }
   if (top <= listBottom && view.rows.length > 0 && editor?.cursor === undefined) {
     const selected = Math.min(view.rows.length - 1, input.selectedIndex);
-    const rows: KitRow[] = view.rows.map((row, idx) => ({
-      label: text(row.label),
-      ...(row.detail ? { desc: text(row.detail) } : {}),
-      ...(row.right ? { right: text(row.right) } : {}),
-      muted: row.isMuted === true,
-      danger: row.isDanger === true,
-      selected: !editor && idx === selected,
-      hitId: `page:${idx}`,
-    }));
+    const rows: KitRow[] = view.rows.flatMap((row, idx) => [
+      ...(row.heading === undefined ? [] : [{ header: text(row.heading), headerAsWritten: true }]),
+      {
+        label: text(row.label),
+        ...(row.detail ? { desc: text(row.detail) } : {}),
+        ...(row.right ? { right: text(row.right) } : {}),
+        muted: row.isMuted === true,
+        danger: row.isDanger === true,
+        selected: !editor && idx === selected,
+        hitId: `page:${idx}`,
+      },
+    ]);
     const shown = drawList(frame.canvas, { rows, top, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(shown.above, shown.below + (view.rowsToCome ?? 0));
   }

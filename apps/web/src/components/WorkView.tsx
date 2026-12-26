@@ -8,6 +8,7 @@ import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
@@ -934,13 +935,7 @@ export function WorkView(props: {
                       const res = await reqClient.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Exported from WebUI' });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: 'application/json' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = 'goodvibes-support-bundle.json';
-                      a.click();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                      onNotify('Downloaded redacted support bundle', 'success');
+                      await saveFile('goodvibes-support-bundle.json', blob, onNotify, 'Downloaded redacted support bundle');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       if (isRpcNotFound(err)) setObserveEnabled(false);

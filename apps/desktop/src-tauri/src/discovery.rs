@@ -247,7 +247,7 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
 pub struct HomeHolder {
     /// 0 when it is not known.
     pub pid: u32,
-    /// "starting", "running" or "ending". A command, or a service older than this, says nothing.
+    /// "starting", "copying", "running" or "ending". A command, or a service older than this, says nothing.
     pub service: Option<String>,
 }
 
@@ -260,6 +260,7 @@ impl HomeHolder {
         };
         match self.service.as_deref() {
             Some("starting") => format!("GoodVibes is starting{which}…"),
+            Some("copying") => "Keeping a copy of your data before the update…".to_string(),
             Some("ending") => {
                 format!("GoodVibes{which} is ending. Waiting until it has stored everything…")
             }

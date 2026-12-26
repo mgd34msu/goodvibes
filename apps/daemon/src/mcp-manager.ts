@@ -393,8 +393,8 @@ export interface DaemonMcpManager {
   readonly whenFirstTriesAreOver: DaemonContext['whenFirstTriesAreOver'];
   readonly disposeMcpReconnectTimers: DaemonContext['disposeMcpReconnectTimers'];
   readonly collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
-  /** Has the saved servers connected side by side; nothing waits for that. */
-  readonly restoreSavedMcpServers: () => void;
+  /** Has the saved servers connected side by side once the service is up; nothing waits for that. */
+  readonly restoreSavedMcpServers: (whenUp: Promise<void>) => void;
 }
 
 interface SavedMcpServerRow {
@@ -653,14 +653,14 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const disposeMcpReconnectTimers = async (): Promise<void> => {
-    for (const client of stopsAfterRequests) void client.stop().catch(() => {});
+    const stops = [...stopsAfterRequests].map((client) => client.stop());
     stopsAfterRequests.clear();
     for (const [id, timer] of [...reconnectTimers.entries()]) {
       clearTimeout(timer);
       reconnectTimers.delete(id);
       reconnectGeneration.set(id, (reconnectGeneration.get(id) ?? 0) + 1);
     }
-    await Promise.allSettled(mcpServerLocks.values());
+    await Promise.allSettled([...stops, ...mcpServerLocks.values()]);
   };
 
   const loadSavedMcpServerRow = (id: string): SavedMcpServerRow | null => {
@@ -1528,13 +1528,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     scheduleReconnect(id, delayMs);
   };
 
-  /** A saved server is started beside everything else; its state says how that goes. */
-  const startNow = (id: string, known: Pick<McpServerConnectionState, 'isFirstTry' | 'needsSignIn'> = {}): void => {
+  const noteStart = (id: string, known: Pick<McpServerConnectionState, 'isFirstTry' | 'needsSignIn'> = {}): void => {
     clearReconnectTimerOnly(id);
     failedAt.delete(id);
     mcpServerStates.set(id, { id, status: 'reconnecting', isStarting: true, lastAttemptAt: Date.now(), attemptCount: 0, ...known });
     tellWaiting();
-    scheduleReconnect(id, 0);
+  };
+
+  /** A saved server is started beside everything else; its state says how that goes. */
+  const startNow = (...start: Parameters<typeof noteStart>): void => {
+    noteStart(...start);
+    scheduleReconnect(start[0], 0);
   };
 
   function serverEnded(id: string, client: McpHttpClient | McpStdioPluginClient, why: string): void {
@@ -1699,8 +1703,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return {};
   });
 
-  const restoreSavedMcpServers = (): void => {
-    for (const { id } of sink.db.query<{ id: string }, []>('SELECT id FROM mcp_servers').all()) startNow(id, { isFirstTry: true });
+  const restoreSavedMcpServers = (whenUp: Promise<void>): void => {
+    const saved = sink.db.query<{ id: string }, []>('SELECT id FROM mcp_servers').all();
+    for (const { id } of saved) noteStart(id, { isFirstTry: true });
+    void whenUp.then(() => {
+      for (const { id } of saved) scheduleReconnect(id, 0);
+    });
   };
 
   return {

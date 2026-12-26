@@ -22,7 +22,7 @@ import {
   fetchSafePublicText,
   hasOsContainmentBackend,
   isPathAtOrInside,
-  LongOutput,
+  JoinedOutput,
   openFolder,
   openInPlace,
   openOrMakeFolder,
@@ -33,10 +33,10 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startIn,
   temporaryPath,
   thoseInPlace,
   TO_READ,
-  wholeCharacters,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
@@ -71,7 +71,7 @@ import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFi
 import { noteOnPlace, readLargeFile, readTextPart, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
 import { inspectSessionFile } from './session-files.ts';
-import { linesOfText, numberedLines, type LineRange, type SomeLines } from './text-lines.ts';
+import { linesOfText, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type ReadInput } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -93,6 +93,7 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
+export { MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, showLines, type LineRange, type ReadInput, type SomeLines } from './text-lines.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -174,9 +175,14 @@ export {
   type UniversalHttpMcpHandler, type UniversalHttpMcpOptions,
 } from './mcp-server.ts';
 
-const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 /** What a model gets to see of the output of one command, more of it from the beginning than from the end. */
-const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+export const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+/** What `exec` takes in a session on another machine, where a command runs until it ends. */
+export const remoteExecInput = z.object({
+  command: z.string().min(1).describe('Shell command to execute'),
+  cwd: z.string().optional().describe('Optional working directory inside the workspace'),
+  timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
+});
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
@@ -370,9 +376,7 @@ interface BackgroundProcessRecord {
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
-  readonly output: LongOutput;
-  /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
-  readonly begunLines: Buffer[];
+  readonly output: JoinedOutput;
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
@@ -849,55 +853,6 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  interface ReadInput {
-    readonly path: string;
-    readonly startLine?: number | undefined;
-    readonly startColumn?: number | undefined;
-    readonly endLine?: number | undefined;
-    readonly pages?: string | undefined;
-  }
-
-  const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
-
-  /** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
-  const showLines = (input: ReadInput, { lines, total }: SomeLines, notes: readonly string[] = []): ToolRunOutput => {
-    if (input.pages !== undefined) {
-      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
-    }
-    const range = rangeOf(input);
-    const { start } = range;
-    if (range.end < start) {
-      return {
-        ok: false,
-        output: '',
-        error: `Invalid line range for "${input.path}": endLine (${range.end}) must be >= startLine (${start}).`,
-      };
-    }
-    if (start > total) {
-      return {
-        ok: true,
-        output: `[Requested startLine ${start} is past end of file "${input.path}" (${total} lines). No lines to show.]`,
-        summary: `${input.path} (0/${total} lines)`,
-      };
-    }
-    const { text, shown, nextColumn } = numberedLines(lines, range, MAX_READ_OUTPUT_CHARS);
-    const end = start + shown.length - 1;
-    const notices: string[] = [];
-    if (nextColumn !== undefined) {
-      notices.push(`[Line ${start} is longer: shown are its characters ${range.column}-${nextColumn - 1}. Pass startLine=${start} startColumn=${nextColumn} to read on.]`);
-    }
-    if (start > 1 || range.column > 1 || end !== total) {
-      notices.push(`[Showing lines ${start}-${end} of ${total}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
-    }
-    notices.push(...notes.map((note) => `[${note}]`));
-    return {
-      ok: true,
-      output: notices.length > 0 ? `${text}\n${notices.join(' ')}` : text,
-      summary: `${input.path} (${shown.length}/${total} lines)`,
-      shown: { kind: 'code', text: shown.join('\n'), path: input.path, firstLine: start },
-    };
-  };
-
   /** What `read` gives of a file it has opened. */
   const readBytes = (input: ReadInput, bytes: Buffer, extracted?: string): ToolRunOutput => {
     const mime = mediaTypeOf(bytes)
@@ -990,9 +945,7 @@ export function createBuiltinCoreTools(options?: {
       if (!inspected.ok) {
         if (inspected.reason === 'directory' && inspected.folder !== undefined) {
           const entries = await namesInFolder(inspected.folder);
-          if (entries.length === 0) return { ok: true, output: `[The folder "${input.path}" is empty.]`, summary: `${input.path} (empty)` };
-          const list = showLines(input, linesOfText(entries.join('\n'), rangeOf(input)));
-          return list.ok ? { ...list, output: `[The folder "${input.path}" has ${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}:]\n${list.output}` } : list;
+          return showFolder(input, { ...linesOfText(entries.join('\n'), rangeOf(input)), total: entries.length });
         }
         return { ok: false, output: '', error: inspected.error };
       }
@@ -2477,8 +2430,7 @@ export function createBuiltinCoreTools(options?: {
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
         await rec.output.settled();
-        const output = rec.output.text() + rec.begunLines.map((line) => line.toString('utf8')).join('');
-        return { ok: true, output: output || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2528,6 +2480,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
+          isCheckedCwd: true,
           useBubblewrap: containment.useSandbox,
           ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
           ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),
@@ -2540,14 +2493,14 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
-        proc = Bun.spawn([...wrapped.cmd], {
+        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        });
+        }));
       } catch (err) {
         release?.();
         if (err instanceof ContainmentUnavailableError) {
@@ -2561,7 +2514,7 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      const output = new LongOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
+      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
         ? undefined
         : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
       const rec: BackgroundProcessRecord = {
@@ -2573,7 +2526,6 @@ export function createBuiltinCoreTools(options?: {
         proc,
         streamAbort,
         output,
-        begunLines: [],
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
@@ -2581,17 +2533,8 @@ export function createBuiltinCoreTools(options?: {
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
       const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        const begun = (): Buffer => rec.begunLines[index] ?? Buffer.alloc(0);
-        await readPieces(stream, (piece) => {
-          const all = Buffer.concat([begun(), piece]);
-          const lines = all.lastIndexOf('\n') + 1;
-          const end = all.length - lines > 8192 ? wholeCharacters(all) : lines;
-          rec.begunLines[index] = all.subarray(end);
-          return output.add(all.subarray(0, end));
-        }, streamAbort.signal);
-        const last = begun();
-        rec.begunLines[index] = Buffer.alloc(0);
-        await output.add(last);
+        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+        await output.endOf(index);
       };
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {

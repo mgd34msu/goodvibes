@@ -4,6 +4,7 @@
  */
 import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import type { StoredConversation, StoredConversationPage } from '@goodvibes/driver-core';
+import { inBackground } from '@goodvibes/sandbox/in-thread';
 
 /** What can be asked for, each with the form of its answer. */
 export interface HistoryQuestions {
@@ -46,23 +47,17 @@ async function handOver(messages: StoredConversation['messages']): Promise<void>
 }
 
 async function answerTo(request: HistoryRequest): Promise<HistoryQuestions[keyof HistoryQuestions]['answer']> {
-  if (request.kind === 'messages') return getSessionMessages(request.sessionId, { dir: request.cwd });
-  const { listClaudeConversations, readClaudeConversation } = await import('./stored-conversation.ts');
-  if (request.kind === 'list') return listClaudeConversations(request);
-  const { messages, ...about } = await readClaudeConversation(request.sessionId, request.cwd);
+  if (request.kind === 'messages') return inBackground(() => getSessionMessages(request.sessionId, { dir: request.cwd }));
+  const { listClaudeConversations, readClaudeConversation } = await inBackground(() => import('./stored-conversation.ts'));
+  if (request.kind === 'list') return inBackground(() => listClaudeConversations(request));
+  const { messages, ...about } = await inBackground(() => readClaudeConversation(request.sessionId, request.cwd));
   await handOver(messages);
   return about;
 }
 
-/** The thread ends by itself once it listens no longer and nothing is being done for it. */
-function finish(answer: HistoryAnswer): void {
-  self.postMessage(answer);
-  self.onmessage = null;
-}
-
 self.onmessage = ({ data }) => {
   void answerTo(data).then(
-    (answer) => finish({ answer }),
-    (err: unknown) => finish({ error: err instanceof Error ? err.message : String(err) }),
+    (answer) => self.postMessage({ answer }),
+    (err: unknown) => self.postMessage({ error: err instanceof Error ? err.message : String(err) }),
   );
 };

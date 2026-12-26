@@ -3,9 +3,11 @@ mod dictation;
 pub mod discovery;
 pub mod files;
 pub mod hosts;
+mod kept_dictations;
 pub mod media;
 pub mod preview_window;
 pub mod routes;
+mod saved_files;
 pub mod single_instance;
 pub mod window_state;
 
@@ -32,12 +34,10 @@ pub use hosts::{
     DesktopHostProfile, DesktopHostsStore, SwitchHostPayload, DEFAULT_HOST_ID, DEFAULT_HOST_LABEL,
 };
 pub use media::{
-    build_screenshot_result_from_bytes, clamp_speech_timeout_secs, encode_base64,
-    parse_png_dimensions, parse_screenshot_mode, read_bounded_png_file,
-    resolve_whisper_model_candidates, select_screenshot_backend, select_speech_backend,
-    DesktopSpeechResult, ScreenshotBackend, ScreenshotCaptureResult, ScreenshotMode,
-    SpeechBackendPlan, DEFAULT_SPEECH_TIMEOUT_SECS, MAX_SCREENSHOT_BYTES, MAX_SPEECH_TIMEOUT_SECS,
-    MIN_SPEECH_TIMEOUT_SECS,
+    build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
+    parse_screenshot_mode, read_bounded_png_file, resolve_whisper_model_candidates,
+    select_screenshot_backend, select_speech_backend, DesktopSpeechResult, ScreenshotBackend,
+    ScreenshotCaptureResult, ScreenshotMode, SpeechBackendPlan, MAX_SCREENSHOT_BYTES,
 };
 pub use preview_window::{
     format_preview_window_title, validate_preview_window_url, PREVIEW_WINDOW_LABEL,
@@ -75,12 +75,17 @@ use daemon::{
     ensure_local_daemon_and_notify, get_last_boot_error, restart_local_daemon_and_notify,
     DaemonBootTracker,
 };
-use dictation::{end_last_recording, end_recording, transcribe_desktop_speech_blocking, Turn};
+use dictation::{
+    end_last_recording, end_recording, transcribe_desktop_speech_blocking,
+    write_down_dictation_blocking, Turn,
+};
+use kept_dictations::{kept_dictations_blocking, Kept, KeptDictation};
 use discovery::discover_daemon_blocking;
 use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use routes::extract_host_id_from_hash_route;
+use saved_files::{forget_files_of, save_piece, SavedPiece};
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
 use window_state::{
@@ -237,20 +242,69 @@ async fn capture_desktop_screenshot(
 #[tauri::command]
 async fn transcribe_desktop_speech(
     window: tauri::WebviewWindow,
-    timeout_secs: Option<u32>,
     language: Option<String>,
 ) -> Result<DesktopSpeechResult, String> {
     let turn = Turn::next(window.label());
     tauri::async_runtime::spawn_blocking(move || {
-        transcribe_desktop_speech_blocking(turn, timeout_secs, language.as_deref())
+        transcribe_desktop_speech_blocking(turn, language.as_deref())
     })
     .await
     .map_err(|e| format!("Failed to join speech transcription task: {e}"))
 }
 
+/// The dictations nobody has put into a message yet.
+#[tauri::command]
+async fn kept_dictations() -> Result<Vec<KeptDictation>, String> {
+    tauri::async_runtime::spawn_blocking(kept_dictations_blocking)
+        .await
+        .map_err(|e| format!("Failed to join dictation list task: {e}"))
+}
+
+#[tauri::command]
+async fn write_down_dictation(
+    id: String,
+    language: Option<String>,
+) -> Result<DesktopSpeechResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_down_dictation_blocking(&id, language.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Failed to join speech transcription task: {e}"))?
+}
+
+#[tauri::command]
+fn stop_writing_dictation(id: String) -> Result<(), String> {
+    Kept::find(&id).map(|kept| kept.stop_writing())
+}
+
+#[tauri::command]
+fn discard_dictation(id: String) -> Result<(), String> {
+    Kept::find(&id).map(|kept| kept.discard())
+}
+
 #[tauri::command]
 fn end_desktop_speech(window: tauri::WebviewWindow) {
     end_recording(window.label());
+}
+
+#[tauri::command]
+async fn save_file_piece(
+    window: tauri::WebviewWindow,
+    file: Option<u64>,
+    name: String,
+    piece: String,
+    is_last: bool,
+) -> Result<SavedPiece, String> {
+    let places = window.path();
+    let folder = places
+        .download_dir()
+        .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
+        .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        save_piece(&folder, window.label(), file, &name, &piece, is_last)
+    })
+    .await
+    .map_err(|e| format!("Failed to join save file task: {e}"))?
 }
 
 #[tauri::command]
@@ -637,15 +691,17 @@ pub fn run() {
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
-        // Nobody is left to end a recording when its page is loaded again or its window closed
+        // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
             if load.event() == PageLoadEvent::Started {
                 end_recording(webview.label());
+                forget_files_of(webview.label());
             }
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 end_recording(window.label());
+                forget_files_of(window.label());
             }
         });
 
@@ -836,6 +892,11 @@ pub fn run() {
             capture_desktop_screenshot,
             transcribe_desktop_speech,
             end_desktop_speech,
+            kept_dictations,
+            write_down_dictation,
+            stop_writing_dictation,
+            discard_dictation,
+            save_file_piece,
             reveal_in_file_manager,
             open_workspace_file,
         ])

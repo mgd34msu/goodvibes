@@ -1,10 +1,33 @@
 /** The mail in the terminal: what it asks for, and what its keys and clicks do. */
 import { basename, dirname } from 'node:path';
-import { MAIL_SEARCH_PAUSE_MS, openMail, readMailFile, type MailOnServer } from '@goodvibes/client-runtime';
+import {
+  draftToWrite,
+  loadMailAccounts,
+  MAIL_SEARCH_PAUSE_MS,
+  openMail,
+  otherSenderNotice,
+  readMailFile,
+  replyStart,
+  type MailOnServer,
+} from '@goodvibes/client-runtime';
 import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
+import { NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, type MailFormStart } from './mail-form.ts';
+import { openMailboxes } from './mailboxes.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
-import { MAIL_FOLDERS, maxMailScroll, olderLines, type Mail, type MailFile, type MailFolder, type OlderMails, type OpenedMail } from './modals/mail.ts';
+import {
+  MAIL_FOLDERS,
+  maxMailScroll,
+  olderLines,
+  oneLine,
+  openedRows,
+  ROWS_ABOVE,
+  type Mail,
+  type MailFile,
+  type MailFolder,
+  type OlderMails,
+  type OpenedMail,
+} from './modals/mail.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -92,26 +115,36 @@ function fetchOlder(tui: TuiSessionState, actions: TuiSessionActions, screen: Ma
   else void ask();
 }
 
+/** Reads the mails that are shown, and how it stands with the mailboxes they come from. */
+async function readMails(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
+  await screen.mails.reload();
+  // The list says why it could not be read; the mailboxes can't be asked for the same reason.
+  const { accounts, configuredSender } = await loadMailAccounts(tui.client).catch(() => ({ accounts: [], configuredSender: undefined }));
+  screen.mailboxProblems = [...accounts, ...(configuredSender ? [configuredSender] : [])].filter(({ problem }) => problem !== undefined).length;
+  if (!tui.closed && tui.activeWorkspaceModal === screen) draw(actions, screen);
+}
+
 export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen: MailModal = {
     kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
-    folder: 'inbox', mails: mailsOf(tui, actions, 'inbox', '', () => screen), query: '', opened: undefined, notice: undefined,
+    folder: 'inbox', mails: mailsOf(tui, actions, 'inbox', '', () => screen), query: '', mailboxProblems: 0, opened: undefined, notice: undefined,
+    hasUnsent: (mailId = NEW_MAIL) => unsentMail(tui, mailId) !== undefined,
   };
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
-  void screen.mails.reload();
+  void readMails(tui, actions, screen);
 }
 
 /** Reads the open list again after mails changed or the service was away. */
-export function refreshMails(tui: TuiSessionState): void {
+export function refreshMails(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'mail') return;
   if (screen.older) screen.older.error = undefined;
-  void screen.mails.reload();
+  void readMails(tui, actions, screen);
 }
 
 function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
-  Object.assign(screen, { folder, mails: mailsOf(tui, actions, folder, screen.query.trim(), () => screen), notice: undefined });
+  Object.assign(screen, { folder, mails: mailsOf(tui, actions, folder, screen.query.trim(), () => screen), above: undefined, notice: undefined });
   draw(actions, screen);
   void screen.mails.reload();
 }
@@ -128,7 +161,7 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
     fetchOlder(tui, actions, screen, true);
     const news = `${synced} new mail${synced === 1 ? '' : 's'}`;
     say(tui, actions, screen, [
-      mailboxes === 0 ? 'No email account is connected. Connect one in the web app under Personal, Mail.'
+      mailboxes === 0 ? 'No email account is connected. Connect one under Mailboxes'
         : goesOn ? `${news}, and more are on their way` : synced === 0 ? 'No new mail' : news,
       ...failed.map(({ mailbox, error }) => `Could not fetch mail for ${mailbox}: ${error}`),
     ].join('. '), failed.length > 0);
@@ -139,8 +172,50 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   }
 }
 
+/** Shows the mails again as they were left, and reads them again. */
+function showAgain(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): void {
+  tui.activeWorkspaceModal = screen;
+  screen.notice = undefined;
+  draw(actions, screen);
+  void readMails(tui, actions, screen);
+}
+
+/** Where writing a mail leads back to. */
+function backToMails(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, onDone?: () => void): Pick<MailFormStart, 'leave' | 'tell'> {
+  return {
+    leave: (isDone) => {
+      if (isDone) onDone?.();
+      showAgain(tui, actions, screen);
+    },
+    tell: (text, isError) => say(tui, actions, screen, text, isError),
+  };
+}
+
+function writeNewMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): void {
+  openMailForm(tui, actions.renderNow, { ...backToMails(tui, actions, screen), id: NEW_MAIL, mail: { to: '', subject: '', body: '' } });
+}
+
+function reply(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, mail: Mail): void {
+  openMailForm(tui, actions.renderNow, {
+    ...backToMails(tui, actions, screen),
+    id: mail.id,
+    mail: { ...replyStart(mail), body: '', answers: { id: mail.id, subject: oneLine(mail.subject) || '(no subject)' } },
+    accountId: mail.accountId ?? 'default',
+    noticeFor: (senders) => otherSenderNotice(senders, mail),
+  });
+}
+
+function writeOn(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, draft: Mail): void {
+  openMailForm(tui, actions.renderNow, {
+    ...backToMails(tui, actions, screen, () => { screen.opened = undefined; }),
+    id: draft.id,
+    mail: draftToWrite(draft),
+    files: draft.attachments?.map(({ filename }) => filename),
+  });
+}
+
 async function showMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
-  screen.opened = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
+  screen.opened = { mail: listed, isLoading: true, rowIndex: 0, scroll: 0 };
   screen.notice = undefined;
   draw(actions, screen);
   const isOpen = (): boolean => screen.opened?.mail.id === listed.id;
@@ -221,10 +296,17 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
 }
 
 function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, opened: OpenedMail, ev: ModalKeyEvent, nav: ModalNav): void {
-  const files = opened.shownFile ? [] : opened.mail.attachments ?? [];
-  const file = files[opened.fileIndex];
-  if ((nav === 'choose' || ev.name === 'return') && file) return openFile(tui, actions, screen, opened, file);
-  if (ev.char === 's' && !ev.ctrl && !ev.alt && file) {
+  const rows = openedRows(screen, opened);
+  const row = rows[opened.rowIndex];
+  if ((nav === 'choose' || ev.name === 'return') && row) {
+    if (row.does === 'open') openFile(tui, actions, screen, opened, row.file);
+    else if (row.does === 'reply') reply(tui, actions, screen, opened.mail);
+    else if (row.does === 'write on') writeOn(tui, actions, screen, opened.mail);
+    else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
+    return;
+  }
+  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open') {
+    const { file } = row;
     void withFile(tui, actions, screen, file, async (read) => {
       const path = await saveToDownloads(file.filename, await read());
       return `Saved as ${basename(path)} in ${collapseHome(dirname(path))}`;
@@ -233,10 +315,10 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
   }
   const maxScroll = maxMailScroll(screen, opened, tui.getSize());
   const from = Math.min(opened.scroll, maxScroll);
-  // Up and down go through the files first and then through the text.
-  if (nav === 'move-up' && from === 0) opened.fileIndex = Math.max(0, opened.fileIndex - 1);
+  // Up and down go through the rows first and then through the text.
+  if (nav === 'move-up' && from === 0) opened.rowIndex = Math.max(0, opened.rowIndex - 1);
   else if (nav === 'move-up') opened.scroll = from - 1;
-  else if (nav === 'move-down' && opened.fileIndex < files.length - 1) opened.fileIndex += 1;
+  else if (nav === 'move-down' && opened.rowIndex < rows.length - 1) opened.rowIndex += 1;
   else if (nav === 'move-down') opened.scroll = Math.min(maxScroll, from + 1);
   else if (ev.name === 'pageup') opened.scroll = Math.max(0, from - 10);
   else if (ev.name === 'pagedown') opened.scroll = Math.min(maxScroll, from + 10);
@@ -247,26 +329,29 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
 }
 
 export function searchMails(actions: TuiSessionActions, screen: MailModal, query: string): void {
-  Object.assign(screen, { query, notice: undefined });
+  Object.assign(screen, { query, above: undefined, notice: undefined });
   screen.mails.search(query);
   draw(actions, screen);
 }
 
 export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, ev: ModalKeyEvent, nav: ModalNav): void {
   if (screen.opened) return handleOpenedKey(tui, actions, screen, screen.opened, ev, nav);
-  const { mails } = screen;
+  const { mails, above } = screen;
+  /** The rows above the mails are those before 0. */
+  const at = above ? ROWS_ABOVE.indexOf(above) - ROWS_ABOVE.length : mails.selectedIndex;
   const move = (index: number): void => {
+    screen.above = index < 0 ? ROWS_ABOVE[Math.max(0, ROWS_ABOVE.length + index)] : undefined;
     mails.select(index);
     screen.notice = undefined;
     draw(actions, screen);
     fetchOlder(tui, actions, screen);
   };
-  if (nav === 'move-up') return move(mails.selectedIndex - 1);
-  if (nav === 'move-down') return move(mails.selectedIndex + 1);
-  if (ev.name === 'pageup') return move(mails.selectedIndex - 10);
-  if (ev.name === 'pagedown') return move(mails.selectedIndex + 10);
-  if (ev.name === 'home') return move(0);
-  if (ev.name === 'end') return move(mails.total - 1);
+  if (nav === 'move-up') return move(at - 1);
+  if (nav === 'move-down') return move(at + 1);
+  if (ev.name === 'pageup') return move(at - 10);
+  if (ev.name === 'pagedown') return move(at + 10);
+  if (ev.name === 'home') return move(-ROWS_ABOVE.length);
+  if (ev.name === 'end') return move(Math.max(0, mails.total - 1));
   if (ev.name === 'tab') {
     const at = MAIL_FOLDERS.findIndex(({ id }) => id === screen.folder) + (ev.shift ? -1 : 1);
     return showFolder(tui, actions, screen, MAIL_FOLDERS.at(at % MAIL_FOLDERS.length)!.id);
@@ -274,7 +359,9 @@ export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, 
   if (ev.ctrl && ev.name === 'r') return void getNewMail(tui, actions, screen);
   if (ev.ctrl && ev.name === 'u') return searchMails(actions, screen, '');
   if (nav === 'choose' || ev.name === 'return') {
-    if (mails.selected) void showMail(tui, actions, screen, mails.selected);
+    if (above === 'new') writeNewMail(tui, actions, screen);
+    else if (above === 'mailboxes') openMailboxes(tui, actions.renderNow, () => showAgain(tui, actions, screen));
+    else if (mails.selected) void showMail(tui, actions, screen, mails.selected);
   } else if (ev.name === 'backspace') searchMails(actions, screen, deleteLastCodePoint(screen.query));
   else if (ev.char && !ev.ctrl && !ev.alt) searchMails(actions, screen, screen.query + ev.char);
 }
@@ -304,17 +391,19 @@ export function handleMailHit(tui: TuiSessionState, actions: TuiSessionActions, 
   }
   const [what, at] = hitId.split(':');
   const index = Number(at);
-  if (what === 'mail') {
-    screen.mails.select(index);
-    handleMailKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  const choose = (): void => handleMailKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  if (what === 'mail' || what === 'mail-above') {
+    screen.above = ROWS_ABOVE.find((id) => what === 'mail-above' && id === at);
+    if (what === 'mail') screen.mails.select(index);
+    choose();
     return true;
   }
-  if (what !== 'mail-file' || !screen.opened) return false;
-  // The first click chooses a file, the next one opens it.
-  if (screen.opened.fileIndex === index) handleMailKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
-  else {
-    screen.opened.fileIndex = index;
-    draw(actions, screen);
-  }
+  const { opened } = screen;
+  if (what !== 'mail-row' || !opened) return false;
+  // The first click on a file chooses it, the next one opens it.
+  const isChosen = opened.rowIndex === index || openedRows(screen, opened)[index]?.does !== 'open';
+  opened.rowIndex = index;
+  if (isChosen) choose();
+  else draw(actions, screen);
   return true;
 }

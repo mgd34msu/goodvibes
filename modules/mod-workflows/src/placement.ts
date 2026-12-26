@@ -90,11 +90,8 @@ export class RemoteWorkerDisconnectedError extends Error {
   readonly fencingToken: number;
 
   constructor(nodeId: string, fencingToken: number, detail?: string) {
-    super(
-      detail
-        ? `Remote worker "${nodeId}" (fencingToken=${fencingToken}) disconnected: ${detail}`
-        : `Remote worker "${nodeId}" (fencingToken=${fencingToken}) disconnected`,
-    );
+    // The person reads it in the run when no other machine takes the step.
+    super(detail ?? 'The machine for this step was disconnected.');
     this.name = 'RemoteWorkerDisconnectedError';
     this.nodeId = nodeId;
     this.fencingToken = fencingToken;

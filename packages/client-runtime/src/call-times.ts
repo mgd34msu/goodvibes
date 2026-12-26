@@ -14,6 +14,12 @@ export function formatElapsed(ms: number): string {
   return `${Math.floor(whole / 3600)}h ${twoDigits(Math.floor((whole % 3600) / 60))}m`;
 }
 
+/** The same for a time that is counted while it runs: `0s`, `7s`, `2m 04s`. */
+export function formatRunning(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return seconds < 10 ? `${seconds}s` : formatElapsed(seconds * 1000);
+}
+
 /** What a call that runs says of itself, with the time since when, if that matters. */
 export function progressText({ progress, progressSince }: Pick<ToolActivitySummary, 'progress' | 'progressSince'>, now = new Date()): string {
   if (!progress || progressSince === undefined) return progress ?? '';

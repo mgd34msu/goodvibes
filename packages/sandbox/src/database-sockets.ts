@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { Mount } from './mounts.ts';
+import { resolveRealOrParent } from './paths.ts';
 
 /**
  * The sockets of the databases on this computer. A command reaches no other socket of a program outside its sandbox: many
@@ -68,7 +69,8 @@ export function databaseMounts(tmp: string | undefined): readonly Mount[] {
     const own = tmp && path.startsWith('/tmp/') ? lstatSync(join(tmp, path.slice('/tmp/'.length)), { throwIfNoEntry: false }) : undefined;
     return !own || (own.isFile() && own.size === 0);
   });
-  const mounts: Mount[] = paths.map((path) => ({ kind: 'ro-bind-try', source: path, path }));
+  // `/opt` is shown as it is, with the links in it.
+  const mounts: Mount[] = paths.map((path) => ({ kind: 'ro-bind-try', source: resolveRealOrParent(path), path: path.startsWith('/opt/') ? resolveRealOrParent(path) : path }));
   // The clients on Debian look there.
   if (paths.some((path) => path.startsWith('/run/')) && isLinkTo('/var/run', '/run')) mounts.push({ kind: 'symlink', source: '/run', path: '/var/run' });
   return mounts;

@@ -222,16 +222,25 @@ describe('P0 Critical Fixes', () => {
       await expect(sshClient.invokeTool('exec', { command: 'echo hi', timeoutMs: -5 })).rejects.toThrow(/finite positive/i);
       await expect(sshClient.invokeTool('exec', { command: 'echo hi', timeoutMs: Number.NaN })).rejects.toThrow(/finite positive/i);
 
-      // Output cap & streaming exec/chunk notifications
+      // Of a long output the beginning and the end are shown, and a listener gets the pieces of its own command
       const execRes = (await sshClient.invokeTool('exec', {
-        command: 'python3 -c "print(\'A\' * 5000)"',
+        command: 'python3 -c "print(\'A\' * 5000 + \'Z\')"',
         maxOutputBytes: 1024,
-        stream: true,
-      })) as { stdout: string; truncated: boolean; exitCode: number };
+      })) as { stdout: string; exitCode: number };
       expect(execRes.exitCode).toBe(0);
-      expect(execRes.truncated).toBe(true);
-      expect(execRes.stdout.length).toBeLessThanOrEqual(1024);
-      expect(notifications.some((n) => n.method === 'exec/chunk')).toBe(true);
+      expect(execRes.stdout).toMatch(/^A+\n\[Left out here: \d KB of \d KB, all in one line\. .*\]\nA+Z\n$/);
+      const pieces: [string, string] = ['', ''];
+      // One that reads gets nothing of what goes to the program that runs it
+      await sshClient.invokeTool('exec', { command: 'cat; echo out; echo err >&2' }, undefined, (piece, stream) => {
+        pieces[stream] += Buffer.from(piece).toString();
+      });
+      expect(pieces).toEqual(['out\n', 'err\n']);
+      expect(notifications).toEqual([]);
+
+      // A stop is answered once the command has ended there with what it had started
+      const stopper = new AbortController();
+      const stopped = sshClient.invokeTool('exec', { command: 'setsid sleep 300 & echo begun; sleep 300' }, stopper.signal, () => stopper.abort());
+      await expect(stopped).rejects.toMatchObject({ name: 'RemoteCommandError', hasEnded: true });
 
       // MCP spawn / send / close over SSH
       const mcpSpawned = (await sshClient.invokeTool('mcp_spawn', {

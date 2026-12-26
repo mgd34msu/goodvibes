@@ -1,8 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { copyFile, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { cloneFile, freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import type { UndoReason } from './boot-rollback.ts';
 import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './kept-database.ts';
 import type { KnownDatabase } from './known-databases.ts';
 import { normalizeVersion } from './program-places.ts';
@@ -19,6 +21,64 @@ export function isRegularNonSymlinkFile(filePath: string): boolean {
     return !st.isSymbolicLink() && st.isFile();
   } catch {
     return false;
+  }
+}
+
+/** The disk is too full for the copy. Nothing has been changed yet. */
+export class NoRoomForCopyError extends Error {
+  private readonly why: string;
+
+  constructor(folder: string, needed: number, free: number) {
+    const missing = `a copy of your data from before the update needs ${sizeText(needed)} in ${folder}, and ${sizeText(free)} are free, so ${sizeText(needed - free)} are missing`;
+    super(`There is not enough space on the disk: ${missing}.`);
+    this.name = 'NoRoomForCopyError';
+    this.why = `there is not enough space on the disk: ${missing}`;
+  }
+
+  /** Why `version`, which cannot start for it, has to go for now. */
+  in(version: string): UndoReason {
+    return { message: `${version} could not start: ${this.why}`, reason: this.why, needsRoom: true };
+  }
+}
+
+const sizeOf = (path: string): number => statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+
+/** What a copy of the database takes on a disk that cannot keep a file twice without taking space. What lies beside it is there twice for a moment. */
+export const copyNeeds = (path: string): number => sizeOf(path) + 2 * sizeOf(`${path}-wal`);
+
+/**
+ * What lies beside the database goes into it, as far as nobody reads it, and nobody else writes from then on. What is
+ * left there belongs to the copy as well, and cannot change: at most it still comes into the file, which says the same.
+ */
+function hold(db: Database): void {
+  db.exec('PRAGMA busy_timeout = 0;');
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // It is copied along.
+  }
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('BEGIN IMMEDIATE;');
+}
+
+/** The copy as a database in one file, whole on the disk. */
+async function finishCopy(path: string): Promise<void> {
+  const db = new Database(path);
+  try {
+    // As it is, it would need files beside it to be read.
+    db.exec('PRAGMA journal_mode = DELETE;');
+    db.query('SELECT count(*) FROM sqlite_master').get();
+  } finally {
+    db.close();
+  }
+  if (process.platform !== 'win32') {
+    try { chmodSync(path, 0o600); } catch { /* best-effort */ }
+  }
+  const file = await open(path, 'r+');
+  try {
+    await file.sync();
+  } finally {
+    await file.close();
   }
 }
 
@@ -45,8 +105,15 @@ export class DatabaseBackup {
     }
   }
 
-  /** Copies the database as it is now, if `isNeeded` says so of it. Nothing may be about to change it. */
-  make(meta: () => DatabaseBackupMeta, isNeeded: (db: Database) => boolean): boolean {
+  /**
+   * Copies the database as it is now, if `isNeeded` says so of it. Where the disk can keep a file twice that is done at
+   * once. Elsewhere all of it has to be written, and `whileWriting` is given that to carry out.
+   */
+  async make(
+    meta: () => DatabaseBackupMeta,
+    isNeeded: (db: Database) => boolean,
+    whileWriting: (write: () => Promise<void>) => Promise<void> = (write) => write(),
+  ): Promise<boolean> {
     const { path } = this.database;
     if (!isRegularNonSymlinkFile(path) || statSync(path).size === 0) return false;
     const unfinished = `${this.path}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
@@ -54,23 +121,50 @@ export class DatabaseBackup {
     try {
       db.exec('PRAGMA busy_timeout = 5000;');
       if (!isNeeded(db)) return false;
-      // One that a power cut has stopped would stay for good.
-      for (const file of readdirSync(dirname(path))) if (file.startsWith(`${basename(this.path)}.tmp.`)) unlinkSync(join(dirname(path), file));
-      db.exec(`VACUUM INTO '${unfinished.replaceAll("'", "''")}';`);
+      this.removeUnfinished();
+      hold(db);
+      const files = (): readonly string[] => (sizeOf(`${path}-wal`) > 0 ? ['', '-wal'] : ['']);
+      if (files().every((end) => cloneFile(`${path}${end}`, `${unfinished}${end}`))) {
+        await finishCopy(unfinished);
+      } else {
+        // Trying it has made the system forget that SQLite holds the file.
+        db.exec('ROLLBACK;');
+        this.removeUnfinished();
+        this.expectRoom();
+        await whileWriting(async () => {
+          hold(db);
+          for (const end of files()) await copyFile(`${path}${end}`, `${unfinished}${end}`);
+          await finishCopy(unfinished);
+        });
+      }
     } catch (err) {
-      try { unlinkSync(unfinished); } catch { /* It was not made */ }
+      this.removeUnfinished();
+      if (isDiskFull(err)) this.expectRoom();
       throw err;
     } finally {
       db.close();
-    }
-    if (process.platform !== 'win32') {
-      try { chmodSync(unfinished, 0o600); } catch { /* best-effort */ }
     }
     removeDatabaseBackup(this.path);
     renameSync(unfinished, this.path);
     syncDirectoryBestEffort(dirname(path));
     writeFileAtomic(this.metaPath, JSON.stringify(meta(), null, 2), { mode: 0o600, ensurePrivateParent: false });
     return true;
+  }
+
+  /** What a power cut has left would stay for good. */
+  private removeUnfinished(): void {
+    const folder = dirname(this.path);
+    for (const file of readdirSync(folder)) if (file.startsWith(`${basename(this.path)}.tmp.`)) unlinkSync(join(folder, file));
+  }
+
+  private expectRoom(): void {
+    const { path } = this.database;
+    const folder = dirname(path);
+    const needed = copyNeeds(path);
+    const isTooFull = (): boolean => (freeSpaceIn(folder) ?? Infinity) < needed;
+    // One of an earlier update is replaced anyway.
+    if (isTooFull()) this.drop();
+    if (isTooFull()) throw new NoRoomForCopyError(folder, needed, freeSpaceIn(folder) ?? 0);
   }
 
   drop(): void {

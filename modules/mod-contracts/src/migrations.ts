@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CONTRACTS_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_contracts (
@@ -140,7 +140,7 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_contracts_v1_baseline',
     checksumSource: `${MOD_CONTRACTS_V1_DDL}\n-- additive-v1:mod_contracts,mod_contract_attempts,mod_contract_proofs,idx_contract_attempts_session_id`,
     up(db: Database): void {
-      db.exec(MOD_CONTRACTS_V1_DDL);
+      runStatements(db, MOD_CONTRACTS_V1_DDL);
       const cCols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_contracts)').all().map((c) => c.name));
       const cMigrations: ReadonlyArray<readonly [string, string]> = [
         ['stakes', "TEXT NOT NULL DEFAULT 'high'"],
@@ -176,7 +176,7 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       }
 
       // Deduplicate any legacy duplicate session_id rows before enforcing atomic uniqueness via partial UNIQUE index
-      db.exec(`
+      runStatements(db, `
         UPDATE mod_contract_attempts
         SET session_id = NULL
         WHERE session_id IS NOT NULL
@@ -194,7 +194,7 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_contracts_v2_kanban_cards',
     checksumSource: MOD_CONTRACTS_V2_KANBAN_DDL,
     up(db: Database): void {
-      db.exec(MOD_CONTRACTS_V2_KANBAN_DDL);
+      runStatements(db, MOD_CONTRACTS_V2_KANBAN_DDL);
     },
   },
   {
@@ -235,7 +235,7 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_contracts_v7_pages',
     checksumSource: MOD_CONTRACTS_V7_PAGES_DDL,
     up(db: Database): void {
-      db.exec(MOD_CONTRACTS_V7_PAGES_DDL);
+      runStatements(db, MOD_CONTRACTS_V7_PAGES_DDL);
     },
   },
 ];

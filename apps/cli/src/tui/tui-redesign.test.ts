@@ -1122,8 +1122,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
 
       ctrl!.feedInput('/checkpoint list\r');
-      await flushMicrotasks();
-      await flushMicrotasks();
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Git Checkpoints'); i += 1) await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Git Checkpoints');
       expect(gridText(ctrl!)).toContain('Turn 1');
       ctrl!.feedInput('\x1b');
@@ -1300,7 +1299,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         } as unknown as GoodVibesClient,
       });
       expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.commit']);
-      expect(gitCalls[1]!.params['paths']).toEqual(['apps/cli/src/commands.ts', 'apps/cli/src/new-file.ts']);
+      expect(gitCalls[1]!.params['paths']).toEqual(['.']);
       expect(gitCalls[2]!.params['message']).toBe('Update apps files');
       expect(wqOut.join('')).toContain('Commit complete: abc1234 Update apps files');
       expect(gitExited).toBe(true);

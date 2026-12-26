@@ -19,7 +19,7 @@ import {
 } from '@goodvibes/judgment';
 import type { EventSink } from '@goodvibes/kernel';
 import { serverKeyPart } from '@goodvibes/policy';
-import { assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
 /** Which servers there is a key for. */
@@ -192,7 +192,7 @@ export class DecisionModel {
   async save(input: DecisionModelInput): Promise<ReadonlyMap<string, unknown>> {
     const { main, fallbacks, lowStakes } = input;
     const targets = [...(main ? [main] : []), ...(fallbacks ?? []), ...(lowStakes ? [lowStakes] : [])];
-    for (const { address } of targets) if (address.trim()) await checkAddress(address.trim());
+    await Promise.all(targets.map(({ address }) => address.trim()).filter(Boolean).map(checkAddress));
     if (fallbacks?.some(({ address }) => !address.trim())) throw new Error('A fallback has no address.');
 
     const changed = new Map<string, unknown>([
@@ -295,7 +295,8 @@ export class DecisionModel {
   }
 }
 
+/** A name that nobody knows at the moment is no reason to refuse the address: each question looks it up and checks it again. */
 export async function checkAddress(address: string): Promise<void> {
   if (!isWebAddress(address) || new URL(address).search || new URL(address).hash) throw new Error(`"${address}" is not a web address. Example: http://localhost:8080`);
-  await assertSafeServiceBaseUrlResolved(address, 'the address of a decision model');
+  await assertSafeServiceBaseUrlResolved(address, 'the address of a decision model', ONLY_TO_SAVE);
 }

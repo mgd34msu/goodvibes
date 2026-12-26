@@ -173,8 +173,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const personalHtml = renderToStaticMarkup(
       <PersonalView client={null} state={state} onNotify={noop} />,
     );
-    expect(personalHtml).toContain('Personal Operations');
-    expect(personalHtml).toContain('ICS Calendar Subscriptions');
-    expect(personalHtml).toContain('Subscribe ICS Feed');
+    expect(personalHtml).toContain('Calendar Feeds');
+    expect(personalHtml).toContain('Follow Feed');
   });
 });

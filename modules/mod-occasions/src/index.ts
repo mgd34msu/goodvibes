@@ -12,7 +12,7 @@ import {
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { ChangeNotice, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { ChangeNotice, runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_OCCASIONS_V1_DDL = `
   ${MOD_OCCASIONS_DDL}
@@ -78,7 +78,7 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_occasions_v1_baseline',
     checksumSource: `${MOD_OCCASIONS_V1_DDL}\n-- additive-v1:action_kind,subject_attribution,recipient_name`,
     up(db: Database): void {
-      db.exec(MOD_OCCASIONS_V1_DDL);
+      runStatements(db, MOD_OCCASIONS_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_occasions)').all().map((c) => c.name));
       if (!cols.has('action_kind')) db.exec("ALTER TABLE mod_occasions ADD COLUMN action_kind TEXT NOT NULL DEFAULT 'remember-only'");
       if (!cols.has('subject_attribution')) db.exec("ALTER TABLE mod_occasions ADD COLUMN subject_attribution TEXT NOT NULL DEFAULT 'unattributed'");
@@ -90,7 +90,7 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_occasions_v2_judge_the_owners_dates_again',
     checksumSource: MOD_OCCASIONS_V2_SQL,
     up(db: Database): void {
-      db.exec(MOD_OCCASIONS_V2_SQL);
+      runStatements(db, MOD_OCCASIONS_V2_SQL);
     },
   },
   {
@@ -98,7 +98,7 @@ const MOD_OCCASIONS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_occasions_v3_remember_who_set_the_subject',
     checksumSource: MOD_OCCASIONS_V3_SQL,
     up(db: Database): void {
-      db.exec(MOD_OCCASIONS_V3_SQL);
+      runStatements(db, MOD_OCCASIONS_V3_SQL);
     },
   },
 ];

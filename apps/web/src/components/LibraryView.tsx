@@ -503,7 +503,7 @@ export function LibraryView(props: {
                         <ArrowLeft size={13} /> Back
                       </button>
                     </div>
-                    <KnowledgeEntry client={client} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
+                    <KnowledgeEntry client={client} isConnected={state.connection === 'connected'} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
                   </>
                 )}
                 <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>

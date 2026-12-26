@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { open, readdir, readFile, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
 
 export interface RecordFile {
   readonly path: string;
@@ -17,7 +18,7 @@ export function isMissing(err: unknown): boolean {
 
 export async function recordFile(path: string): Promise<RecordFile | undefined> {
   try {
-    const { size, mtimeMs, ino } = await stat(path);
+    const { size, mtimeMs, ino } = await inBackground(() => stat(path));
     return { path, size, changedAt: mtimeMs, inode: ino };
   } catch (err) {
     if (isMissing(err)) return undefined;
@@ -29,7 +30,7 @@ export async function recordFile(path: string): Promise<RecordFile | undefined> 
 export async function filesBelow(folder: string, isWanted: (name: string) => boolean): Promise<readonly RecordFile[]> {
   let entries;
   try {
-    entries = await readdir(folder, { withFileTypes: true });
+    entries = await inBackground(() => readdir(folder, { withFileTypes: true }));
   } catch (err) {
     if (isMissing(err)) return [];
     throw err;
@@ -55,8 +56,8 @@ export interface SourceFolder {
 /** A folder by its real path; `undefined` when it is not there. */
 export async function sourceFolder(program: string, folder: string): Promise<SourceFolder | undefined> {
   try {
-    const path = await realpath(folder);
-    const { ino, birthtimeNs } = await stat(path, { bigint: true });
+    const path = await inBackground(() => realpath(folder));
+    const { ino, birthtimeNs } = await inBackground(() => stat(path, { bigint: true }));
     const source = createHash('sha256').update([program, path, ino, birthtimeNs].join('\n')).digest('hex').slice(0, 16);
     return { path, source };
   } catch (err) {
@@ -68,6 +69,18 @@ export async function sourceFolder(program: string, folder: string): Promise<Sou
 const NEW_LINE = 10;
 const READ_BYTES = 1024 * 1024;
 const TAIL_BYTES = 64;
+
+/** Has a file open for as long as `read` needs it. */
+function withFile<T>(path: string, read: (file: FileHandle) => Promise<T>): Promise<T> {
+  return inBackground(async () => {
+    const file = await open(path, 'r');
+    try {
+      return await read(file);
+    } finally {
+      await file.close();
+    }
+  });
+}
 
 async function bytesAt(file: FileHandle, position: number, length: number): Promise<Buffer> {
   const { buffer, bytesRead } = await file.read(Buffer.allocUnsafe(length), 0, length, position);
@@ -86,32 +99,26 @@ export interface LinePlace {
 }
 
 /** Whether a file still has the same content up to there, so that reading can go on. */
-export async function goesOnFrom(path: string, place: LinePlace): Promise<boolean> {
-  const file = await open(path, 'r');
-  try {
-    return (await tailBefore(file, place.offset)).equals(place.tail);
-  } finally {
-    await file.close();
-  }
+export function goesOnFrom(path: string, place: LinePlace): Promise<boolean> {
+  return withFile(path, async (file) => (await tailBefore(file, place.offset)).equals(place.tail));
 }
 
 /**
  * Hands over the complete lines from `start` on, in pieces of the file; `after` is called behind each
  * piece with how far it went. What stands behind the last line break is still being written.
  */
-export async function readLines(
+export function readLines(
   path: string,
   start: number,
   onLine: (line: Buffer) => void,
   after: (place: LinePlace) => void,
 ): Promise<void> {
-  const file = await open(path, 'r');
-  try {
+  return withFile(path, async (file) => {
     let offset = start;
     let position = start;
     /** What is read of a line that has not ended yet. */
     let begun: Buffer[] = [];
-    for (;;) {
+    while (!isThreadEnding()) {
       const piece = await bytesAt(file, position, READ_BYTES);
       if (piece.length === 0) return;
       position += piece.length;
@@ -127,14 +134,12 @@ export async function readLines(
       begun = from < bytes.length ? [bytes.subarray(from)] : [];
       after({ offset, tail: await tailBefore(file, offset) });
     }
-  } finally {
-    await file.close();
-  }
+  });
 }
 
 /** The lines of a file that was packed once it was finished. */
 export async function packedLines(path: string): Promise<readonly Buffer[]> {
-  const bytes = await Bun.zstdDecompress(await readFile(path));
+  const bytes = await inBackground(async () => Bun.zstdDecompress(await readFile(path)));
   const lines: Buffer[] = [];
   for (let from = 0; from < bytes.length;) {
     const end = bytes.indexOf(NEW_LINE, from);
@@ -152,8 +157,7 @@ export function isPacked(path: string): boolean {
 /** The first line of a file; `undefined` when it has none yet. */
 export async function firstLine(path: string): Promise<string | undefined> {
   if (isPacked(path)) return (await packedLines(path))[0]?.toString('utf8');
-  const file = await open(path, 'r');
-  try {
+  return withFile(path, async (file) => {
     const pieces: Buffer[] = [];
     for (let position = 0; position < READ_BYTES;) {
       const piece = await bytesAt(file, position, TAIL_BYTES * 1024);
@@ -164,7 +168,5 @@ export async function firstLine(path: string): Promise<string | undefined> {
       position += piece.length;
     }
     return undefined;
-  } finally {
-    await file.close();
-  }
+  });
 }

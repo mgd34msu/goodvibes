@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import type { StoredConversation, StoredConversations } from '@goodvibes/driver-core';
-import { rest } from '@goodvibes/sandbox';
+import { endThread, rest, startThread } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
 
@@ -35,17 +35,14 @@ function storedMessage(value: unknown): ClaudeStoredMessage | undefined {
   };
 }
 
-/**
- * Asks the thread, which was made to answer each kind of request in the form that belongs to it. It ends by itself after
- * that: Bun takes the whole service down when a thread is ended that Bun still reads a file for.
- */
+/** Asks the thread, which was made to answer each kind of request in the form that belongs to it. */
 function askWorker<K extends keyof HistoryQuestions>(
   kind: K,
   request: HistoryQuestions[K]['ask'],
   env: Readonly<Record<string, string>>,
   onPart?: (messages: StoredConversation['messages']) => void,
 ): Promise<HistoryQuestions[K]['answer']> {
-  const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
+  const worker = startThread(workerFile(), { env: { ...env } });
   return new Promise<HistoryQuestions[K]['answer']>((resolve, reject) => {
     const fail = (why = ''): void => reject(new Error(why || 'Claude Code\'s stored conversations could not be read'));
     worker.onmessage = ({ data }: MessageEvent<HistoryAnswer>) => {
@@ -61,7 +58,7 @@ function askWorker<K extends keyof HistoryQuestions>(
     worker.onerror = (event) => fail(event.message);
     worker.addEventListener('close', () => fail());
     worker.postMessage({ kind, ...request });
-  });
+  }).finally(() => { void endThread(worker); });
 }
 
 export async function readClaudeHistory(

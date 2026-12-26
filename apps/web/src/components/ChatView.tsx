@@ -102,6 +102,7 @@ import {
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -151,6 +152,9 @@ const ProgramSignInDialog = lazy(() =>
 );
 const SecretPromptCard = lazy(() =>
   import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
+);
+const KeptDictations = lazy(() =>
+  import('./KeptDictations.tsx').then((m) => ({ default: m.KeptDictations })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -403,6 +407,10 @@ export function ChatView(props: {
     wakePhrase,
     wakeState,
     wakeDetail,
+    language: spokenLanguage,
+    keptDictations,
+    readDesktopDictations,
+    addSpoken,
     toggleVoiceInput,
     bargeInSpeech,
     speakMessage,
@@ -1313,13 +1321,7 @@ export function ChatView(props: {
         redactForExport: true,
       });
       const blob = new Blob([res.content], { type: format === 'json' ? 'application/json' : 'text/markdown' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported ${format.toUpperCase()} transcript`, 'success');
+      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, `Exported ${format.toUpperCase()} transcript`);
     } catch (err) {
       notifyRpcErr(err);
     }
@@ -2016,6 +2018,18 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {keptDictations.length > 0 && (
+          <Suspense fallback={null}>
+            <KeptDictations
+              dictations={keptDictations}
+              client={client}
+              language={spokenLanguage}
+              onText={addSpoken}
+              onNotify={onNotify}
+              onDesktopChange={readDesktopDictations}
+            />
+          </Suspense>
+        )}
         {elsewhere !== undefined && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>

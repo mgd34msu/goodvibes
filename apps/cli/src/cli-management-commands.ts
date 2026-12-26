@@ -360,6 +360,8 @@ export async function handleDoctorCommand(input: {
     return 0;
   }
 
+  // Now, with the look at where it runs: the check of a large database takes a while.
+  const holder = discovery ? null : homeHolder(dataDir);
   const containmentCaps = detectContainmentCapabilities();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
@@ -478,12 +480,11 @@ export async function handleDoctorCommand(input: {
     const acpPresetSummary = acpPresets
       .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
       .join(', ');
-    const holder = discovery ? null : homeHolder(dataDir);
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,

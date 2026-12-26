@@ -295,7 +295,7 @@ export function handleTerminalEvent(
       }
     } else if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       const nextIdx = up
         ? Math.max(0, cur - 3)
@@ -989,7 +989,7 @@ export function handleTerminalEvent(
     }
     if (tui.modal.kind === 'shortcuts') {
       const { cols, rows } = tui.getSize();
-      const { maxScroll } = measureShortcutsModalScroll(cols, rows);
+      const { maxScroll } = measureShortcutsModalScroll(cols, rows, tui.keybindings);
       const cur = Math.max(0, Math.min(maxScroll, tui.modal.selectedIndex));
       if (nav === 'choose' || ev.char === '?' || ev.char === 'q') {
         actions.closeModal(null);
@@ -1127,10 +1127,13 @@ export function handleTerminalEvent(
       return;
     }
     const files = shownFilesOnTheWay(tui);
+    const command = tui.typedCommands.get(tui.activeSessionId);
     if (files) {
       files.stop();
     } else if (isTurnRunning(tui)) {
       stopActiveSession(tui, actions.setTransientStatus);
+    } else if (command) {
+      command.stop();
     } else if (!tui.composer.isEmpty()) {
       tui.composer.clear();
       actions.renderNow();
@@ -1193,8 +1196,8 @@ export function handleTerminalEvent(
       return;
     }
     const waiting = shownWaiting(tui)?.stops;
-    if (waiting) {
-      for (const callId of waiting.callIds) tui.client.stopCall(callId);
+    if (waiting?.key.key === 'esc') {
+      waiting.run();
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1644,6 +1647,7 @@ export function handleDaemonEvent(
 
   if (env.event.type === 'session.deleted') {
     const deletedId = env.event.sessionId ?? env.sessionId;
+    tui.typedCommands.get(deletedId)?.stop();
     if (deletedId === tui.activeSessionId) {
       resetMidStreamBuffers(tui);
       tui.resolvingApprovalIds.clear();

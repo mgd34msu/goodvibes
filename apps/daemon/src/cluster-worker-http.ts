@@ -1,4 +1,7 @@
 /** Requests to a machine whose access token was set by hand, which need no link between the machines. */
+import { randomBytes } from 'node:crypto';
+import { freemem } from 'node:os';
+import { MAX_RPC_BODY_BYTES, MAX_RPC_CALL_BYTES, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import type { ClusterNodeRecord } from '@goodvibes/mod-cluster';
 import {
   isCloudMetadataHost,
@@ -8,6 +11,10 @@ import {
   resolveSafeServiceDestination,
   wasNeverSent,
 } from '@goodvibes/sandbox';
+
+const PART_BYTES = 512 * 1024;
+
+const megabytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
 
 /** Calls a method there and returns its result. */
 export async function postToWorker(request: {
@@ -22,7 +29,7 @@ export async function postToWorker(request: {
   readonly lost: () => Error;
 }): Promise<unknown> {
   const { node, token, method, params, signal, unreached, lost } = request;
-  let url: URL;
+  let base: string;
   let addresses: readonly string[];
   try {
     const resolved = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`);
@@ -36,26 +43,58 @@ export async function postToWorker(request: {
         );
       }
     }
-    url = new URL(`${resolved.url.origin}${resolved.url.pathname.replace(/\/+$/, '')}/api/rpc`);
+    base = `${resolved.url.origin}${resolved.url.pathname.replace(/\/+$/, '')}`;
     addresses = resolved.addresses;
   } catch (err) {
     throw unreached(err);
   }
   if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
-  const resp = await pinnedHttpRequestAnyAddress(url, addresses, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify({ method, params }),
-    signal,
-  }).catch((err: unknown) => {
+  const post = (path: string, body: string | Uint8Array, contentType: string, isOpenEnded?: true): Promise<Response> =>
+    pinnedHttpRequestAnyAddress(new URL(`${base}${path}`), addresses, {
+      method: 'POST', headers: { 'content-type': contentType, authorization: `Bearer ${token}` }, body, signal, isOpenEnded,
+    });
+
+  const refusesToken = (): Error => new Error(`${node.label} does not accept the access token stored for it here.`);
+
+  /** Sends a call that does not fit into one request in parts, and returns what stands for it. */
+  const sendParts = async (call: Uint8Array): Promise<string> => {
+    const tooLong = (limit: number, isOlder: boolean): Error => new Error(
+      `${node.label}${isOlder ? ' runs an earlier version of GoodVibes, which' : ''} takes at most ${limit / (1024 * 1024)} MB at once over its access token, `
+      + `and this has ${megabytes(call.byteLength)} MB. ${isOlder ? 'Update GoodVibes there.' : 'Link the two machines, which has no such limit.'}`,
+    );
+    if (call.byteLength > MAX_RPC_CALL_BYTES) throw tooLong(MAX_RPC_CALL_BYTES, false);
+    const id = randomBytes(24).toString('base64url');
+    const count = Math.ceil(call.byteLength / PART_BYTES);
+    for (let part = 0; part < count; part += 1) {
+      const path = `${RPC_PARTS_PATH}?${new URLSearchParams({ id, part: String(part), of: String(count) }).toString()}`;
+      const { status, body, ok } = await post(path, call.subarray(part * PART_BYTES, (part + 1) * PART_BYTES), 'application/octet-stream');
+      await body?.cancel();
+      if (status === 404 || status === 405) throw tooLong(MAX_RPC_BODY_BYTES, true);
+      if (status === 401) throw refusesToken();
+      if (!ok) throw new Error(`${node.label} answered with HTTP ${status}.`);
+    }
+    return JSON.stringify({ parts: { id, count } });
+  };
+
+  let body = JSON.stringify({ method, params });
+  if (Buffer.byteLength(body, 'utf8') > MAX_RPC_BODY_BYTES) {
+    // Nothing runs there before it is whole.
+    body = await sendParts(new TextEncoder().encode(body)).catch((err: unknown) => { throw unreached(err); });
+  }
+  const resp = await post('/api/rpc', body, 'application/json', true).catch((err: unknown) => {
     // Another machine may only take the work over when this one never got it, or it would be done twice.
     throw wasNeverSent(err) ? unreached(err) : lost();
   });
-  if (resp.status === 401) throw unreached(new Error(`Cluster worker "${node.id}" returned HTTP 401`));
-  if (!resp.ok) throw new Error(`Cluster worker "${node.id}" returned HTTP ${resp.status}`);
+  if (resp.status === 401) throw unreached(refusesToken());
+  if (!resp.ok) {
+    const refusal = await readBoundedJsonStrict(resp, 64 * 1024, 'Cluster workflow step response').catch(() => undefined);
+    const reason = refusal && typeof refusal === 'object' && 'message' in refusal ? refusal.message : undefined;
+    throw new Error(typeof reason === 'string' && reason ? reason : `${node.label} answered with HTTP ${resp.status}.`);
+  }
   let answer: unknown;
   try {
-    answer = await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Cluster workflow step response');
+    // What it has written may have any length that this machine has the memory for.
+    answer = await readBoundedJsonStrict(resp, freemem() / 4, 'Cluster workflow step response');
   } catch {
     throw lost();
   }

@@ -38,7 +38,7 @@ import {
   type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
-import { readAddedTurns } from './added-turns.ts';
+import { hasGoneOn, readAddedTurns } from './added-turns.ts';
 import {
   CodexAppServer,
   CodexRefusalError,
@@ -63,6 +63,8 @@ import { answerCodexRequest } from './requests.ts';
 import { CodexRunningWork } from './running-work.ts';
 import { serverNeedingSignIn, ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
 import { canShortenInBackground, shorteningSettings } from './shortening.ts';
+import { CodexThreadHold, hasSessionHooks } from './thread-hold.ts';
+import { hasStoredValues, recordOf } from './thread-record.ts';
 import { CodexTurn, type CodexTurnEnd } from './turn.ts';
 import { CodexTurnUsage } from './turn-usage.ts';
 import { CodexAccountLimits } from './usage-limits.ts';
@@ -88,6 +90,8 @@ export interface CodexConversationInput {
   /** Someone other than the user writes in this session. */
   readonly isNonOwner: boolean;
   readonly permissions: CodexPermissions;
+  /** The folder in which Codex keeps its threads. */
+  readonly home: string;
 }
 
 export class CodexConversation implements DriverSession {
@@ -113,6 +117,19 @@ export class CodexConversation implements DriverSession {
   private offerRead: Promise<void> = Promise.resolve();
   /** The speed this session has set for the thread, which keeps it. */
   private tier: string | undefined;
+  private shortening: Fields = {};
+  private readonly hold = new CodexThreadHold(
+    async () => {
+      await this.askAside('thread/unsubscribe', { threadId: this.threadId });
+      this.knownTurns.letGo();
+    },
+    () => this.takeUp(),
+  );
+  /** Said by Codex. The user's hooks for the beginning or the end of a session would run again and again. */
+  private hasNoSessionHooks = false;
+  /** Only the open thread has these: an approval for the session, and values a script of Codex has put aside. */
+  private hasSessionApproval = false;
+  private hasStoredValues = false;
   /** The conversation before this session, as text for the first message. */
   private handoffPrefix = '';
   /** An earlier conversation could not be reopened, and the user was not told yet. */
@@ -124,6 +141,7 @@ export class CodexConversation implements DriverSession {
   private turn: CodexTurn | undefined;
   /** Servers that need a sign-in, which the user was not told yet. */
   private readonly serversToTell = new Set<string>();
+  private readonly toldServers = new Set<string>();
   private readonly serverSignIns = new ServerSignInEnds();
   /** Rejects when Codex is gone. */
   private readonly gone = Promise.withResolvers<never>();
@@ -180,28 +198,25 @@ export class CodexConversation implements DriverSession {
     const request: CodexRequest = (method, params) => this.server.request(method, params);
     const userConfig = readCodexConfig(request, sessionOpts.cwd);
     this.offerRead = readCodexModels(request, userConfig).then((offer) => { this.offer = offer; }, () => {});
-    const shortening = canShortenInBackground(about?.['userAgent']) ? shorteningSettings(await userConfig) : {};
+    void this.askAside('hooks/list', { cwds: [sessionOpts.cwd] }).then((hooks) => { this.hasNoSessionHooks = !hasSessionHooks(hooks); }, () => {});
+    if (canShortenInBackground(about?.['userAgent'])) this.shortening = shorteningSettings(await userConfig);
     const { resumeSessionId } = sessionOpts;
     let opened: Fields | undefined;
     let isReopened = false;
     if (resumeSessionId) {
       try {
-        opened = await this.openThread('thread/resume', { threadId: resumeSessionId, excludeTurns: true }, shortening);
+        opened = await this.reopenThread(resumeSessionId);
         isReopened = true;
       } catch (err) {
         // A new thread, begun below with the history as text, only when Codex no longer has this one:
         // while another Codex writes in it, or when Codex has ended, that would part the conversation.
         if (!(err instanceof CodexRefusalError)) throw err;
-        if (IS_WRITTEN_IN.test(err.message)) {
-          throw new Error(`This conversation is open in another Codex. Close it there, then send the message again. Codex says: ${err.message}`);
-        }
       }
     }
-    if (!isReopened) opened = await this.openThread('thread/start', {}, shortening);
+    if (!isReopened) opened = await this.openThread('thread/start', {});
     const thread = record(opened?.['thread']);
     this.threadId = String(thread?.['id'] ?? opened?.['threadId'] ?? (isReopened ? resumeSessionId : sessionOpts.sessionId));
-    this.threadModel = words(opened?.['model']) ?? words(thread?.['model'])
-      ?? (sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined);
+    this.threadModel = modelIn(opened) ?? (sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined);
     // A reopened thread has the history already.
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
     this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
@@ -211,20 +226,26 @@ export class CodexConversation implements DriverSession {
     }
   }
 
+  /** Throws Codex' refusal when it no longer has the thread. */
+  private async reopenThread(threadId: string): Promise<Fields | undefined> {
+    try {
+      return await this.openThread('thread/resume', { threadId, excludeTurns: true });
+    } catch (err) {
+      if (!(err instanceof CodexRefusalError) || !IS_WRITTEN_IN.test(err.message)) throw err;
+      throw new Error(`This conversation is open in another Codex. Close it there, then send the message again. Codex says: ${err.message}`);
+    }
+  }
+
   /**
    * Codex refuses to leave out a server that is no longer in its settings. Which one that is it says in
    * its error, and otherwise it is asked again without any.
    */
-  private async openThread(
-    method: 'thread/start' | 'thread/resume',
-    which: Fields,
-    shortening: Fields,
-  ): Promise<Fields | undefined> {
+  private async openThread(method: 'thread/start' | 'thread/resume', which: Fields): Promise<Fields | undefined> {
     const { sessionOpts } = this.input;
     let leftOut = (sessionOpts.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'codex', name }));
     for (;;) {
       try {
-        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut, shortening) }));
+        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut) }));
       } catch (err) {
         if (leftOut.length === 0 || !(err instanceof CodexRefusalError)) throw err;
         const others = leftOut.filter((name) => !err.message.includes(name));
@@ -233,12 +254,12 @@ export class CodexConversation implements DriverSession {
     }
   }
 
-  private threadSettings(leftOut: readonly string[], shortening: Fields) {
+  private threadSettings(leftOut: readonly string[]) {
     const { sessionOpts, level, isNonOwner, permissions } = this.input;
-    const model = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
+    const model = this.model ? normalizeCodexModelId(this.model) : undefined;
     const mcpServers = isNonOwner ? {} : serverSettings(sessionOpts.mcpServers);
     const mcpServerIds = Object.keys(mcpServers);
-    const config = { ...serverConfig(mcpServers, leftOut), ...shortening };
+    const config = { ...serverConfig(mcpServers, leftOut), ...this.shortening };
     return {
       cwd: sessionOpts.cwd,
       // All sent, so that the user's own Codex settings never give a thread more than the level does.
@@ -257,6 +278,29 @@ export class CodexConversation implements DriverSession {
       ...(model ? { model } : {}),
       ...(Object.keys(config).length > 0 ? { config } : {}),
     };
+  }
+
+  // --- The thread between two messages -----------------------------------------------------------
+
+  /** Nothing is at work in the thread, and it can be opened again as it was. */
+  private letGo(): void {
+    const isIdle = (): boolean => this.isAlive() && !this.turn && !this.goal.isActive && !this.hasBackgroundWork();
+    this.hold.letGo(async () => {
+      if (!isIdle() || !this.hasNoSessionHooks || this.hasSessionApproval || this.hasStoredValues) return false;
+      const path = await recordOf(this.input.home, this.threadId);
+      if (path === undefined) return false;
+      this.hasStoredValues = await hasStoredValues(path);
+      return isIdle() && !this.hasStoredValues;
+    });
+  }
+
+  private async takeUp(): Promise<void> {
+    const opened = await this.reopenThread(this.threadId);
+    this.threadModel = modelIn(opened) ?? this.threadModel;
+    this.tier = undefined;
+    // What Codex used there meanwhile is not this session's.
+    this.turnUsage.reset();
+    this.knownTurns.takenUp();
   }
 
   // --- What the session is -----------------------------------------------------------------------
@@ -279,15 +323,19 @@ export class CodexConversation implements DriverSession {
 
   async readAdded(): Promise<AddedMessages | undefined> {
     if (!this.isAlive() || this.turn) return undefined;
+    const { threadId, input: { home, sessionOpts: { cwd } } } = this;
     const ofTurns = idsOfTurns(this.turnPoints);
-    return this.knownTurns.read((known, isOurs) => readAddedTurns({
-      ask: (method, params) => this.server.request(method, params),
-      threadId: this.threadId,
-      cwd: this.input.sessionOpts.cwd,
-      known,
-      readAt: Date.now(),
-      isKnown: (id) => isOurs(id) || ofTurns.has(id),
-    }));
+    return this.knownTurns.read(async (known, isOurs) => {
+      if (this.hold.isLetGo && !(await hasGoneOn(home, threadId, known))) return { messages: [], unfinished: [], position: known };
+      return readAddedTurns({
+        ask: (method, params) => this.server.request(method, params),
+        threadId,
+        cwd,
+        known,
+        readAt: Date.now(),
+        isKnown: (id) => isOurs(id) || ofTurns.has(id),
+      });
+    });
   }
 
   noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
@@ -312,6 +360,7 @@ export class CodexConversation implements DriverSession {
     } catch {
       // Its own affair.
     }
+    this.letGo();
   }
 
   private assertOpen(): void {
@@ -403,6 +452,11 @@ export class CodexConversation implements DriverSession {
     try {
       // A message that came into such a turn would end with it.
       if (this.ownTurnStopped) await doneOrAborted(this.ownTurnStopped, turn.over.signal);
+      await doneOrAborted(this.hold.take(), turn.over.signal);
+      if (turn.stopping) {
+        this.settle(turn, turn.stopping.as);
+        return;
+      }
       if (isCompaction) {
         await request('thread/compact/start', { threadId: this.threadId });
         return;
@@ -429,6 +483,8 @@ export class CodexConversation implements DriverSession {
       if (error instanceof CodexRefusalError) {
         this.handoffPrefix = earlier;
         turn.tell(() => { callbacks.onPromptRefused?.(); });
+        // Codex no longer has the thread: the next message begins a new one, with the history as text.
+        if (this.hold.isLetGo) await this.endProgram({ as: error });
       }
       if (!this.isClosed) this.settle(turn, turn.stopping?.as ?? error);
     }
@@ -492,6 +548,7 @@ export class CodexConversation implements DriverSession {
     this.knownTurns.isAtEnd();
     turn.settle(end);
     if (this.hasBackgroundWork()) this.onWorkChanged();
+    else this.letGo();
   }
 
   /** Codex begins the next turn for its goal at once, or not at all, as in plan mode. */
@@ -599,6 +656,7 @@ export class CodexConversation implements DriverSession {
 
   private onServerEnd(): void {
     this.gone.reject(new Error('Codex ended before the sign-in was finished. Start it again.'));
+    this.hold.noteClosed();
     if (this.isClosed) return;
     this.work.clear();
     const gone = stopChildGracefully(this.input.program, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
@@ -670,6 +728,7 @@ export class CodexConversation implements DriverSession {
     // The first turn can hold the history before it as text, which must stay.
     if (!first || index === 0) return false;
     try {
+      await this.hold.take();
       await this.askAside('thread/revert', { threadId: this.threadId, beforeTurnId: first.nativeId });
     } catch {
       // An older Codex, or a thread it stored in its old format: the caller starts again.
@@ -679,6 +738,7 @@ export class CodexConversation implements DriverSession {
     this.knownTurns.wentBackTo(this.turnPoints.at(-1)?.nativeId);
     this.completedTurns = first.completedBefore;
     this.turnUsage.reset();
+    this.letGo();
     return true;
   }
 
@@ -688,8 +748,10 @@ export class CodexConversation implements DriverSession {
     const name = words(params['name']);
     // One of GoodVibes' servers is signed in to in GoodVibes.
     if (!name || this.input.sessionOpts.mcpServers?.some(({ id }) => id === name)) return;
-    if (serverNeedingSignIn(params)) this.serversToTell.add(name);
-    else this.serversToTell.delete(name);
+    if (!serverNeedingSignIn(params)) this.serversToTell.delete(name);
+    else if (!this.toldServers.has(name)) this.serversToTell.add(name);
+    // Codex says how its servers are each time a thread is opened.
+    if (params['status'] === 'ready') this.toldServers.delete(name);
     this.tellServers();
   }
 
@@ -697,17 +759,24 @@ export class CodexConversation implements DriverSession {
   private tellServers(): void {
     const { turn } = this;
     if (!turn || this.input.isNonOwner) return;
-    for (const name of this.serversToTell) turn.tell((callbacks) => { callbacks.onServerNeedsSignIn?.(name); });
+    for (const name of this.serversToTell) {
+      turn.tell((callbacks) => { callbacks.onServerNeedsSignIn?.(name); });
+      this.toldServers.add(name);
+    }
     this.serversToTell.clear();
   }
 
   signInToServer(name: string, remote: boolean): SignInRun | undefined {
     if (!this.isAlive()) return undefined;
     const { server, serverSignIns: ends, threadId } = this;
-    return (stage) => Promise.race([signInToCodexServer({ server, ends, name, threadId, remote }, stage), this.gone.promise]);
+    return (stage) => Promise.race([
+      this.hold.take().then(() => signInToCodexServer({ server, ends, name, threadId, remote }, stage)),
+      this.gone.promise,
+    ]);
   }
 
   async reconnectServer(): Promise<void> {
+    this.toldServers.clear();
     if (this.isAlive()) await this.askAside('config/mcpServer/reload', {});
   }
 
@@ -728,6 +797,7 @@ export class CodexConversation implements DriverSession {
           level,
           helperName: isHelper ? this.work.helperName(inThread) : undefined,
           changedFiles: turn.changedFiles,
+          onSessionApproval: () => { this.hasSessionApproval = true; },
         }
       : undefined);
     this.server.answer(id, method, result);
@@ -758,6 +828,7 @@ export class CodexConversation implements DriverSession {
       return;
     }
     this.goal.note(method, params);
+    if (method === 'thread/closed') this.hold.noteClosed();
     const turnId = turnOf(params);
     if (method === 'turn/started' && turnId) {
       this.knownTurns.began(turnId);
@@ -840,6 +911,9 @@ function serverConfig(servers: Fields, leftOut: readonly string[]): Fields {
   }
   return Object.fromEntries(leftOut.map((name) => [`mcp_servers.${name}.enabled`, false]));
 }
+
+/** The model of a thread that was just opened. */
+const modelIn = (opened: Fields | undefined): string | undefined => words(opened?.['model']) ?? words(record(opened?.['thread'])?.['model']);
 
 /** The thread a message of Codex is about, wherever it names it. */
 function threadOf(params: Fields): string | undefined {

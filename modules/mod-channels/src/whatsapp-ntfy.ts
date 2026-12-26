@@ -152,17 +152,17 @@ export async function sendWhatsAppMessage(params: {
 }): Promise<Sent> {
   const accessToken = params.accessToken.trim();
   if (!accessToken || isUnresolvedSecretValue(accessToken)) {
-    throw new Error('WhatsApp accessToken is missing, malformed, or contains an unresolved secret reference');
+    throw new Error('The saved token for WhatsApp is not one (WHATSAPP_ACCESS_TOKEN).');
   }
   const fetchImpl = params.fetchImpl ?? fetch;
   const phoneId = params.phoneNumberId.trim();
   if (!/^\d{1,32}$/.test(phoneId)) {
-    throw new Error('Invalid WhatsApp phoneNumberId: expected 1-32 numeric digits');
+    throw new Error('The ID of your WhatsApp number has only digits. Meta shows it beside the number.');
   }
   const recipient = params.to.trim();
   const normalizedRecipient = normalizeWhatsAppPhone(recipient);
   if (!recipient || recipient === '*' || !/^\d{5,20}$/.test(normalizedRecipient)) {
-    throw new Error('Invalid WhatsApp recipient target: wildcard "*" is inbound-only; expected a numeric phone number');
+    throw new Error('There is no phone number to send this to.');
   }
   const canonicalTo = recipient.startsWith('+') ? `+${normalizedRecipient}` : normalizedRecipient;
   const url = `https://graph.facebook.com/v20.0/${phoneId}/messages`;
@@ -212,7 +212,7 @@ export async function publishNtfy(params: {
 }): Promise<Sent & { /** The number ntfy gave it. */ readonly id?: string | undefined }> {
   const accessToken = params.accessToken?.trim();
   if (accessToken && isUnresolvedSecretValue(accessToken)) {
-    throw new Error('ntfy accessToken is malformed or contains an unresolved secret reference');
+    throw new Error('The saved token for ntfy is not one (NTFY_ACCESS_TOKEN).');
   }
   const fetchImpl = params.fetchImpl ?? fetch;
   // Always enforce synchronous SSRF validation even with injected fetchImpl; add DNS check when live or dnsLookupFn supplied
@@ -317,7 +317,7 @@ export class NtfySubscriber {
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();
     if (accessToken && isUnresolvedSecretValue(accessToken)) {
-      throw new Error('ntfy accessToken is malformed or contains an unresolved secret reference');
+      throw new Error('The saved token for ntfy is not one (NTFY_ACCESS_TOKEN).');
     }
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const requireHttps = Boolean(accessToken);
@@ -358,14 +358,14 @@ export class NtfySubscriber {
         });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`ntfy stream redirect rejected (HTTP ${resp.status})`);
+          throw new Error(movedText('ntfy', resp.status));
         }
       } else {
         resp = await fetchImpl(dest.url.toString(), { redirect: 'error', headers, signal: ac.signal });
       }
     } catch (err) {
       if (timedOut) {
-        throw new Error(`ntfy stream connect/header timeout after ${connectTimeoutMs}ms`);
+        throw new Error(`ntfy did not answer within ${connectTimeoutMs / 1000} seconds.`);
       }
       throw err;
     } finally {
@@ -376,11 +376,8 @@ export class NtfySubscriber {
       return null;
     }
     if (!resp.ok || !resp.body) {
-      await resp.body?.cancel().catch(() => {});
-      if (resp.status === 401 || resp.status === 403) {
-        throw new NtfyFatalAuthError(`ntfy stream auth rejected: HTTP ${resp.status}`);
-      }
-      throw new Error(`ntfy stream failed: HTTP ${resp.status}`);
+      const { text } = await refusalOf('ntfy', resp);
+      throw resp.status === 401 || resp.status === 403 ? new NtfyFatalAuthError(text) : new Error(text);
     }
     return resp;
   }

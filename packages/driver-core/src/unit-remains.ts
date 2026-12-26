@@ -7,9 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { byProgram, endingGroups, endToldPrograms, processesOfGroups, programName, type SayWaiting } from '@goodvibes/sandbox';
-import { isInUnit } from './processes.ts';
-import { KILLED_MS, LOOK_AGAIN_MS, mayEnd } from './program-remains.ts';
+import { byProgram, endingGroups, endToldPrograms, isInUnit, mayEnd, processesOfGroups, programName, type SayWaiting } from '@goodvibes/sandbox';
+import { KILLED_MS, LOOK_AGAIN_MS } from './program-remains.ts';
 import { runCommand } from './run-command.ts';
 
 /**

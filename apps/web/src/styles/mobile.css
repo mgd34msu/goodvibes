@@ -264,7 +264,9 @@
     flex: 1 0 100%;
   }
   .gv-session-row.active .gv-session-hover-actions {
-    display: flex;
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
     width: 100%;
     justify-content: space-around;
     border-top: 1px solid var(--line);

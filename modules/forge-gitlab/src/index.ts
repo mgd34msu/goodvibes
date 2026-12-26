@@ -1,5 +1,19 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  cantBe,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  hasLineBreak,
+  type ListPage,
+  notEncrypted,
+  notEntered,
+  readListPage,
+  sayMorePages,
+  serviceMoved,
+  serviceRefused,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -69,12 +83,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
+    throw new Error(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(`${envKey} is not configured`);
+  if (!token) throw new Error(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
+    throw new Error(cantBeRead(envKey));
   }
   return token;
 }
@@ -120,17 +134,17 @@ function isOwnBranch(request: Record<string, unknown>): boolean {
 function validateProjectPath(raw: string): string {
   const path = raw.trim().replace(/^\/+|\/+$/g, '');
   if (path.length > 256 || !PROJECT_PATH_RE.test(path) || path.split('/').some((seg) => seg === '.' || seg === '..')) {
-    throw new Error(`Invalid GitLab projectPath: "${raw.slice(0, 120)}"`);
+    throw new Error(cantBe(raw, 'path of the project', 'GitLab'));
   }
   return encodeURIComponent(path);
 }
 
 function validateGitLabBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('GITLAB_API_BASE contains invalid control characters');
+    throw new Error(hasLineBreak('GITLAB_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('GITLAB_API_BASE contains an unresolved secret reference');
+    throw new Error(cantBeRead('GITLAB_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'GitLab API base');
   const parsed = new URL(safe);
@@ -138,7 +152,7 @@ function validateGitLabBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send GitLab token over cleartext http:// to public host "${host}"; use https://`);
+      throw new Error(notEncrypted('GITLAB_TOKEN', host));
     }
   }
   return safe;
@@ -185,11 +199,11 @@ export class GitLabForgeService {
     const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
     const rawEnvToken = this.env['GITLAB_TOKEN'];
     if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error('GITLAB_TOKEN contains invalid control characters');
+      throw new Error(hasLineBreak('GITLAB_TOKEN'));
     }
     const vaultToken = rawVaultToken?.trim();
     if (vaultHasToken && !vaultToken) {
-      throw new Error('GITLAB_TOKEN is configured in the vault but could not be resolved (check external secret provider)');
+      throw new Error(cantBeRead('GITLAB_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
@@ -197,22 +211,18 @@ export class GitLabForgeService {
     const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
     const rawEnvBase = this.env['GITLAB_API_BASE'];
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error('GITLAB_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('GITLAB_API_BASE'));
     }
     const vaultBase = rawVaultBase?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(
-        'GITLAB_API_BASE is configured in the vault but could not be resolved (check external secret provider); refusing to fall back to https://gitlab.com/api/v4',
-      );
+      throw new Error(cantBeRead('GITLAB_API_BASE'));
     }
     const envBase = rawEnvBase?.trim();
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(
-        'Refusing to send vault-stored GITLAB_TOKEN to ambient process.env GITLAB_API_BASE; store GITLAB_API_BASE in the encrypted vault or unset ambient GITLAB_API_BASE.',
-      );
+      throw new Error(addressNotSaved('GITLAB_TOKEN', 'GITLAB_API_BASE'));
     }
     if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error('GITLAB_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('GITLAB_API_BASE'));
     }
     const selectedRawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
     const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://gitlab.com/api/v4';
@@ -223,9 +233,7 @@ export class GitLabForgeService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send GitLab token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new Error(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -252,11 +260,11 @@ export class GitLabForgeService {
           });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`GitLab API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('GitLab', resp.status));
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`GitLab API failed: HTTP ${resp.status}`);
+        throw new Error(serviceRefused('GitLab', resp.status));
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return readPage ? readPage(json, resp.headers) : json as T;

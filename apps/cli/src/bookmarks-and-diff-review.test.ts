@@ -37,6 +37,7 @@ import { SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { getDisplayWidth, stripAnsi } from './tui/width.ts';
 import { paintWorkTree, type LaneEvent } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -787,7 +788,7 @@ describe('All 12 Findings', () => {
       foldedIds: new Set(['spawn:c1']),
       glyphMode: 'ascii',
     });
-    const plainRows = painted.lines.map((l) => l.map((c) => c.char).join('').trimEnd());
+    const plainRows = painted.lines.filter(isLine).map((l) => l.map((c) => c.char).join('').trimEnd());
     const joined = plainRows.join('\n');
     expect(joined).toContain('Child 1');
     expect(joined).not.toContain('leaked row');

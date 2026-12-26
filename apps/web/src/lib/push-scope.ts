@@ -6,7 +6,7 @@ export const PUSH_ENDPOINT_KEY = 'gv_push_last_endpoint';
 export const PUSH_OWNER_SCOPE_KEY = 'gv_push_owner_scope';
 
 /** For when this browser got a new address for its notifications, and GoodVibes takes it only with the passkey. */
-export const PUSH_NEEDS_PASSKEY = 'This device gets no notifications any more: its address for them has changed, and over this connection a new one needs your passkey. Switch them on again in Places, under Phone Node.';
+export const PUSH_NEEDS_PASSKEY = 'This device gets no notifications any more: its address for them has changed, and over this connection a new one needs your passkey. Switch them on again in Places, under Phone.';
 
 function normalizePushScopeString(raw: string): string | null {
   const trimmed = raw.trim();

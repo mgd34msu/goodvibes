@@ -325,6 +325,11 @@ const DARWIN_PROC_PIDLISTFDS = 1;
 const DARWIN_PROC_PIDTBSDINFO = 3;
 const DARWIN_PROC_PIDFDSOCKETINFO = 3;
 const DARWIN_PROX_FDTYPE_SOCKET = 2;
+/** `struct vnode_fdinfowithpath`: about the open file, then 1,024 bytes with its path. */
+const DARWIN_PROC_PIDFDVNODEPATHINFO = 2;
+const DARWIN_PROX_FDTYPE_VNODE = 1;
+const DARWIN_VNODE_FDINFO_SIZE = 1200;
+const DARWIN_VNODE_PATH_OFFSET = 176;
 const DARWIN_PROC_FDINFO_SIZE = 8;
 const DARWIN_PROC_BSDINFO_SIZE = 136;
 const DARWIN_PROC_BSDINFO_UID_OFFSET = 20;
@@ -484,26 +489,24 @@ export function darwinProcess(pid: number): { readonly name: string; readonly pa
   };
 }
 
-/** All connections on this computer that programs of this user hold. */
-export function queryNativeDarwinLoopbackSockets(currentUid: number): readonly LoopbackTcpSocketRecord[] | null {
+/** Goes through what programs of this user have open, of one type. `take` reads each with `flavor` into `info` first. Says whether macOS let it. */
+function eachDarwinFile(currentUid: number, type: number, flavor: number, info: Uint8Array, take: (pid: number, size: number) => void): boolean {
   const lib = loadDarwinLibProc();
-  if (!lib) return null;
+  if (!lib) return false;
 
   try {
     const neededBytes = lib.proc_listpids(DARWIN_PROC_ALL_PIDS, 0, null, 0);
-    if (neededBytes <= 0) return null;
+    if (neededBytes <= 0) return false;
 
     const pidBufSize = Math.max(neededBytes + 1024, 4096);
     const pidBytes = new Uint8Array(pidBufSize);
     const actualBytes = lib.proc_listpids(DARWIN_PROC_ALL_PIDS, 0, pidBytes, pidBufSize);
-    if (actualBytes <= 0) return null;
+    if (actualBytes <= 0) return false;
 
     const pidView = new DataView(pidBytes.buffer, pidBytes.byteOffset, actualBytes);
     const pidCount = Math.floor(actualBytes / 4);
     const bsdInfoBuf = new Uint8Array(DARWIN_PROC_BSDINFO_SIZE);
     const bsdInfoView = new DataView(bsdInfoBuf.buffer);
-    const socketInfoBuf = new Uint8Array(DARWIN_SOCKET_FDINFO_SIZE);
-    const results: LoopbackTcpSocketRecord[] = [];
 
     for (let i = 0; i < pidCount; i += 1) {
       const pid = pidView.getInt32(i * 4, true);
@@ -530,25 +533,38 @@ export function queryNativeDarwinLoopbackSockets(currentUid: number): readonly L
       const fdCount = Math.floor(fdActual / DARWIN_PROC_FDINFO_SIZE);
       for (let j = 0; j < fdCount; j += 1) {
         const off = j * DARWIN_PROC_FDINFO_SIZE;
-        const fdType = fdView.getUint32(off + 4, true);
-        if (fdType !== DARWIN_PROX_FDTYPE_SOCKET) continue;
-        const fdNum = fdView.getInt32(off, true);
-        const sockBytes = lib.proc_pidfdinfo(
-          pid,
-          fdNum,
-          DARWIN_PROC_PIDFDSOCKETINFO,
-          socketInfoBuf,
-          DARWIN_SOCKET_FDINFO_SIZE,
-        );
-        if (sockBytes <= 0) continue;
-        const parsed = parseDarwinSocketFdInfo(socketInfoBuf.subarray(0, sockBytes), pidUid, pid);
-        if (parsed) results.push(parsed);
+        if (fdView.getUint32(off + 4, true) !== type) continue;
+        const size = lib.proc_pidfdinfo(pid, fdView.getInt32(off, true), flavor, info, info.byteLength);
+        if (size > 0) take(pid, size);
       }
     }
-    return results;
+    return true;
   } catch {
-    return null;
+    return false;
   }
+}
+
+/** All connections on this computer that programs of this user hold. */
+export function queryNativeDarwinLoopbackSockets(currentUid: number): readonly LoopbackTcpSocketRecord[] | null {
+  const results: LoopbackTcpSocketRecord[] = [];
+  const info = new Uint8Array(DARWIN_SOCKET_FDINFO_SIZE);
+  const isRead = eachDarwinFile(currentUid, DARWIN_PROX_FDTYPE_SOCKET, DARWIN_PROC_PIDFDSOCKETINFO, info, (pid, size) => {
+    const parsed = parseDarwinSocketFdInfo(info.subarray(0, size), currentUid, pid);
+    if (parsed) results.push(parsed);
+  });
+  return isRead ? results : null;
+}
+
+/** The files with such a name that programs of this user have open on macOS, each with the process. */
+export function darwinOpenFiles(pattern: RegExp): Array<{ readonly pid: number; readonly path: string }> {
+  const found: Array<{ readonly pid: number; readonly path: string }> = [];
+  const info = new Uint8Array(DARWIN_VNODE_FDINFO_SIZE);
+  eachDarwinFile(process.getuid?.() ?? -1, DARWIN_PROX_FDTYPE_VNODE, DARWIN_PROC_PIDFDVNODEPATHINFO, info, (pid, size) => {
+    if (size !== info.byteLength) return;
+    const path = new TextDecoder().decode(info.subarray(DARWIN_VNODE_PATH_OFFSET, info.indexOf(0, DARWIN_VNODE_PATH_OFFSET)));
+    if (pattern.test(path)) found.push({ pid, path });
+  });
+  return found;
 }
 
 function ownDarwinLoopbackSockets(

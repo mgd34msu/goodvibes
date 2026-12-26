@@ -761,7 +761,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         await flushMicrotasks();
       });
       await act(async () => {
-        findButtonByText(doc.body, 'Start Daemon').click();
+        findButtonByText(doc.body, 'Start the Service').click();
         await flushMicrotasks();
       });
 

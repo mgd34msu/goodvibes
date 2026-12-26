@@ -605,10 +605,10 @@ export async function executeToolCallRound(
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
                 const shown: ToolOutput = { ...(toolOut.shown ?? { kind: 'text', text: toolOut.output }), files };
-                const boundedOutput = boundTextHeadTail(
+                const boundedOutput = await tools.answerForModel(
                   toolOut.ok ? toolOut.output : `Error: ${toolFailureText(tool.name, toolOut)}`,
                   MAX_TOOL_OUTPUT_CHARS,
-                  'tool output',
+                  sessionId,
                 );
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);

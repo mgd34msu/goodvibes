@@ -9,6 +9,7 @@ import {
   isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -136,7 +137,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, MODE_MEANINGS, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -159,6 +160,7 @@ import {
   type SentPrompt,
   updateSentPrompt,
   createInitialTuiState,
+  drawsAtOnce,
   extractTranscriptActionBlocks,
   formatCopyReceipt,
   getActiveSession,
@@ -170,6 +172,7 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  moveSelectedRows,
   noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
@@ -213,7 +216,8 @@ const COMMAND_REFRESH_MS = 100;
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
   const tui = createInitialTuiState(deps);
-  const syncRender = deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
+  const syncRender = drawsAtOnce(deps);
+  let againTimer: ReturnType<typeof setTimeout> | undefined;
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
@@ -223,6 +227,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     endLeftSearch(tui);
     syncSpinner();
     noteUnsent(tui);
+    // Keys that were pressed meanwhile come first.
+    clearTimeout(againTimer);
+    if (tui.drawsAgainIn !== undefined) againTimer = setTimeout(renderNow, Math.ceil(tui.drawsAgainIn));
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
@@ -2580,7 +2587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: m,
           label: m,
           category: 'Mode',
-          detail: MODE_MEANINGS[m],
+          detail: PERMISSION_MODE_MEANINGS[m],
         })),
       });
       if (tui.closed || tui.hostGen !== hostGen) return;
@@ -2942,7 +2949,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const copyActiveSelection = (): boolean => {
     const frame = tui.compositor.getLastFrame();
-    if (!frame || !tui.selection.hasSelection()) return false;
+    const selected = tui.selection.hasSelection() ? tui.selection.getNormalized() : null;
+    if (!frame || !selected) return false;
+    tui.compositor.settleBetween(selected.start.row, selected.end.row, (from, by) => moveSelectedRows(tui, from, by));
     const text = tui.selection.getSelectedText(frame.historyLines);
     if (!text) return false;
     void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
@@ -3348,7 +3357,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
             if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+              errOut(`${FILES_OVER_SSH}\n`);
             }
           } else {
             const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
@@ -3406,6 +3415,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.closed = true;
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
+    clearTimeout(againTimer);
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

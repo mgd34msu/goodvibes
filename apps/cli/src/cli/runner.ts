@@ -248,6 +248,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (offlineExit !== null) return offlineExit;
     }
 
+    const startsService = (parsed.command === 'daemon' || parsed.command === 'web')
+      && !parsed.subArgs[0] && !parsed.standalone && !options.standaloneDaemonOptions;
+    // What follows loads the service, and that can already fail.
+    const start = startsService ? await (await import('../../../daemon/src/service-start.ts')).beginServiceStart(dataDir) : undefined;
     const {
       cleanupCliDaemonSession,
       connectCliDaemonSession,
@@ -255,7 +259,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       handleDaemonRelayAndGuards,
     } = await import('./cmd-daemon-relay.ts');
 
-    const daemonRelayExit = await handleDaemonRelayAndGuards({ parsed, options, cwd, dataDir, out, errOut });
+    const daemonRelayExit = await handleDaemonRelayAndGuards({ parsed, options, cwd, dataDir, start, out, errOut });
     if (daemonRelayExit !== null) return daemonRelayExit;
 
     const lifecycle = createDaemonSessionLifecycleState();
@@ -289,6 +293,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const mgmtResult = await handleDaemonManagementCommand({
         parsed,
         cwd,
+        dataDir,
         wsUrl,
         client: activeClient,
         snapshot,

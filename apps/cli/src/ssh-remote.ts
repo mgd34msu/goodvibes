@@ -1486,8 +1486,8 @@ export function installSshToolOverrides(
   const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
   wrapFileTool('read', async (input, judged, ctx) => {
     const path = namedPath(input);
-    // What is attached to the conversation is on this computer.
-    if (readHere && path.startsWith(ATTACHMENT_PATH)) return readHere.execute(input, ctx);
+    // What is attached to the conversation is on this computer, and so are the long answers that GoodVibes has kept.
+    if (readHere && (path.startsWith(ATTACHMENT_PATH) || path.startsWith('$TMPDIR/'))) return readHere.execute(input, ctx);
     const startLine = numberIn(input, 'startLine', 'offset') ?? 1;
     const limit = numberIn(input, 'limit');
     return overSsh(await readThere({

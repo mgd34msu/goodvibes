@@ -27,12 +27,14 @@ import { base64UrlDecode } from './relay-crypto.ts';
 export type PushPlatform = 'webpush' | 'apns' | 'fcm';
 
 export const MAX_PUSH_ENDPOINT_LENGTH = 2048;
+const PUSH_ADDRESS_TOO_LONG = `An address for notifications has at most ${MAX_PUSH_ENDPOINT_LENGTH.toLocaleString('en-US')} characters.`;
+const PUSH_ADDRESS_BEGINS = 'An address for notifications begins with https://.';
 const CANONICAL_NATIVE_PUSH_ENDPOINT_RE = /^(apns|fcm):\/\/([A-Za-z0-9][A-Za-z0-9._-]{0,255})\/([0-9a-f]{32})$/;
 
 export function validateUnregisterPushEndpoint(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_PUSH_ENDPOINT_LENGTH) {
-    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+    throw new Error(PUSH_ADDRESS_TOO_LONG);
   }
   if (CANONICAL_NATIVE_PUSH_ENDPOINT_RE.test(trimmed)) {
     return trimmed;
@@ -43,21 +45,22 @@ export function validateUnregisterPushEndpoint(raw: string): string {
 export function validatePushEndpoint(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_PUSH_ENDPOINT_LENGTH) {
-    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+    throw new Error(PUSH_ADDRESS_TOO_LONG);
   }
+  if (!URL.canParse(trimmed)) throw new Error(PUSH_ADDRESS_BEGINS);
   const parsed = new URL(trimmed);
   if (parsed.protocol !== 'https:') {
-    throw new Error(`Push endpoint must use https:// (got ${parsed.protocol})`);
+    throw new Error(PUSH_ADDRESS_BEGINS);
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in push endpoint');
+    throw new Error('The address for notifications has a name or password in it. Leave them out.');
   }
   if (isRestrictedHost(parsed.hostname)) {
-    throw new Error(`Blocked restricted push endpoint host: ${parsed.hostname}`);
+    throw new Error(`Notifications can't be sent to ${parsed.hostname}: it is an address in your own network, not on the internet.`);
   }
   const normalized = parsed.toString();
   if (normalized.length > MAX_PUSH_ENDPOINT_LENGTH) {
-    throw new Error(`Push endpoint exceeds maximum length of ${MAX_PUSH_ENDPOINT_LENGTH} characters`);
+    throw new Error(PUSH_ADDRESS_TOO_LONG);
   }
   return normalized;
 }
@@ -140,12 +143,12 @@ export function validateNativePushDeviceToken(platform: 'apns' | 'fcm', rawToken
   const token = rawToken.trim();
   if (platform === 'apns') {
     if (!APNS_TOKEN_RE.test(token)) {
-      throw new Error('Invalid APNs device token (expected 32..512 hex characters)');
+      throw new Error('This is not a device token of Apple. It has at least 32 characters, digits and the letters a to f.');
     }
     return token.toLowerCase();
   }
   if (!FCM_TOKEN_RE.test(token)) {
-    throw new Error('Invalid FCM registration token');
+    throw new Error('This is not a registration token of Firebase.');
   }
   return token;
 }
@@ -154,7 +157,7 @@ export function validateNativePushTopic(rawTopic?: string): string | undefined {
   const trimmed = rawTopic?.trim();
   if (!trimmed) return undefined;
   if (!SAFE_TOPIC_RE.test(trimmed)) {
-    throw new Error('Invalid native push topic / bundle identifier');
+    throw new Error('The ID of the app looks like com.example.app.');
   }
   return trimmed;
 }
@@ -167,15 +170,18 @@ export function canonicalNativePushEndpoint(platform: 'apns' | 'fcm', deviceToke
   return `fcm://${topic ?? 'default'}/${hashPrefix}`;
 }
 
+const NOT_THE_APPLE_KEY = 'This is not the key from Apple. Paste the whole text of the .p8 file, with its first and last line.';
+const NOT_THE_FIREBASE_FILE = 'This is not the file from Firebase. Paste the whole text of the JSON file you get there for the service account.';
+
 function assertValidP256PrivateKeyPem(pem: string): void {
   let keyObj: ReturnType<typeof createPrivateKey>;
   try {
     keyObj = createPrivateKey(pem);
   } catch {
-    throw new Error('Invalid APNs private key PEM');
+    throw new Error(NOT_THE_APPLE_KEY);
   }
   if (keyObj.asymmetricKeyType !== 'ec' || keyObj.asymmetricKeyDetails?.namedCurve !== 'prime256v1') {
-    throw new Error('APNs private key must be an EC P-256 (prime256v1) key');
+    throw new Error(NOT_THE_APPLE_KEY);
   }
 }
 
@@ -184,10 +190,10 @@ function assertValidRsaPrivateKeyPem(pem: string): void {
   try {
     keyObj = createPrivateKey(pem);
   } catch {
-    throw new Error('Invalid FCM service account private_key PEM');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
   if (keyObj.asymmetricKeyType !== 'rsa') {
-    throw new Error('FCM service account private_key must be an RSA key');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
 }
 
@@ -198,10 +204,10 @@ export function configureApnsCredentials(
   const teamId = input.teamId.trim().toUpperCase();
   const keyId = input.keyId.trim().toUpperCase();
   if (!APNS_ID_RE.test(teamId)) {
-    throw new Error('Invalid APNs teamId (expected 10-character alphanumeric Apple Team ID)');
+    throw new Error('The team ID from Apple has 10 letters and digits.');
   }
   if (!APNS_ID_RE.test(keyId)) {
-    throw new Error('Invalid APNs keyId (expected 10-character alphanumeric Apple Key ID)');
+    throw new Error('The key ID from Apple has 10 letters and digits.');
   }
   const privateKeyPem = input.privateKeyPem.trim();
   assertValidP256PrivateKeyPem(privateKeyPem);
@@ -218,19 +224,21 @@ export function configureApnsCredentials(
   return { teamId, keyId, ...(bundleId ? { bundleId } : {}), sandbox };
 }
 
+const APPLE_KEY_UNREADABLE = 'The saved key from Apple for notifications can\'t be read. Enter it again.';
+
 export function loadApnsCredentials(secrets: NativePushSecretStorePort): ApnsCredentialsConfig {
   const raw = secrets.get(APNS_PRIVATE_KEY_SECRET_KEY);
   if (!raw) {
-    throw new Error('APNs credentials are not configured in secret store');
+    throw new Error('The key from Apple for notifications is not saved yet.');
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw new Error('Corrupt APNs credentials in secret store (invalid JSON)');
+    throw new Error(APPLE_KEY_UNREADABLE);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Corrupt APNs credentials in secret store');
+    throw new Error(APPLE_KEY_UNREADABLE);
   }
   const obj = parsed as Record<string, unknown>;
   const teamId = typeof obj['teamId'] === 'string' ? obj['teamId'].trim() : '';
@@ -239,7 +247,7 @@ export function loadApnsCredentials(secrets: NativePushSecretStorePort): ApnsCre
   const bundleId = typeof obj['bundleId'] === 'string' ? validateNativePushTopic(obj['bundleId']) : undefined;
   const sandbox = obj['sandbox'] === true;
   if (!APNS_ID_RE.test(teamId) || !APNS_ID_RE.test(keyId) || !privateKeyPem) {
-    throw new Error('Corrupt APNs credentials schema in secret store');
+    throw new Error(APPLE_KEY_UNREADABLE);
   }
   assertValidP256PrivateKeyPem(privateKeyPem);
   return { teamId, keyId, privateKeyPem, ...(bundleId ? { bundleId } : {}), sandbox };
@@ -285,7 +293,7 @@ export async function dispatchApnsNotification(input: {
   const deviceToken = validateNativePushDeviceToken('apns', input.deviceToken);
   const topic = validateNativePushTopic(input.topic ?? creds.bundleId);
   if (!topic) {
-    throw new Error('APNs topic (bundleId) is required for APNs push dispatch');
+    throw new Error('Apple needs the ID of the app the notification is for, and none is saved.');
   }
   const useSandbox = input.sandbox ?? creds.sandbox ?? false;
   const baseUrl = useSandbox ? APNS_SANDBOX_BASE_URL : APNS_PROD_BASE_URL;
@@ -354,10 +362,10 @@ function parseAndValidateFcmServiceAccount(rawJson: string): FcmServiceAccountCo
   try {
     parsed = JSON.parse(rawJson);
   } catch {
-    throw new Error('Invalid FCM serviceAccountJson (malformed JSON)');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Invalid FCM serviceAccountJson (expected JSON object)');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
   const obj = parsed as Record<string, unknown>;
   const projectId = typeof obj['project_id'] === 'string'
@@ -382,18 +390,19 @@ function parseAndValidateFcmServiceAccount(rawJson: string): FcmServiceAccountCo
       : FCM_DEFAULT_TOKEN_URI;
 
   if (!SAFE_PROJECT_ID_RE.test(projectId)) {
-    throw new Error('Invalid FCM service account project_id');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
   if (!clientEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(clientEmail)) {
-    throw new Error('Invalid FCM service account client_email');
+    throw new Error(NOT_THE_FIREBASE_FILE);
   }
   assertValidRsaPrivateKeyPem(privateKeyPem);
+  if (!URL.canParse(tokenUri)) throw new Error(NOT_THE_FIREBASE_FILE);
   const parsedTokenUri = new URL(tokenUri);
   if (parsedTokenUri.protocol !== 'https:' || parsedTokenUri.username || parsedTokenUri.password) {
-    throw new Error('FCM service account token_uri must be a credential-free https:// URL');
+    throw new Error('The address for signing in (token_uri) in this file has to begin with https:// and have no name or password in it.');
   }
   if (isRestrictedHost(parsedTokenUri.hostname)) {
-    throw new Error(`Blocked restricted FCM service account token_uri host: ${parsedTokenUri.hostname}`);
+    throw new Error(`The address for signing in (token_uri) in this file leads to ${parsedTokenUri.hostname}, which is not on the internet.`);
   }
   return { projectId, clientEmail, privateKeyPem, tokenUri: parsedTokenUri.toString() };
 }

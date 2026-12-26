@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { BootRollbackCoordinator, writePreviousVersionSidecar } from './boot-rollback.ts';
-import { resolveDefaultRollbackTargets } from './daemon-boot.ts';
 import { KeptDatabases } from './kept-database.ts';
 import { mainDatabase } from './known-databases.ts';
+import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));

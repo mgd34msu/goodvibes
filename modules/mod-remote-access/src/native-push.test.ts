@@ -288,7 +288,7 @@ describe('APNs & FCM Native Push Dispatchers', () => {
             token_uri: 'https://169.254.169.254/token',
           }),
         }),
-      ).toThrow(/restricted/i);
+      ).toThrow(/leads to 169\.254\.169\.254, which is not on the internet/);
 
       const svc = new RemoteAccessService(db, () => 1_750_000_000_000, undefined, { secretStore: secrets });
       const offer = svc.createPairingCode();

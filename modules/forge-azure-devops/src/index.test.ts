@@ -188,15 +188,15 @@ describe('forge-azure-devops', () => {
       async () => new Response('{}', { status: 200 }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002', AZURE_DEVOPS_API_BASE: 'http://93.184.216.34' },
     );
-    await expect(publicHttpSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/cleartext http/i);
+    await expect(publicHttpSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('is not sent to 93.184.216.34 without encryption');
 
     const redirectSvc = new AzureDevOpsForgeService(
       async () => new Response(null, { status: 301, headers: { location: 'https://evil.example' } }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002' },
     );
-    await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/redirect rejected/i);
+    await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('leads on to another address (HTTP 301)');
 
-    await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow(/Invalid Azure DevOps organization/i);
+    await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow("can't be the organization at Azure DevOps");
 
     expect(verifyAzureDevOpsWebhook({ secret: 'sec', rawBody: 'a', signatureHeader: 'bad' })).toBe(false);
     expect(verifyAzureDevOpsWebhook({ secret: 'sec' })).toBe(false);
@@ -247,7 +247,7 @@ describe('forge-azure-devops', () => {
       hasVaultKey: (k) => vault.has(k),
       vaultSecretResolver: (k) => (k === 'AZURE_DEVOPS_API_BASE' ? undefined : vault.get(k)?.value),
     });
-    await expect(svcBrokenBase.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_API_BASE.*could not be resolved/i);
+    await expect(svcBrokenBase.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow("can't be read from where it is kept (AZURE_DEVOPS_API_BASE)");
     expect(hitUrls).toHaveLength(1);
 
     // When vaultSecretResolver is provided and returns undefined for PAT, MUST NOT fall back to raw secretStore.get()
@@ -256,7 +256,7 @@ describe('forge-azure-devops', () => {
       hasVaultKey: () => false,
       vaultSecretResolver: () => undefined,
     });
-    await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_PAT is not configured/i);
+    await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('is not entered yet (AZURE_DEVOPS_PAT)');
   });
 
   test('azdo.configure works with and without a session, and tools enforce caller session binding and isKnownSession', async () => {

@@ -2,6 +2,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   firstChars,
+  getAutonomyLevelSpec,
   PERMISSION_MODES,
   type AutonomyLevel,
   type PermissionMode,
@@ -46,23 +47,18 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   if (cmd === '/fleet') { ctx.openInspector('fleet'); return true; }
   if (cmd === '/plugins') { ctx.openInspector('plugins'); return true; }
   if (cmd === '/reload' && invokeRpc) {
-    const reloaded = await invokeRpc<{
-      readonly activeVmCount?: number | undefined;
-      readonly plugins?: readonly unknown[] | undefined;
-    }>('plugins.reload', {});
-    const vmCount = typeof reloaded?.activeVmCount === 'number' ? reloaded.activeVmCount : 0;
-    const pluginCount = Array.isArray(reloaded?.plugins) ? reloaded.plugins.length : 0;
-    ctx.notify(`Reloaded plugins (${pluginCount} loaded, ${vmCount} active VMs)`, 'success');
+    const reloaded = await invokeRpc<{ readonly activeVmCount?: number | undefined }>('plugins.reload', {});
+    const running = typeof reloaded?.activeVmCount === 'number' ? reloaded.activeVmCount : 0;
+    ctx.notify(running === 0 ? 'The plugins were loaded again. None is running.' : `The plugins were loaded again. ${running} ${running === 1 ? 'is' : 'are'} running.`, 'success');
     return true;
   }
   if (cmd === '/autonomy') {
     if (!arg) {
       ctx.openSettingsTab('permissions');
-      ctx.notify(`Autonomy levels: ${AUTONOMY_LEVELS.join(', ')}`, 'info');
       return true;
     }
     if (!AUTONOMY_LEVELS.includes(arg as AutonomyLevel)) {
-      ctx.notify(`Invalid autonomy level "${arg}". Expected one of: ${AUTONOMY_LEVELS.join(', ')}`, 'error');
+      ctx.notify(`There is no level "${arg}". The levels are ${AUTONOMY_LEVELS.join(', ')}.`, 'error');
       return true;
     }
     ctx.requestAutonomyChange(arg as AutonomyLevel);
@@ -71,11 +67,10 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
   if (cmd === '/mode') {
     if (!arg) {
       ctx.openSettingsTab('permissions');
-      ctx.notify(`Permission modes: ${PERMISSION_MODES.join(', ')}`, 'info');
       return true;
     }
     if (!PERMISSION_MODES.includes(arg as PermissionMode)) {
-      ctx.notify(`Invalid mode "${arg}". Expected one of: ${PERMISSION_MODES.join(', ')}`, 'error');
+      ctx.notify(`There is no permission mode "${arg}". The modes are ${PERMISSION_MODES.join(', ')}.`, 'error');
       return true;
     }
     ctx.requestPermissionModeChange(arg as PermissionMode);
@@ -85,14 +80,14 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
     const sid = ctx.activeSessionId ?? await ctx.ensureSession();
     if (sid) {
       await invokeRpc('session.update', { sessionId: sid, model: arg });
-      ctx.notify(`Session model set to ${arg}`, 'success');
+      ctx.notify(`This chat now uses ${arg}.`, 'success');
     }
     return true;
   }
   if (cmd === '/fork' && invokeRpc && ctx.activeSessionId) {
     const forked = await invokeRpc<SessionRecord>('session.fork', { sessionId: ctx.activeSessionId });
     ctx.setActiveSessionId(forked.id, { freshlyCreated: true });
-    ctx.notify('Forked active session', 'success');
+    ctx.notify('Forked. You are in the new chat.', 'success');
     return true;
   }
   // Dispatch unknown `/<name>` slash commands to registered daemon plugins (parity with CLI/TUI)
@@ -128,7 +123,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
           const text = typeof invoked.result === 'string' ? invoked.result : JSON.stringify(invoked.result);
           ctx.notify(firstChars(text, 280), 'success');
         } else {
-          ctx.notify(`Ran plugin command /${match.name}`, 'success');
+          ctx.notify(`/${match.name.replace(/^\/+/, '')} ran, and has nothing to show.`, 'success');
         }
         return true;
       }
@@ -157,48 +152,49 @@ export interface AppPaletteContext {
 export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] {
   return [
     { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: 'Alt+N', run: ctx.handleNewChat },
-    { id: 'toggle-cockpit', label: 'Toggle Developer Cockpit', group: 'Cockpit', shortcut: 'Ctrl+J', run: ctx.toggleInspector },
-    { id: 'open-artifacts', label: 'Open Session Artifacts Panel', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: ctx.openArtifacts },
-    { id: 'fork-session', label: 'Fork Current Session', group: 'Chat', run: ctx.forkCurrentSession },
+    { id: 'toggle-cockpit', label: 'Show or Hide the Side Panel', group: 'Side panel', shortcut: 'Ctrl+J', run: ctx.toggleInspector },
+    { id: 'open-artifacts', label: 'Files of This Chat', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: ctx.openArtifacts },
+    { id: 'fork-session', label: 'Fork This Chat', group: 'Chat', run: ctx.forkCurrentSession },
     ...AUTONOMY_LEVELS.map((lvl) => ({
       id: `autonomy-${lvl}`,
-      label: `Set Autonomy → ${lvl === 'yolo' ? 'YOLO!' : lvl}`,
-      group: 'Autonomy',
+      label: `Autonomy: ${getAutonomyLevelSpec(lvl).label}`,
+      group: 'Permissions',
       run: () => ctx.requestAutonomyChange(lvl),
     })),
     ...PERMISSION_MODES.map((m) => ({
       id: `mode-${m}`,
-      label: `Switch Permission Mode → ${m}`,
+      label: `Permission mode: ${m}`,
       group: 'Permissions',
       run: () => ctx.requestPermissionModeChange(m),
     })),
     ...(['dark', 'light', 'neon', 'auto'] as const).map((t) => ({
       id: `theme-${t}`,
-      label: `Switch Theme → ${t}`,
+      label: `Theme: ${t}`,
       group: 'Appearance',
-      run: () => { ctx.setTheme(t); ctx.notify(`Theme set to ${t}`, 'info'); },
+      run: () => ctx.setTheme(t),
     })),
-    { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => ctx.navigate('chat') },
-    { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => ctx.navigate('work') },
-    { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => ctx.navigate('library') },
-    { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => ctx.navigate('personal') },
-    { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => ctx.navigate('places') },
-    { id: 'go-plugins-page', label: 'Go to Plugin Pages', group: 'Navigate', run: () => ctx.navigate('plugins') },
-    { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: ctx.openPhoneNode },
-    { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => ctx.openInspector('git') },
-    { id: 'open-term', label: 'Open Terminal', group: 'Cockpit', run: () => ctx.openInspector('terminal') },
-    { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => ctx.openInspector('preview') },
-    { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => ctx.openInspector('fleet') },
-    { id: 'open-plugins', label: 'Open Plugin Panels', group: 'Cockpit', run: () => ctx.openInspector('plugins') },
-    { id: 'set-harnesses', label: 'Settings: Harnesses & Routing', group: 'Modals', shortcut: 'Ctrl+,', run: () => ctx.openSettingsTab('harnesses') },
-    { id: 'set-providers', label: 'Settings: Providers & API Keys', group: 'Modals', run: () => ctx.openSettingsTab('providers') },
-    { id: 'set-permissions', label: 'Settings: Permissions, Jev & Fallbacks', group: 'Modals', run: () => ctx.openSettingsTab('permissions') },
-    { id: 'set-voice', label: 'Settings: Voice', group: 'Modals', run: () => ctx.openSettingsTab('voice') },
-    { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => ctx.openSettingsTab('remote') },
-    { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => ctx.openSettingsTab('modules') },
-    { id: 'set-plugins', label: 'Settings: Plugins, Bundles & Trust', group: 'Modals', run: () => ctx.openSettingsTab('plugins') },
-    { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => ctx.openSettingsTab('appearance') },
-    { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => ctx.openSettingsTab('migration') },
-    { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: ctx.openShortcuts },
+    { id: 'go-chat', label: 'Chat', group: 'Go to', run: () => ctx.navigate('chat') },
+    { id: 'go-work', label: 'Work (projects, contracts, automation)', group: 'Go to', run: () => ctx.navigate('work') },
+    { id: 'go-library', label: 'Library (memory, knowledge, skills)', group: 'Go to', run: () => ctx.navigate('library') },
+    { id: 'go-personal', label: 'Personal (mail, calendar, payments)', group: 'Go to', run: () => ctx.navigate('personal') },
+    { id: 'go-places', label: 'Places (MCP servers, keys, channels, machines)', group: 'Go to', run: () => ctx.navigate('places') },
+    { id: 'go-plugins-page', label: 'Pages of Plugins', group: 'Go to', run: () => ctx.navigate('plugins') },
+    { id: 'go-phone', label: 'Phone (notifications, what it may do)', group: 'Go to', run: ctx.openPhoneNode },
+    { id: 'open-diff', label: 'Diff / Git (what was changed)', group: 'Side panel', run: () => ctx.openInspector('git') },
+    { id: 'open-term', label: 'Terminal', group: 'Side panel', run: () => ctx.openInspector('terminal') },
+    { id: 'open-preview', label: 'Preview', group: 'Side panel', run: () => ctx.openInspector('preview') },
+    { id: 'open-fleet', label: 'Fleet (the agents at work)', group: 'Side panel', run: () => ctx.openInspector('fleet') },
+    { id: 'open-plugins', label: 'Panels of Plugins', group: 'Side panel', run: () => ctx.openInspector('plugins') },
+    { id: 'set-harnesses', label: 'Programs', group: 'Settings', shortcut: 'Ctrl+,', run: () => ctx.openSettingsTab('harnesses') },
+    { id: 'set-providers', label: 'Providers (keys and subscriptions)', group: 'Settings', run: () => ctx.openSettingsTab('providers') },
+    { id: 'set-permissions', label: 'Permissions (rules and the decision model)', group: 'Settings', run: () => ctx.openSettingsTab('permissions') },
+    { id: 'set-voice', label: 'Voice', group: 'Settings', run: () => ctx.openSettingsTab('voice') },
+    { id: 'set-remote', label: 'Remote access (connect a phone or another computer)', group: 'Settings', run: () => ctx.openSettingsTab('remote') },
+    { id: 'set-modules', label: 'Modules', group: 'Settings', run: () => ctx.openSettingsTab('modules') },
+    { id: 'set-plugins', label: 'Plugins and bundles', group: 'Settings', run: () => ctx.openSettingsTab('plugins') },
+    { id: 'set-appearance', label: 'Appearance (theme, spacing, motion)', group: 'Settings', run: () => ctx.openSettingsTab('appearance') },
+    { id: 'set-diagnostics', label: 'Diagnostics and updates', group: 'Settings', run: () => ctx.openSettingsTab('diagnostics') },
+    { id: 'set-migration', label: 'Import from GoodVibes 3', group: 'Settings', run: () => ctx.openSettingsTab('migration') },
+    { id: 'open-shortcuts', label: 'Keyboard Shortcuts', group: 'App', shortcut: '?', run: ctx.openShortcuts },
   ];
 }

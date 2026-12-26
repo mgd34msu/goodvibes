@@ -22,6 +22,19 @@ export interface RunningHook extends Omit<HookRun, 'stop'> {
   readonly startedAt: number;
 }
 
+/** The hooks of a plugin that can't run on this computer. */
+export interface HooksThatCannotRun {
+  /** Of the plugin or hook pack. */
+  readonly name: string;
+  readonly why: string;
+}
+
+/** What `hooks.running` answers. A service up to 4.4.0 tells only those that run. */
+export interface RunningHooksAnswer {
+  readonly hooks: readonly RunningHook[];
+  readonly cannotRun?: readonly HooksThatCannotRun[] | undefined;
+}
+
 /** The event that brings the hooks that run when they have changed. */
 export const HOOKS_RUNNING = 'hooks.running';
 

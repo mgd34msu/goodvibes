@@ -213,8 +213,9 @@ export interface PluginCallbackHookDefinition {
 }
 
 /**
- * Command hooks require `trusted` tier and run through contained execution + never-run checks. The payload is on the
- * command's standard input as JSON.
+ * Command hooks require `trusted` tier and run through contained execution + never-run checks, without network access. The
+ * payload is on the command's standard input as JSON. In a `pre-` stage, a command refuses by ending with 2 or by answering
+ * `{"decision":"deny","reason":"…"}`.
  */
 export interface PluginCommandHookDefinition {
   readonly type: 'command';
@@ -222,6 +223,10 @@ export interface PluginCommandHookDefinition {
   readonly match?: PluginHookMatchPredicate | undefined;
   /** When the command is ended. Without it, the command runs to its end. */
   readonly timeoutMs?: number | undefined;
+  /**
+   * With `deny`, the hook also refuses when its command fails in another way, runs out of `timeoutMs` or can't start, as
+   * where there is no sandbox. With anything else, what it was called for goes on then.
+   */
   readonly action?: PluginHookAction | undefined;
   readonly message?: string | undefined;
 }

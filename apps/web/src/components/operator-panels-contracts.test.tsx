@@ -760,7 +760,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       toggleCheckbox(saveCheck, true);
       await flushMicrotasks();
     });
-    const vaultInput = win.document.querySelector('input[aria-label="Vault key name"]')!;
+    const vaultInput = win.document.querySelector('input[aria-label="Name it is kept under"]')!;
     await act(async () => {
       changeInput(vaultInput, 'mcp.registry.token');
       await flushMicrotasks();

@@ -151,8 +151,8 @@ function offlineDocument() {
       '<body style="font-family:system-ui,sans-serif;background:#0e1015;color:#e8edf5;' +
       'display:grid;place-items:center;height:100dvh;margin:0;text-align:center">' +
       '<div><h1 style="font-size:1.1rem">Offline</h1>' +
-      '<p style="opacity:.75;max-width:34ch">The app shell has not been cached yet. ' +
-      'Reconnect to your GoodVibes daemon once, then the shell will open offline.</p></div>',
+      '<p style="opacity:.75;max-width:34ch">GoodVibes can\'t be reached. ' +
+      'Open this page once while it can, and after that it opens without a connection too.</p></div>',
     { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
   );
 }

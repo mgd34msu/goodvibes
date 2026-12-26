@@ -9,12 +9,12 @@ import {
   readBoundedTextStrict,
   removeTreeSync,
   resolveSafePublicDestination,
+  STUCK_AFTER_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
-  CRASH_LOOP_WINDOW_MS,
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
@@ -179,6 +179,10 @@ function extractSha256ForAsset(checksumsText: string, assetName: string): string
   }
   return null;
 }
+
+/** The files of a release come and are exchanged one after the other, so for a moment they need not belong together. */
+const BEING_PUBLISHED = 'If the release is being published right now, try again in a few minutes';
+const BEING_REPLACED = 'It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes';
 
 function assertValidSha256Hex(sha256: string, assetName: string): string {
   const normalized = sha256.trim().toLowerCase();
@@ -502,7 +506,7 @@ export class DaemonAutoUpdater {
       }
     }
     if (!target || typeof target['browser_download_url'] !== 'string') {
-      throw new Error(`Release ${version} missing asset "${this.assetName}"`);
+      throw new Error(`${version} has no file ${this.assetName}, which this computer needs. ${BEING_PUBLISHED}`);
     }
     const safeAssetUrl = (await this.resolvePublicHttpsUrl(target['browser_download_url'])).url.toString();
     let sha256 = typeof target['sha256'] === 'string' ? target['sha256'].trim().toLowerCase() : '';
@@ -515,19 +519,19 @@ export class DaemonAutoUpdater {
         ?? assets.find((a) => a['name'] === 'SHA256SUMS')
         ?? assets.find((a) => a['name'] === 'checksums.txt');
       if (!sumsAsset || typeof sumsAsset['browser_download_url'] !== 'string') {
-        throw new Error(`Release ${version} missing SHA-256 checksum for "${matchedAssetName}"`);
+        throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
       const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], 'update.checksumsUrl', {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
       });
       if (!sumsRes.ok) {
         await sumsRes.body?.cancel().catch(() => {});
-        throw new Error(`Checksum manifest returned HTTP ${sumsRes.status}`);
+        throw new Error(`the server answered with HTTP ${sumsRes.status} for the checksums of ${version}. ${BEING_PUBLISHED}`);
       }
       const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
       const parsedDigest = extractSha256ForAsset(sumsText, matchedAssetName);
       if (!parsedDigest) {
-        throw new Error(`SHA-256 checksum not found for "${matchedAssetName}" in checksum manifest`);
+        throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
       sha256 = parsedDigest;
     }
@@ -618,7 +622,7 @@ export class DaemonAutoUpdater {
       const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
         env,
         signal: this.stopAbortController.signal,
-        stuckAfterMs: CRASH_LOOP_WINDOW_MS,
+        stuckAfterMs: STUCK_AFTER_MS,
       });
       const answer = stdout.trim();
       if (stopped || exitCode !== 0) {
@@ -677,7 +681,7 @@ export class DaemonAutoUpdater {
     waitForMore();
     try {
       const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
-      if (!response.ok) throw new Error(`Update download failed with HTTP ${response.status}`);
+      if (!response.ok) throw new Error(`the server answered with HTTP ${response.status} for the download. ${BEING_PUBLISHED}`);
       const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
       if (size !== undefined && size > 4 && this.unpacked?.sha256 !== sha256 && (format ?? detectReleaseAssetFormat(assetUrl, assetName)) !== 'raw') {
         const bytes = await this.unpackedOnServer(assetUrl, size);
@@ -696,7 +700,7 @@ export class DaemonAutoUpdater {
           waitForMore();
           const { value } = next;
           arrived += value.byteLength;
-          if (size !== undefined && arrived > size) throw new Error(`the download is bigger than the ${size} bytes it should have`);
+          if (size !== undefined && arrived > size) throw new Error(`the download is bigger than the release says. ${BEING_REPLACED}`);
           hash.update(value);
           for (let written = 0; written < value.byteLength;) written += (await file.write(value, written)).bytesWritten;
         }
@@ -705,7 +709,7 @@ export class DaemonAutoUpdater {
         await file.close();
       }
       const actual = hash.digest('hex');
-      if (actual !== sha256) throw new Error(`SHA-256 verification failed: expected ${sha256}, got ${actual}`);
+      if (actual !== sha256) throw new Error(`the download does not match its SHA-256 checksum. ${BEING_REPLACED}`);
     } catch (err) {
       // Nothing more of it is wanted.
       silence.abort(err);

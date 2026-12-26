@@ -767,7 +767,7 @@ export function InspectorPanels(props: {
   };
 
   return (
-    <aside className="gv-inspector" aria-label="Developer Cockpit">
+    <aside className="gv-inspector" aria-label="Side panel">
       <div className="gv-tabs-bar">
         <div className="gv-tabs">
           {(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] as const).map((tab) => (
@@ -791,7 +791,7 @@ export function InspectorPanels(props: {
             </button>
           ))}
         </div>
-        <button type="button" className="gv-icon-btn" title="Close inspector" aria-label="Close inspector" onClick={onClose}>
+        <button type="button" className="gv-icon-btn" title="Close the side panel" aria-label="Close the side panel" onClick={onClose}>
           <X size={15} />
         </button>
       </div>

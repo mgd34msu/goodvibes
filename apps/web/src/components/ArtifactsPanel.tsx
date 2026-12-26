@@ -77,7 +77,7 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
       const hintPath = extractSafeWorkspaceHintPath(hint);
       out.push({
         id: `${msg.id}_art_${idx}`,
-        title: hint || `${lang.toUpperCase()} Artifact #${out.length + 1}`,
+        title: hint || `${lang.toUpperCase()}, piece ${out.length + 1}`,
         language: lang,
         content: body,
         messageId: msg.id,
@@ -174,7 +174,7 @@ export function ArtifactsPanel(props: {
       const b64 = (dataUriMatch[2] ?? '').replace(/\s+/g, '');
       const raw = safeAtob(b64);
       if (raw === null) {
-        onNotify('Could not decode malformed base64 artifact payload', 'error');
+        onNotify('This file was not stored whole, so it cannot be downloaded.', 'error');
         return;
       }
       const bytes = new Uint8Array(raw.length);
@@ -249,24 +249,24 @@ export function ArtifactsPanel(props: {
         className="gv-modal gv-artifacts-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Session Artifacts"
+        aria-label="Files of this chat"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between">
           <div className="gv-row">
             <FileCode2 size={16} />
-            <strong>Session Artifacts ({artifacts.length})</strong>
+            <strong>Files of this chat ({artifacts.length})</strong>
             {isLoading && <span className="gv-muted">Looking through earlier messages…</span>}
           </div>
           <div className="gv-row">
             <kbd className="gv-kbd">Esc</kbd>
-            <button type="button" className="gv-icon-btn" aria-label="Close session artifacts" onClick={onClose}><X size={16} /></button>
+            <button type="button" className="gv-icon-btn" aria-label="Close the files of this chat" onClick={onClose}><X size={16} /></button>
           </div>
         </div>
 
         {artifacts.length === 0 ? !isLoading && (
           <div className="gv-muted" style={{ padding: '24px 8px' }}>
-            No code, JSON, Markdown, or SVG artifacts generated in this chat yet.
+            Nothing here yet. The files you attach and the pieces of code in the answers are listed here.
           </div>
         ) : (
           <div className="gv-artifacts-layout">
@@ -296,7 +296,7 @@ export function ArtifactsPanel(props: {
                           title="Reveal in Folder"
                           onClick={() => {
                             void revealInFileManager(active.filePath!, activeCwd).then((ok) => {
-                              if (!ok) onNotify(`Could not reveal ${active.filePath} inside workspace`, 'error');
+                              if (!ok) onNotify(`${active.filePath} could not be shown. It may not be in the folder of this chat.`, 'error');
                             });
                           }}
                         >
@@ -308,7 +308,7 @@ export function ArtifactsPanel(props: {
                           title="Open File"
                           onClick={() => {
                             void openWorkspaceFile(active.filePath!, activeCwd).then((ok) => {
-                              if (!ok) onNotify(`Could not open ${active.filePath} inside workspace`, 'error');
+                              if (!ok) onNotify(`${active.filePath} could not be opened. It may not be in the folder of this chat.`, 'error');
                             });
                           }}
                         >
@@ -323,7 +323,7 @@ export function ArtifactsPanel(props: {
                         onClick={() => {
                           void safeCopyText(attachedText ?? active.content).then((ok) => {
                             onNotify(
-                              ok ? 'Copied artifact' : 'Clipboard unavailable in this browser context',
+                              ok ? 'Copied.' : "This browser didn't copy it. Select it and copy it by hand.",
                               ok ? 'info' : 'error',
                             );
                           });

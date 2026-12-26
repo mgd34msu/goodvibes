@@ -326,8 +326,8 @@ export function pressOnPage<Page, Visit>(
     } else if (row?.decides) visit.doOnce(() => row.run?.(visit));
     else row?.run?.(visit);
     if (!screen.editor && viewNow().rows[screen.selectedIndex]?.decides) visit.tui.onePress.spend();
-  } else if (ev.name === 'backspace' && screen.search) {
-    screen.search = deleteLastCodePoint(screen.search);
+  } else if ((ev.name === 'backspace' || (ev.ctrl && ev.name === 'u')) && screen.search) {
+    screen.search = ev.ctrl && ev.name === 'u' ? '' : deleteLastCodePoint(screen.search);
     screen.selectedIndex = 0;
     screen.underSelection = MOVED;
   } else if (ev.char && !ev.ctrl && !ev.alt) {

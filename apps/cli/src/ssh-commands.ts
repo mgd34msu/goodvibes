@@ -93,7 +93,7 @@ def unsure_of(seconds):
     if int(parent) != 1 or int(user) != os.getuid() or state.startswith(b"Z") or seconds_of(age) > seconds + 1:
       continue
     # What macOS starts by itself is called by its path
-    if text.startswith((b"/System/", b"/usr/libexec/", b"/Library/")):
+    if text.startswith((b"/System/", b"/usr/libexec/", b"/usr/sbin/", b"/Library/")):
       continue
     if pid in bare and bare[pid][5] == text:
       found.append("%s (process %d)" % (text.decode("utf-8", errors="replace").strip()[:200], pid))

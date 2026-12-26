@@ -12,9 +12,10 @@ import {
   adoptConnectedSse,
   connectSse,
   dialSseRoute,
+  goOnAfterNoStream,
   scheduleSseReconnect,
 } from './client-sse.ts';
-import { isNotReached, NOT_REACHED, NotReachedError } from './not-reached.ts';
+import { isNotReached, NOT_REACHED, NotReachedError, StillStartingError } from './not-reached.ts';
 import {
   relayDialer,
   validateClientRelayUrl,
@@ -512,14 +513,13 @@ export function adoptConnectedWebSocket(
     ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
-    const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!assembled || !assembled.frame || typeof assembled.frame !== 'object') return;
+    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
+    if (!frame || typeof frame !== 'object') return;
     try {
-      const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
-      ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
+      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
     } catch {
-      // A malformed, decompression-bomb, or excessively nested server frame
-      ctx.skipEvent(eventSeqIn(assembled.frame));
+      // A malformed or excessively nested server frame
+      ctx.skipEvent(eventSeqIn(frame));
     }
   });
   ws.addEventListener('close', () => {
@@ -654,6 +654,8 @@ interface RouteFailure {
 
 /** When none of the routes led to the service: what each of them said, unless that was the same everywhere. */
 function noRouteError(failures: readonly RouteFailure[]): Error {
+  const starting = failures.find(({ err }) => err instanceof StillStartingError)?.err;
+  if (starting instanceof StillStartingError) return starting;
   const all = failures.map(({ route, err }) => `${route.kind}(${route.url}): ${err instanceof Error ? err.message : String(err)}`);
   const error = new Error(`All configured routes failed: ${all.join('; ')}`);
   return failures.every(({ err }) => isNotReached(err)) ? new NotReachedError(error) : error;
@@ -1052,7 +1054,7 @@ function attachSocket(
           }
           if (ctx.closed || ctx.connectGen !== expectedGen) return;
           ctx.setState({ ...ctx.state, connection: 'disconnected', lastError });
-          scheduleSseReconnect(ctx);
+          goOnAfterNoStream(ctx, sseErr);
         },
       );
       return;
@@ -1082,6 +1084,9 @@ function attachSocket(
     return;
   }
   ctx.ws = ws;
+  /** Whether an event stream is tried right after this socket failed. What that one says counts: the service may be starting. */
+  const isStreamNext = (): boolean =>
+    ctx.options.transport === 'auto' && ((singleAttempt && ctx.openReject !== null) || !ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2);
 
   ws.addEventListener('open', () => {
     if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
@@ -1164,14 +1169,13 @@ function attachSocket(
     ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
-    const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!assembled || !assembled.frame || typeof assembled.frame !== 'object') return;
+    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
+    if (!frame || typeof frame !== 'object') return;
     try {
-      const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
-      ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
+      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
     } catch {
-      // A malformed, decompression-bomb, or excessively nested server frame. The listener never throws.
-      ctx.skipEvent(eventSeqIn(assembled.frame));
+      // A malformed or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(frame));
     }
   });
 
@@ -1193,7 +1197,7 @@ function attachSocket(
       rej(new NotReachedError());
       return;
     }
-    if (!ctx.closed && ctx.options.transport === 'auto' && (!ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2)) {
+    if (!ctx.closed && isStreamNext()) {
       ctx.activeTransport = 'sse';
       const resolvePending = ctx.openResolve;
       const rejectPending = ctx.openReject;
@@ -1213,7 +1217,7 @@ function attachSocket(
           }
           if (ctx.closed || ctx.connectGen !== expectedGen) return;
           ctx.setState({ ...ctx.state, connection: 'disconnected', lastError: errorObj.message });
-          scheduleSseReconnect(ctx);
+          goOnAfterNoStream(ctx, err);
         },
       );
       return;
@@ -1257,7 +1261,7 @@ function attachSocket(
   });
 
   ws.addEventListener('error', () => {
-    if (ctx.ws !== ws) return;
+    if (ctx.ws !== ws || isStreamNext()) return;
     ctx.setState({ ...ctx.state, lastError: NOT_REACHED });
   });
 }

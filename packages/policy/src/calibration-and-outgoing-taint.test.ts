@@ -186,7 +186,7 @@ describe('active calibration loading & runtime band application', () => {
         mode: 'jev-decides',
       });
       expect(calibratedRes.action).toBe('ask');
-      expect(calibratedRes.reason).toContain('outward');
+      expect(calibratedRes.reason).toContain('off this machine');
 
       // Model mismatch MUST NOT blindly apply another model's calibrated bands
       const otherModelPort = createStubGatePort('different-model-32b', { outward: 0.20 });

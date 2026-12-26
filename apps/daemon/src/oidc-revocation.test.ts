@@ -438,7 +438,7 @@ describe('OIDC durable user revocation & unrevocation', () => {
     expect(unrevRes.localRevoked).toBe(false);
     expect(unrevRes.clusterRevoked).toBe(true);
     expect(unrevRes.revoked).toBe(true);
-    expect(unrevRes.warning).toContain('cluster authority');
+    expect(unrevRes.warning).toContain('group of machines');
 
     // Cluster tombstone STILL blocks OIDC callback
     idp.setSubject('user-alice', 'alice@example.test');
@@ -446,7 +446,7 @@ describe('OIDC durable user revocation & unrevocation', () => {
     expect(cbResp.status).toBe(403);
     const cbBody = (await cbResp.json()) as { code: string; message: string };
     expect(cbBody.code).toBe('USER_REVOKED');
-    expect(cbBody.message).toContain('cluster authority');
+    expect(cbBody.message).toContain('group of machines');
   });
 
   test('auth.oidc.configure and auth.oidc.status report openToAllVerifiedAccounts and warning when allowlists are blank', async () => {

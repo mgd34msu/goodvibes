@@ -39,6 +39,7 @@ import {
   wrapAnsiLineDetailed,
 } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -732,7 +733,7 @@ describe('inline renderer and paste', () => {
       expandedIds: new Set(),
       foldedIds: new Set(),
     });
-    for (const row of wideTree.lines) {
+    for (const row of wideTree.lines.filter(isLine)) {
       expect(row.length).toBe(33);
       const last = row[32]!;
       if (last.char !== '') {

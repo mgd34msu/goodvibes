@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath } from './desktop-bridge.ts';
+import { askOnce } from './pressed-twice.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetSessionStorage } from './safe-browser.ts';
 
@@ -1051,21 +1052,10 @@ export function createStepUpAwareClientProxy(
     }
   };
 
-  /** What presses are still waiting for. */
-  const waiting: Array<{ readonly method: string; readonly params: unknown; readonly answer: Promise<unknown> }> = [];
-  /** A button that is pressed again while it waits for its answer asks once. Both presses get that answer. */
   const callOnce = <TResult = unknown>(...args: Parameters<typeof interceptedCall>): Promise<TResult> => {
     const [method, params, options] = args;
-    const { event } = globalThis;
-    if ((event?.type !== 'click' && event?.type !== 'submit') || options !== undefined) return interceptedCall<TResult>(...args);
-    const same = waiting.find((one) => one.method === method && JSON.stringify(one.params) === JSON.stringify(params));
-    if (same) return same.answer as Promise<TResult>;
-    const answer = interceptedCall<TResult>(...args);
-    const one = { method, params, answer };
-    const forget = (): void => { waiting.splice(waiting.indexOf(one), 1); };
-    waiting.push(one);
-    answer.then(forget, forget);
-    return answer;
+    const ask = (): Promise<TResult> => interceptedCall<TResult>(...args);
+    return typeof options === 'object' && options.signal ? ask() : askOnce(underlying, method, params, ask);
   };
 
   const proxy = new Proxy(underlying, {

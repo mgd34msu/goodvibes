@@ -47,6 +47,7 @@ export { fetchPublicFile } from './public-file.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
+export { bytesMoved, Progress, STUCK_AFTER_MS } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
@@ -105,6 +106,7 @@ export {
   startIn,
 } from './paths.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
+export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
@@ -164,7 +166,7 @@ export {
 } from './loopback-peer.ts';
 export { markWhatIsStarted } from './connection-holder.ts';
 export { shortenCrashFile } from './crash-file.ts';
-export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
+export { closeRunningBrowsers, getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
@@ -181,10 +183,11 @@ export { isProcessRunning, processName } from './process-start.ts';
 export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { Pace, rest, STEP_MS } from './pace.ts';
+export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   hasRoom,
@@ -199,18 +202,20 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
+export { endCommand, endingGroups, hasFinished, letCommandsFinish, markForCommand, signalCommand, startMarked, type CommandMark } from './ending-commands.ts';
+export { forgetOpenFile, makeOpenFile } from './open-file.ts';
 export {
-  endCommand,
-  endingGroups,
+  canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
+  stillRunning, withChildren, type SeenProcess,
+} from './processes.ts';
+export {
   keepLauncher,
   launchDetachedCommand,
-  letCommandsFinish,
   readPieces,
   readStreamBounded,
   detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
-  signalCommand,
   spawnContainedProcess,
   stopChildGracefully,
   unrefTimer,

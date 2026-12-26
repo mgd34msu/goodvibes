@@ -54,6 +54,7 @@ import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
+import { openChat } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -79,6 +80,7 @@ import {
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   scrollToTreeRow,
+  shownTreeRow,
   showKeptNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
@@ -162,28 +164,20 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 }
 
 /** Go to the session of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
-function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): void {
-  const hostGen = tui.hostGen;
-  const switchGen = ++tui.sessionSwitchGen;
-  const isStale = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
-  void tui.client.loadSessionDetail(sessionId).then((detail) => {
-    if (isStale()) return;
-    if (tui.deps.sshActive && detail?.session?.driverId !== 'native') {
-      actions.setTransientStatus('With --ssh only chats with GoodVibes’ own agent can be opened');
-      return;
-    }
-    actions.setSessionId(sessionId);
-    tui.openedFrom.push(...openedFrom);
-    const back = openedFrom.at(-1);
-    const { title } = getActiveSession(tui);
-    const backTitle = tui.client.getState().sessions.find((x) => x.id === back)?.title;
-    actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
-  }).catch((err) => {
-    if (isStale()) return;
+async function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): Promise<void> {
+  const titleOf = (id: string | undefined): string | undefined => tui.client.getState().sessions.find((x) => x.id === id)?.title;
+  const outcome = await openChat(tui, actions, { id: sessionId, title: titleOf(sessionId) });
+  if (outcome === 'past') return;
+  if (outcome === 'failed') {
     // There is nothing to go back to any more.
     if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
-    actions.setTransientStatus(`Could not open the session: ${err instanceof Error ? err.message : String(err)}`);
-  });
+    return;
+  }
+  tui.openedFrom.push(...openedFrom);
+  const back = openedFrom.at(-1);
+  const { title } = getActiveSession(tui);
+  const backTitle = titleOf(back);
+  actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
 }
 
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
@@ -209,7 +203,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
     });
   } else if (action.openAgentId) {
-    showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
+    void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.openProcessId) {
@@ -242,13 +236,15 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   tui.pressedTreeRow = undefined;
   // The transcript can move between pressing and letting go.
   if (block?.id !== pressed) return;
-  const link = tui.compositor.getLastFrame()?.historyLines[historyRow]?.[col]?.link;
+  const line = tui.compositor.getLastFrame()?.historyLines.at(historyRow);
+  const shown = block && shownTreeRow(tui, block.startRow);
+  const link = line?.[col]?.link;
   if (link && /^(?:https?|mailto):/i.test(link)) {
     if (tui.deps.openFile?.(link) ?? openWithDesktop(link, tui.cwd)) actions.setTransientStatus(`Opened ${link}`);
     else actions.setTransientStatus(link);
   } else if (!block) {
     tui.workTreeFocus.leaveFocus();
-  } else if (block.table && tui.cachedWorkTree.lines[block.startRow]?.[col]?.underline) {
+  } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
   } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
@@ -256,8 +252,7 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
     runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
   } else if (tui.workTreeFocus.findFocused(blocks)?.id === block.id) {
     // What an opened row shows can be clicked without closing it.
-    const line = tui.compositor.getLastFrame()?.historyLines[historyRow];
-    if (line === tui.cachedWorkTree.lines[block.startRow]) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
+    if (line === shown) runTreeAction(tui, actions, tui.workTreeFocus.handleKey({ name: 'return' }, blocks));
   } else {
     tui.workTreeFocus.select(block.id);
     actions.setTransientStatus(TREE_KEYS_HINT);
@@ -1254,7 +1249,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const startedFrom = tui.openedFrom.at(-1);
     if (startedFrom !== undefined) {
       // An agent works on when its session is left; Ctrl+C is what stops it.
-      showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
+      void showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
     } else if (isTurnRunning(tui) || shownBackgroundWork(tui) !== undefined) {
       stopActiveSession(tui, actions.setTransientStatus);
     } else if (tui.fleetPaneOpen) {

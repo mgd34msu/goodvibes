@@ -99,7 +99,7 @@ describe('mod-peer-links RPC coverage', () => {
       ).rejects.toThrow(/HTTP 502/);
       await expect(
         harness.call('peers.rpc', { linkId, method: 'peer.redirect', bearerToken }),
-      ).rejects.toThrow(/redirect rejected: HTTP 302/);
+      ).rejects.toThrow(/another address \(HTTP 302\)/);
 
       // Schema validation rejects empty fields
       await expect(
@@ -112,12 +112,12 @@ describe('mod-peer-links RPC coverage', () => {
       // Unknown and revoked links are rejected
       await expect(
         harness.call('peers.rpc', { linkId: 'missing-link', method: 'session.list', bearerToken }),
-      ).rejects.toThrow(/Active peer link not found/);
+      ).rejects.toThrow(/no longer linked/);
 
       await harness.call('peers.revokeLink', { linkId });
       await expect(
         harness.call('peers.rpc', { linkId, method: 'session.list', bearerToken }),
-      ).rejects.toThrow(/Active peer link not found/);
+      ).rejects.toThrow(/no longer linked/);
 
       await mod.dispose?.();
     } finally {

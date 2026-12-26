@@ -238,7 +238,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         onClick={() => {
           void safeCopyText(displayContent).then((ok) => {
             onNotify(
-              ok ? 'Copied message' : 'Clipboard unavailable in this browser context',
+              ok ? 'Copied' : "The browser doesn't let this page copy. Select the text and copy it yourself.",
               ok ? 'info' : 'error',
             );
           });
@@ -270,7 +270,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       <button
         type="button"
         className="gv-icon-btn"
-        title="Fork session from here"
+        title="New chat from here"
         disabled={branchActionBusy}
         onClick={() => onForkAt(m)}
       >
@@ -279,7 +279,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       <button
         type="button"
         className="gv-icon-btn"
-        title="Rewind conversation to this message"
+        title="Go back to this message"
         onClick={() => onRequestRewind(m)}
       >
         <RotateCcw size={13} />

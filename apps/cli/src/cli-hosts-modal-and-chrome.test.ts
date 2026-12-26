@@ -84,7 +84,7 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
         url: 'https://gpu.example:4878',
         tokenRef: 'raw_plaintext_secret_value_12345',
       }),
-    ).toThrow(/Refusing to store raw credential/);
+    ).toThrow(/keeps no tokens/);
 
     // 3. Reject embedded userinfo and plaintext non-loopback URLs
     expect(() =>
@@ -92,13 +92,13 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
         id: 'bad-userinfo',
         url: 'https://user:pass@gpu.example:4878',
       }),
-    ).toThrow(/Invalid host profile URL/);
+    ).toThrow(/can't be used as an address/);
     expect(() =>
       validateSavedHostProfile({
         id: 'bad-plaintext',
         url: 'http://10.0.0.5:4878',
       }),
-    ).toThrow(/Invalid host profile URL/);
+    ).toThrow(/can't be used as an address/);
 
     // 4. Reject path traversal IDs
     expect(() =>
@@ -106,7 +106,7 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
         id: '../escape',
         url: 'https://gpu.example:4878',
       }),
-    ).toThrow(/Invalid host profile id/);
+    ).toThrow(/can't be the name of a computer/);
 
     // 5. Remove profile
     const afterRemove = removeSavedHostProfile(dataDir, 'prod-gpu');

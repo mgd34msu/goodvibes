@@ -247,6 +247,10 @@ export function followHooks(tui: TuiSessionState, { renderNow }: Actions, list: 
       keepSelected(list, () => { list.runningHooks = hooks; });
       renderNow();
     },
+    onCannotRun: (hooks) => {
+      keepSelected(list, () => { list.hooksThatCannotRun = hooks; });
+      renderNow();
+    },
     onProblem: (err) => {
       list.statusNotice = listNotLoaded(err);
       renderNow();

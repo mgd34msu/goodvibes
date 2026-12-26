@@ -20,7 +20,9 @@ import {
   costText,
   DRIVER_IDS,
   firstChars,
+  getAutonomyLevelSpec,
   MISSING_OWN_TURN_NOTE,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
@@ -95,7 +97,7 @@ import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts'
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
 import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
-import { MCP_OVER_SSH, MODE_MEANINGS, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
+import { CHANGES_OVER_SSH, FILES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
@@ -622,7 +624,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let promptToSend = parsed.prompt.trim();
     if (parsed.sshTarget) {
       if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptToSend)) {
-        writeInlineErr('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+        writeInlineErr(`${FILES_OVER_SSH}\n`);
       }
     } else {
       const expanded = expandAtFileMentions(promptToSend, folderHereOf(state.activeSessionId));
@@ -1003,7 +1005,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           : `This chat was shortened ${snaps.length === 1 ? 'once' : `${snaps.length} times`}:\n${snaps.map((s) => `  - from ${s.messagesBefore} to ${s.messagesAfter} messages (${sanitizeDisplayText(s.snapshotId)})`).join('\n')}\n`);
       } else if (kind === 'changes') {
         if (parsed.sshTarget) {
-          writeInline('You started with --ssh. For the changes on the other computer write !git status or !git diff.\n');
+          writeInline(`${CHANGES_OVER_SSH}\n`);
           return;
         }
         writeInline(await listChangedFiles((method, params) => activeClient.call(method, params), folderOf(state.activeSessionId))
@@ -1073,7 +1075,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('Read a setting with /settings get <key> and change it with /settings set <key> <value>. Without --inline there is a screen for them.\n');
       } else if (kind === 'autonomy') {
         const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {}).catch(() => null);
-        writeInline(res ? `Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n` : 'Autonomy: use /autonomy <off|low|medium|high|max|yolo>.\n');
+        writeInline(res ? `Autonomy: ${res.spec.label}. ${res.spec.description}\n` : 'Autonomy: use /autonomy <off|low|medium|high|max|yolo>.\n');
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
@@ -1387,8 +1389,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               }
               state.activeAutonomyLevel = appliedLvl;
               printStatus();
-              const clampedNote = appliedLvl !== nextLvl ? `. The rules of your organization don't allow ${nextLvl}` : '';
-              writeInline(`Autonomy: ${appliedLvl} (${appliedMode})${clampedNote}.\n`);
+              const clampedNote = appliedLvl !== nextLvl ? ` The rules of your organization don't allow ${getAutonomyLevelSpec(nextLvl).label}.` : '';
+              writeInline(`Autonomy: ${getAutonomyLevelSpec(appliedLvl).label}.${clampedNote}\n`);
             } catch (err) {
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
@@ -1434,7 +1436,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               id: m,
               label: m,
               category: 'Mode',
-              detail: MODE_MEANINGS[m],
+              detail: PERMISSION_MODE_MEANINGS[m],
             })),
             theme: getEffectiveTheme(),
             out: writeInline,

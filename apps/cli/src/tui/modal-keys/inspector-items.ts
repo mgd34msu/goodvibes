@@ -1,5 +1,5 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
-import type { RunningHook } from '@goodvibes/contracts';
+import type { HooksThatCannotRun, RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -35,6 +35,16 @@ const runningHookItem = ({ id, name, stage, target, startedAt }: RunningHook): R
   detailLines: [`Stage: ${stage}`, `For: ${target}`, '', 'Press Enter to stop it.'],
 });
 
+const hooksOfPlugin = ({ name, why }: HooksThatCannotRun): ResourceInspectorItem => ({
+  id: `cannot-run:${name}`,
+  isNote: true,
+  label: name,
+  desc: 'hooks of a plugin',
+  right: 'do not run',
+  status: 'warn',
+  detailLines: [why],
+});
+
 const SEARCHING = 'Searching…';
 /** The most hits a daemon up to 4.4.0 gives at a time. */
 const HITS_PER_CALL = 100;
@@ -49,7 +59,15 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   if (found) return found.items;
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
-  if (wm.resourceKind === 'hooks') return [...filterInspectorItems((wm.runningHooks ?? []).map(runningHookItem), wm.query), ...filtered, NEW_HOOK];
+  if (wm.resourceKind === 'hooks') {
+    const { runningHooks = [], hooksThatCannotRun = [], query } = wm;
+    return [
+      ...filterInspectorItems(runningHooks.map(runningHookItem), query),
+      ...filtered,
+      ...filterInspectorItems(hooksThatCannotRun.map(hooksOfPlugin), query),
+      NEW_HOOK,
+    ];
+  }
   const query = wm.query.trim();
   if (wm.resourceKind !== 'memory' || !query) return filtered;
   return [...filtered, {

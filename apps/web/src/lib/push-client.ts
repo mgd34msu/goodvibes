@@ -197,13 +197,13 @@ export async function subscribeDevicePush(
   options?: SubscribeDevicePushOptions,
 ): Promise<{ readonly endpoint: string; readonly rotated: boolean }> {
   if (typeof window === 'undefined' || !window.isSecureContext) {
-    throw new Error('Web Push requires a secure context (HTTPS or localhost).');
+    throw new Error('Notifications need an address that begins with https://, such as the one from Tailscale or Cloudflare Tunnel.');
   }
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-    throw new Error('This browser does not support Service Worker Web Push.');
+    throw new Error("This browser can't receive notifications while GoodVibes is closed.");
   }
   if (!deviceId.trim()) {
-    throw new Error('Select or pair a device before enabling Web Push.');
+    throw new Error('Pair this device first, so that the computer knows where to send notifications.');
   }
 
   const scope = resolvePushHostScope(client);
@@ -214,19 +214,19 @@ export async function subscribeDevicePush(
 
   if (sub && ownedByOtherHost && !options?.forceTakeover) {
     throw new Error(
-      `This browser's Web Push subscription is currently bound to another daemon host (${ownerScope}). Unsubscribe from that host or confirm switching Web Push ownership to this host.`,
+      `This browser gets its notifications from another computer (${ownerScope}). Only one at a time can send them.`,
     );
   }
 
   const perm = await Notification.requestPermission();
   if (perm !== 'granted') {
-    throw new Error('Notification permission was not granted.');
+    throw new Error("This browser doesn't let GoodVibes show notifications. Allow them in its settings for this page.");
   }
 
   const vapid = await client.call<{ publicKeyBase64Url: string }>('remote.vapidKey', {});
   const vapidBytes = safeBase64UrlToUint8Array(vapid.publicKeyBase64Url);
   if (!vapidBytes || vapidBytes.length === 0) {
-    throw new Error('Daemon returned an invalid VAPID public key.');
+    throw new Error("The key for notifications that this computer sent can't be read.");
   }
 
   const deviceIdKey = pushDeviceIdStorageKey(scope);
@@ -337,12 +337,12 @@ export async function unsubscribeDevicePush(
 
 export async function sendTestPush(client: GoodVibesClient, deviceId: string): Promise<void> {
   if (!deviceId.trim()) {
-    throw new Error('Select a paired device to send a test notification.');
+    throw new Error('Pair this device first, so that the computer knows where to send notifications.');
   }
   await client.call('remote.dispatchPush', {
     deviceId,
-    title: 'GoodVibes Test Notification',
-    body: 'Web Push delivery is active and verified for this device.',
+    title: 'A test from GoodVibes',
+    body: 'Notifications reach this device.',
   });
 }
 

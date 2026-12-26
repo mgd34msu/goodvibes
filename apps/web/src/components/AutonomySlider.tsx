@@ -7,6 +7,7 @@ import {
   type AutonomyLevel,
 } from '@goodvibes/contracts';
 import { lazy } from '../lib/lazy-part.ts';
+import { YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 
 const ConfirmDialog = lazy(() =>
   import('./Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })),
@@ -220,7 +221,7 @@ export function AutonomySlider(props: {
           <ConfirmDialog
             open={pendingYolo}
             title="Enable YOLO! Autonomy Mode?"
-            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. You're asked about purchases, and without an answer in time the agent buys within your limits. Continue?"
+            message={YOLO_MESSAGE}
             confirmLabel="Enable YOLO!"
             danger
             onCancel={() => {

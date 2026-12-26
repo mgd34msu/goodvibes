@@ -1521,7 +1521,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
     const artifactsHtml = renderToStaticMarkup(
       <ArtifactsPanel open onClose={noop} messages={[]} onNotify={noop} />,
     );
-    expect(artifactsHtml).toContain('aria-label="Close session artifacts"');
+    expect(artifactsHtml).toContain('aria-label="Close the files of this chat"');
 
     const shortcutsHtml = renderToStaticMarkup(<ShortcutsModal open onClose={noop} />);
     expect(shortcutsHtml).toContain('aria-label="Close keyboard shortcuts"');

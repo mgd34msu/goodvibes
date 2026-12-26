@@ -155,7 +155,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     await map.get('mcp')!.run(['import'], sshCtx);
     await executeWriteQuit(sshCtx);
     expect(rpcCalls).toEqual([]);
-    expect(outputs.every((o) => /Refused/i.test(o))).toBe(true);
+    expect(outputs.filter((o) => !o.includes('--ssh'))).toEqual([]);
 
     // M9: bare /rollback without <checkpointId> refuses and does NOT restore cp-1
     outputs.length = 0;
@@ -167,7 +167,7 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     // L7: /hosts <target> without ctx.switchHost refuses cleanly
     outputs.length = 0;
     await map.get('hosts')!.run(['wss://peer.example:4878/ws'], localCtx);
-    expect(outputs[0]).toMatch(/requires an interactive CLI\/TUI multi-host controller/i);
+    expect(outputs[0]).toContain('To go to another host');
   });
 
   test('M10: repinMcpServerOffline respects exclusive mcp-tool-pins.json.lock file', () => {

@@ -26,6 +26,7 @@ import {
   type PolicyGate,
 } from '@goodvibes/policy';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
@@ -290,7 +291,7 @@ export function createDaemonChannelBridge(deps: {
     });
     const { data } = input;
     const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
-    const authorizedDevices = remote.listDevices(500, { includeRevoked: false }).filter((d) => {
+    const authorizedDevices = remote.listDevices({ includeRevoked: false }).filter((d) => {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });
@@ -940,11 +941,23 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
+  /** What changed first is dealt with first. */
+  let watcherChangesDone: Promise<void> = Promise.resolve();
   const handleWatcherChanges: DaemonChannelBridge['handleWatcherChanges'] = (changes) => {
-    // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
-    if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
-    const projects = sink.listProjects();
+    watcherChangesDone = watcherChangesDone.then(() => dealWithWatcherChanges(changes)).catch(() => {});
+  };
+
+  const dealWithWatcherChanges = async (changes: readonly WatcherChange[]): Promise<void> => {
+    const pace = new Pace();
+    let projects: readonly ProjectRecord[] | undefined;
     for (const ch of changes) {
+      if (pace.isDue()) {
+        await pace.rest();
+        projects = undefined;
+      }
+      // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
+      if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
+      projects ??= sink.listProjects();
       const watcher = live.watchersRegistry?.get(ch.watcherId);
       const resolvedChangePath = watcher?.workspaceRoot
         ? resolve(watcher.workspaceRoot, ch.path)
@@ -1317,8 +1330,8 @@ export function createDaemonChannelBridge(deps: {
           });
         } else if (ev.type === 'turn.failed') {
           dispatchScopedPush({
-            title: 'GoodVibes turn failed',
-            body: ev.error.trim() || 'Turn failed',
+            title: 'The agent could not finish',
+            body: ev.error.trim() || 'No reason was given.',
             data: {
               kind: 'failure',
               sessionId: ev.sessionId,
@@ -1334,8 +1347,8 @@ export function createDaemonChannelBridge(deps: {
   const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
     if (!live.remoteAccessService) return;
     dispatchScopedPush({
-      title: 'GoodVibes turn completed',
-      body: content.trim() || 'Completed',
+      title: 'The agent is done',
+      body: content.trim() || 'Open the chat to see what it did.',
       data: { kind: 'completion', sessionId, turnId },
       requiredAnyScopes: ['admin', 'session:read'],
     });

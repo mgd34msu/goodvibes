@@ -24,6 +24,25 @@ const VALID_BUNDLE_KINDS: ReadonlySet<string> = new Set<BundleKindValue>([
 
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
+const TRUST_MEANINGS: Readonly<Record<PluginTrustTierValue, string>> = {
+  untrusted: "It doesn't run.",
+  limited: "It runs, but can't write files, go online or run programs.",
+  trusted: 'It can do everything it asks for.',
+};
+const TRUST_NAMES: Readonly<Record<string, string>> = { untrusted: 'Not trusted', limited: 'Limited', trusted: 'Trusted' };
+const KIND_NAMES: Readonly<Record<string, string>> = { plugin: 'plugin', skill: 'skill', 'hook-pack': 'hooks', 'policy-pack': 'rules' };
+const STATE_NAMES: Readonly<Record<string, string>> = { active: 'runs', loading: 'starting', quarantined: 'held back', disabled: 'stopped', error: "didn't start" };
+const UNAPPLIED: Readonly<Record<string, string>> = {
+  'files-changed': 'its files have changed since',
+  moved: 'its folder has moved since',
+  unbound: 'set without a record of its files',
+};
+
+/** A check without the publisher's public key says nothing about the signature. */
+const passedLine = (name: string, hasKey: boolean): string => hasKey
+  ? `"${name}" is as its publisher signed it.`
+  : `The files that describe "${name}" are right. Its signature is not checked; paste the public key of its publisher under "Trust" for that.`;
+
 export interface PluginRuntimeStatusEntry {
   readonly id: string;
   readonly name?: string | undefined;
@@ -426,25 +445,24 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
 
   const handleReload = (): void => {
     void runMutating('reload', async (reqClient, reqHostGen) => {
-      const res = await invokeAdminRpc<{ readonly activeVmCount?: number | undefined; readonly plugins?: readonly unknown[] | undefined }>('plugins.reload', {});
+      const res = await invokeAdminRpc<{ readonly plugins?: ReadonlyArray<{ readonly state?: string | undefined }> | undefined }>('plugins.reload', {});
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      const vmCount = typeof res?.activeVmCount === 'number' ? res.activeVmCount : 0;
-      const count = Array.isArray(res?.plugins) ? res.plugins.length : 0;
-      onNotify(`Reloaded plugins (${count} loaded, ${vmCount} active VMs)`, 'success');
+      const running = (res?.plugins ?? []).filter(({ state }) => state === 'active').length;
+      const others = (res?.plugins ?? []).length - running;
+      onNotify(`${running === 1 ? '1 plugin runs' : `${running} plugins run`} again.${others > 0 ? ` ${others} not; the list says why.` : ''}`, 'success');
     });
   };
 
   const handleUnload = (pluginId?: string): void => {
-    const label = pluginId ? `Unload plugin "${pluginId}"?` : 'Unload all sandboxed plugins?';
     setConfirmAction({
-      title: pluginId ? 'Unload Sandboxed Plugin?' : 'Unload All Plugins?',
-      message: `${label} Active QuickJS VMs and bridged surfaces will be released immediately.`,
-      confirmLabel: pluginId ? 'Unload Plugin' : 'Unload All',
+      title: pluginId ? 'Stop This Plugin?' : 'Stop All Plugins?',
+      message: `${pluginId ? `The tools, commands and pages of "${pluginId}" are` : 'The tools, commands and pages of all plugins are'} gone at once. "Load all again" brings them back.`,
+      confirmLabel: pluginId ? 'Stop Plugin' : 'Stop All',
       run: async () => {
         await runMutating(pluginId ? `unload:${pluginId}` : 'unload:all', async (reqClient, reqHostGen) => {
           await invokeAdminRpc('plugins.unload', pluginId ? { id: pluginId } : {});
           if (!isCurrentHost(reqClient, reqHostGen)) return;
-          onNotify(pluginId ? `Unloaded plugin "${pluginId}"` : 'Unloaded all plugins', 'info');
+          onNotify(pluginId ? `"${pluginId}" is stopped.` : 'All plugins are stopped.', 'info');
         });
       },
     });
@@ -462,11 +480,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const location = params.location.trim();
     const sha = params.sha256.trim().toLowerCase();
     if (!location || !sha) {
-      onNotify('Bundle source and pinned SHA-256 digest are required.', 'error');
+      onNotify('Enter where the plugin is and its SHA-256 sum.', 'error');
       return;
     }
     if (!SHA256_HEX_RE.test(sha)) {
-      onNotify('Pinned SHA-256 digest must be a 64-character hex string.', 'error');
+      onNotify('A SHA-256 sum is 64 characters long, digits and the letters a to f.', 'error');
       return;
     }
     await runMutating(`install:${location}`, async (reqClient, reqHostGen) => {
@@ -489,20 +507,20 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         setInstallSha256(emptied(installSha256));
         setInstallRef(emptied(installRef));
       }
-      onNotify('Installed bundle at quarantined untrusted tier — grant trust explicitly before activating.', 'success');
+      onNotify("Installed. It doesn't run until you choose Limited or Trusted for it.", 'success');
     });
   };
 
   const handleUninstallBundle = (bundle: InstalledBundleEntry): void => {
     setConfirmAction({
-      title: 'Uninstall Capability Bundle?',
-      message: `Remove bundle "${bundle.id}" (${bundle.kind}) and revoke its trust record?`,
+      title: 'Uninstall It?',
+      message: `"${bundle.name || bundle.id}" is stopped and removed from this computer, and so is the trust you gave it.`,
       confirmLabel: 'Uninstall',
       run: async () => {
         await runMutating(`uninstall:${bundle.kind}:${bundle.id}`, async (reqClient, reqHostGen) => {
           await invokeAdminRpc('plugins.bundles.uninstall', { id: bundle.id, kind: bundle.kind });
           if (!isCurrentHost(reqClient, reqHostGen)) return;
-          onNotify(`Uninstalled bundle "${bundle.id}"`, 'info');
+          onNotify(`"${bundle.name || bundle.id}" is uninstalled.`, 'info');
         });
       },
     });
@@ -537,17 +555,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         : undefined;
       if (updated?.state === 'quarantined') {
         onNotify(
-          `Trust saved for "${cleanId}", but plugin remains quarantined (${updated.reason ?? 'quarantined'}).`,
+          `Saved, but "${cleanId}" still doesn't run${updated.reason ? `: ${updated.reason}` : '.'}`,
           'error',
         );
         return;
       }
-      onNotify(
-        tier === 'trusted' && !trimmedPem
-          ? `Granted operator-confirmed unsigned "trusted" tier to "${cleanId}" (bound to current SHA-256 digest)`
-          : `Set trust for "${cleanId}" to ${tier}`,
-        'success',
-      );
+      onNotify(`"${cleanId}": ${TRUST_MEANINGS[tier]}`, 'success');
     });
   };
 
@@ -557,11 +570,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     if (tier === 'trusted') {
       const hasPubkey = verifyPubkeyPem.trim().length > 0;
       setConfirmAction({
-        title: 'Elevate Plugin to Trusted Tier?',
-        message: hasPubkey
-          ? `Elevating "${cleanId}" to "trusted" will verify its Ed25519 signature against the provided public key and grant its declared high-risk capabilities (such as fs.write, network.outbound, and shell.exec) bound to its verified content digest. Continue?`
-          : `No Ed25519 public key is set — confirming will grant operator-confirmed unsigned "trusted" tier to "${cleanId}" (enabling its declared high-risk capabilities such as fs.write, network.outbound, and shell.exec), bound to its current SHA-256 content digest (any file change will automatically revoke trust). To verify a publisher signature instead, paste the Ed25519 public key PEM above first. Continue?`,
-        confirmLabel: 'Grant Trusted Tier',
+        title: 'Trust This Plugin?',
+        message: `"${cleanId}" can then do everything it asks for, such as writing files, going online and running programs. ${hasPubkey
+          ? 'Its signature is checked with the public key you pasted.'
+          : 'Its signature is not checked, because no public key of its publisher is pasted under "Trust".'} When one of its files changes, it stops until you trust it again.`,
+        confirmLabel: 'Trust It',
         run: async () => {
           await executeSetTrust(cleanId, 'trusted', kind);
         },
@@ -576,9 +589,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     if (!cleanId) return;
     const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
     setConfirmAction({
-      title: 'Revoke Plugin Trust?',
-      message: `Revoke trust grant for "${cleanId}"? It will be quarantined until re-approved.`,
-      confirmLabel: 'Revoke Trust',
+      title: 'Take the Trust Back?',
+      message: `"${cleanId}" then doesn't run until you choose Limited or Trusted for it again.`,
+      confirmLabel: 'Take It Back',
       run: async () => {
         await runMutating(`revoke:${cleanId}`, async (reqClient, reqHostGen) => {
           await invokeAdminRpc('plugins.trust.revoke', {
@@ -586,7 +599,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             ...(validKind ? { kind: validKind } : {}),
           });
           if (!isCurrentHost(reqClient, reqHostGen)) return;
-          onNotify(`Revoked trust for "${cleanId}"`, 'info');
+          onNotify(`"${cleanId}" doesn't run any more.`, 'info');
         });
       },
     });
@@ -614,8 +627,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       }));
       onNotify(
         parsed.valid
-          ? `Verified "${id}" signature & code digests`
-          : `Verification failed for "${id}": ${parsed.reason ?? 'invalid'}`,
+          ? passedLine(id, trimmedPem !== '')
+          :`"${id}" did not pass the check: ${parsed.reason ?? 'its signature is not right'}`,
         parsed.valid ? 'success' : 'error',
       );
     } catch (err) {
@@ -670,11 +683,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       setCatalogRawIndex(idx && (idx.version === 2 || res?.signed === true) ? idx : undefined);
       setCatalogBrowseFingerprints(fingerprints);
       setCatalogMeta(
-        idx?.catalogId
-          ? `v${idx.version ?? 2} · ${idx.catalogId} · seq #${idx.sequence ?? 0}${idx.publisherKeyFingerprint ? ` · key ${idx.publisherKeyFingerprint.slice(0, 12)}` : ''}`
-          : `${list.length} bundle(s)`,
+        [
+          idx?.catalogId,
+          list.length === 1 ? '1 plugin' : `${list.length} plugins`,
+          idx?.publisherKeyFingerprint ? `signed with the key ${idx.publisherKeyFingerprint}` : undefined,
+        ].filter(Boolean).join(', '),
       );
-      onNotify(`Loaded ${list.length} catalog bundle(s)`, 'info');
     } catch (err) {
       if (isWanted()) notifyRpcErr(err);
     } finally {
@@ -689,15 +703,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       <div className="gv-card">
         <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div>
-            <strong>Plugin Runtime Status</strong>
+            <strong>Plugins</strong>
             <div className="gv-muted" style={{ fontSize: 12 }}>
-              {statusData && (
-                <>
-                  Active QuickJS VMs: <strong>{statusData.activeVmCount ?? 0}</strong>
-                  {' · '}
-                  Third-party plugins: <strong>{statusData.allowThirdPartyPlugins === false ? 'disabled' : 'enabled'}</strong>
-                </>
-              )}
+              {statusData?.allowThirdPartyPlugins === false
+                ? 'The managed policy of this computer allows no plugins.'
+                : 'A plugin adds tools, commands or pages to GoodVibes. It runs shut off from your files and the network until you trust it.'}
             </div>
           </div>
           <div className="gv-row" style={{ gap: 6 }}>
@@ -719,7 +729,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               disabled={!connected || busyKey !== null}
               onClick={handleReload}
             >
-              {busyKey === 'reload' ? 'Reloading…' : 'Reload Plugins'}
+              {busyKey === 'reload' ? 'Loading…' : 'Load All Again'}
             </button>
             <button
               type="button"
@@ -728,7 +738,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               disabled={!connected || busyKey !== null}
               onClick={() => handleUnload()}
             >
-              Unload All
+              Stop All…
             </button>
           </div>
         </div>
@@ -740,10 +750,10 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Loaded Plugins{isRead(readings['status']) ? ` (${plugins.length})` : ''}</strong>
+        <strong>Your Plugins{isRead(readings['status']) ? ` (${plugins.length})` : ''}</strong>
         <ReadingLine reading={readings['status']} what="The plugins" onLoad={() => void readStatus({ isByPerson: true })} />
         {plugins.length === 0 ? (
-          isRead(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugins loaded on this daemon.</div>
+          isRead(readings['status']) && <div className="gv-muted" style={{ fontSize: 12 }}>No plugin is installed.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
@@ -768,9 +778,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       <strong>{p.displayName || p.name || p.id}</strong>
                       {p.version && <span className="gv-pill">v{p.version}</span>}
                       <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
-                        {p.state ?? 'unknown'}
+                        {p.state ? STATE_NAMES[p.state] ?? p.state : 'unknown'}
                       </span>
-                      <span className="gv-pill">tier: {p.trustTier ?? 'untrusted'}</span>
+                      <span className="gv-pill">{TRUST_NAMES[p.trustTier ?? 'untrusted'] ?? p.trustTier}</span>
                     </div>
                     <div className="gv-row" style={{ gap: 6 }}>
                       <button
@@ -789,7 +799,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         disabled={!connected || busyKey !== null}
                         onClick={() => void handleVerifyPlugin(p.id, p.kind)}
                       >
-                        <ShieldCheck size={12} /> Verify
+                        <ShieldCheck size={12} /> Check It
                       </button>
                       <button
                         type="button"
@@ -798,7 +808,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         disabled={!connected || busyKey !== null}
                         onClick={() => handleUnload(p.id)}
                       >
-                        Unload
+                        Stop…
                       </button>
                     </div>
                   </div>
@@ -809,19 +819,17 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   {verification && (
                     <div
                       data-plugin-verify-result={p.id}
-                      className={verification.valid ? 'gv-pill gv-pill-ok' : 'gv-banner-warn'}
-                      style={{ fontSize: 11 }}
+                      className={verification.valid ? 'gv-muted' : 'gv-banner-warn'}
+                      style={{ fontSize: 12, overflowWrap: 'anywhere' }}
                     >
                       {verification.valid ? (
-                        <span className="gv-row" style={{ gap: 4 }}>
-                          <CheckCircle2 size={12} />
-                          Verified
-                          {verification.signatureFingerprint ? ` (sig:${verification.signatureFingerprint.slice(0, 12)})` : ''}
-                          {verification.aggregateDigest ? ` · digest:${verification.aggregateDigest.slice(0, 12)}` : ''}
-                          {verification.effectiveTier ? ` · tier:${verification.effectiveTier}` : ''}
-                        </span>
+                        <>
+                          <CheckCircle2 size={12} /> {passedLine(p.displayName || p.name || p.id, verifyPubkeyPem.trim() !== '')}
+                          {verification.signatureFingerprint ? ` Key: ${verification.signatureFingerprint}.` : ''}
+                          {verification.aggregateDigest ? ` SHA-256 of its files: ${verification.aggregateDigest}.` : ''}
+                        </>
                       ) : (
-                        <span>Verification failed: {verification.reason ?? 'invalid signature'}</span>
+                        <>It did not pass the check: {verification.reason ?? 'its signature is not right'}</>
                       )}
                     </div>
                   )}
@@ -833,11 +841,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Installed Bundles{isRead(readings['bundles']) ? ` (${bundles.length})` : ''}</strong>
+        <strong>Installed{isRead(readings['bundles']) ? ` (${bundles.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Bundles always install at quarantined <code>untrusted</code> tier until explicitly approved.
+          Plugins, skills, hooks and rules you installed. None of them runs until you choose Limited or Trusted for it.
+          Limited: {TRUST_MEANINGS.limited} Trusted: {TRUST_MEANINGS.trusted}
         </div>
-        <ReadingLine reading={readings['bundles']} what="The bundles" onLoad={() => void readBundles({ isByPerson: true })} />
+        <ReadingLine reading={readings['bundles']} what="What is installed" onLoad={() => void readBundles({ isByPerson: true })} />
         {bundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {bundles.map((b) => (
@@ -856,10 +865,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
                   <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                     <strong>{b.name || b.id}</strong>
-                    <span className="gv-pill">{b.kind}</span>
-                    <span className="gv-pill">v{b.version}</span>
-                    <span className="gv-pill">sha256:{b.sha256.slice(0, 12)}</span>
-                    {b.quarantined && <span className="gv-pill gv-pill-warn">quarantined</span>}
+                    <span className="gv-pill">{KIND_NAMES[b.kind] ?? b.kind}</span>
+                    <span className="gv-pill" title={`SHA-256: ${b.sha256}`}>v{b.version}</span>
+                    {b.quarantined && <span className="gv-pill gv-pill-warn">{STATE_NAMES['quarantined']}</span>}
                   </div>
                   <div className="gv-row" style={{ gap: 6 }}>
                     <button
@@ -869,7 +877,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       disabled={!connected || busyKey !== null}
                       onClick={() => requestSetTrust(b.id, 'limited', b.kind)}
                     >
-                      Set Limited
+                      Limited
                     </button>
                     <button
                       type="button"
@@ -878,7 +886,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       disabled={!connected || busyKey !== null}
                       onClick={() => requestSetTrust(b.id, 'trusted', b.kind)}
                     >
-                      <ShieldAlert size={12} /> Set Trusted
+                      <ShieldAlert size={12} /> Trusted…
                     </button>
                     <button
                       type="button"
@@ -887,7 +895,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       disabled={!connected || busyKey !== null}
                       onClick={() => handleUninstallBundle(b)}
                     >
-                      <Trash2 size={12} /> Uninstall
+                      <Trash2 size={12} /> Uninstall…
                     </button>
                   </div>
                 </div>
@@ -909,40 +917,43 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             });
           }}
         >
-          <strong style={{ fontSize: 12 }}>Install Pinned Bundle</strong>
+          <strong style={{ fontSize: 12 }}>Install Another</strong>
+          <div className="gv-muted" style={{ fontSize: 12 }}>
+            The SHA-256 sum comes from whoever offers it. What you get is installed only when it has exactly this sum.
+          </div>
           <div className="gv-row-wrap" style={{ gap: 6 }}>
             <select
               className="gv-select"
-              aria-label="Bundle source kind"
+              aria-label="Kind of source"
               value={installSourceKind}
               onChange={(e) => setInstallSourceKind(e.target.value as 'auto' | BundleSourceKind)}
             >
-              <option value="auto">Auto source</option>
-              <option value="url">HTTPS archive</option>
-              <option value="file">Local file</option>
-              <option value="git">Git repo</option>
+              <option value="auto">Find out by itself</option>
+              <option value="url">Archive on the web</option>
+              <option value="file">File on this computer</option>
+              <option value="git">Git repository</option>
             </select>
             <input
               className="gv-input"
-              aria-label="Bundle source URL or archive path"
-              placeholder="https://... or /path/to/bundle.tar"
+              aria-label="Address or path"
+              placeholder="https://… or /path/to/plugin.tar"
               style={{ flex: 2, minWidth: 180 }}
               value={installSource}
               onChange={(e) => setInstallSource(e.target.value)}
             />
             <input
               className="gv-input"
-              aria-label="Pinned SHA-256 hex digest"
-              placeholder="64-hex SHA-256 digest"
+              aria-label="SHA-256 sum"
+              placeholder="SHA-256 sum"
               style={{ flex: 2, minWidth: 180 }}
               value={installSha256}
               onChange={(e) => setInstallSha256(e.target.value)}
             />
             <input
               className="gv-input"
-              aria-label="Optional git ref"
-              placeholder="ref (optional)"
-              style={{ width: 110 }}
+              aria-label="Git branch, tag or commit (optional)"
+              placeholder="Branch or tag"
+              style={{ width: 130 }}
               value={installRef}
               onChange={(e) => setInstallRef(e.target.value)}
             />
@@ -958,14 +969,15 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Trust Store{isRead(readings['trust']) ? ` (${trustRecords.length})` : ''}</strong>
+        <strong>Trust{isRead(readings['trust']) ? ` (${trustRecords.length})` : ''}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Content-bound trust tiers. Optional Ed25519 public key PEM is passed to verify/trusted-grant requests.
+          It holds for the files as they were then. When one of them changes, the plugin stops until you decide again.
+          With the public key of the publisher, "Check It" and "Trusted" check the signature too.
         </div>
         <textarea
           className="gv-input"
-          aria-label="Optional Ed25519 public key PEM for verification"
-          placeholder="Optional Ed25519 PUBLIC KEY PEM for plugins.verify / signed trusted grant"
+          aria-label="Public key of the publisher (optional)"
+          placeholder="-----BEGIN PUBLIC KEY----- (optional)"
           rows={2}
           style={{ width: '100%', fontFamily: 'monospace', fontSize: 11 }}
           value={verifyPubkeyPem}
@@ -975,9 +987,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             setVerifyResults({});
           }}
         />
-        <ReadingLine reading={readings['trust']} what="The tiers you gave" onLoad={() => void readTrust({ isByPerson: true })} />
+        <ReadingLine reading={readings['trust']} what="The trust you gave" onLoad={() => void readTrust({ isByPerson: true })} />
         {trustRecords.length === 0 ? (
-          isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>No explicit trust grants recorded.</div>
+          isRead(readings['trust']) && <div className="gv-muted" style={{ fontSize: 12 }}>You have not trusted any plugin yet.</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {trustRecords.map((rec) => {
@@ -991,13 +1003,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 >
                   <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                     <strong>{rec.pluginName}</strong>
-                    {rec.kind && <span className="gv-pill">{rec.kind}</span>}
+                    {rec.kind && <span className="gv-pill">{KIND_NAMES[rec.kind] ?? rec.kind}</span>}
                     <span className={`gv-pill ${displayTier === 'trusted' ? 'gv-pill-warn' : displayTier === 'limited' ? 'gv-pill-ok' : ''}`}>
-                      {displayTier}
+                      {TRUST_NAMES[displayTier]}
                     </span>
-                    {rec.unappliedTier && <span className="gv-pill gv-pill-warn">{rec.unappliedTier}</span>}
-                    {rec.grantedBy && <span className="gv-pill">{rec.grantedBy}</span>}
-                    {rec.contentDigest && <span className="gv-muted" style={{ fontSize: 11 }}>{rec.contentDigest.slice(0, 19)}</span>}
+                    {rec.unappliedTier && <span className="gv-pill gv-pill-warn">{UNAPPLIED[rec.unappliedTier] ?? rec.unappliedTier}</span>}
+                    {rec.grantedBy === 'signed-manifest' && <span className="gv-pill">signature checked</span>}
                   </div>
                   <div className="gv-row" style={{ gap: 6 }}>
                     {displayTier !== 'limited' && (
@@ -1017,7 +1028,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         disabled={!connected || busyKey !== null}
                         onClick={() => requestSetTrust(rec.pluginName, 'trusted', rec.kind)}
                       >
-                        Trusted
+                        Trusted…
                       </button>
                     )}
                     <button
@@ -1027,7 +1038,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       disabled={!connected || busyKey !== null}
                       onClick={() => handleRevokeTrust(rec.pluginName, rec.kind)}
                     >
-                      Revoke
+                      Take It Back…
                     </button>
                   </div>
                 </div>
@@ -1038,11 +1049,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       </div>
 
       <div className="gv-card">
-        <strong>Signed Marketplace Catalog</strong>
+        <strong>Install From a Catalog</strong>
+        <div className="gv-muted" style={{ fontSize: 12 }}>
+          A catalog is a list of plugins somebody offers at an address on the web.
+        </div>
         <div className="gv-row-wrap" style={{ gap: 6 }}>
           <input
             className="gv-input"
-            aria-label="Catalog index URL"
+            aria-label="Address of the catalog"
             placeholder="https://catalog.example.com/index.v2.json"
             style={{ flex: 2, minWidth: 200 }}
             value={catalogUrl}
@@ -1050,8 +1064,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           />
           <input
             className="gv-input"
-            aria-label="Trusted publisher key fingerprints"
-            placeholder="Trusted publisher fingerprints (comma-separated, optional)"
+            aria-label="Fingerprints of the publishers' keys you trust, with commas between them (optional)"
+            placeholder="Trusted key fingerprints"
             style={{ flex: 1, minWidth: 160 }}
             value={catalogFingerprints}
             onChange={(e) => { setCatalogFingerprints(e.target.value); forgetCatalog(); }}
@@ -1062,7 +1076,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               checked={catalogRequireSigned}
               onChange={(e) => { setCatalogRequireSigned(e.target.checked); forgetCatalog(); }}
             />
-            Require signed v2
+            Only when it is signed
           </label>
           <button
             type="button"
@@ -1071,10 +1085,10 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             disabled={!connected || browsingCatalog || !catalogUrl.trim()}
             onClick={() => void handleBrowseCatalog()}
           >
-            {browsingCatalog ? 'Browsing…' : 'Browse Catalog'}
+            {browsingCatalog ? 'Loading…' : 'Show What It Offers'}
           </button>
         </div>
-        {catalogMeta && <div className="gv-pill">{catalogMeta}</div>}
+        {catalogMeta && <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{catalogMeta}</div>}
         {catalogBundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {catalogBundles.map((entry) => (
@@ -1087,9 +1101,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                 <div>
                   <div className="gv-row" style={{ gap: 6 }}>
                     <strong>{entry.name}</strong>
-                    <span className="gv-pill">{entry.kind}</span>
+                    <span className="gv-pill">{KIND_NAMES[entry.kind] ?? entry.kind}</span>
                     <span className="gv-pill">v{entry.version}</span>
-                    {entry.capabilities?.highRisk && <span className="gv-pill gv-pill-warn">high-risk</span>}
+                    {entry.capabilities?.highRisk && <span className="gv-pill gv-pill-warn">asks for full access</span>}
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>{entry.description}</div>
                 </div>

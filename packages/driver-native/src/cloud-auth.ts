@@ -894,7 +894,7 @@ export function parseOpenAiCodexCallbackInput(
 ): { readonly code: string } {
   const trimmed = rawInput.trim();
   if (!trimmed) {
-    throw new Error('Authorization code or callback URL is empty');
+    throw new Error('Paste the address the browser ended up at, or the code from it.');
   }
   if (/^https?:\/\//i.test(trimmed) || trimmed.includes('code=') || trimmed.includes('error=') || trimmed.includes('state=')) {
     const parsed = /^https?:\/\//i.test(trimmed)
@@ -902,16 +902,16 @@ export function parseOpenAiCodexCallbackInput(
       : new URL(`http://localhost:1455/auth/callback?${trimmed.replace(/^\?/, '')}`);
     const state = parsed.searchParams.get('state');
     if (!state || state !== expectedState) {
-      throw new Error('OAuth state mismatch — please restart sign-in');
+      throw new Error('This does not belong to the sign-in you started. Begin again.');
     }
     const errCode = parsed.searchParams.get('error');
     if (errCode) {
       const desc = parsed.searchParams.get('error_description') ?? errCode;
-      throw new Error(`OAuth sign-in declined: ${desc}`);
+      throw new Error(`ChatGPT refused the sign-in: ${desc}`);
     }
     const code = parsed.searchParams.get('code')?.trim();
     if (!code) {
-      throw new Error('Callback URL does not contain an authorization code');
+      throw new Error('There is no code in this address. Paste the one the browser ended up at.');
     }
     return { code };
   }

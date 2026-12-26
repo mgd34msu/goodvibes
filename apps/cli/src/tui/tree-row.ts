@@ -1,6 +1,6 @@
 import { formatElapsed } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import { createEmptyCell, mixHex, stringToLine, type Cell, type Line } from './cell-grid.ts';
+import { createEmptyCell, mixHex, stringToLine, type Cell, type FoldedCode, type FullTable, type Line } from './cell-grid.ts';
 import type { TuiThemeTokens } from './themes.ts';
 import { countOf, type ResultPart, type ToolGroup } from './tool-words.ts';
 import { getDisplayWidth, truncateDisplay } from './width.ts';
@@ -147,13 +147,27 @@ export function selectTextRow(line: Line, focusBar: string, tokens: TuiThemeToke
 }
 
 /** The block of a reply's row that can be selected: the link under a cut-off table, or the end of long code. */
-export function textRowBlock(line: Line, name: string, row: number): PaintedWorkTreeBlock | undefined {
-  const table = line[0]?.opens;
-  const code = line[0]?.folds;
-  const at = { startRow: row, endRow: row };
-  if (table) return { id: `table:${name}`, kind: 'table', ...at, rawContent: table.markdown, table };
-  if (code) return { id: `code:${name}`, kind: 'code', ...at, rawContent: code.code, code };
-  return undefined;
+export function textRowBlock(line: Line, name: string, row: number, ownerId?: string): PaintedWorkTreeBlock | undefined {
+  const { opens: table, folds: code } = line[0] ?? {};
+  return table || code ? linkBlock({ table, code }, name, row, ownerId) : undefined;
+}
+
+export function linkBlock(
+  { table, code }: { readonly table?: FullTable | undefined; readonly code?: FoldedCode | undefined },
+  name: string,
+  row: number,
+  ownerId?: string,
+): PaintedWorkTreeBlock {
+  return {
+    id: `${table ? 'table' : 'code'}:${name}`,
+    kind: table ? 'table' : 'code',
+    startRow: row,
+    endRow: row,
+    // Long ones are only put together when somebody copies them.
+    get rawContent() { return table?.markdown ?? code?.code ?? ''; },
+    ...(table ? { table } : { code }),
+    ...(ownerId ? { ownerId } : {}),
+  };
 }
 
 /**

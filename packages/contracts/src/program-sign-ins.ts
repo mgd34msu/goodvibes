@@ -176,6 +176,24 @@ export interface McpServerSignIn {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
+/** What a server was given for its old address or command. Another server does not get it. */
+export type McpNotKept = 'key' | 'headers' | 'variables' | 'sign-in';
+
+/** That as a sentence, as `mcp.servers.add` answers a change; nothing when all was kept. */
+export function mcpNotKeptLine(notKept: readonly McpNotKept[] = []): string | undefined {
+  const names = notKept.map((one) => (one === 'headers' && notKept.includes('key') ? 'other headers' : one));
+  const last = names.pop();
+  if (last === undefined) return undefined;
+  const were = names.length > 0 || last === 'headers' || last === 'variables' ? 'were' : 'was';
+  return `Its ${names.length > 0 ? `${names.join(', ')} and ` : ''}${last} belonged to the old ${notKept.includes('variables') ? 'command' : 'address'} and ${were} removed.`;
+}
+
+/** For a field with the address or the command of a server, which `mcp.servers.list` answers without the secrets in it. */
+export function hiddenPartLine(target: string, isProgram: boolean): string | undefined {
+  if (!/\[REDACTED(?::[^\]]*)?\]/.test(target)) return undefined;
+  return `A secret in the ${isProgram ? 'command' : 'address'} is hidden here. To change the ${isProgram ? 'command' : 'address'}, type all of it.`;
+}
+
 /** What an MCP server does when the calls that run at it have ended: apply changed settings, or only connect anew. */
 export type McpServerAfterCalls = 'change' | 'reconnect';
 

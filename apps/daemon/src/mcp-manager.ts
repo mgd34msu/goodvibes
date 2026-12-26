@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { firstChars, isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, unrefTimer, type DriverId, type McpNotKept, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -40,13 +40,12 @@ import type {
   McpClientEntry,
   McpConnectConfig,
   McpConnectResult,
-  McpNotKept,
   McpReconnectResult,
   McpServerConnectionState,
   PendingMcpOAuthFlow,
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
-import { isAuthorization, keyHeaderOf, placeOf, savedValues, shownNames, withKey, withVariables } from './mcp-keys.ts';
+import { headersNotKept, isAuthorization, keyHeaderOf, placeOf, savedValues, shownNames, withKey, withVariables } from './mcp-keys.ts';
 import { saveWithKeys } from './save-with-keys.ts';
 import { projectFolderOf } from './work-project.ts';
 
@@ -1178,19 +1177,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const notKept: McpNotKept[] = [];
 
       const save = (): void => {
-        const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
         const signIn = cfg.renames ? secrets.get(mcpOAuthSecretKey(cfg.renames)) : undefined;
         const newEnv = asSaved(effectiveEnv);
         const dropsEnv = !newEnv && (envGiven || !keepsEnv);
-        if (cfg.headers === undefined && !keepsHeaders && !cfg.renames && savedHeaders !== undefined) {
-          const old = parseSaved(savedHeaders);
-          const isOnlyKey = cfg.key !== undefined && Object.keys(old ?? {}).length === 1 && keyHeaderOf(old, savedKeyHeader) !== undefined;
-          if (!isOnlyKey) notKept.push('headers');
+        if (cfg.headers === undefined && (cfg.renames || !keepsHeaders)) {
+          notKept.push(...headersNotKept(parseSaved(secrets.get(`mcp.${cfg.renames ?? cfg.id}.headers`)), savedKeyHeader, cfg.key !== undefined));
         }
         if (dropsEnv && !envGiven && secrets.has(`mcp.${cfg.id}.env`)) notKept.push('variables');
         if (signInIsForAnother && secrets.has(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`)) notKept.push('sign-in');
         if (cfg.renames) {
-          if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
           if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
           if (signIn && !oldSignInKey) notKept.push('sign-in');
         }

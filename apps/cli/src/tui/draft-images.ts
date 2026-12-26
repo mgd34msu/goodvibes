@@ -6,7 +6,8 @@ import { privateFile, remove, type Steps } from '../files-beside.ts';
 import { readRegularPrivateFile } from '../private-state-file.ts';
 import type { ComposerDraft, PasteBlock } from './composer.ts';
 
-const IMAGE_TOKENS = /\[Image #\d+\] ?/g;
+/** Also of other files, which a message has that is sent again. */
+const IMAGE_TOKENS = /\[(?:Image|File) #\d+\] ?/g;
 
 /** `text` without the places of its pasted images, or of those that `isGone` names. */
 export const withoutImages = (text: string, isGone: (token: string) => boolean = () => true): string =>

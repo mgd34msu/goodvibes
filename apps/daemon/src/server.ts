@@ -163,6 +163,7 @@ import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -531,6 +532,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       }
     }
     policyRef = policy;
+    const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
       const run = judgmentRefreshChain.then(async () => {
@@ -1559,7 +1563,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBootTiming: bootTimer.snapshot,
       rpcBudgetMonitor: createDaemonRpcBudgetMonitor({ clockNow }),
       hasOsContainment,
-      isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment(),
+      isSandboxOff,
+      projectPlaces,
       secretValuesProvider,
       assertDriverAllowedByManagedPolicy,
       assertModuleAllowedByManagedPolicy,

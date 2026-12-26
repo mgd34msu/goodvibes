@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, runStatements, type SafeRegex } from '@goodvibes/sandbox';
+import { assertLeadsWhereAdded, assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, runStatements, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import {
@@ -919,6 +919,8 @@ export class CodeIndexStore {
   }
 
   private async runBuildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
+    const root = resolvePathThroughSymlinks(this.workspaceRoot);
+    assertLeadsWhereAdded(this.workspaceRoot, root);
     const startedAt = Date.now();
     const startEpoch = this.epoch;
     const db = this.requireDb();
@@ -945,7 +947,6 @@ export class CodeIndexStore {
     };
 
     const discovered: string[] = [];
-    const root = resolvePathThroughSymlinks(this.workspaceRoot);
     const walk = (dir: string, inheritedRules: readonly GitignoreRule[]): void => {
       const localRules = [...inheritedRules, ...loadGitignoreRules(dir, root)];
       let entries: string[];

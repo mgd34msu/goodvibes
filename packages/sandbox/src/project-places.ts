@@ -1,0 +1,104 @@
+/**
+ * Commands may write in the folder around a project, so they could put a link in the place of the project's folder.
+ * GoodVibes itself is in no sandbox: it would read and write wherever that link leads. So of every folder the user has
+ * added it is known where it led then, and it is only used where it leads there still, or to a place that is open to
+ * commands anyway.
+ */
+import { homedir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
+import {
+  collectRelocatedSensitiveEnvPaths,
+  collectRelocatedWriteDeniedEnvPaths,
+  isPathAtOrInside,
+  isPathEqual,
+  isPathStrictlyInside,
+  listGoodVibesProductHomes,
+  resolveRealOrParent,
+  SEATBELT_DENIED_HOME_SUBPATHS,
+  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
+} from './paths.ts';
+import { foldersOfPerson } from './session-folder.ts';
+
+export interface ProjectPlaces {
+  /** The folders the user has added, each with the place it led to then. */
+  readonly led: ReadonlyMap<string, string>;
+  /** The folder with the worktrees that GoodVibes has made. */
+  readonly worktrees: string;
+  /** False while the commands of GoodVibes' own agent run without a sandbox: they can write wherever a link leads. */
+  readonly isAgentContained: () => boolean;
+}
+
+const known = new Set<ProjectPlaces>();
+
+/** The service calls this at its start. The answer takes it back. */
+export function useProjectPlaces(places: ProjectPlaces): () => void {
+  known.add(places);
+  return () => { known.delete(places); };
+}
+
+/** Whether commands may write to everything in this folder. It is given by its real path. */
+function isOpenToCommands(folder: string): boolean {
+  const home = process.env['HOME']?.trim() || homedir();
+  const realHome = home ? resolveRealOrParent(home) : '';
+  if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
+  if (folder.split('/').includes('.git')) return false;
+  const closed = [
+    ...(realHome ? [...SEATBELT_DENIED_HOME_SUBPATHS, ...SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS].map((sub) => join(realHome, sub)) : []),
+    ...listGoodVibesProductHomes(realHome),
+    ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
+    ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),
+  ];
+  return !closed.some((path) => [path, resolveRealOrParent(path)].some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder)));
+}
+
+/** The folder of the user's that this one is or lies in, and where it led when it was added. Without `added`: a worktree. */
+function addedFolder({ led, worktrees }: ProjectPlaces, folder: string): { readonly added?: string; readonly place: string; readonly then: string } | undefined {
+  let found: { readonly added?: string; readonly place: string; readonly then: string } | undefined;
+  for (const [added, then] of led) {
+    for (const place of [added, then]) {
+      if (place.length > (found?.place.length ?? 0) && isPathAtOrInside(folder, place)) found = { added, place, then };
+    }
+  }
+  const realWorktrees = resolveRealOrParent(worktrees);
+  for (const all of [worktrees, realWorktrees]) {
+    if (!isPathStrictlyInside(folder, all)) continue;
+    const name = relative(all, folder).split('/')[0] ?? '';
+    const place = join(all, name);
+    if (place.length > (found?.place.length ?? 0)) found = { place, then: join(realWorktrees, name) };
+  }
+  return found;
+}
+
+/**
+ * Why nothing may be done in a folder of the user's: it leads somewhere else than when it was added. `real`: where it leads.
+ * `isContained`: whether what is done in it is done for a program in a sandbox; without it, as GoodVibes' own agent is.
+ */
+export function whyNotThere(folder: string, real: string, isContained?: boolean): Error | undefined {
+  if (known.size === 0 || isPathEqual(resolve(folder), real)) return undefined;
+  for (const places of known) {
+    // Asked for every file of a search: mostly it is the project itself, which leads where it led.
+    const itself = places.led.get(resolve(folder));
+    if (itself !== undefined && isPathAtOrInside(real, itself)) continue;
+    const found = addedFolder(places, resolve(folder));
+    if (!found || isPathAtOrInside(real, found.then)) continue;
+    const { added, place, then } = found;
+    const inside = relative(place, resolve(folder));
+    // A link inside the project, and not the project itself, leads there. Asked from where the project was, so that it can't
+    // be exchanged in between.
+    if (added !== undefined && inside && isPathEqual(resolveRealOrParent(join(then, inside)), real)) continue;
+    if (isOpenToCommands(real) || !(isContained ?? places.isAgentContained())) continue;
+    if (added === undefined) {
+      return new Error(`"${resolve(folder)}" is in a worktree that GoodVibes has made, but a link in it leads to "${real}" now. A command may have put it there, so nothing is read, changed or started there. Delete the link, or go on in a new chat.`);
+    }
+    return new Error(
+      `"${added}" leads to "${real}" now, ${added === then ? 'through a link that was not there when it was added' : `and it led to "${then}" when it was added`}. A command may have changed that, so nothing is read, changed or started there. If it is right, add the folder again as a project (in a terminal: goodvibes trust "${added}"), and GoodVibes uses the new place.`,
+    );
+  }
+  return undefined;
+}
+
+/** Throws when nothing may be done in this folder, see `whyNotThere`. */
+export function assertLeadsWhereAdded(folder: string, real: string, isContained?: boolean): void {
+  const why = whyNotThere(folder, real, isContained);
+  if (why) throw why;
+}

@@ -5,6 +5,7 @@ import { canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-spe
 import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
 import { realPathOf } from './shell-ast/walk-paths.ts';
+import { walkInput } from './tool-input.ts';
 import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
 import {
   extractBindingStringsForTool,
@@ -1356,26 +1357,13 @@ function extractRawInputEnvMap(
       }
     }
   };
-  const visit = (obj: Readonly<Record<string, unknown>>, depth: number): void => {
-    if (depth > 3) return;
+  walkInput(rawInput, undefined, (obj, _known, into) => {
     collectEnvObj(obj['env']);
     collectEnvObj(obj['environment']);
-    const cmds = obj['commands'];
-    if (Array.isArray(cmds)) {
-      for (const item of cmds) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          visit(item as Readonly<Record<string, unknown>>, depth + 1);
-        }
-      }
-    }
-    for (const nestedKey of ['metadata', 'subject'] as const) {
-      const nested = obj[nestedKey];
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        visit(nested as Readonly<Record<string, unknown>>, depth + 1);
-      }
-    }
-  };
-  visit(rawInput, 0);
+    if (Array.isArray(obj['commands'])) into(obj['commands'], undefined);
+    for (const inner of [obj['metadata'], obj['subject']]) if (!Array.isArray(inner)) into(inner, undefined);
+    return undefined;
+  });
   return merged;
 }
 
@@ -1472,7 +1460,7 @@ function findReach(
   const localHostNames = resolveLocalHostNames();
 
   // Fail closed on malformed `rawInput.commands[]` entries or dangerous `rawInput.env` overrides.
-  if (hasMalformedRawInputCommands(input.rawInput, input.toolName)) {
+  if (hasMalformedRawInputCommands(input)) {
     return {
       reachesProduct: true,
       reason: 'Malformed entry in rawInput.commands[] cannot be verified clear of GoodVibes state.',

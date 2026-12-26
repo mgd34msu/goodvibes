@@ -1772,6 +1772,7 @@ export class SessionEngine {
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+    readonly ownsItsInput?: boolean | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
     readonly goodvibesHomes?: readonly string[] | undefined;
@@ -1947,6 +1948,7 @@ export class SessionEngine {
       placesThere: input.placesThere,
       temporaryFolders: input.temporaryFolders,
       rawInput: effectiveRawInput,
+      ownsItsInput: input.ownsItsInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,

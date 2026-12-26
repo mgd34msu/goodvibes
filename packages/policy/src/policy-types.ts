@@ -45,6 +45,8 @@ export interface PolicyRequest {
   /** What the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that isn't known. */
   readonly temporaryFolders?: ((isSandboxed: boolean) => TemporaryFolders | undefined) | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  /** The tool is one of a plugin, so what its input means is up to that. See `ownsItsInput` in tool-input.ts. */
+  readonly ownsItsInput?: boolean | undefined;
   readonly rawCommandUnverifiable?: string | undefined;
   /** Whose work the action is part of. Levels act as chosen only for the owner's, whether they are watching or a schedule started it. */
   readonly turnInputParty?: TurnInputParty | undefined;

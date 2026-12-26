@@ -812,6 +812,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     command: plainReq.command,
     targetPaths: req.targetPaths,
     rawInput: plainReq.rawInput,
+    ownsItsInput: req.ownsItsInput,
     goodvibesHomes: req.goodvibesHomes,
     knownFolders,
     ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),

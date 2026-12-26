@@ -1399,6 +1399,7 @@ export class DaemonPluginHost {
       description,
       inputSchema: tool.zodSchema,
       rawJsonSchema,
+      ownsItsInput: true,
       describeActivity: () => ({
         label: `Plugin ${tool.pluginId}: ${tool.name}`,
       }),

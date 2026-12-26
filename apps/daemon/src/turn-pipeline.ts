@@ -1232,6 +1232,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             riskClass: tool.riskClass,
             command: desc.command,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
           }).commands.length > 0;
           const codemodeRiskClass = resolveEffectiveHarnessRiskClass(
             tool.riskClass,
@@ -1243,6 +1244,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             riskClass: codemodeRiskClass,
             command: desc.command,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
           });
           const taintSpec = rawInputObj ? extractOutgoingTaintSpecForTool(tool.name, rawInputObj) : undefined;
           const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
@@ -1261,6 +1263,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             placesThere: desc.placesThere,
             temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
+            ownsItsInput: tool.ownsItsInput,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
             ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
@@ -2324,6 +2327,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               placesThere: req.placesThere,
               temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
+              ownsItsInput: req.ownsItsInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
               ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
@@ -3114,6 +3118,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       riskClass: tool.riskClass,
       command: desc.command,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
     }).commands.length > 0;
     const wfRiskClass = resolveEffectiveHarnessRiskClass(
       tool.riskClass,
@@ -3125,6 +3130,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       riskClass: wfRiskClass,
       command: desc.command,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
     });
     const wfTaintSpec = extractOutgoingTaintSpecForTool(tool.name, parsedInputObj);
     const wfOwnerEmail = live.ownerProfileStore?.get()?.email?.trim();
@@ -3150,6 +3156,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       placesThere: desc.placesThere,
       temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
+      ownsItsInput: tool.ownsItsInput,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
       ...(wfTaintSpec && Object.keys(wfTaintSpec.outgoingFields).length > 0 ? { outgoingFields: wfTaintSpec.outgoingFields } : {}),

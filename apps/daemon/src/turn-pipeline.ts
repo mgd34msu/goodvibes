@@ -1755,12 +1755,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           );
         };
         let startRows = 0;
-        /** Shows that a program is still starting, when that takes longer than usual. It has all the time it needs. */
-        const showStart = (started: Promise<unknown>): void => {
+        /** Shows what the message waits for in the program when it takes longer than usual. It has all the time it needs. */
+        const showStart = (started: Promise<unknown>, label = `Starting ${programAsking(driver.id)}`): void => {
           const row: ToolActivitySummary = {
             callId: `start-${ctx.turnId}-${++startRows}`,
             toolName: 'start_program',
-            label: `Starting ${programAsking(driver.id)}`,
+            label,
             status: 'running',
             startedAt: Date.now(),
           };
@@ -2075,11 +2075,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 continue;
               }
               // The conversation is longer than what the transcript still shows of it.
-              if (
-                resume
-                && shared?.rewindTo !== undefined
-                && !(await orAborted(Promise.resolve(started.rollback?.(1, shared.rewindTo)), ctx.signal))
-              ) {
+              const goingBack = resume && shared?.rewindTo !== undefined
+                ? Promise.resolve(started.rollback?.(1, shared.rewindTo))
+                : undefined;
+              if (goingBack) showStart(goingBack, `Taking messages back in ${programAsking(driver.id)}`);
+              if (goingBack && !(await orAborted(goingBack, ctx.signal))) {
                 idleDriverSessions.forget(ctx.session.id, driver.id, attemptAcpAgentId);
                 void idleDriverSessions.end(ctx.session.id, started, driver.id, attemptAcpAgentId);
                 // Once more, for a new conversation from the transcript.

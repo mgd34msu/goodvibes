@@ -108,7 +108,7 @@ export class CheckoutUpdate {
 
   private async do(argv: readonly string[], options: Partial<CommandOptions> = {}): Promise<string> {
     const { exitCode, stdout, stderr, stopped } = await this.run(argv, { cwd: this.root, ...options, env: this.env(options.env) });
-    if (stopped === 'timeout') throw new Error('the Git server has not answered for a minute');
+    if (stopped === 'timeout') throw new Error(`${argv[0] === 'git' ? 'the Git server' : 'the server with the packages'} has not answered for a minute`);
     if (stopped) throw new Error('GoodVibes was ended');
     if (exitCode !== 0) throw new Error(reasonIn(stderr) ?? reasonIn(stdout) ?? `${argv.slice(0, 2).join(' ')} ended with ${exitCode}`);
     return stdout;
@@ -116,6 +116,12 @@ export class CheckoutUpdate {
 
   private git(...args: string[]): Promise<string> {
     return this.do(['git', ...args]);
+  }
+
+  private async installPackages(options: Partial<CommandOptions> = {}): Promise<void> {
+    // Bun ends a silent connection after a minute and asks again, for each package five times and after the first few only
+    // for four at a time. With many packages that takes hours, and what it says about it comes at the end.
+    await this.do([process.execPath, 'install', '--frozen-lockfile'], { ...options, unansweredAfterMs: SILENCE_MS * 1.5 });
   }
 
   /** Why the disk took nothing more, when that is why something failed. The packages also come into a folder of Bun's in the home. */
@@ -190,7 +196,7 @@ export class CheckoutUpdate {
     try {
       mkdirSync(this.workFolder, { recursive: true });
       await this.do(['git', '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--force', '--detach', '--quiet', this.prepared, newest.commit], { signal });
-      await this.do([process.execPath, 'install', '--frozen-lockfile'], { cwd: this.prepared, signal });
+      await this.installPackages({ cwd: this.prepared, signal });
       if (existsSync(join(this.root, WEB_APP))) {
         await this.do([process.execPath, 'run', 'build:web'], { cwd: this.prepared, signal });
         renameSync(join(this.prepared, WEB_APP), this.newWebApp);
@@ -462,7 +468,7 @@ export class CheckoutUpdate {
   private async moveTo({ old, newest, packages }: UpdatePlan, wasCutOff: boolean): Promise<void> {
     await this.bringFilesTo(newest, old, wasCutOff);
     if (wasCutOff) await this.removeNewPackages(packages, true);
-    await this.do([process.execPath, 'install', '--frozen-lockfile']);
+    await this.installPackages();
     if (existsSync(this.newWebApp)) {
       const webApp = join(this.root, WEB_APP);
       // It is missing when the change was cut off between the two.
@@ -477,7 +483,7 @@ export class CheckoutUpdate {
     await this.removeNewPackages(packages, wasCutOff);
     removeTreeSync(this.newWebApp);
     await this.bringFilesTo(old, newest, wasCutOff);
-    await this.do([process.execPath, 'install', '--frozen-lockfile']);
+    await this.installPackages();
     if (existsSync(this.oldWebApp)) {
       removeTreeSync(join(this.root, WEB_APP));
       renameSync(this.oldWebApp, join(this.root, WEB_APP));

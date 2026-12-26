@@ -19,7 +19,55 @@ const LINK_RE = new RegExp(`\\[((?:[^[\\]]|\\[[^[\\]]*\\])*)\\]${ADDRESS_SRC}`, 
 const WEB_ADDRESS_RE = /<?https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_~]>?/gi;
 const ENTITIES: Readonly<Record<string, string>> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'', '#39': '\'', nbsp: ' ' };
 
-/** Leaves out code and keys. A block without an end reaches to the end of the text. */
+const KEY_MARK_RE = /-----(BEGIN|END) ([^\n-]{1,80})-----/g;
+/** Several words in a row, as in a sentence and never in a key, or a word or two between the names of its first and last line. */
+const SENTENCE_RE = /\p{L}[ \t]+\p{L}+[ \t]+\p{L}|^[^\n\\]{0,40}$/u;
+const KEY_HEADER_RE = /^[ \t>]*[A-Z][\w-]*: /;
+
+/** Where the lines of a key end that has no last line, because the text was cut off or goes on with something else. */
+function endOfKeyLines(text: string, from: number): number {
+  let at = from;
+  for (const line of text.slice(from).split('\n')) {
+    if (!KEY_HEADER_RE.test(line) && /[^\s>]\s+\S/.test(line)) return at;
+    at += line.length + 1;
+  }
+  return text.length;
+}
+
+function nameOfBlock(label: string): string {
+  if (/CERTIFICATE/.test(label)) return 'certificate';
+  if (/SIGNATURE/.test(label)) return 'signature';
+  return /MESSAGE/.test(label) ? 'encrypted message' : 'key';
+}
+
+/** Leaves out the blocks of keys and certificates. A sentence that only names their first line stays. */
+function withoutKeys(text: string): string {
+  let out = '';
+  let from = 0;
+  const marks = [...text.matchAll(KEY_MARK_RE)];
+  for (const [i, mark] of marks.entries()) {
+    if (mark.index < from) continue;
+    const start = mark.index + mark[0].length;
+    const next = marks[i + 1];
+    const until = next?.index ?? text.length;
+    const isWhole = next?.[1] === 'END';
+    let end = -1;
+    if (mark[1] === 'BEGIN') {
+      if (isWhole && !SENTENCE_RE.test(text.slice(start, until).replace(/^[ \t>]*[A-Z][\w-]*: .*$/gm, ''))) end = until + next[0].length;
+      else {
+        const lines = Math.min(until, endOfKeyLines(text, start));
+        if (lines > start && text.slice(start, lines).trim()) end = lines;
+      }
+    }
+    out += text.slice(from, mark.index) + (end === -1 ? `${mark[1]} ${mark[2]}` : `(${nameOfBlock(mark[2]!)} omitted)`);
+    from = end === -1 ? start : end;
+    // The line behind it begins a new one
+    if (end !== -1 && text[end - 1] === '\n') from = end - 1;
+  }
+  return out + text.slice(from);
+}
+
+/** Leaves out code and keys. A block of code without an end reaches to the end of the text. */
 function withoutCodeBlocks(text: string): string {
   let isCode = false;
   const lines: string[] = [];
@@ -31,7 +79,7 @@ function withoutCodeBlocks(text: string): string {
       lines.push(line);
     }
   }
-  return lines.join('\n').replace(/-----BEGIN [^\n-]+-----[\s\S]*?(?:-----END [^\n-]+-----|$)/g, '(key omitted)');
+  return withoutKeys(lines.join('\n'));
 }
 
 /** Puts what stands in backticks, and a sign after a backslash, aside: there a sign is only a sign. */

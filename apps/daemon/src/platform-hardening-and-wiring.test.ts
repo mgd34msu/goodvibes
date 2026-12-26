@@ -649,6 +649,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
       managedPolicy: null,
     });
     try {
+      await daemon.pluginHost.whenLoaded();
       const statusBefore = await callRpc<{ activeVmCount: number; plugins: Array<{ id: string; state: string }> }>(
         daemon.url,
         daemon.token,

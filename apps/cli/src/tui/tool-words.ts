@@ -118,7 +118,7 @@ export function describeTool(toolName: string, label: string): ToolWords {
   const mcp = /^MCP ([^:]+):(.+)$/.exec(text);
   if (mcp) return { doing: spellOut(mcp[2]!), done: spellOut(mcp[2]!), arg: mcp[1]! };
   // These labels are whole sentences already.
-  if (toolName === 'sandbox_warning' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
+  if (toolName === 'sandbox_warning' || toolName === 'wait' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
 
   // Some agents send no more than "Claude running Bash".
   const bare = /^(?:Claude running|OpenCode|Codex) (\S+)$/.exec(text)?.[1];

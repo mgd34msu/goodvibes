@@ -1013,6 +1013,8 @@ export interface LoadLimitedPluginOptions {
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
   readonly useWorker?: boolean | undefined;
+  /** Aborted when the plugin is not wanted any more before it has come up. */
+  readonly signal?: AbortSignal | undefined;
   readonly host?: BridgedPluginHostCallbacks | undefined;
 }
 

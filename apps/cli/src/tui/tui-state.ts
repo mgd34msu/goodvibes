@@ -698,6 +698,7 @@ export interface TuiSessionActions {
   readonly closeModal: (picked: PickerItem | null) => void;
   readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
   readonly refreshPluginCommands?: (() => Promise<void>) | undefined;
+  readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;

@@ -80,6 +80,9 @@ import { projectFolderFor } from './work-project.ts';
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
 
+/** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
+const WAIT_FOR_PLUGINS = z.boolean().optional();
+
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -151,8 +154,9 @@ export function registerProviderRpcs(
     method: 'providers.list',
     riskClass: 'read',
     description: 'List all built-in and plugin-registered native model providers and live configuration status',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
+    inputSchema: z.object({ waitForPlugins: WAIT_FOR_PLUGINS }).optional(),
+    handler: async (p) => {
+      if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const baseProviders = nativeDriver
         ? (await nativeDriver.listProvidersAsync()).map(({ account: _account, ...p }) => p)
         : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false }));
@@ -339,6 +343,83 @@ export function registerProviderRpcs(
         }),
       ],
     };
+  };
+
+  /** With the models that plugins add. */
+  const withPluginsModels = <T extends { readonly models: readonly ModelCatalogRecord[] }>(catalog: T, onlyProvider?: string): T => {
+    const existingIds = new Set(catalog.models.map((m) => m.id));
+    const reservedCatalogPrefixes = new Set<string>([
+      ...RESERVED_BUILTIN_PROVIDER_IDS,
+      ...BUILTIN_PROVIDERS.map((bp) => bp.id.toLowerCase()),
+      'multi',
+    ]);
+    const hasReservedBuiltinPrefix = (rawModelId: string): boolean => {
+      const trimmedId = rawModelId.trim();
+      const slashIdx = trimmedId.indexOf('/');
+      if (slashIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, slashIdx).toLowerCase())) {
+        return true;
+      }
+      const colonIdx = trimmedId.indexOf(':');
+      if (colonIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, colonIdx).toLowerCase())) {
+        return true;
+      }
+      return false;
+    };
+    const extraModels: ModelCatalogRecord[] = [];
+    for (const prov of pluginHost.listProviders()) {
+      if (reservedCatalogPrefixes.has(prov.name.toLowerCase())) continue;
+      if (onlyProvider && prov.name !== onlyProvider) continue;
+      for (const rawModel of prov.models) {
+        const rawId = (typeof rawModel === 'string'
+          ? rawModel
+          : rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
+            ? (typeof (rawModel as Record<string, unknown>)['id'] === 'string'
+                ? ((rawModel as Record<string, unknown>)['id'] as string)
+                : typeof (rawModel as Record<string, unknown>)['name'] === 'string'
+                  ? ((rawModel as Record<string, unknown>)['name'] as string)
+                  : '')
+            : '').trim();
+        if (!rawId) continue;
+        if (hasReservedBuiltinPrefix(rawId)) continue;
+        const slashIdx = rawId.indexOf('/');
+        const alreadyOwnedPrefix =
+          slashIdx > 0 && rawId.slice(0, slashIdx).toLowerCase() === prov.name.toLowerCase();
+        const qualifiedId = alreadyOwnedPrefix ? rawId : `${prov.name}/${rawId}`;
+        if (existingIds.has(qualifiedId)) continue;
+        existingIds.add(qualifiedId);
+        extraModels.push({
+          id: qualifiedId,
+          rawId,
+          bareModelName: rawId,
+          provider: prov.name,
+          displayName: `${rawId} (${prov.name})`,
+          pricingTier: 'unknown',
+          qualityTier: 'unknown',
+          source: 'live',
+          available: true,
+        });
+      }
+    }
+    for (const vm of pluginHost.listVirtualModels()) {
+      if (hasReservedBuiltinPrefix(vm.id)) continue;
+      if (vm.providerName && reservedCatalogPrefixes.has(vm.providerName.toLowerCase())) continue;
+      const providerName = vm.providerName ?? `plugin:${vm.pluginId}`;
+      if (onlyProvider && providerName !== onlyProvider && vm.pluginId !== onlyProvider) continue;
+      if (existingIds.has(vm.id)) continue;
+      existingIds.add(vm.id);
+      extraModels.push({
+        id: vm.id,
+        rawId: vm.id,
+        bareModelName: vm.id,
+        provider: providerName,
+        displayName: vm.displayName ?? vm.id,
+        pricingTier: 'unknown',
+        qualityTier: 'unknown',
+        source: 'synthetic',
+        available: true,
+      });
+    }
+    return extraModels.length === 0 ? catalog : { ...catalog, models: [...catalog.models, ...extraModels] };
   };
 
   ctx.registerRpc({
@@ -1136,7 +1217,8 @@ export function registerProviderRpcs(
         };
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
-      const pluginProv = pluginHost.listProviders().find(
+      await pluginHost.whenLoaded(['register.provider']);
+      const pluginProv =pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
       if (pluginProv) {
@@ -1170,8 +1252,10 @@ export function registerProviderRpcs(
     inputSchema: z.object({
       providerId: z.string().min(1).optional(),
       includeUnconfigured: z.boolean().optional(),
+      waitForPlugins: WAIT_FOR_PLUGINS,
     }).optional(),
     handler: async (p) => {
+      if (p?.waitForPlugins !== false) await pluginHost.whenLoaded(['register.provider']);
       const base = nativeDriver
         ? await nativeDriver.modelCatalog.getSnapshotAsync({
             ...(p?.providerId ? { providerId: p.providerId } : {}),
@@ -1184,80 +1268,7 @@ export function registerProviderRpcs(
             sources: { modelsDev: 0, liveProviders: 0, builtin: 0 },
             reports: [],
           };
-      const existingIds = new Set(base.models.map((m) => m.id));
-      const reservedCatalogPrefixes = new Set<string>([
-        ...RESERVED_BUILTIN_PROVIDER_IDS,
-        ...BUILTIN_PROVIDERS.map((bp) => bp.id.toLowerCase()),
-        'multi',
-      ]);
-      const hasReservedBuiltinPrefix = (rawModelId: string): boolean => {
-        const trimmedId = rawModelId.trim();
-        const slashIdx = trimmedId.indexOf('/');
-        if (slashIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, slashIdx).toLowerCase())) {
-          return true;
-        }
-        const colonIdx = trimmedId.indexOf(':');
-        if (colonIdx > 0 && reservedCatalogPrefixes.has(trimmedId.slice(0, colonIdx).toLowerCase())) {
-          return true;
-        }
-        return false;
-      };
-      const extraModels: Array<typeof base.models[number]> = [];
-      for (const prov of pluginHost.listProviders()) {
-        if (reservedCatalogPrefixes.has(prov.name.toLowerCase())) continue;
-        if (p?.providerId && prov.name !== p.providerId) continue;
-        for (const rawModel of prov.models) {
-          const rawId = (typeof rawModel === 'string'
-            ? rawModel
-            : rawModel && typeof rawModel === 'object' && !Array.isArray(rawModel)
-              ? (typeof (rawModel as Record<string, unknown>)['id'] === 'string'
-                  ? ((rawModel as Record<string, unknown>)['id'] as string)
-                  : typeof (rawModel as Record<string, unknown>)['name'] === 'string'
-                    ? ((rawModel as Record<string, unknown>)['name'] as string)
-                    : '')
-              : '').trim();
-          if (!rawId) continue;
-          if (hasReservedBuiltinPrefix(rawId)) continue;
-          const slashIdx = rawId.indexOf('/');
-          const alreadyOwnedPrefix =
-            slashIdx > 0 && rawId.slice(0, slashIdx).toLowerCase() === prov.name.toLowerCase();
-          const qualifiedId = alreadyOwnedPrefix ? rawId : `${prov.name}/${rawId}`;
-          if (existingIds.has(qualifiedId)) continue;
-          existingIds.add(qualifiedId);
-          extraModels.push({
-            id: qualifiedId,
-            rawId,
-            bareModelName: rawId,
-            provider: prov.name,
-            displayName: `${rawId} (${prov.name})`,
-            pricingTier: 'unknown',
-            qualityTier: 'unknown',
-            source: 'live',
-            available: true,
-          });
-        }
-      }
-      for (const vm of pluginHost.listVirtualModels()) {
-        if (hasReservedBuiltinPrefix(vm.id)) continue;
-        if (vm.providerName && reservedCatalogPrefixes.has(vm.providerName.toLowerCase())) continue;
-        const providerName = vm.providerName ?? `plugin:${vm.pluginId}`;
-        if (p?.providerId && providerName !== p.providerId && vm.pluginId !== p.providerId) continue;
-        if (existingIds.has(vm.id)) continue;
-        existingIds.add(vm.id);
-        extraModels.push({
-          id: vm.id,
-          rawId: vm.id,
-          bareModelName: vm.id,
-          provider: providerName,
-          displayName: vm.displayName ?? vm.id,
-          pricingTier: 'unknown',
-          qualityTier: 'unknown',
-          source: 'synthetic',
-          available: true,
-        });
-      }
-      const catalog = withProgramsModels(base, p?.providerId);
-      return extraModels.length === 0 ? catalog : { ...catalog, models: [...catalog.models, ...extraModels] };
+      return withPluginsModels(withProgramsModels(base, p?.providerId), p?.providerId);
     },
   });
 
@@ -1285,11 +1296,12 @@ export function registerProviderRpcs(
         };
       }
       await secrets.warmExternalRefsAsync().catch(() => {});
-      return withProgramsModels(await nativeDriver.modelCatalog.refresh({
+      const refreshed = await nativeDriver.modelCatalog.refresh({
         ...(p?.force !== undefined ? { force: p.force } : {}),
         ...(p?.providerId ? { providerId: p.providerId } : {}),
         ...(p?.includeModelsDev !== undefined ? { includeModelsDev: p.includeModelsDev } : {}),
-      }), p?.providerId);
+      });
+      return withPluginsModels(withProgramsModels(refreshed, p?.providerId), p?.providerId);
     },
   });
 

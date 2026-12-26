@@ -1113,6 +1113,7 @@ export class PythonPtcKernelManager {
     const activity = tool.describeActivity(parsed.data, {
       sessionId: ctx.sessionId,
       workspaceRoot: ctx.workspaceRoot,
+      additionalWorkspaceRoots: wsRoots.additionalRoots,
     });
     const mode: PermissionMode =
       typeof this.options.permissionMode === 'function'

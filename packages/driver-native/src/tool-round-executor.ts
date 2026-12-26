@@ -288,7 +288,7 @@ export async function executeToolCallRound(
       }
       let desc: ReturnType<CoreToolDefinition['describeActivity']>;
       try {
-        desc = tool.describeActivity(parsed.data, { sessionId, workspaceRoot: cwd });
+        desc = tool.describeActivity(parsed.data, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots });
       } catch (descErr) {
         const errMsg = `Failed to describe activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
         safeOnToolCall({ callId: call.id, toolName: tool.name, label: `Invalid ${tool.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
@@ -379,29 +379,29 @@ export async function executeToolCallRound(
                 return;
               }
               const { tool, desc, data } = item;
-              let approvalOutcome: {
+              interface ApprovalOutcome {
                 readonly approved: boolean;
                 readonly aborted?: boolean | undefined;
                 readonly reason?: string | undefined;
                 readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
                 readonly additionalContext?: string | undefined;
                 readonly isolateNetwork?: boolean | undefined;
-              } = { approved: false };
-              try {
+              }
+              const judge = async (input: unknown, { label, command, targetPaths }: ReturnType<CoreToolDefinition['describeActivity']>): Promise<ApprovalOutcome> => {
                 const approvalReq = {
                   callId: item.callId,
                   toolName: tool.name,
                   riskClass: tool.riskClass,
-                  summary: desc.label,
-                  command: desc.command,
-                  targetPaths: desc.targetPaths,
-                  rawInput: (data && typeof data === 'object' && !Array.isArray(data))
-                    ? (data as Record<string, unknown>)
+                  summary: label,
+                  command,
+                  targetPaths,
+                  rawInput: (input && typeof input === 'object' && !Array.isArray(input))
+                    ? (input as Record<string, unknown>)
                     : undefined,
                   signal,
                 };
                 // Serialize approval prompts across parallel write waves so interactive prompts never overlap
-                const serializedOutcome = await runApprovalSerialized(async () => {
+                const serializedOutcome = await runApprovalSerialized(async (): Promise<ApprovalOutcome> => {
                   if (signal.aborted) {
                     return { approved: false, aborted: true };
                   }
@@ -418,7 +418,11 @@ export async function executeToolCallRound(
                   const ok = await callbacks.onApproval(approvalReq, signal);
                   return { approved: ok };
                 });
-                approvalOutcome = serializedOutcome ?? { approved: false, aborted: true };
+                return serializedOutcome ?? { approved: false, aborted: true };
+              };
+              let approvalOutcome: ApprovalOutcome = { approved: false };
+              try {
+                approvalOutcome = await judge(data, desc);
               } catch (approvalErr) {
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', undefined, 'Turn aborted');
@@ -497,7 +501,7 @@ export async function executeToolCallRound(
                 }
                 effectiveData = parsedUpdated.data;
                 try {
-                  effectiveDesc = tool.describeActivity(effectiveData, { sessionId, workspaceRoot: cwd });
+                  effectiveDesc = tool.describeActivity(effectiveData, { sessionId, workspaceRoot: cwd, additionalWorkspaceRoots });
                 } catch (descErr) {
                   const msg = `Failed to describe updated activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
                   safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
@@ -568,6 +572,13 @@ export async function executeToolCallRound(
                   workingCopiesDir,
                   signal,
                   onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
+                  judged: {
+                    targetPaths: desc.targetPaths ?? [],
+                    again: async (found) => {
+                      const { approved, reason } = await judge(effectiveData, found);
+                      return { allowed: approved, reason };
+                    },
+                  },
                   passMcpResult: (result) => safeOnMcpCall(item.callId, { toolName: tool.name, arguments: effectiveData, result }),
                   exposure,
                   taintLedger,

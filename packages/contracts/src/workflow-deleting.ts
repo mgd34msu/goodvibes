@@ -6,6 +6,9 @@ export interface WorkflowUse {
   readonly namedIn: ReadonlyArray<{ readonly kind: 'workflow' | 'schedule' | 'trigger' | 'hook'; readonly name: string }>;
 }
 
+/** So many of a workflow's runs that are over stay in its history. */
+export const RUNS_KEPT = 500;
+
 const SHOWN = 5;
 
 /** What deleting a workflow does, each sentence for itself. */

@@ -487,6 +487,8 @@ export function createSecretBackedEnv(
  */
 export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
+  /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
+  readonly writeLarge?: ((write: () => void) => void) | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -1118,11 +1120,13 @@ export function createDefaultOptInCatalog(deps: {
             toolRunner: deps.workflowToolRunner,
             remoteExecutor: deps.workflowRemoteStepExecutor,
             resolveParentRunId: deps.resolveWorkflowParentRunId,
+            writeLarge: deps.writeLarge,
           })
         : deps.db;
       return wrapModuleWithWarmSecrets(createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
         isNonOwnerSession: deps.isNonOwnerSession,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
+        writeLarge: deps.writeLarge,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,

@@ -373,10 +373,7 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
 /**
  * Build an RFC 3501 `APPEND` header line for saving an RFC 5322 draft to the server's `\Drafts` folder.
  */
-export function buildImapAppendHeader(tag: string, mailbox: string, rawMessage: string, flags: readonly string[] = ['\\Draft', '\\Seen']): {
-  readonly commandLine: string;
-  readonly byteLength: number;
-} {
+export function buildImapAppendHeader(tag: string, mailbox: string, sizeBytes: number, flags: readonly string[] = ['\\Draft', '\\Seen']): string {
   const safeTag = tag.trim();
   if (!safeTag || !/^[A-Za-z0-9._-]+$/.test(safeTag)) {
     throw new Error('Invalid IMAP APPEND command tag');
@@ -388,10 +385,6 @@ export function buildImapAppendHeader(tag: string, mailbox: string, rawMessage: 
     }
     return trimmed;
   });
-  const byteLength = Buffer.byteLength(rawMessage, 'utf8');
   const flagList = safeFlags.length > 0 ? ` (${safeFlags.join(' ')})` : '';
-  return {
-    commandLine: `${safeTag} APPEND ${quoteImapString(mailbox, 'mailbox')}${flagList} {${byteLength}}`,
-    byteLength,
-  };
+  return `${safeTag} APPEND ${quoteImapString(mailbox, 'mailbox')}${flagList} {${sizeBytes}}`;
 }

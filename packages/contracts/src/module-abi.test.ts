@@ -14,10 +14,8 @@ import {
   OutboxReplayClassSchema,
   RPC_AUTH_ACCESS_LEVELS,
   RPC_SESSION_SCOPE_MODES,
-  RPC_STEP_UP_MODES,
   RpcAuthAccessSchema,
   RpcSessionScopeModeSchema,
-  RpcStepUpModeSchema,
   SessionEventSchema,
   type EventEnvelope,
   type ModuleContext,
@@ -180,17 +178,11 @@ describe('@goodvibes/contracts ModuleContext ABI', () => {
     }
     expect(RpcSessionScopeModeSchema.safeParse('optional').success).toBe(false);
 
-    for (const stepUp of RPC_STEP_UP_MODES) {
-      expect(RpcStepUpModeSchema.safeParse(stepUp).success).toBe(true);
-    }
-    expect(RpcStepUpModeSchema.safeParse('sometimes').success).toBe(false);
-
     const policy: RpcAuthPolicy = {
       access: 'scoped',
       requiredScopes: ['session:write'],
       peerAllowed: false,
       sessionScoped: 'required',
-      stepUp: 'relay',
     };
     const rpcReg: RpcMethodRegistration<{ readonly id: string }, { readonly ok: boolean }> = {
       method: 'compat.mutate',

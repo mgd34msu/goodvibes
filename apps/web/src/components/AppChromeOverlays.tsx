@@ -43,6 +43,8 @@ function WaitingCalls({ store }: { readonly store: ClientStore }) {
 export function ToastStack(props: {
   readonly toasts: readonly ToastItem[];
   readonly onDismiss: (id: string) => void;
+  /** Stands above the notices and stays until the person decides. */
+  readonly children?: ReactNode;
 }) {
   const store = useActiveClientStore();
   const above = useNoticePlace();
@@ -60,6 +62,7 @@ export function ToastStack(props: {
           <button type="button" className="gv-btn" onClick={() => applyPwaUpdate()}>Load the page again</button>
         </div>
       )}
+      {props.children}
       <div role="status" aria-live="polite">
         {props.toasts.map((t) => (
           <div key={t.id} className={`gv-toast ${t.tone}`}>

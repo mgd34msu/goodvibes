@@ -492,7 +492,7 @@ describe('component parity & defect regression proofs', () => {
     expect(clampPacketBudgetTokens('99999')).toBe(32000);
     expect(clampPacketBudgetTokens('')).toBe(2000);
 
-    const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} onNotify={noop} />);
+    const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} />);
     expect(mapHtml).toContain('Knowledge Map (0 entries');
     expect(mapHtml).toContain('Raw JSON');
 
@@ -502,7 +502,7 @@ describe('component parity & defect regression proofs', () => {
     expect(packetHtml).toContain('Knowledge for a Task');
 
     const receiptsHtml = renderToStaticMarkup(
-      <ConsolidationReceipts client={null} onChanged={noop} onNotify={noop} />,
+      <ConsolidationReceipts client={null} isConnected={false} onChanged={noop} onNotify={noop} />,
     );
     expect(receiptsHtml).toContain('Memory Consolidation');
 

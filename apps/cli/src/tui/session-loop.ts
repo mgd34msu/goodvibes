@@ -36,7 +36,6 @@ import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
   PARAMETERIZED_SLASH_COMMANDS,
-  redactCommandLineForHistory,
   type ResourceInspectorModalKind,
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
@@ -62,15 +61,16 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { completeAtFileCandidates, expandAtFileMentions, TypedHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
+import { openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
+import { followList } from './follow-list.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
@@ -152,8 +152,6 @@ import {
   type SentPrompt,
   updateSentPrompt,
   createInitialTuiState,
-  ESCAPE_DISAMBIGUATION_MS,
-  ESCAPE_SEQUENCE_CONTINUATION_MS,
   extractTranscriptActionBlocks,
   formatCopyReceipt,
   getActiveSession,
@@ -165,6 +163,7 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
@@ -182,6 +181,7 @@ import {
   type TuiSessionActions,
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
+import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
@@ -2651,14 +2651,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
+  const typedHistory = new TypedHistory(tui.liveHistory, tui.dataDir, tui.slashMap);
+  const keepInHistory = (typed: string): void => {
+    typedHistory.add(typed);
+    tui.composer.setHistory(tui.liveHistory);
+  };
+
   const openHistorySearch = async (): Promise<void> => {
     const picked = await openModalPicker({
       title: 'Reverse History Search (Ctrl+R)',
-      items: tui.liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+      items: tui.liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
       placeholder: 'Search previous prompts & commands...',
     });
     if (picked) {
-      tui.composer.setValue(stripAllAnsi(picked.label));
+      tui.composer.setEarlier(picked.label);
       renderNow();
     }
   };
@@ -2711,7 +2717,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       edited = openExternalEditor(tui.composer.getExpandedText());
     });
     if (edited.ok) {
-      tui.composer.setValue(stripAllAnsi(edited.text));
+      tui.composer.setEarlier(edited.text);
       setTransientStatus('Loaded edited prompt from $EDITOR');
     } else if (edited.error) {
       setTransientStatus(edited.error);
@@ -2773,9 +2779,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const step = takeQuestionLine(card, tui.questionProgress, rawText);
     if (step.kind === 'invalid') {
       // The line stays where it was written, to be corrected.
-      tui.composer.setValue(rawText);
+      tui.composer.setEarlier(rawText);
       setTransientStatus(step.reason);
-    } else if (step.kind === 'send') {
+    } else {
+      tui.onePress.spend();
+    }
+    if (step.kind === 'send') {
       const hostGen = tui.hostGen;
       tui.resolvingApprovalIds.add(card.id);
       void tui.client
@@ -2813,6 +2822,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       tui.pendingPluginPrompts.shift();
+      tui.onePress.spend();
       const hostGen = tui.hostGen;
       const switchGen = tui.sessionSwitchGen;
       void tui.client
@@ -2870,10 +2880,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         });
       return;
     }
-    const cleanHist = redactCommandLineForHistory(trimmed, tui.slashMap);
-    tui.liveHistory.unshift(cleanHist);
-    if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
-    tui.composer.setHistory(tui.liveHistory);
+    keepInHistory(trimmed);
     tui.compositor.scrollToBottom();
     const isShellCommand = trimmed.startsWith('!');
     const sending = !trimmed.startsWith('/') && !isShellCommand ? showSending(trimmed) : undefined;
@@ -2998,6 +3005,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
     frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), 'frame');
+    noteAsked(tui);
   });
 
   let prevObservedState = tui.client.getState();
@@ -3031,11 +3039,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resyncActiveSession();
     }
     dropArrivedDrafts(tui);
+    if (st.approvals !== prevState.approvals) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
+    followList(tui, actions, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
@@ -3074,10 +3084,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       unrefTimer(tui.pasteTimeoutTimer);
       return;
     }
-    const flushDelay = tui.decoder.getPendingFlushDelayMs(
-      ESCAPE_DISAMBIGUATION_MS,
-      ESCAPE_SEQUENCE_CONTINUATION_MS,
-    );
+    const flushDelay = tui.decoder.getPendingFlushDelayMs();
     if (flushDelay === null) return;
     if (syncFlushStandaloneEsc && rawChunk === '\x1b') {
       takeInput(tui.decoder.flushEscape());
@@ -3091,6 +3098,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     unrefTimer(tui.escapeFlushTimer);
   };
 
+  const unmarkedPastes = new UnmarkedPastes();
+  /** What has come so far of a paste without marks. */
+  let unmarkedPaste = '';
+  const endUnmarkedPaste = (): void => {
+    const text = unmarkedPaste;
+    unmarkedPaste = '';
+    if (text && !tui.closed) handleTerminalEvent(tui, actions, { kind: 'paste', text });
+  };
   const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false, isTypedAhead = false): void => {
     if (tui.escapeFlushTimer) {
       clearTimeout(tui.escapeFlushTimer);
@@ -3101,6 +3116,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pasteTimeoutTimer = null;
     }
     const wasInPaste = tui.decoder.isInPaste();
+    unmarkedPastes.hasMarks ||= wasInPaste;
+    // What was typed before the chat was open comes all at once, and its Enters are meant.
+    if (!isTypedAhead && !wasInPaste && !tui.decoder.hasPendingEscape() && unmarkedPastes.isPaste(chunk)) {
+      unmarkedPaste += chunk;
+      tui.pasteTimeoutTimer = setTimeout(() => {
+        tui.pasteTimeoutTimer = null;
+        endUnmarkedPaste();
+      }, PASTE_FLOOD_WINDOW_MS);
+      return;
+    }
+    endUnmarkedPaste();
     const decodedEvents = tui.decoder.feed(chunk);
     let keyEventCount = 0;
     for (const ev of decodedEvents) {
@@ -3255,10 +3281,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const line = newLine();
       const { sessionId } = line;
       const { errOut } = hooksFor(line);
-      const cleanHist = redactCommandLineForHistory(promptText, tui.slashMap);
-      tui.liveHistory.unshift(cleanHist);
-      if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
-      tui.composer.setHistory(tui.liveHistory);
+      keepInHistory(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
       const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
@@ -3292,6 +3315,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
     tui.closed = true;
+    tui.onePress.stopWaiting();
     frameScheduler.dispose();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
@@ -3333,7 +3357,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('exit', onProcessExit);
     tui.compositor.leave();
     keepSessionView(tui);
-    try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
+    typedHistory.save();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();

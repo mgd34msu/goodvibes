@@ -9,6 +9,7 @@ import {
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   KeptInMemory,
+  Pace,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readFittingText,
@@ -816,7 +817,9 @@ export async function readSseLines(
       dataLines.push(val);
     }
   };
-  const takeText = (text: string): void => {
+  // What has come in already is read without a wait, and a fast server can send for seconds on end.
+  const pace = new Pace();
+  const takeText = async (text: string): Promise<void> => {
     // The line feed of a CR LF that lies across two pieces ends no line of its own.
     let start = isAfterCr && text.startsWith('\n') ? 1 : 0;
     if (text) isAfterCr = false;
@@ -839,6 +842,7 @@ export async function readSseLines(
       if (end === carriage && text[start] === '\n') start += 1;
       else isAfterCr = end === carriage && start === text.length;
       emitLine(line);
+      if (pace.isDue()) await pace.rest();
     }
   };
   try {
@@ -846,14 +850,14 @@ export async function readSseLines(
       const { value, done } = await reader.read();
       if (done) {
         finished = true;
-        takeText(decoder.decode());
+        await takeText(decoder.decode());
         if (begun.length > 0) emitLine(begun.join(''));
         flushEvent();
         break;
       }
       if (!value) continue;
       notePieceOfAnswer();
-      takeText(decoder.decode(value, { stream: true }));
+      await takeText(decoder.decode(value, { stream: true }));
       if (sawDone || options?.isFinished?.()) {
         finished = true;
         await reader.cancel().catch(() => {});

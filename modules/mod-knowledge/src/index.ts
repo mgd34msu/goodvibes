@@ -287,6 +287,8 @@ export class KnowledgeGraphStore {
   private vec0Available = false;
   private vec0Dims = CODE_VECTOR_DIMS;
   private provider: EmbeddingProvider;
+  /** Called when an entry, a link or another name of an entry comes, changes or goes. */
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -508,6 +510,7 @@ export class KnowledgeGraphStore {
         updated_at = excluded.updated_at
       RETURNING id, revision
     `).get(candidateId, space, slug, title, body, sourceUri ?? null, writtenBy ?? null, updatedAt)!;
+    this.onListChanged?.();
 
     const node: KnowledgeNode = {
       id: row.id,
@@ -963,6 +966,7 @@ export class KnowledgeGraphStore {
         confidence = excluded.confidence,
         created_at = excluded.created_at
     `).run(aliasNorm, space, node.id, aliasDisplay, confidence, createdAt);
+    this.onListChanged?.();
     return { aliasNorm, space, canonicalNodeId: node.id, aliasDisplay, confidence, createdAt };
   }
 
@@ -1351,6 +1355,7 @@ export class KnowledgeGraphStore {
     }
     this.db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, fromId, toId, rel, createdAt);
+    this.onListChanged?.();
     return { id, fromId, toId, relation: rel, createdAt };
   }
 
@@ -1807,6 +1812,7 @@ export class KnowledgeGraphStore {
       return this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(id).changes > 0;
     });
     const deleted = tx();
+    if (deleted) this.onListChanged?.();
     if (deleted && this.vec0Available) {
       try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
     }
@@ -1898,6 +1904,7 @@ export function createKnowledgeModule(
           throw new Error(`Refused ${method}: paired device cannot access owner-private browser-history knowledge space.`);
         }
       };
+      s.onListChanged = () => ctx.listChanged?.('knowledge');
       options?.onReady?.(s);
 
       ctx.registerRpc({

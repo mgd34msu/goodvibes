@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Network, RefreshCw } from 'lucide-react';
-import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Code2, Network } from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 /** Entries that are read and drawn at a time, in one ring each. More of them in a ring would stand on each other. */
 const RING_ENTRIES = 60;
@@ -157,9 +159,8 @@ export function KnowledgeMap(props: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly refreshNonce: number;
-  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, isConnected, refreshNonce, onNotify } = props;
+  const { client, isConnected, refreshNonce } = props;
   const [found, setFound] = useState(EMPTY_MAP);
   const { nodes, edges } = found;
   const foundRef = useRef(found);
@@ -170,12 +171,10 @@ export function KnowledgeMap(props: {
   /** `searchText` after a pause in typing. */
   const [searched, setSearched] = useState('');
   const [showRawJson, setShowRawJson] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const { readings, load } = useReadings(client);
   const [loading, setLoading] = useState(false);
   const [palette, setPalette] = useState<KnowledgeSvgPalette>(readThemePalette);
   const genRef = useRef(0);
-  const activeClientRef = useRef<GoodVibesClient | null>(client);
-  activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
 
   useEffect(() => {
@@ -186,7 +185,6 @@ export function KnowledgeMap(props: {
       setSearchText('');
       setSearched('');
       setSelectedId(null);
-      setLoadError(null);
       setLoading(false);
     }
   }, [client]);
@@ -199,13 +197,10 @@ export function KnowledgeMap(props: {
   }, []);
 
   /** Reads the map as far as it is shown, or one ring further out. */
-  const loadGraph = useCallback(async (isMore = false): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient) return;
+  const loadGraph = async (why: WhyRead, isMore = false): Promise<void> => {
     const gen = ++genRef.current;
     setLoading(true);
-    setLoadError(null);
-    try {
+    await load('map', async (from) => {
       const query = searched.trim();
       const { current: before } = foundRef;
       const isSameSearch = before.query === query;
@@ -213,11 +208,11 @@ export function KnowledgeMap(props: {
       let read = next.nodes.length;
       const wanted = isMore ? read + RING_ENTRIES : Math.max(RING_ENTRIES, isSameSearch ? before.nodes.length : 0);
       do {
-        const page = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
+        const page = await from.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
           'knowledge.graph',
           { limit: Math.min(MAX_ENTRIES_PER_CALL, wanted - read), offset: read, ...(query ? { query } : {}) },
         );
-        if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
+        if (genRef.current !== gen) return false;
         read += page.nodes.length;
         next = {
           query,
@@ -227,22 +222,11 @@ export function KnowledgeMap(props: {
         };
       } while (read < Math.min(wanted, next.total));
       setFound(next);
-    } catch (err) {
-      if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
-      const msg = whyNotLoaded(err);
-      setLoadError(msg);
-      onNotify(msg, 'error');
-    } finally {
-      if (genRef.current === gen && activeClientRef.current === reqClient) setLoading(false);
-    }
-  }, [client, onNotify, searched]);
-
-  useEffect(() => {
-    void loadGraph();
-    return () => {
-      genRef.current += 1;
-    };
-  }, [loadGraph, refreshNonce]);
+      return true;
+    }, why);
+    if (genRef.current === gen) setLoading(false);
+  };
+  useReadingByItself(client, isConnected, refreshNonce, (why) => void loadGraph(why), searched);
 
   useEffect(() => {
     if (searchText === searched) return undefined;
@@ -274,19 +258,12 @@ export function KnowledgeMap(props: {
           <button type="button" className="gv-btn" onClick={() => setShowRawJson((v) => !v)}>
             <Code2 size={12} /> {showRawJson ? 'Map' : 'Raw JSON'}
           </button>
-          <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph()}>
-            <RefreshCw size={12} /> Refresh
-          </button>
         </div>
       </div>
 
-      {loadError && (
-        <div className="gv-banner-warn" role="alert">
-          The map could not be loaded: {loadError}
-        </div>
-      )}
+      <ReadingLine reading={readings['map']} what="The entries of the map" onLoad={() => void loadGraph({ isByPerson: true })} />
 
-      {!loadError && nodes.length === 0 && !found.query && !searchText ? (
+      {isRead(readings['map']) && nodes.length === 0 && !found.query && !searchText ? (
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Your entries and the links between them are drawn here.
         </div>
@@ -316,7 +293,7 @@ export function KnowledgeMap(props: {
                 </div>
               )}
               {nodes.length < found.total && (
-                <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph(true)}>
+                <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph({ isByPerson: true }, true)}>
                   {loading ? 'Loading…' : `Show ${Math.min(RING_ENTRIES, found.total - nodes.length)} more`}
                 </button>
               )}
@@ -337,7 +314,7 @@ export function KnowledgeMap(props: {
                   <span className="gv-muted" role="status" style={{ fontSize: 12 }}>No entries found for "{found.query}".</span>
                 )}
               </div>
-              {selectedId && <KnowledgeEntry client={client} isConnected={isConnected} id={selectedId} changes={refreshNonce} onOpen={setSelectedId} />}
+              {selectedId && <KnowledgeEntry key={selectedId} client={client} isConnected={isConnected} id={selectedId} changes={refreshNonce} onOpen={setSelectedId} />}
             </>
           )}
         </>

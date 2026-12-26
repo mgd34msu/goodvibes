@@ -495,6 +495,8 @@ export class HookChainEngine {
   private readonly onRun?: HookRunWatcher | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
   private readonly disposeController = new AbortController();
+  /** Called when a hook comes, changes or goes. */
+  onListChanged: (() => void) | undefined;
 
   constructor(
     db?: Database,
@@ -669,6 +671,7 @@ export class HookChainEngine {
       throw err;
     }
     this.rules.set(id, rule);
+    this.onListChanged?.();
     return this.toPublicRule(rule);
   }
 
@@ -681,6 +684,7 @@ export class HookChainEngine {
     const rule: HookRule = timeout === null ? rest : { ...rest, timeout };
     this.db?.query('UPDATE mod_hooks SET timeout_seconds = ? WHERE id = ?').run(timeout, id);
     this.rules.set(id, rule);
+    this.onListChanged?.();
     return this.toPublicRule(rule);
   }
 
@@ -703,6 +707,7 @@ export class HookChainEngine {
     const removedDb = this.db ? this.db.query('DELETE FROM mod_hooks WHERE id = ?').run(id).changes > 0 : false;
     if (removedMem || removedDb) {
       this.secretStore?.delete(`hooks.url.${id}`);
+      this.onListChanged?.();
     }
     return removedMem || removedDb;
   }
@@ -714,6 +719,7 @@ export class HookChainEngine {
     }
     this.rules.clear();
     this.db?.exec('DELETE FROM mod_hooks');
+    this.onListChanged?.();
   }
 
   dispose(): void {
@@ -1425,6 +1431,7 @@ export function createHooksModule(
       const storageNs = ctx.getStorageNamespace?.();
       storageNs?.registerOwnedTables(['mod_hooks', 'mod_hook_traces']);
       const eng = getEngine();
+      eng.onListChanged = () => ctx.listChanged?.('hooks');
       onEngineReady?.(eng);
       ctx.registerRpc({
         method: 'hooks.register',

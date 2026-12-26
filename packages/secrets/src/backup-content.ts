@@ -44,7 +44,7 @@ const MAIL = 'mail';
 const DICTATIONS: readonly string[] = ['voice-recordings', 'dictation'];
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
-  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'models', ATTACHMENTS,
+  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'models', ATTACHMENTS,
   ...DICTATIONS, ...WORKED_IN,
 ];
 

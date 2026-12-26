@@ -60,6 +60,8 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  noteAsked,
+  noteWindow,
   offeredNextMessage,
   sessionFolder,
   sessionFolderHere,
@@ -918,4 +920,6 @@ export function renderTuiFrame(s: TuiSessionState): void {
     s.shownApprovalAt = Date.now();
     s.pendingApprovalScopeConfirm = null;
   }
+  noteWindow(s);
+  noteAsked(s);
 }

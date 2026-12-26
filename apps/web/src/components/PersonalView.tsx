@@ -305,7 +305,9 @@ export function PersonalView(props: {
   }, [tab]);
 
   /** Another number whenever the agent, another app or a calendar that was read again changed what this tab shows. */
-  const news = tab === 'calendar' ? state.calendarChanges : undefined;
+  const news = tab === 'calendar' ? state.calendarChanges
+    : tab === 'checkins' || tab === 'payments' ? state.listChanges?.[tab]
+      : tab === 'profile' ? state.listChanges?.owner : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(tab, why), tab);
 
   // The agent opened a purchase or went on with one, or it was decided somewhere else.
@@ -602,10 +604,7 @@ export function PersonalView(props: {
                 )}
               </div>
               <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('payments')}>Refresh</button>
-                </div>
+                <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                 <ReadingLine reading={readings['purchases']} what="The purchases" onLoad={() => void loadPurchases({ isByPerson: true })} />
                 {purchaseList?.purchases && (purchaseList.purchases.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
@@ -743,6 +742,7 @@ export function PersonalView(props: {
                   <CardBudget
                     key={budgetView.profileId}
                     client={client}
+                    changes={(state.purchaseChanges ?? 0) + (state.listChanges?.payments ?? 0)}
                     profileId={budgetView.profileId}
                     label={budgetView.label}
                     onClose={() => setBudgetView(null)}
@@ -822,7 +822,7 @@ export function PersonalView(props: {
                 <div className="gv-section-label">Limits for Shops{countOf(standingRules.length)}</div>
                 <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
                 <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Address of the shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
+                  <input className="gv-input" style={{ flex: '1 1 250px', minWidth: 0 }} aria-label="Address of the shop" placeholder="Shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
                   <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
                   <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
                     <option value="">Choose the card…</option>

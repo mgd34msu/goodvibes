@@ -26,6 +26,9 @@ import { NOT_LOADED, noticeLine } from './notice.ts';
 // 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
 // ---------------------------------------------------------------------------
 
+/** More than a row can show. A prompt from before is listed too, and can be megabytes long. */
+const MAX_LABEL_CHARS = 1_000;
+
 export function buildCommandPaletteModal(input: {
   readonly title: string;
   readonly placeholder?: string | undefined;
@@ -51,11 +54,12 @@ export function buildCommandPaletteModal(input: {
       rows.push({ header: cat });
       lastCat = cat;
     }
-    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(item.label);
-    const cleanLabel = slashMatch ? item.label.slice(0, slashMatch.index).trim() : item.label;
+    const label = item.label.slice(0, MAX_LABEL_CHARS);
+    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
+    const cleanLabel = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
     const rightText = slashMatch
       ? `/${slashMatch[1]}`
-      : item.label.startsWith('/')
+      : label.startsWith('/')
         ? undefined
         : item.id.startsWith('cmd:')
           ? `/${item.id.slice(4)}`
@@ -92,11 +96,10 @@ export function buildCommandPaletteModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
 
-    const slashMatch = focused ? /\(\/([a-z0-9-]+)\)$/.exec(focused.label) : null;
-    const cleanTitle = focused ? (slashMatch ? focused.label.slice(0, slashMatch.index).trim() : focused.label) : '';
-    const cmdChip = focused
-      ? (slashMatch ? `/${slashMatch[1]}` : focused.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : focused.label.startsWith('/') ? focused.label : '')
-      : '';
+    const label = focused?.label.slice(0, MAX_LABEL_CHARS) ?? '';
+    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
+    const cleanTitle = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
+    const cmdChip = slashMatch ? `/${slashMatch[1]}` : focused?.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : label.startsWith('/') ? label : '';
     const detailLines: InsetLine[] = focused
       ? [
           { text: cleanTitle, style: { fg: tokens.text, bold: true } },

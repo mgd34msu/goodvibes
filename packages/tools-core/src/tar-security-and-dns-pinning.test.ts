@@ -333,12 +333,12 @@ describe('tar security and dns pinning', () => {
           dnsLookupFn: async () => [{ address: '127.0.0.1' }],
         });
         const braveTool = braveTools.find((t) => t.name === 'web_search')!;
-        await expect(
-          braveTool.execute(
-            { query: 'rebind test' },
-            { sessionId: 's-search-2', workspaceRoot: ws, signal: new AbortController().signal },
-          ),
-        ).rejects.toThrow(/restricted IP/i);
+        const braveRes = await braveTool.execute(
+          { query: 'rebind test' },
+          { sessionId: 's-search-2', workspaceRoot: ws, signal: new AbortController().signal },
+        );
+        expect(braveRes.ok).toBe(false);
+        expect(braveRes.error).toMatch(/restricted IP/i);
       } finally {
         srv.stop(true);
         rmSync(ws, { recursive: true, force: true });

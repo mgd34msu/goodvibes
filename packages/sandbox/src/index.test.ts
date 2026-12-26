@@ -16,11 +16,11 @@ import {
   compileSafeRegex,
   detectBubblewrapPath,
   detectSeatbeltPath,
-  fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
   listGoodVibesProductHomes,
   listV4GoodVibesWorktreeRoots,
+  openSafePublic,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   readBoundedBytesStrict,
@@ -1151,7 +1151,9 @@ describe('@goodvibes/sandbox', () => {
       // --- P1-4: Cross-origin redirect strips ALL non-allowlisted headers (including PRIVATE-TOKEN, Api-Key, X-Anthropic-Api-Key, X-Session-Token) ---
       const hopHeaders: Array<Record<string, string>> = [];
       const hopSignals: Array<AbortSignal | null | undefined> = [];
-      const resRedirect = await fetchSafePublicText('https://origin-a.example/start', {
+      const { signal } = new AbortController();
+      const { response: resRedirect } = await openSafePublic('https://origin-a.example/start', {
+        signal,
         headers: {
           'PRIVATE-TOKEN': 'priv-tok-1',
           'Api-Key': 'api-key-1',
@@ -1175,7 +1177,7 @@ describe('@goodvibes/sandbox', () => {
         }) as typeof fetch,
       });
       expect(resRedirect.ok).toBe(true);
-      expect(resRedirect.text).toBe('final-ok');
+      expect(await resRedirect.text()).toBe('final-ok');
       expect(hopHeaders).toHaveLength(2);
       const secondHopLower = Object.fromEntries(
         Object.entries(hopHeaders[1]!).map(([k, v]) => [k.toLowerCase(), v]),
@@ -1186,14 +1188,14 @@ describe('@goodvibes/sandbox', () => {
       expect(secondHopLower['accept']).toBe('application/json');
       expect(secondHopLower['user-agent']).toBe('CustomUA/1.0');
       expect(secondHopLower['content-type']).toBe('text/plain');
-      // P3-3: Single hoisted timeout signal shared across redirect hops
-      expect(hopSignals[0]).toBeDefined();
-      expect(hopSignals[1]).toBe(hopSignals[0]);
+      // Stopping ends the request at every hop
+      expect(hopSignals).toEqual([signal, signal]);
 
       // --- P3-3: 300 and 304 status codes are NOT followed as redirects ---
       for (const nonRedirectStatus of [300, 304] as const) {
         let calls = 0;
-        const nonRedirRes = await fetchSafePublicText('https://origin-a.example/cacheable', {
+        const nonRedirRes = await openSafePublic('https://origin-a.example/cacheable', {
+          signal,
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
           fetchImpl: (async (): Promise<Response> => {
             calls += 1;
@@ -1204,8 +1206,8 @@ describe('@goodvibes/sandbox', () => {
           }) as unknown as typeof fetch,
         });
         expect(calls).toBe(1);
-        expect(nonRedirRes.status).toBe(nonRedirectStatus);
-        expect(nonRedirRes.finalUrl).toBe('https://origin-a.example/cacheable');
+        expect(nonRedirRes.response.status).toBe(nonRedirectStatus);
+        expect(nonRedirRes.url).toBe('https://origin-a.example/cacheable');
       }
     } finally {
       for (const [k, v] of savedEnv.entries()) {

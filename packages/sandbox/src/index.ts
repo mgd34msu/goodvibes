@@ -6,7 +6,6 @@ export {
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
   BlockedAddressError,
-  fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,

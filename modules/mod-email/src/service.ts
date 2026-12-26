@@ -1003,6 +1003,16 @@ export class EmailService {
     return row && row.emailId !== NO_MAIL ? { name: row.filename, sizeBytes: row.sizeBytes } : undefined;
   }
 
+  /** Those of `others` that came with the same mail as this file. */
+  filesOfSameMail(id: string, others: readonly string[]): readonly string[] {
+    if (others.length === 0) return [];
+    return this.db.query<{ id: string }, [string, string]>(
+      `SELECT id FROM mod_email_attachments
+       WHERE email_id = (SELECT email_id FROM mod_email_attachments WHERE id = ? AND email_id <> '${NO_MAIL}')
+         AND id IN (SELECT value FROM json_each(?))`,
+    ).all(id, JSON.stringify(others)).map((file) => file.id);
+  }
+
   /**
    * Files that a mail takes along, held until they are let go. One that only waits for a mail, or is in the draft this mail
    * goes on with, is given to it by `listFile`; of any other it gets a copy, which is `written` in the meantime.

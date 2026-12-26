@@ -333,6 +333,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -830,6 +831,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
         forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),

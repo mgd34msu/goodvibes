@@ -1429,6 +1429,8 @@ export interface DaemonAuthDeps {
   readonly isDaemonStopped: () => boolean;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
+  /** Called when devices are signed out or removed. `isGone` says of a `passkeyHolder` whether it is one of them. */
+  readonly onSignedOut?: ((isGone: (holder: string) => boolean) => void) | undefined;
   /** The browsers that share links let in. They stay in when the service is started again. */
   readonly shareSignIns?: {
     readonly restore: (cookie: string) => BrowserSessionEntry | null;
@@ -1634,9 +1636,11 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   /** Signs the browser with this cookie out. */
   const endBrowserSession = (cookieId: string): void => {
+    const entry = browserSessions.get(cookieId);
     browserSessions.delete(cookieId);
     deps.shareSignIns?.forget(cookieId);
     revokeCookieConnections(cookieId);
+    if (entry) deps.onSignedOut?.((holder) => holder === (entry.deviceId ?? entry.principalKey));
   };
 
   const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
@@ -1666,6 +1670,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   const revokePrincipalSessions = (principalKey: string): void => {
     invalidateAuthCache();
+    deps.onSignedOut?.((holder) => holder === principalKey || `device:${holder}` === principalKey);
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (entry.principalKey === principalKey) {
         browserSessions.delete(cookieId);
@@ -1695,6 +1700,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
     invalidateAuthCache();
+    // Linked machines open no files
+    if (authKind !== 'peer') deps.onSignedOut?.((holder) => (deviceId === undefined ? holder !== 'owner' : holder === deviceId));
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (!entry.deviceId) continue;
       if (authKind !== undefined && authKindForStoredEntry(entry) !== authKind) continue;

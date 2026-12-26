@@ -30,6 +30,7 @@ import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-c
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { ContractEngine } from '@goodvibes/mod-contracts';
+import type { FileOpenings } from '@goodvibes/mod-email';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { KnowledgeGraphStore, TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
@@ -443,6 +444,8 @@ export interface DaemonLiveServices {
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   /** The dictations that are kept, while the voice module is on. */
   recordings: Recordings | null;
+  /** Which files of mails are open on which device, while the email module is on. */
+  mailFiles: FileOpenings | null;
   /** On registered SSH hosts. */
   areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;

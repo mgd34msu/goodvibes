@@ -37,7 +37,7 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
   readonly part: PagePicture | undefined;
   readonly words: readonly PdfWords[] | undefined;
   readonly problem: string | undefined;
-  /** For a page that is only shown with the passkey. */
+  /** While the pages are only shown with the passkey. */
   readonly onShow: (() => void) | undefined;
 }) {
   const layer = useRef<HTMLDivElement | null>(null);
@@ -59,7 +59,7 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
       {problem !== undefined && <p className="gv-pdf-problem">This page can't be shown here: {problem}</p>}
       {onShow && !picture && problem === undefined && (
         <p className="gv-pdf-problem">
-          Over this connection, each page is only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show page {number}</button>
+          Over this connection, the pages are only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show them</button>
         </p>
       )}
       <div ref={layer} className="gv-pdf-words" style={{ width: WORDS_WIDTH, height: WORDS_WIDTH * height / width, transform: `scale(${width / WORDS_WIDTH})` }} />

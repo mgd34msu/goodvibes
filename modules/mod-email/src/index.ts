@@ -1,5 +1,6 @@
 export * from './accounts.ts';
 export * from './batteries.ts';
+export type { FileOpenings } from './file-openings.ts';
 export { readGmailContent, type GmailMessagePart } from './gmail.ts';
 export * from './imap-protocol.ts';
 export * from './inbound-supervisor.ts';

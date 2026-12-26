@@ -4,6 +4,8 @@ import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 
 export function SubscriptionCard(props: {
+  /** The id of its provider. */
+  readonly row: string;
   readonly title: string;
   readonly description: string;
   readonly isSignedIn: boolean;
@@ -15,7 +17,7 @@ export function SubscriptionCard(props: {
   const { title, description, isSignedIn, provider, signIn, onSignOut } = props;
   const { open, typed } = signIn;
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row={props.row}>
       <div className="gv-row-between">
         <div>
           <strong>{title}</strong>

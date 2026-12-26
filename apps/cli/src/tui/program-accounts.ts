@@ -135,6 +135,15 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
+  readNewStatuses(): void {
+    const before = this.screen.answer?.list.accounts ?? [];
+    for (const account of this.accounts) {
+      if (account.isOn && !before.some((known) => sameProgram(known, account)) && !this.screen.statuses.has(keyOf(account))) {
+        void this.readStatus(account).catch(() => {});
+      }
+    }
+  }
+
   async readLimits({ driverId }: ProgramRef): Promise<void> {
     if (driverId === 'acp') return;
     const { usage } = await this.call('drivers.usage', { driverId }) as { usage: ReadonlyArray<{ readonly windows: readonly UsageWindow[] }> };
@@ -757,6 +766,12 @@ export function refreshProgramAccounts(tui: TuiSessionState, actions: Actions): 
   if (screen?.kind !== 'program-accounts') return;
   if (saysAway(screen.statusNotice)) screen.statusNotice = undefined;
   new AccountsVisit(tui, actions, screen).readAll();
+}
+
+/** The service sent the accounts: an agent that was added elsewhere is asked how it stands. */
+export function noteProgramAccounts(tui: TuiSessionState, actions: Actions): void {
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind === 'program-accounts' && screen.answer && screen.path.length === 1) new AccountsVisit(tui, actions, screen).readNewStatuses();
 }
 
 /** Esc: out of the line that is typed in, then a page back. */

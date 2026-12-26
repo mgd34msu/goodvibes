@@ -1047,7 +1047,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
     answerFor: (parentSessionId, sessionId, content) => {
       if (tellMayStillFinish(getDaemon(), parentSessionId, sessionId)) return `${content}\n\n${RESULT_TO_COME}`;
-      jobs?.elsewhere.noteAnswered(parentSessionId);
+      jobs?.elsewhere.noteAnswered(parentSessionId, sessionId);
       return content;
     },
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,

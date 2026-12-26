@@ -36,6 +36,8 @@ const FROM_AGENT = 'rmsg_';
 const TO_AGENT = 'rsteer_';
 /** Begins the id of the note that says which agent here still gets the result. */
 const RESULT_FOR = 'rtold_';
+/** Begins the id of the message that brings that agent the result. */
+const LATE_RESULT = 'rlater_';
 export const BETWEEN_REPLIES = '\n\n';
 /** For an agent here that waited for one whose machine was lost. */
 export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
@@ -812,9 +814,15 @@ export class JobsElsewhere {
     daemon.engine.drainSessionQueue(agent.sessionId);
   }
 
-  /** An agent here gets the answer of the one it waited for. */
-  noteAnswered(parentSessionId: string): void {
+  /** An agent here gets the answer of the one it waited for, so it does not get it once more as a message. */
+  noteAnswered(parentSessionId: string, sessionId: string): void {
     this.answered.add(parentSessionId);
+    const { sink, engine } = this.daemon;
+    for (const { id } of sink.listQueued(parentSessionId)) {
+      if (!id.startsWith(LATE_RESULT) || !id.endsWith(`_${parentSessionId}`)) continue;
+      const jobId = id.slice(LATE_RESULT.length, -parentSessionId.length - 1);
+      if (this.leases.getLease(jobId)?.sessionId === sessionId) engine.deleteQueuedMessage(parentSessionId, id);
+    }
   }
 
   /** Whoever was told that the agent was lost gets what became of it, as a message to work on. */
@@ -833,7 +841,7 @@ export class JobsElsewhere {
       const end = isDone ? 'It has finished now. This is its answer:' : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
       try {
         engine.startOwnTurn(parentId, {
-          messageId: `rlater_${agent.jobId}_${parentId}`,
+          messageId: `${LATE_RESULT}${agent.jobId}_${parentId}`,
           driverId: parent.driverId,
           reason: { isHeld: false, causes: [{ kind: 'helper', result: isDone ? 'finished' : 'failed', ...ownTurnName(title) }] },
           content: `${who} ${end}\n\n${shortenAgentText(agent.text) || '(nothing)'}`,
@@ -841,7 +849,7 @@ export class JobsElsewhere {
       } catch (err) {
         engine.addNote({
           sessionId: parentId,
-          id: `rlater_${agent.jobId}`,
+          id: `${LATE_RESULT}${agent.jobId}`,
           text: `The agent "${title}" is over, but this session could not go on with its result: ${err instanceof Error ? err.message : String(err)}`,
           tone: 'error',
         });

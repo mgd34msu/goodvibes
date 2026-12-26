@@ -87,6 +87,56 @@ export class AnswerPortions {
   }
 }
 
+/** More often than the shortest limit of an idle connection strikes, also when Bun counts it a few seconds too short. */
+const LOOK_AT_ANSWER_MS = 3_000;
+
+interface AnswerOnItsWay {
+  readonly notIdle: (seconds?: number) => void;
+  unsent?: () => number | undefined;
+  left?: number;
+  lastReadMs: number;
+}
+
+/** The last one of each connection, by the address it leads to. However many requests come over it, it is looked at once. */
+const answers = new Map<string, AnswerOnItsWay>();
+
+/**
+ * A connection whose answer is still being read is not idle, however slowly that goes. Bun starts its limit only when the
+ * system takes more from it, which on a slow line happens once in minutes. `notIdle` starts it anew.
+ */
+export function keptWhileRead({ remoteAddress, remotePort }: Connection, notIdle: (seconds?: number) => void): void {
+  if (remotePort === undefined) return;
+  const connection = `${remoteAddress} ${remotePort}`;
+  const isLookedAt = answers.has(connection);
+  answers.set(connection, { notIdle, lastReadMs: performance.now() });
+  if (isLookedAt) return;
+  const isBeingRead = (answer: AnswerOnItsWay): boolean => {
+    answer.unsent ??= unsentTo(remoteAddress, remotePort);
+    const { left } = answer;
+    const bytes = answer.unsent();
+    if (bytes === undefined) {
+      // Not every system says it. There the limit is as long as others get that take nothing at all.
+      answer.notIdle(GONE_AFTER_MS / 1_000);
+      return false;
+    }
+    // Nothing is left once it is all read, or for a moment when Bun has been busy and hands over the rest only now
+    if (bytes === 0 && left === 0) return false;
+    if (bytes !== left) answer.lastReadMs = performance.now();
+    answer.left = bytes;
+    if (performance.now() - answer.lastReadMs > GONE_AFTER_MS) return false;
+    answer.notIdle();
+    return true;
+  };
+  const lookLater = (): void => {
+    unrefTimer(setTimeout(() => {
+      const answer = answers.get(connection);
+      if (answer && isBeingRead(answer)) lookLater();
+      else answers.delete(connection);
+    }, LOOK_AT_ANSWER_MS));
+  };
+  lookLater();
+}
+
 /** A large answer, made no faster than the client reads it. */
 export function heldForSlowClient(answer: Response, connection: Connection): Response {
   if (!answer.body) return answer;

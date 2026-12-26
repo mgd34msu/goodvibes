@@ -30,9 +30,9 @@ export interface FileSearch {
 
 function wantedFiles(s: TuiSessionState): Wanted | undefined {
   if (s.closed || s.modal || s.activeWorkspaceModal || s.search.active || s.deps.sshActive || isAnswering(s)) return undefined;
-  const before = s.composer.getDisplayText().slice(0, s.composer.getCursor());
+  const text = s.composer.getDisplayText();
   // In a command such as `!npm i @types/node`, it names no file.
-  const begun = before.startsWith('!') ? undefined : begunMention(before);
+  const begun = text.startsWith('!') ? undefined : begunMention(text, s.composer.getCursor());
   return begun === undefined ? undefined : { host: s.hostGen, folder: sessionFolderHere(s), query: begun.replace(/^"/, '') };
 }
 
@@ -114,11 +114,8 @@ export function moveInFiles(s: TuiSessionState, by: 1 | -1, actions: Actions): v
 
 /** Puts a file in the place of what is typed of its name. */
 export function insertMention(s: TuiSessionState, path: string): void {
-  const text = s.composer.getDisplayText();
-  const cursor = s.composer.getCursor();
-  const before = completeMention(text.slice(0, cursor), mentionOf(path));
-  const after = text.slice(cursor);
-  s.composer.setValue(`${before}${before.endsWith(' ') ? after.replace(/^ /, '') : after}`, before.length);
+  const { text, cursor } = completeMention(s.composer.getDisplayText(), s.composer.getCursor(), mentionOf(path));
+  s.composer.setValue(text, cursor);
 }
 
 /** Tab or Enter with the list as it is. Enter sends the message when the whole name stands there already. */

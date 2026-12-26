@@ -250,7 +250,7 @@ export function buildMcpWorkspaceModal(input: {
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Search by name, command or address',`${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
+  searchRow(frame, frame.top, input.query, 'Search by name, command or address', `${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
   const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {

@@ -210,7 +210,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!bindingRes.ok) {
       return {
         kind: 'exit',
-        exitCode: emitUsageError(`Invalid headless intake binding: ${bindingRes.error}`, parsed.output, out, errOut),
+        exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut),
       };
     }
     effectiveIntakeBinding = bindingRes.binding;
@@ -271,7 +271,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         const where = host
           ? `. It is neither on this computer nor on “${sanitizeDisplayText(host.label)}”.`
           : (await import('./default-host.ts')).onlyLookedHere(dataDir, wsUrl);
-        return { kind: 'exit', exitCode: emitUsageError(`Session not found: ${parsed.resumeSessionId}${where}`, parsed.output, out, errOut) };
+        return { kind: 'exit', exitCode: emitUsageError(`There is no chat ${parsed.resumeSessionId}${where}`, parsed.output, out, errOut) };
       }
     } else {
       if (parsed.sshTarget && target.driverId !== 'native') {

@@ -5,6 +5,7 @@ import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { AttemptTotal } from './ConversationTotal.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 export interface ContractAttemptView {
@@ -26,9 +27,6 @@ export interface ContractAttemptView {
   readonly status?: 'running' | 'completed' | 'failed' | 'cancelled' | undefined;
   readonly failureReason?: string | undefined;
   readonly diff?: string | undefined;
-  readonly tokensUsed?: number | undefined;
-  readonly costUsd?: number | undefined;
-  readonly toolCalls?: number | undefined;
 }
 
 export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefined {
@@ -230,9 +228,7 @@ export function AttemptComparison(props: {
               </div>
               <div className="gv-row-wrap gv-muted" style={{ fontSize: 11 }}>
                 {att.model && <span>{att.model}</span>}
-                {att.tokensUsed !== undefined && <span>{att.tokensUsed.toLocaleString()} tokens</span>}
-                {att.costUsd !== undefined && <span>${att.costUsd.toFixed(4)}</span>}
-                {att.toolCalls !== undefined && <span>{att.toolCalls} tool call{att.toolCalls === 1 ? '' : 's'}</span>}
+                <AttemptTotal client={client} sessionId={att.sessionId} state={att.isPaused ? 'paused' : effectiveStatus ?? ''} />
               </div>
               {att.failureReason && (
                 <div

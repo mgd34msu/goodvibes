@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { BootRollbackCoordinator } from './boot-rollback.ts';
+import { BootRollbackCoordinator, type WaitForUser } from './boot-rollback.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { logProblem } from './log-problem.ts';
 import { ownCheckout } from './relaunch.ts';
@@ -14,7 +14,12 @@ import { isDaemonSupervised } from './supervised.ts';
  * that its last start wanted gone. Says what the user is told when it is the turn of another version now, and this start
  * has to end. Nothing in the data folder may be open.
  */
-export async function goBack(dataDir: string, bootRollback: BootRollbackCoordinator, checkout: CheckoutUpdate | undefined): Promise<string | undefined> {
+export async function goBack(
+  dataDir: string,
+  bootRollback: BootRollbackCoordinator,
+  checkout: CheckoutUpdate | undefined,
+  wait?: WaitForUser,
+): Promise<string | undefined> {
   const otherVersion = await bootRollback.untilInstalled() ?? bootRollback.finishCutOffInstallation();
   if (otherVersion !== undefined) return otherVersion;
   // Where it can't be done, the service still has to start.
@@ -25,7 +30,7 @@ export async function goBack(dataDir: string, bootRollback: BootRollbackCoordina
     logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
   try {
-    const result = bootRollback.checkAndApplyRollbackOnly();
+    const result = await bootRollback.checkAndApplyRollbackOnly(wait);
     if (result.rolledBack) return result.receipt.message;
   } catch (err) {
     logProblem('It could not be found out whether the version before has to come back', err, dataDir);
@@ -41,17 +46,16 @@ export async function leaveEntryToVersionBefore(): Promise<void> {
   });
 }
 
-/** For a program that has not loaded the service yet, as that may be what fails. `onWaiting` hears what the user has to do for it. */
-export async function goBackBeforeStart(dataDir: string, onWaiting: (why: string) => void): Promise<string | undefined> {
+/** For a program that has not loaded the service yet, as that may be what fails. */
+export async function goBackBeforeStart(dataDir: string, wait: WaitForUser): Promise<string | undefined> {
   const place = ownCheckout();
   const bootRollback = new BootRollbackCoordinator({
     dataDir,
     currentVersion: GOODVIBES_VERSION,
     targets: resolveDefaultRollbackTargets({}, dataDir),
     dbPath: join(dataDir, 'goodvibes.db'),
-    onWaiting,
   });
-  const message = await goBack(dataDir, bootRollback, place && new CheckoutUpdate(place));
+  const message = await goBack(dataDir, bootRollback, place && new CheckoutUpdate(place), wait);
   if (message !== undefined) await leaveEntryToVersionBefore();
   return message;
 }

@@ -1,342 +1,64 @@
-import { useState } from 'react';
-import { Power, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
+/** The service itself: its version, how its last starts and updates went, what was not delivered, and keeping it awake. */
+import { useEffect, useState } from 'react';
+import { Server } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg, failedLabel, previewJson } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { useHostEpoch } from '../lib/use-host-epoch.ts';
+import { isRead, useReadings } from '../lib/readings.ts';
+import type { Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { GoodVibesUpdate } from './GoodVibesUpdate.tsx';
+import { OutboxList } from './OutboxList.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
+import { PowerControls } from './PowerControls.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
-export interface DaemonOpsPanelProps {
+interface Starts {
+  readonly failedStartTimestamps: readonly number[];
+  readonly rejectedVersion?: string | undefined;
+  readonly receipts: ReadonlyArray<{ readonly at: number; readonly message: string }>;
+}
+
+const SMALL = { fontSize: 12 } as const;
+
+const at = (time: number): string => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
+export function DaemonOpsPanel({ client, connected, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
-  readonly focus?: 'all' | 'daemon' | 'power' | undefined;
-  readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
-}
-
-interface DeadLetterRow {
-  readonly id: number;
-  readonly kind?: string | undefined;
-  readonly status?: string | undefined;
-  readonly attempts?: number | undefined;
-  readonly lastError?: string | undefined;
-}
-
-export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
-  const { client, connected, focus = 'all', onNotify } = props;
+  readonly onNotify: Notify;
+}) {
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
-  const [busy, setBusy] = useState(false);
-  const [deadLetters, setDeadLetters] = useState<readonly DeadLetterRow[]>([]);
-  const [requeueIdInput, setRequeueIdInput] = useState('');
-  const [resultTitle, setResultTitle] = useState('');
-  const [resultJson, setResultJson] = useState('');
+  const { readings, read } = useReadings(client);
+  const [starts, setStarts] = useState<Starts>();
+  const readStarts = (): void => void read('starts', 'daemon.boot.status', {}, setStarts);
 
-  // Power policy controls
-  const [policyMode, setPolicyMode] = useState<'off' | 'while-active' | 'always-while-remote-enabled' | 'manual'>('while-active');
-  const [allowOnBattery, setAllowOnBattery] = useState(false);
-  const [keepAwakeEnabled, setKeepAwakeEnabled] = useState(false);
-  const [workSignal, setWorkSignal] = useState<'activeTurns' | 'activeRemoteSessions' | 'activeClusterWork' | 'activeSchedules'>('activeTurns');
-  const [workAction, setWorkAction] = useState<'increment' | 'decrement' | 'set'>('increment');
-  const [workCount, setWorkCount] = useState('1');
+  useEffect(() => {
+    if (connected) readStarts();
+    return () => setStarts(undefined);
+  }, [client, connected]);
 
-  const hostGuard = useHostEpoch(client, undefined, () => {
-    setBusy(false);
-    setDeadLetters([]);
-    setRequeueIdInput('');
-    setResultTitle('');
-    setResultJson('');
-  });
-
-  const disabled = !client || !connected || busy;
-
-  const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
-    if (!client || !connected || busy) return undefined;
-    const req = hostGuard.capture();
-    setBusy(true);
-    try {
-      const res = await fn();
-      if (!hostGuard.isCurrent(req)) return undefined;
-      setResultTitle(label);
-      setResultJson(previewJson(res));
-      if (okMsg) onNotify?.(okMsg, 'success');
-      return res;
-    } catch (err) {
-      if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
-        const msg = errMsg(err);
-        setResultTitle(failedLabel(label, err));
-        setResultJson(msg);
-        onNotify?.(msg, 'error');
-      }
-      return undefined;
-    } finally {
-      if (hostGuard.isCurrent(req)) setBusy(false);
-    }
-  };
-
-  const showDaemon = focus === 'all' || focus === 'daemon';
-  const showPower = focus === 'all' || focus === 'power';
-
+  const receipts = [...starts?.receipts ?? []].reverse();
+  const failed = starts?.failedStartTimestamps.length ?? 0;
   return (
     <div className="gv-dest-stack" data-testid="daemon-ops-panel">
-      {showDaemon && (
-        <div className="gv-card">
-          <div className="gv-row" style={{ marginBottom: 6 }}>
-            <Server size={14} />
-            <strong>Daemon Lifecycle, Auto-Updater &amp; Outbox Dead Letters</strong>
+      <div className="gv-card gv-dest-stack" style={{ gap: 6 }}>
+        <strong className="gv-row"><Server size={14} /> GoodVibes on this computer</strong>
+        <GoodVibesUpdate client={client} connected={connected} callWithStepUp={callWithStepUp} onNotify={onNotify} />
+        <ReadingLine reading={readings['starts']} what="The last starts and updates" onLoad={readStarts} />
+        {failed > 0 && <div className="gv-banner-warn" style={SMALL}>It crashed {failed === 1 ? 'once' : `${failed} times`} right after a start.</div>}
+        {starts?.rejectedVersion && (
+          <div className="gv-muted" style={SMALL}>Version {starts.rejectedVersion} did not run here and is not installed again by itself.</div>
+        )}
+        {isRead(readings['starts']) && receipts.length === 0 && <div className="gv-muted" style={SMALL}>No updates and no trouble at the start so far.</div>}
+        {receipts.length > 0 && (
+          <div className="gv-long-list" style={{ maxHeight: 220, gap: 4, ...SMALL }}>
+            {receipts.map((receipt, index) => (
+              <div key={`${receipt.at} ${index}`}><span className="gv-muted">{at(receipt.at)}:</span> {receipt.message}</div>
+            ))}
           </div>
-          <GoodVibesUpdate client={client} connected={connected} callWithStepUp={callWithStepUp} onNotify={onNotify} />
-          <div className="gv-row-wrap" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc('daemon.boot.status', () => client!.call('daemon.boot.status', {}))}
-            >
-              Boot Status
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc('daemon.update.status', () => client!.call('daemon.update.status', {}))}
-            >
-              Update Status
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={async () => {
-                const req = hostGuard.capture();
-                const res = await runRpc(
-                  'daemon.outbox.deadLetters',
-                  () => callWithStepUp<{ rows?: readonly DeadLetterRow[] }>('daemon.outbox.deadLetters', { limit: 50 }),
-                ) as { rows?: readonly DeadLetterRow[] } | undefined;
-                if (hostGuard.isCurrent(req) && res && Array.isArray(res.rows)) {
-                  setDeadLetters(res.rows);
-                }
-              }}
-            >
-              <ShieldAlert size={12} /> List Dead Letters
-            </button>
-          </div>
-
-          <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-            <input
-              className="gv-input"
-              type="number"
-              min={1}
-              style={{ width: 140 }}
-              aria-label="Outbox dead-letter ID"
-              placeholder="Outbox Row ID"
-              value={requeueIdInput}
-              onChange={(e) => setRequeueIdInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled || !(Number.parseInt(requeueIdInput, 10) > 0)}
-              onClick={() => {
-                const rowId = Number.parseInt(requeueIdInput, 10);
-                if (!Number.isFinite(rowId) || rowId <= 0) return;
-                void runRpc(
-                  'daemon.outbox.requeue',
-                  () => callWithStepUp('daemon.outbox.requeue', { id: rowId }),
-                  `Requeued outbox row #${rowId}`,
-                );
-              }}
-            >
-              <RotateCcw size={12} /> Requeue Row
-            </button>
-          </div>
-
-          {deadLetters.length > 0 && (
-            <div className="gv-dest-stack" style={{ gap: 4, marginTop: 8 }}>
-              {deadLetters.map((row) => (
-                <div key={row.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <span>
-                    <code>#{row.id}</code> {row.kind ?? 'effect'} · {row.status ?? 'dead'}
-                    {row.lastError ? ` — ${row.lastError.slice(0, 80)}` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={disabled}
-                    onClick={() => void runRpc(
-                      'daemon.outbox.requeue',
-                      () => callWithStepUp('daemon.outbox.requeue', { id: row.id }),
-                      `Requeued outbox row #${row.id}`,
-                    )}
-                  >
-                    Requeue
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {showPower && (
-        <div className="gv-card">
-          <div className="gv-row" style={{ marginBottom: 6 }}>
-            <Power size={14} />
-            <strong>Power Policy, Keep-Awake Leases &amp; Sleep Diagnostics</strong>
-          </div>
-          <div className="gv-row-wrap" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc('power.policy.get', () => client!.call('power.policy.get', {}))}
-            >
-              Get Power Policy
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc('power.keepAwake.list', () => client!.call('power.keepAwake.list', {}))}
-            >
-              List Keep-Awake Leases
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc('power.sleepHistory', () => client!.call('power.sleepHistory', { limit: 25 }))}
-            >
-              Sleep History
-            </button>
-          </div>
-
-          <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-            <select
-              aria-label="Power policy mode"
-              className="gv-select"
-              value={policyMode}
-              onChange={(e) => setPolicyMode(e.target.value as typeof policyMode)}
-            >
-              <option value="off">off</option>
-              <option value="while-active">while-active</option>
-              <option value="always-while-remote-enabled">always-while-remote-enabled</option>
-              <option value="manual">manual</option>
-            </select>
-            <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={allowOnBattery}
-                onChange={(e) => setAllowOnBattery(e.target.checked)}
-              />
-              Allow on battery
-            </label>
-            <button
-              type="button"
-              className="gv-btn gv-btn-accent"
-              disabled={disabled}
-              onClick={() => void runRpc(
-                'power.policy.set',
-                () => callWithStepUp('power.policy.set', {
-                  mode: policyMode,
-                  allowOnBattery,
-                }),
-                `Updated power policy (${policyMode})`,
-              )}
-            >
-              Apply Policy
-            </button>
-          </div>
-
-          <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-            <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={keepAwakeEnabled}
-                onChange={(e) => setKeepAwakeEnabled(e.target.checked)}
-              />
-              Daemon Keep-Awake Switch
-            </label>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc(
-                'power.keepAwake.set',
-                () => callWithStepUp('power.keepAwake.set', { enabled: keepAwakeEnabled }),
-                `Set keep-awake switch to ${keepAwakeEnabled ? 'on' : 'off'}`,
-              )}
-            >
-              Set Keep-Awake
-            </button>
-          </div>
-
-          <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-            <select
-              aria-label="Power work signal"
-              className="gv-select"
-              value={workSignal}
-              onChange={(e) => setWorkSignal(e.target.value as typeof workSignal)}
-            >
-              <option value="activeTurns">activeTurns</option>
-              <option value="activeRemoteSessions">activeRemoteSessions</option>
-              <option value="activeClusterWork">activeClusterWork</option>
-              <option value="activeSchedules">activeSchedules</option>
-            </select>
-            <select
-              aria-label="Work signal action"
-              className="gv-select"
-              value={workAction}
-              onChange={(e) => setWorkAction(e.target.value as typeof workAction)}
-            >
-              <option value="increment">increment</option>
-              <option value="decrement">decrement</option>
-              <option value="set">set</option>
-            </select>
-            {workAction === 'set' && (
-              <input
-                className="gv-input"
-                type="number"
-                min={0}
-                style={{ width: 80 }}
-                aria-label="Work signal count"
-                value={workCount}
-                onChange={(e) => setWorkCount(e.target.value)}
-              />
-            )}
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void runRpc(
-                'power.workSignal.set',
-                () => callWithStepUp('power.workSignal.set', {
-                  signal: workSignal,
-                  action: workAction,
-                  ...(workAction === 'set' ? { count: Math.max(0, Number.parseInt(workCount, 10) || 0) } : {}),
-                  reason: 'WebUI operator control',
-                }),
-                `Updated work signal ${workSignal}`,
-              )}
-            >
-              <Zap size={12} /> Set Work Signal
-            </button>
-          </div>
-        </div>
-      )}
-
-      {resultJson && (
-        <div className="gv-card">
-          <div className="gv-row-between">
-            <strong className="gv-mono" style={{ fontSize: 12 }}>{resultTitle}</strong>
-            <button type="button" className="gv-btn" onClick={() => { setResultJson(''); setResultTitle(''); }}>
-              Clear
-            </button>
-          </div>
-          <pre className="gv-code" style={{ maxHeight: 220, overflow: 'auto', fontSize: 11 }}>{resultJson}</pre>
-        </div>
-      )}
-
+        )}
+      </div>
+      <OutboxList list="failed" client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
+      <PowerControls client={client} call={callWithStepUp} isConnected={connected} onNotify={onNotify} />
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

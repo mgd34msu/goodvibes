@@ -434,7 +434,7 @@ export class MemoryStore {
     this.vectors = new EntryVectors(this.db, {
       entries: 'mod_memories',
       vectors: 'mod_memory_vectors',
-      nearest: 'mod_memory_vec0',
+      copy: 'mod_memory_vec0',
       meta: 'mod_memory_meta',
       id: 'record_id',
       revision: 'source_revision',

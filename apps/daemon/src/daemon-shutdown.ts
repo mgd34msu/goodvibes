@@ -387,11 +387,10 @@ export function createDaemonStopper(deps: {
     }, SAY_AFTER_MS);
     let endNow = (): void => {};
     const isToldAgain = new Promise<void>((resolve) => { endNow = resolve; });
-    // Closing a terminal window sends this one, more than once.
-    const stayOn = (): void => {};
-    process.on('SIGINT', endNow).on('SIGTERM', endNow).on('SIGHUP', stayOn);
+    // Not SIGHUP: closing a terminal window sends it more than once.
+    process.on('SIGINT', endNow).on('SIGTERM', endNow);
     await Promise.race([done.catch(() => {}), isToldAgain]);
-    process.off('SIGINT', endNow).off('SIGTERM', endNow).off('SIGHUP', stayOn);
+    process.off('SIGINT', endNow).off('SIGTERM', endNow);
     clearTimeout(say);
   };
   let stopPromise: Promise<void> | null = null;

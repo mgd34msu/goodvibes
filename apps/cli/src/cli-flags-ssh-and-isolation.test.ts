@@ -63,7 +63,7 @@ describe('CLI Argument Parsing, Config Overrides & Import Parity (H12, H13, M13,
         standaloneDaemonOptions: { dataDir: dir },
       });
       expect(c1).toBe(2);
-      expect(err1).toMatch(/-c \/ --config is not supported/i);
+      expect(err1).toMatch(/-c and --config go only with/);
 
       let err2 = '';
       const c2 = await runCli({
@@ -74,7 +74,7 @@ describe('CLI Argument Parsing, Config Overrides & Import Parity (H12, H13, M13,
         standaloneDaemonOptions: { dataDir: dir },
       });
       expect(c2).toBe(2);
-      expect(err2).toMatch(/--port and --hostname are only valid/i);
+      expect(err2).toMatch(/--port and --hostname go only with/);
 
       // D4-43: import-v3 refuses active dataDir, ~/.goodvibes/v4, and ~/.goodvibes/next
       for (const badSource of [dir, join(homedir(), '.goodvibes', 'v4'), join(homedir(), '.goodvibes', 'next')]) {
@@ -87,7 +87,7 @@ describe('CLI Argument Parsing, Config Overrides & Import Parity (H12, H13, M13,
           standaloneDaemonOptions: { dataDir: dir },
         });
         expect(code).toBe(2);
-        expect(importErr).toMatch(/Refused import-v3/i);
+        expect(importErr).toMatch(/Nothing was imported/);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -402,7 +402,7 @@ describe('Subcommand Safety, Journal Validation & Plugin RPC Parity (M9, M12, M1
           out: () => {},
           errOut: () => {},
         }),
-      ).rejects.toThrow(/Opt-in module .* is disabled/);
+      ).rejects.toThrow(/The module .* is switched off/);
     }
     expect(rpcCalls).not.toContain('modules.setEnabled');
   });

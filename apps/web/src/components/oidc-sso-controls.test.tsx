@@ -7,7 +7,8 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import { OidcAdminPanel, type OidcRevokedUserItem, type OidcStatusSnapshot } from './OidcSsoControls.tsx';
+import { OidcAdminPanel } from './OidcAdminPanel.tsx';
+import type { OidcRevokedUserItem, OidcStatusSnapshot } from './OidcSsoControls.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -455,19 +456,13 @@ describe('OidcAdminPanel revoked user management', () => {
       // Hydrated revoked user appears with reason and Restore button
       const listEl = rootEl.findByTestId('oidc-revoked-users-list');
       expect(listEl).not.toBeNull();
-      expect(listEl?.textContent).toContain('Revoked OIDC Users (1)');
       expect(listEl?.textContent).toContain('user-alice');
       expect(listEl?.textContent).toContain('offboarded');
       expect(rootEl.findByTestId('oidc-unrevoke-btn-user-alice')).not.toBeNull();
 
-      // Revoking a second user refreshes auth.oidc.status and shows user-bob immediately
-      const revokeInput = rootEl.querySelectorAll('input').find((i) =>
-        i.placeholder.includes('Subject to revoke'),
-      );
-      expect(revokeInput).toBeDefined();
-      const revokeBtn = rootEl.querySelectorAll('button').find((b) =>
-        b.textContent.includes('Revoke User'),
-      );
+      // Blocking a second account shows it at once. Its field is the last one.
+      const revokeInput = rootEl.querySelectorAll('input').at(-1);
+      const revokeBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Block it'));
       expect(revokeBtn).toBeDefined();
 
       await act(async () => {
@@ -481,9 +476,8 @@ describe('OidcAdminPanel revoked user management', () => {
 
       expect(client.calls.some((c) => c.method === 'auth.oidc.revokeUser' && c.params?.['userId'] === 'user-bob')).toBe(true);
       expect(rootEl.findByTestId('oidc-revoked-user-user-bob')).not.toBeNull();
-      expect(rootEl.findByTestId('oidc-revoked-users-list')?.textContent).toContain('Revoked OIDC Users (2)');
 
-      // Clicking Restore on user-alice calls auth.oidc.unrevokeUser and refreshes status
+      // Unblocking user-alice calls auth.oidc.unrevokeUser and refreshes status
       const restoreAliceBtn = rootEl.findByTestId('oidc-unrevoke-btn-user-alice');
       expect(restoreAliceBtn).not.toBeNull();
       await act(async () => {
@@ -494,7 +488,7 @@ describe('OidcAdminPanel revoked user management', () => {
       expect(client.calls.some((c) => c.method === 'auth.oidc.unrevokeUser' && c.params?.['userId'] === 'user-alice')).toBe(true);
       expect(rootEl.findByTestId('oidc-revoked-user-user-alice')).toBeNull();
       expect(rootEl.findByTestId('oidc-revoked-user-user-bob')).not.toBeNull();
-      expect(notifications.some((n) => n.msg.includes('Restored OIDC user user-alice') && n.tone === 'success')).toBe(true);
+      expect(notifications.at(-1)).toEqual({ msg: 'user-alice can sign in again.', tone: 'success' });
     } finally {
       await act(async () => {
         root.unmount();
@@ -514,41 +508,26 @@ describe('OidcAdminPanel revoked user management', () => {
         defaultRole: 'viewer',
         allowedEmails: [],
         allowedEmailDomains: [],
-        openToAllVerifiedAccounts: true,
-        warning: 'OIDC SSO is enabled with no allowed emails or email domains configured: any verified account at this identity provider can sign in with defaultRole "viewer".',
       }),
-      'auth.oidc.configure': (params) => ({
-        ok: true,
-        enabled: params?.['enabled'] ?? true,
-        issuerUrl: params?.['issuerUrl'],
-        clientId: params?.['clientId'],
-        redirectUri: params?.['redirectUri'],
-        allowedEmails: params?.['allowedEmails'] ?? [],
-        allowedEmailDomains: params?.['allowedEmailDomains'] ?? [],
-        openToAllVerifiedAccounts:
-          (params?.['enabled'] ?? true) === true
-          && ((params?.['allowedEmails'] as string[] | undefined)?.length ?? 0) === 0
-          && ((params?.['allowedEmailDomains'] as string[] | undefined)?.length ?? 0) === 0,
-      }),
+      'auth.oidc.configure': () => ({ ok: true }),
     });
 
     const root = createRoot(toDomContainer(rootEl));
     try {
       await act(async () => {
-        root.render(<OidcAdminPanel client={client} connected />);
+        root.render(<OidcAdminPanel client={client} connected onNotify={() => {}} />);
         await flushMicrotasks();
       });
 
       // Hydrated unrestricted config immediately displays amber warning banner and confirmation checkbox
       const banner = rootEl.findByTestId('oidc-open-allowlist-warning');
-      expect(banner).not.toBeNull();
-      expect(banner?.textContent).toContain('any verified account');
+      expect(banner?.textContent).toContain('every account of this provider can sign in');
 
       const confirmBox = rootEl.findByTestId('oidc-confirm-open-allowlist');
       expect(confirmBox).not.toBeNull();
       expect(confirmBox?.checked).toBe(false);
 
-      const saveBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Save OIDC Config'));
+      const saveBtn = rootEl.querySelectorAll('button').find((b) => b.textContent === 'Save');
       expect(saveBtn).toBeDefined();
       expect(saveBtn?.disabled).toBe(true);
 
@@ -562,13 +541,14 @@ describe('OidcAdminPanel revoked user management', () => {
       expect(saveBtn?.disabled).toBe(false);
 
       await act(async () => {
-        saveBtn!.click();
+        const onSubmit = getReactProps(rootEl.querySelectorAll('form')[0]!)['onSubmit'];
+        if (typeof onSubmit === 'function') onSubmit({ preventDefault: () => {} });
         await flushMicrotasks();
       });
       expect(client.calls.some((c) => c.method === 'auth.oidc.configure')).toBe(true);
 
       // Providing an allowed domain hides the confirmation checkbox and keeps Save enabled
-      const domainInput = rootEl.querySelectorAll('input').find((i) => i.getAttribute('aria-label') === 'Allowed email domains');
+      const domainInput = rootEl.querySelectorAll('input').find((i) => i.placeholder === 'example.com');
       expect(domainInput).toBeDefined();
       await act(async () => {
         fireInputChange(domainInput!, 'company.test');

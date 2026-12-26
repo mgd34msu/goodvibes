@@ -30,10 +30,8 @@
   --primary-fg:  #15161b;
 
   --accent:      #5ee0e6;
-  --accent-2:    #d18cf5;
   --accent-soft: rgb(94 224 230 / 0.12);
   --on-accent:   #15161b;
-  --brand:       linear-gradient(135deg, #5ee0e6, #d18cf5);
   --spark-from:  #5ee0e6;
   --spark-to:    #d18cf5;
 
@@ -67,9 +65,7 @@
   --bg-elevated:   var(--surface-2);
   --bg-hover:      color-mix(in srgb, var(--surface-2) 78%, var(--text) 6%);
   --border:        var(--line);
-  --border-strong: var(--line-strong);
   --text-primary:  var(--text);
-  --text-secondary: var(--text-2);
   --text-muted:    var(--text-3);
   --danger:        var(--bad);
   --warning:       var(--warn);
@@ -98,10 +94,8 @@
   --primary-fg:  #ffffff;
 
   --accent:      #00717a;
-  --accent-2:    #9a32c4;
   --accent-soft: rgb(0 113 122 / 0.1);
   --on-accent:   #ffffff;
-  --brand:       linear-gradient(135deg, #5ee0e6, #d18cf5);
   --spark-from:  #0ea5b7;
   --spark-to:    #9a32c4;
 
@@ -152,7 +146,6 @@
     --primary-fg:  #ffffff;
 
     --accent:      #00717a;
-    --accent-2:    #9a32c4;
     --accent-soft: rgb(0 113 122 / 0.1);
     --on-accent:   #ffffff;
     --spark-from:  #0ea5b7;
@@ -206,10 +199,8 @@
   --primary-fg:  #090717;
 
   --accent:      #00dede;
-  --accent-2:    #ff00ff;
   --accent-soft: rgb(0 255 255 / 10%);
   --on-accent:   #090717;
-  --brand:       linear-gradient(135deg, #00ffff, #ff00ff);
   --spark-from:  #00ffff;
   --spark-to:    #ff00ff;
 
@@ -247,24 +238,12 @@
 
 /* Scale tokens (theme-invariant, exact v3 proportions) */
 :root {
-  --space-0:  0px;
-  --space-1:  4px;
-  --space-2:  8px;
-  --space-3:  12px;
-  --space-4:  16px;
-  --space-5:  20px;
-  --space-6:  24px;
-  --space-8:  32px;
-  --space-10: 40px;
-  --space-12: 48px;
-
   --radius-xs:    6px;
   --radius-sm:    8px;
   --radius-item:  7px;
   --radius-md:    12px;
   --radius-lg:    16px;
   --radius-xl:    18px;
-  --radius-sheet: 20px;
   --radius-full:  999px;
   --radius:       12px;
 
@@ -273,7 +252,6 @@
   --font-mono: 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
 
   --text-xs:   12.5px;
-  --text-meta: 13px;
   --text-sm:   13.5px;
   --text-base: 14.5px;
   --text-md:   15.5px;
@@ -283,7 +261,6 @@
   --text-3xl:  32px;
 
   --leading-ui:     22px;
-  --leading-meta:   20px;
   --leading-prose:  27px;
   --leading-bubble: 25px;
 

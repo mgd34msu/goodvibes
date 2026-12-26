@@ -4,7 +4,6 @@
  */
 import { readableErrorBody, refusal } from '@goodvibes/contracts';
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
-import { orAborted } from '@goodvibes/driver-core';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   isRestrictedHost,
@@ -156,11 +155,11 @@ async function sendPatiently(url: string, headers: Record<string, string>, net: 
     ...(signal ? { signal } : {}),
   };
   const target = new URL(url);
-  // Without a connection it takes a while until a lookup gives up, and it can't be ended.
-  const { addresses } = await orAborted(resolveSafeServiceDestination(target.origin, 'The address', {
+  const { addresses } = await resolveSafeServiceDestination(target.origin, 'The address', {
     dnsLookupFn,
     allowUnresolvedDns: fetchImpl !== fetch && !dnsLookupFn,
-  }), signal);
+    signal,
+  });
   return fetchImpl === fetch
     ? pinnedHttpRequestAnyAddress(target, addresses, { ...init, isOpenEnded: true })
     : fetchImpl(url, { ...init, redirect: 'manual' });

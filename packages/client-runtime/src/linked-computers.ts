@@ -22,7 +22,6 @@ export interface TypedLink {
 
 export const NO_LINK: TypedLink = { label: '', url: '', token: '', level: 'ask', isPlain: false };
 export const LINK_LEVELS: readonly PermissionMode[] = ['plan', 'ask', 'jev-decides', 'just-vibes', 'yolo'];
-const MOST_LINKS = 500;
 
 export const LINK_WORDS = {
   about: 'GoodVibes has to run there too. Chats can move to it then, with the changes in their files. Link this computer there as well.',
@@ -46,7 +45,7 @@ export const isUnencryptedAddress = (url: string): boolean => (
 );
 
 export async function readLinkedComputers(call: ProgramRpcCall): Promise<readonly LinkedComputer[]> {
-  const { links } = await call('peers.listLinks', { limit: MOST_LINKS, includeRevoked: false }) as { readonly links: readonly LinkedComputer[] };
+  const { links } = await call('peers.listLinks', { includeRevoked: false }) as { readonly links: readonly LinkedComputer[] };
   return links;
 }
 

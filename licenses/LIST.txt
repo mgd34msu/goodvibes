@@ -58,8 +58,17 @@ Public Suffix List         MPL-2.0                   MPL-2.0.txt. The list is un
 What the desktop program comes with
 -----------------------------------
 
-The AppImage also holds libraries of Ubuntu, among them WebKitGTK and GTK, unchanged. The copyright and license of each
-is in usr/share/doc in the AppImage, and the GNU texts these name are beside this file. Their source is at
-https://launchpad.net/ubuntu, or with `apt-get source` and the name of the folder in usr/share/doc. The AppImage loads
-them as files from usr/lib: to use your version of one, take the AppImage apart with `--appimage-extract` and put your
-file in the place of the one there. The .deb package and the macOS app take these libraries from the system instead.
+The .deb package and the macOS app take these parts from the system. The AppImage brings them as files of Ubuntu:
+
+WebKitGTK and GTK, with the libraries they need   LGPL-2.1.txt and others
+GStreamer, which plays sound and video            LGPL-2.1.txt
+FFmpeg with x264 and x265, for GStreamer          GPL-2.0.txt or a later version
+
+ubuntu-packages.txt in the AppImage, beside this file, names the source package of each, its version, and the address
+where exactly this source is. The copyright and license of each is in usr/share/doc in the AppImage.
+
+They are files of their own in usr/lib. GStreamer loads FFmpeg when it plays something; it is not built into GoodVibes,
+which stays under the MIT license. To use your version of one of them, take the AppImage apart with `--appimage-extract`
+and put your file in the place of the one there.
+
+What makes the AppImage start is in AppImage.txt.

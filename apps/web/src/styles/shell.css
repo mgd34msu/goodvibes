@@ -447,32 +447,6 @@
   letter-spacing: -0.01em;
 }
 
-.gv-mode-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: var(--radius-full);
-  background: var(--warn-soft);
-  border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent);
-  color: var(--warn);
-  font-size: var(--text-xs);
-  line-height: 18px;
-  white-space: nowrap;
-}
-
-.gv-mode-chip.safe {
-  background: var(--surface);
-  border-color: var(--line-strong);
-  color: var(--text-2);
-}
-
-.gv-mode-chip.yolo {
-  background: var(--bad-soft);
-  border-color: color-mix(in srgb, var(--bad) 34%, transparent);
-  color: var(--bad);
-}
-
 .gv-conn-banner {
   background: var(--surface);
   border-bottom: 1px solid var(--line);

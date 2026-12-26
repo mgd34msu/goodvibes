@@ -11,7 +11,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Command | Description |
 | --- | --- |
 | `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running). When one of your [hosts](web-desktop-and-remote.md#other-computers-hosts) is the default, it opens there instead, and on this computer while that one can't be reached |
-| `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
+| `goodvibes --agent` | Opens with the pane that shows your agents and what they do (`goodvibes-agent` does the same) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
 | `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser). When GoodVibes already runs, this uses the running one at its own address |
@@ -97,7 +97,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session. One that isn't on this computer is looked for on the default host |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |
-| `--agent` | Open the integrated Agent/Autonomy & Fleet cockpit pane on startup |
+| `--agent` | Open with the pane that shows your agents and what they do |
 | `--no-alt-screen`, `--inline` | Run interactive mode in an inline scrolling REPL instead of alternate-screen TUI |
 | `--accessible` | Run interactive mode in screen-reader / accessible TTY mode (implies `--inline` and `--no-color`) |
 | `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |

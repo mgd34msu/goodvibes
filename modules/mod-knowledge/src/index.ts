@@ -306,7 +306,7 @@ export class KnowledgeGraphStore {
     this.vectors = new EntryVectors(this.db, {
       entries: 'mod_knowledge_nodes',
       vectors: 'mod_knowledge_vectors',
-      nearest: 'mod_knowledge_vec0',
+      copy: 'mod_knowledge_vec0',
       meta: 'mod_knowledge_meta',
       id: 'node_id',
       revision: 'revision',

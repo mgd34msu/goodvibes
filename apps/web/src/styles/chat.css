@@ -391,16 +391,16 @@ pre.gv-reply-note {
   border-radius: 5px;
 }
 
-.gv-tok-keyword, .hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-doctag { color: var(--tok-keyword); font-weight: 500; }
-.gv-tok-string, .hljs-string, .hljs-regexp, .hljs-template-tag { color: var(--tok-string); }
-.gv-tok-number, .hljs-number, .hljs-literal, .hljs-variable, .hljs-template-variable { color: var(--tok-number); }
-.gv-tok-comment, .hljs-comment, .hljs-quote { color: var(--tok-comment); font-style: italic; }
-.gv-tok-type, .hljs-type, .hljs-class, .hljs-title.class_, .hljs-section { color: var(--tok-type); }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-doctag { color: var(--tok-keyword); font-weight: 500; }
+.hljs-string, .hljs-regexp, .hljs-template-tag { color: var(--tok-string); }
+.hljs-number, .hljs-literal, .hljs-variable, .hljs-template-variable { color: var(--tok-number); }
+.hljs-comment, .hljs-quote { color: var(--tok-comment); font-style: italic; }
+.hljs-type, .hljs-class, .hljs-title.class_, .hljs-section { color: var(--tok-type); }
 .hljs-title, .hljs-title.function_, .hljs-name { color: var(--tok-fn); }
 .hljs-attr, .hljs-attribute, .hljs-property, .hljs-symbol, .hljs-bullet { color: var(--tok-attr); }
 .hljs-meta, .hljs-params, .hljs-subst { color: var(--tok-meta); }
-.gv-tok-diff-add, .hljs-addition { color: var(--ok); background: var(--ok-soft); }
-.gv-tok-diff-del, .hljs-deletion { color: var(--bad); background: var(--bad-soft); }
+.hljs-addition { color: var(--ok); background: var(--ok-soft); }
+.hljs-deletion { color: var(--bad); background: var(--bad-soft); }
 
 /* Approvals & Queued Follow-ups (v3 left-accented cards) */
 .gv-approval-tray {
@@ -794,27 +794,6 @@ pre.gv-reply-note {
 .gv-attach-chip { gap: 4px; padding-right: 4px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .gv-attach-chip > * { flex: none; }
 
-.gv-md-image-guard {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  font-size: var(--text-xs);
-  margin: 6px 0;
-}
-
-.gv-md-image {
-  max-width: 100%;
-  max-height: 360px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--line);
-  display: block;
-  margin: 6px 0;
-}
-
 .gv-turn-failure-row {
   max-width: var(--reading-width);
   width: 100%;
@@ -827,14 +806,6 @@ pre.gv-reply-note {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.gv-turn-failure-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: var(--bad);
-  font-size: var(--text-sm);
 }
 
 .gv-compaction-restore-card {

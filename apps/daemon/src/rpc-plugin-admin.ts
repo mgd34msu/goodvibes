@@ -412,7 +412,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       trustedPublisherFingerprints: z.array(z.string().trim().min(1)).optional(),
       minSequence: z.number().int().min(1).optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertThirdPartyPolicyAllows('plugins.catalog.browse');
 
       let rawParsed: unknown;
@@ -429,8 +429,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         }
         if (isHttp) {
           // Strict SSRF-pinned HTTPS via @goodvibes/sandbox (blocks HTTP, loopback, RFC1918, cloud metadata, DNS rebinding)
-          const dest = await resolveSafePublicDestination(target, undefined, { requireHttps: true });
-          const signal = AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS);
+          const signal = AbortSignal.any([AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS), ...(call ? [call.signal] : [])]);
+          const dest = await resolveSafePublicDestination(target, undefined, { requireHttps: true, signal });
           const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
             method: 'GET',
             headers: {

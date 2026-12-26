@@ -283,8 +283,6 @@ const MAX_RETAINED_CONTINUATIONS = 500;
 const MAX_RETAINED_RETIRED_TARGETS = 200;
 const MAX_ACTIVE_TARGETS = 500;
 const MAX_LOADED_TARGETS = 1_000;
-const MAX_CHECKS_PER_EVENT = 200;
-const MAX_FAILING_CHECKS_PER_TARGET = 200;
 const MAX_CHECK_NAME_CHARS = 256;
 const MAX_CHECK_STATUS_CHARS = 64;
 const MAX_CHECK_URL_CHARS = 2_048;
@@ -472,11 +470,7 @@ export function formatFailingCheckSummary(checks: readonly CiCheckRun[]): string
 }
 
 function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
-  // With more than fit, those that failed or still run stay in.
-  const kept = rawChecks.length > MAX_CHECKS_PER_EVENT
-    ? [...rawChecks].sort((a, b) => Number(isPassedCheck(a)) - Number(isPassedCheck(b)))
-    : rawChecks;
-  return kept.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
+  return rawChecks.map((c) => {
     const boundedName = c.name.length > MAX_CHECK_NAME_CHARS * 4 ? c.name.slice(0, MAX_CHECK_NAME_CHARS * 4) : c.name;
     const boundedUrl = c.detailsUrl !== undefined && c.detailsUrl.length > MAX_CHECK_URL_CHARS * 2
       ? c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)
@@ -1170,9 +1164,7 @@ export class CiWatchService {
     const attemptNumber = known.repairAttempts + 1;
     const target: CiWatchTarget = { ...known, repairAttempts: attemptNumber, updatedAt: now };
 
-    const failingChecks = input.failingChecks
-      .slice(0, MAX_FAILING_CHECKS_PER_TARGET)
-      .map((name) => firstChars(stripUntrustedLogControls(name), MAX_CHECK_NAME_CHARS));
+    const failingChecks = input.failingChecks.map((name) => firstChars(stripUntrustedLogControls(name), MAX_CHECK_NAME_CHARS));
     const cont: CiContinuationRecord = {
       id: `cicont_${randomUUID().slice(0, 10)}`,
       watchId: target.id,
@@ -1342,7 +1334,7 @@ export class CiWatchService {
     if (isCompleteSnapshot) {
       // GitLab tells of a pipeline as a whole; a job of it that has failed does not run again by itself.
       const failedJobs = checks.flatMap(({ status, run }) => (run && status !== 'completed' ? failedJobsOf(known, run.id) : []));
-      failing = [...new Set([...eventFailing, ...stillFailing.filter((name) => failedJobs.includes(name))])].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      failing = [...new Set([...eventFailing, ...stillFailing.filter((name) => failedJobs.includes(name))])];
       this.stillRunning.delete(id);
     } else {
       const passedInEvent = new Set(checks.filter(isPassedCheck).map((c) => c.name));
@@ -1350,11 +1342,11 @@ export class CiWatchService {
       for (const failedName of eventFailing) {
         merged.add(failedName);
       }
-      failing = [...merged].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      failing = [...merged];
       const running = new Set([...this.stillRunning.get(id) ?? []].filter((name) => !isHistory(name)));
       for (const check of checks) {
         if (check.status === 'completed') running.delete(check.name);
-        else if (running.size < MAX_CHECKS_PER_EVENT) running.add(check.name);
+        else running.add(check.name);
       }
       this.stillRunning.set(id, running);
     }
@@ -1803,7 +1795,7 @@ export function createCiWatchModule(
             conclusion: z.string().max(MAX_CHECK_STATUS_CHARS).nullable(),
             detailsUrl: z.string().max(MAX_CHECK_URL_CHARS).optional(),
             jobLogExcerpt: z.string().max(MAX_CHECK_LOG_INPUT_CHARS).optional(),
-          })).max(MAX_CHECKS_PER_EVENT),
+          })),
         }),
         handler: async (p) => {
           const active = assertActive();

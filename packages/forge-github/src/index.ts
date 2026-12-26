@@ -5,6 +5,7 @@ import {
   BranchNotThereError,
   cantBeRead,
   defineModule,
+  eachListPage,
   type GoodVibesModule,
   isBranchName,
   type ListPage,
@@ -48,8 +49,10 @@ const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
 const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
-const MAX_MARKER_PAGINATION_PAGES = 25;
-const MAX_CHECKS_PAGINATION_PAGES = 10;
+/** GitHub lists the jobs of the newest suites of a commit, up to this many. A workflow on a schedule adds one with every run. */
+const SUITES_WITH_LISTED_JOBS = 1_000;
+/** GitHub refuses to be asked for a hundred things at the same time. */
+const SUITES_AT_ONCE = 10;
 const MAX_KNOWN_WORKFLOWS = 100;
 const TOKEN_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN'] as const;
 /** The app that the jobs of a workflow report as. */
@@ -103,6 +106,23 @@ export interface RawGitHubCheckRun {
   readonly app?: { readonly slug?: string | undefined } | null | undefined;
 }
 
+type ListedCheckRun = RawGitHubCheckRun & { readonly status: string; readonly conclusion: string | null };
+
+interface CommitStatus {
+  readonly id?: number;
+  readonly context: string;
+  readonly state: string;
+  readonly target_url?: string | null;
+}
+
+interface CheckSuite {
+  readonly id?: number;
+  readonly status: string | null;
+  readonly conclusion?: string | null;
+  readonly latest_check_runs_count?: number;
+  readonly app?: { readonly slug?: string; readonly name?: string } | null;
+}
+
 /** The run a failed job of GitHub Actions belongs to, and what its failure means. */
 export interface GitHubJobVerdict {
   readonly means: FailedJobMeans;
@@ -112,6 +132,7 @@ export interface GitHubJobVerdict {
 
 interface WorkflowRun {
   readonly id?: number;
+  readonly check_suite_id?: number;
   readonly path?: string;
   readonly head_sha?: string;
   readonly status?: string | null;
@@ -372,12 +393,6 @@ function formatPinnedCurloptResolve(
   return `${cleanHost}:${port}:${formattedAddrs.join(',')}`;
 }
 
-/** The page after this one. It is asked where this one was, whatever server and path stand in the link. */
-function pageAfter(path: string, headers: Headers): string | undefined {
-  const query = nextPageQuery(headers);
-  return query && `${path.replace(/\?.*$/, '')}?${query}`;
-}
-
 /** GitHub hides or refuses this; asking less often would not help. */
 class GitHubForbiddenError extends SignInNeededError {}
 
@@ -589,7 +604,7 @@ export class GitHubForgeService {
   private readonly savedKeys?: SavedKeys | undefined;
   private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   private readonly useBubblewrap: boolean;
-  private readonly workflowsOfSuites = new Map<string, string>();
+  private readonly workflows = new Map<string, string>();
 
   constructor(private readonly options: GitHubForgeOptions = {}) {
     this.given = options.apiBaseUrl !== undefined ? readGitHubAddress(options.apiBaseUrl) : options.token !== undefined ? GITHUB_COM : undefined;
@@ -909,16 +924,15 @@ export class GitHubForgeService {
    * What a failed job of GitHub Actions means, and in which try of its run it failed, asked by the check suite it
    * belongs to. Without a right to read the workflow the meaning stays open until the suite is over.
    */
-  async judgeFailedJob(owner: string, repo: string, suiteId: number): Promise<GitHubJobVerdict> {
+  async judgeFailedJob(owner: string, repo: string, suiteId: number, listed?: WorkflowRun): Promise<GitHubJobVerdict> {
     const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
-    const runs = await this.unlessForbidden(() => this.requestJson<{ workflow_runs?: WorkflowRun[] }>(
-      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run'));
-    const run = runs?.workflow_runs?.[0];
+    const run = listed ?? (await this.unlessForbidden(() => this.requestJson<{ workflow_runs?: WorkflowRun[] }>(
+      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run')))?.workflow_runs?.[0];
     const { status, conclusion } = run?.status !== undefined ? run : await this.requestJson<{ status?: string | null; conclusion?: string | null }>(
       `${repository}/check-suites/${suiteId}`, {}, 'GitHub check-suite');
     const means = await meaningOfFailedJob({
       ...(status === 'completed' ? { passed: conclusion === 'success' || conclusion === 'neutral' } : {}),
-      workflow: async () => run && this.unlessForbidden(() => this.workflowOfRun(repository, suiteId, run)),
+      workflow: async () => run && this.unlessForbidden(() => this.workflowOfRun(repository, run)),
     });
     return {
       means,
@@ -928,6 +942,24 @@ export class GitHubForgeService {
         return { ...check, ...runOfWorkflow(run.id, isOfOneBefore ? run.run_attempt - 1 : run.run_attempt) };
       },
     };
+  }
+
+  /** `judgeFailedJob` for all suites of a commit. A few are asked for one by one; of many, a request tells of a hundred. */
+  private async judgeSuites(owner: string, repo: string, suiteIds: readonly number[], commit: string | undefined): Promise<ReadonlyMap<number, GitHubJobVerdict>> {
+    const runs = suiteIds.length <= SUITES_AT_ONCE || commit === undefined ? [] : await this.unlessForbidden(() => this.everyRow(
+      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/actions/runs`,
+      'GitHub workflow runs',
+      (body: { readonly workflow_runs?: readonly WorkflowRun[] }) => body.workflow_runs,
+      { head_sha: commit, exclude_pull_requests: 'true' },
+    ));
+    const runOfSuite = new Map((runs ?? []).map((run) => [run.check_suite_id, run] as const));
+    const verdicts = new Map<number, GitHubJobVerdict>();
+    for (let at = 0; at < suiteIds.length; at += SUITES_AT_ONCE) {
+      await Promise.all(suiteIds.slice(at, at + SUITES_AT_ONCE).map(async (id) => {
+        verdicts.set(id, await this.judgeFailedJob(owner, repo, id, runOfSuite.get(id)));
+      }));
+    }
+    return verdicts;
   }
 
   /** The commit that a branch or tag is at, or a pull request. */
@@ -944,19 +976,19 @@ export class GitHubForgeService {
   }
 
   /** The workflow file as it was for the commit of the run, which never changes. */
-  private async workflowOfRun(repository: string, suiteId: number, run: WorkflowRun): Promise<string | undefined> {
-    const key = `${repository} ${suiteId}`;
-    const known = this.workflowsOfSuites.get(key);
-    if (known !== undefined) return known;
+  private async workflowOfRun(repository: string, run: WorkflowRun): Promise<string | undefined> {
     const path = run.path?.split('@')[0];
     if (!path || !run.head_sha) return undefined;
+    const key = `${repository} ${run.head_sha} ${path}`;
+    const known = this.workflows.get(key);
+    if (known !== undefined) return known;
     const file = await this.requestJson<{ content?: string }>(
       `${repository}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(run.head_sha)}`, {}, 'GitHub workflow file');
     if (typeof file.content !== 'string') return undefined;
     const text = Buffer.from(file.content, 'base64').toString('utf8');
-    const [oldest] = this.workflowsOfSuites.keys();
-    if (oldest !== undefined && this.workflowsOfSuites.size >= MAX_KNOWN_WORKFLOWS) this.workflowsOfSuites.delete(oldest);
-    this.workflowsOfSuites.set(key, text);
+    const [oldest] = this.workflows.keys();
+    if (oldest !== undefined && this.workflows.size >= MAX_KNOWN_WORKFLOWS) this.workflows.delete(oldest);
+    this.workflows.set(key, text);
     return text;
   }
 
@@ -975,11 +1007,12 @@ export class GitHubForgeService {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
     const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
+    const jobs = await this.everyRow(`${commit}/check-runs`, 'GitHub check-runs', (body: { readonly check_runs?: readonly ListedCheckRun[] }) => body.check_runs)
+      .catch((err: unknown) => {
+        throw err instanceof ServiceRefusedError && err.status === 422 ? new BranchNotThereError('GitHub', trimmedRef) : err;
+      });
     const failedJobs = new Map<GitHubCheckRun, RawGitHubCheckRun>();
-    let out: GitHubCheckRun[] = await this.everyPage<
-      { check_runs?: Array<RawGitHubCheckRun & { readonly status: string; readonly conclusion: string | null }> },
-      GitHubCheckRun
-    >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => {
+    let out: GitHubCheckRun[] = jobs.map((c) => {
       const check = {
         name: c.name,
         status: c.status,
@@ -990,12 +1023,10 @@ export class GitHubForgeService {
       const hasFailed = c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion);
       if (hasFailed && c.app?.slug === GITHUB_ACTIONS_APP && c.check_suite?.id !== undefined) failedJobs.set(check, c);
       return check;
-    })).catch((err: unknown) => {
-      throw err instanceof ServiceRefusedError && err.status === 422 ? new BranchNotThereError('GitHub', trimmedRef) : err;
     });
     if (options?.verdict && failedJobs.size > 0) {
       const suiteIds = [...new Set([...failedJobs.values()].map((c) => c.check_suite?.id ?? 0))];
-      const verdicts = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.judgeFailedJob(owner, repo, id)] as const)));
+      const verdicts = await this.judgeSuites(owner, repo, suiteIds, jobs[0]?.head_sha);
       out = out.map((check) => {
         const job = failedJobs.get(check);
         const verdict = job && verdicts.get(job.check_suite?.id ?? 0);
@@ -1005,42 +1036,54 @@ export class GitHubForgeService {
     const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
     // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
     if (options?.sparing && !this.access().token && !out.every(isOver)) return out;
-    const statuses = await this.unlessForbidden(() => this.everyPage<
-      { sha?: string; statuses?: Array<{ id?: number; context: string; state: string; target_url?: string | null }> },
-      GitHubCheckRun
-    >(`${commit}/status?per_page=100`, 'GitHub commit statuses', (body) => (body.statuses ?? []).map((s) => ({
-      name: s.context,
-      status: s.state === 'pending' ? 'in_progress' : 'completed',
-      conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
-      detailsUrl: s.target_url ?? undefined,
-      ...(options?.verdict ? { run: runOfCommitStatus(s), commit: body.sha } : {}),
-    }))));
-    if (statuses) out.push(...statuses);
-    // Alone it would read as everything having passed, while nothing has checked the commit yet.
-    else if (out.length > 0) out.push({ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' });
-    // A job that waits for another one is not listed until that one is over; its suite is not over then.
-    if (out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure')) {
-      const suites = await this.unlessForbidden(() => this.everyPage<
-        { check_suites?: Array<{ status: string | null; latest_check_runs_count?: number; app?: { slug?: string; name?: string } | null }> },
-        GitHubCheckRun
-      >(`${commit}/check-suites?per_page=100`, 'GitHub check-suites', (body) => (body.check_suites ?? [])
-        // GitHub opens a suite for every installed app, also for one that never checks anything.
-        .filter((s) => s.status !== 'completed' && ((s.latest_check_runs_count ?? 0) > 0 || s.app?.slug === GITHUB_ACTIONS_APP))
-        .map((s) => ({ name: s.app?.name ?? 'check suite', status: 'in_progress', conclusion: null }))));
-      out.push(...(suites ?? []));
+    const statuses = await this.unlessForbidden(() => this.everyRow(
+      `${commit}/status`, 'GitHub commit statuses', (body: { readonly sha?: string; readonly statuses?: readonly CommitStatus[] }) =>
+        body.statuses?.map((s) => ({ ...s, commit: body.sha }))));
+    if (statuses) {
+      out.push(...statuses.map((s) => ({
+        name: s.context,
+        status: s.state === 'pending' ? 'in_progress' : 'completed',
+        conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
+        detailsUrl: s.target_url ?? undefined,
+        ...(options?.verdict ? { run: runOfCommitStatus(s), commit: s.commit } : {}),
+      })));
+    } else if (out.length > 0) {
+      // Alone it would read as everything having passed, while nothing has checked the commit yet.
+      out.push({ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' });
+    }
+    const hasPassed = out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure');
+    if (hasPassed || (!options?.sparing && jobs.length >= SUITES_WITH_LISTED_JOBS)) {
+      const suites = await this.unlessForbidden(() => this.everyRow(
+        `${commit}/check-suites`, 'GitHub check-suites', (body: { readonly check_suites?: readonly CheckSuite[] }) => body.check_suites)) ?? [];
+      const listed = new Set(jobs.map((job) => job.check_suite?.id));
+      for (const { id, status, conclusion, app, latest_check_runs_count: count = 0 } of suites) {
+        const isUnlisted = suites.length > SUITES_WITH_LISTED_JOBS && !listed.has(id);
+        const name = app?.name ?? 'check suite';
+        if (status === 'completed') {
+          if (isUnlisted && count > 0) out.push({ name: `${name}, an older run`, status, conclusion: conclusion ?? 'neutral' });
+          // A job that waits for another one is not listed until that one is over; its suite is not over then. GitHub opens
+          // a suite for every installed app, also for one that never checks anything.
+        } else if ((hasPassed || isUnlisted) && (count > 0 || app?.slug === GITHUB_ACTIONS_APP)) {
+          out.push({ name, status: 'in_progress', conclusion: null });
+        }
+      }
     }
     return out;
   }
 
-  private async everyPage<TBody, TItem>(firstPath: string, label: string, items: (body: TBody) => readonly TItem[]): Promise<TItem[]> {
-    const out: TItem[] = [];
-    let nextPath: string | undefined = firstPath;
-    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== undefined; page += 1) {
-      const res: { readonly data: TBody; readonly headers: Headers } = await this.requestJsonWithHeaders<TBody>(nextPath, {}, label);
-      out.push(...items(res.data));
-      nextPath = pageAfter(nextPath, res.headers);
-    }
-    return out;
+  /** The whole of a list that GitHub hands out in pages. */
+  private async everyRow<TBody, TRow extends { readonly id?: number | undefined }>(
+    path: string,
+    label: string,
+    rowsOf: (body: TBody) => readonly TRow[] | undefined,
+    query: Readonly<Record<string, string>> = {},
+  ): Promise<readonly TRow[]> {
+    const { items } = await readListPage<TRow>(undefined, async (cursor) => {
+      // A check run can bring a report of its own along.
+      const { data, headers } = await this.requestJsonWithHeaders<TBody>(`${path}?${pageQuery({ ...query, per_page: '100' }, cursor)}`, {}, label, MAX_LIST_PAGE_BYTES);
+      return { items: rowsOf(data) ?? [], nextCursor: nextPageQuery(headers) };
+    }, (row) => row.id ?? JSON.stringify(row));
+    return items;
   }
 
   /** Nothing when the token has no right to what is asked. */
@@ -1144,17 +1187,15 @@ export class GitHubForgeService {
     const num = assertPositiveInt(input.number, 'GitHub PR/issue number');
     const owner = safeSlug(input.owner, 'owner');
     const repo = safeSlug(input.repo, 'repo');
-    let nextPath: string | undefined = input.kind === 'pr-review'
-      ? `/repos/${owner}/${repo}/pulls/${num}/reviews?per_page=100`
-      : `/repos/${owner}/${repo}/issues/${num}/comments?per_page=100${sinceIso !== undefined ? `&since=${encodeURIComponent(sinceIso)}` : ''}`;
-    for (let page = 0; page < MAX_MARKER_PAGINATION_PAGES && nextPath !== undefined; page += 1) {
-      const { data: items, headers }: { readonly data: unknown; readonly headers: Headers } = await this.requestJsonWithHeaders<unknown>(nextPath, {}, 'GitHub marker check');
-      if (!Array.isArray(items)) return false;
-      const found = items.some(
-        (item) => Boolean(item) && typeof item === 'object' && typeof (item as { body?: unknown }).body === 'string' && ((item as { body: string }).body).includes(input.marker),
-      );
-      if (found) return true;
-      nextPath = pageAfter(nextPath, headers);
+    const isReview = input.kind === 'pr-review';
+    const path = isReview ? `/repos/${owner}/${repo}/pulls/${num}/reviews` : `/repos/${owner}/${repo}/issues/${num}/comments`;
+    const query = { per_page: '100', ...(!isReview && sinceIso !== undefined ? { since: sinceIso } : {}) };
+    const pages = eachListPage(async (cursor) => {
+      const { data, headers } = await this.requestJsonWithHeaders<unknown>(`${path}?${pageQuery(query, cursor)}`, {}, 'GitHub marker check', MAX_LIST_PAGE_BYTES);
+      return { items: Array.isArray(data) ? data as readonly ({ readonly body?: unknown } | null)[] : [], nextCursor: nextPageQuery(headers) };
+    }, (row) => JSON.stringify(row));
+    for await (const { items } of pages) {
+      if (items.some((item) => typeof item?.body === 'string' && item.body.includes(input.marker))) return true;
     }
     return false;
   }

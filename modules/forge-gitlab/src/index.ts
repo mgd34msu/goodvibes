@@ -257,22 +257,28 @@ export class GitLabForgeService {
       webUrl: String(r['web_url'] ?? ''),
       sourceBranch: String(r['source_branch'] ?? ''),
       targetBranch: String(r['target_branch'] ?? ''),
-    }));
+    }), ({ iid }) => iid);
   }
 
-  private async pageOfList<T extends { readonly iid: number }>(
+  private async pageOfList<T>(
     path: string,
     query: Readonly<Record<string, string>>,
     cursor: string | undefined,
     read: (row: Record<string, unknown>) => T,
+    idOf: (item: T) => string | number,
   ): Promise<ListPage<T>> {
     return readListPage(cursor, (page) => this.request(`${path}?${pageQuery(query, page)}`, {}, (rows, headers) => {
       const nextPage = headers.get('x-next-page');
       return {
-        items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map(read),
+        items: rowsOf(rows).map(read),
         nextCursor: nextPageQuery(headers) ?? (nextPage ? pageQuery({ page: nextPage }, '') : undefined),
       };
-    }), (item) => item.iid);
+    }), idOf);
+  }
+
+  private async everyRow(path: string, query: Readonly<Record<string, string>> = {}): Promise<readonly Record<string, unknown>[]> {
+    const idOf = (row: Record<string, unknown>): string | number => (typeof row['id'] === 'number' ? row['id'] : JSON.stringify(row));
+    return (await this.pageOfList(path, { ...query, per_page: '100' }, undefined, (row) => row, idOf)).items;
   }
 
   async createMergeRequest(input: {
@@ -303,33 +309,19 @@ export class GitLabForgeService {
     };
   }
 
-  async listPipelineChecks(
-    projectPath: string,
-    ref?: string,
-    options?: { readonly perPage?: number | undefined; readonly latestOnly?: boolean | undefined },
-  ): Promise<GitLabPipelineCheck[]> {
-    const encoded = validateProjectPath(projectPath);
-    const params = new URLSearchParams();
-    if (ref) params.set('ref', ref);
-    if (options?.latestOnly) {
-      params.set('per_page', '1');
-      params.set('order_by', 'id');
-      params.set('sort', 'desc');
-    } else if (options?.perPage !== undefined && Number.isFinite(options.perPage)) {
-      params.set('per_page', String(Math.max(1, Math.min(100, Math.floor(options.perPage)))));
-    }
-    const qs = params.toString() ? `?${params.toString()}` : '';
-    const rows = await this.request<unknown>(`/projects/${encoded}/pipelines${qs}`);
-    const mapped = rowsOf(rows).map(pipelineOf);
-    const latest = options?.latestOnly ? newestOf(mapped) : undefined;
-    return latest ? [latest] : mapped;
+  /** One page of the pipelines of a branch or tag, or of all; the newest come first. */
+  async pageOfPipelines(projectPath: string, ref?: string, cursor = ''): Promise<ListPage<GitLabPipelineCheck>> {
+    return this.pageOfList(`/projects/${validateProjectPath(projectPath)}/pipelines`, ref ? { ref } : {}, cursor, pipelineOf, ({ id }) => id);
   }
 
   /** The newest pipeline of a branch or tag, or of a merge request, whatever commit it ran for. */
-  private async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
-    if ('ref' in of) return newestOf(await this.listPipelineChecks(projectPath, of.ref, { latestOnly: true }));
-    const refs = MERGE_REQUEST_REFS.map((name) => `refs/merge-requests/${of.mergeRequest}/${name}`);
-    const found = await Promise.all(refs.map((ref) => this.listPipelineChecks(projectPath, ref, { latestOnly: true })));
+  async newestPipeline(projectPath: string, of: { readonly ref: string } | { readonly mergeRequest: number }): Promise<GitLabWatchedPipeline | undefined> {
+    const newestOfRef = async (ref: string): Promise<GitLabPipelineCheck[]> => {
+      const query = new URLSearchParams({ ref, per_page: '1', order_by: 'id', sort: 'desc' });
+      return rowsOf(await this.request<unknown>(`/projects/${validateProjectPath(projectPath)}/pipelines?${query}`)).map(pipelineOf);
+    };
+    if ('ref' in of) return newestOf(await newestOfRef(of.ref));
+    const found = await Promise.all(MERGE_REQUEST_REFS.map((name) => newestOfRef(`refs/merge-requests/${of.mergeRequest}/${name}`)));
     const newest = newestOf(found.flat());
     return newest && { ...newest, mergeRequest: of.mergeRequest };
   }
@@ -358,8 +350,7 @@ export class GitLabForgeService {
    * about them, unless its configuration asks for that.
    */
   private async pipelinesStartedBy(projectPath: string, pipeline: GitLabPipelineCheck, depth = 1): Promise<GitLabPipelineCheck[]> {
-    const rows = rowsOf(await this.unlessMissing(() =>
-      this.request<unknown>(`/projects/${validateProjectPath(projectPath)}/pipelines/${pipeline.id}/bridges?per_page=100`)));
+    const rows = await this.unlessMissing(() => this.everyRow(`/projects/${validateProjectPath(projectPath)}/pipelines/${pipeline.id}/bridges`)) ?? [];
     const pages = pipeline.webUrl.replace(/\d+$/, '');
     const started = rows
       .flatMap((row) => (row['allow_failure'] !== true && isRecord(row['downstream_pipeline']) ? [pipelineOf(row['downstream_pipeline'])] : []))
@@ -421,11 +412,11 @@ export class GitLabForgeService {
       return newest ? [newest] : [];
     }
     const [requests, ofBranch, head] = await Promise.all([
-      this.unlessMissing(() => this.request<unknown>(`${project}/merge_requests?state=opened&source_branch=${encodeURIComponent(of.ref)}&per_page=100`)),
+      this.unlessMissing(() => this.everyRow(`${project}/merge_requests`, { state: 'opened', source_branch: of.ref })),
       this.newestPipeline(projectPath, of),
       this.latestCommit(project, of.ref),
     ]);
-    const own = rowsOf(requests).filter(isOwnBranch);
+    const own = (requests ?? []).filter(isOwnBranch);
     if (own.length > 0) {
       const found = await Promise.all(own.map((request) => this.pipelinesOfRequest(project, request, ofBranch, head)));
       return [...new Map(found.flat().map((pipeline) => [pipeline.id, pipeline])).values()];
@@ -477,7 +468,7 @@ export class GitLabForgeService {
 
   /** From a fork a merge request belongs to the other project, while its pipelines run in this one. */
   private async pipelinesOfRequestsElsewhere(project: string, commit: string): Promise<GitLabWatchedPipeline[]> {
-    const rows = rowsOf(await this.request<unknown>(`${project}/pipelines?sha=${encodeURIComponent(commit)}&source=merge_request_event&order_by=id&sort=desc&per_page=100`));
+    const rows = await this.everyRow(`${project}/pipelines`, { sha: commit, source: 'merge_request_event', order_by: 'id', sort: 'desc' });
     const newest = new Map<number, GitLabPipelineCheck>();
     for (const pipeline of rows.map(pipelineOf)) {
       const mergeRequest = mergeRequestOfRef(pipeline.ref);
@@ -515,7 +506,7 @@ export class GitLabForgeService {
       title: String(r['title'] ?? ''),
       state: String(r['state'] ?? ''),
       webUrl: String(r['web_url'] ?? ''),
-    }));
+    }), ({ iid }) => iid);
   }
 }
 
@@ -594,22 +585,23 @@ export function createGitLabForgeModule(
       ctx.registerRpc({
         method: 'gitlab.pipelines.list',
         riskClass: 'network',
-        description: 'List GitLab pipeline checks for a project/ref',
+        description: 'List the GitLab pipelines of a project/ref, the newest first, page by page: nextCursor is the cursor of the next page',
         inputSchema: z.object({
           projectPath: z.string().min(3).max(256),
           ref: z.string().max(256).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
           const sid = chats.ofCall(p.sessionId);
-          const pipelines = await service.until(call?.signal).listPipelineChecks(p.projectPath, p.ref);
+          const { items: pipelines, nextCursor } = await service.until(call?.signal).pageOfPipelines(p.projectPath, p.ref, p.cursor);
           if (pipelines.length > 0) {
             const summary = pipelines
               .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
               .join('\n');
             recordRead(sid, `gitlab:pipelines:${p.projectPath.trim()}`, summary);
           }
-          return { pipelines };
+          return { pipelines, nextCursor };
         },
       });
       ctx.registerRpc({

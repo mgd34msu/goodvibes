@@ -31,6 +31,7 @@ import {
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { useServiceStart } from '../lib/service-start.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
 import {
   encodeWebAuthnStepUpAssertion,
@@ -533,7 +534,7 @@ export function ConnectionGate(props: {
   readonly crossOriginWarning?: boolean | undefined;
   readonly blockedExternalNotice?: { readonly wsUrl: string; readonly token?: string | undefined; readonly reason: string } | undefined;
   readonly stepUpPrompt?: StepUpChallengePrompt | null | undefined;
-  readonly client?: StepUpRpcClient | null | undefined;
+  readonly client?: StepUpRpcClient & Partial<Pick<GoodVibesClient, 'resume'>> | null | undefined;
   readonly onStepUpVerified?: ((assertion: string, prompt?: StepUpChallengePrompt) => void | Promise<void>) | undefined;
   readonly onDismissStepUp?: (() => void) | undefined;
   readonly onDismissPair?: (() => void) | undefined;
@@ -757,6 +758,12 @@ export function ConnectionGate(props: {
     if (res.ok) await reconnectDiscoveredLocal(res.wsUrl ?? res.url);
   }, [reconnectDiscoveredLocal, refreshBootDiagnostics]);
 
+  const route = props.client?.getActiveRoute?.();
+  const isOwnService = !route || (route.kind !== 'relay' && URL.canParse(route.url) && new URL(route.url).host === globalThis.location?.host);
+  const doing = useServiceStart(!isDesktop && isOwnService && props.connection !== 'connected', () => {
+    void props.client?.resume?.().catch(() => {});
+  });
+
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
   const connectDirect = (): void => {
@@ -846,7 +853,7 @@ export function ConnectionGate(props: {
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
   const isPairingRefused = isAuthError && props.client?.getActiveRoute?.()?.kind === 'relay';
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
-  const waiting = isDesktop && props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? bootDiagnostics?.waiting : undefined;
+  const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
   const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'

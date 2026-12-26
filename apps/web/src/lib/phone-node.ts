@@ -1,6 +1,7 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DeviceAbility, LentDevice, WhyNotDone } from '@goodvibes/contracts';
 import { matchesCurrentSwScope } from './desktop-bridge.ts';
+import { showNote } from './notes.ts';
 import {
   getPushOwnerScope,
   isPushOwnedByClient,
@@ -811,11 +812,7 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
         : 'GoodVibes';
       const body = typeof params?.body === 'string' ? params.body : undefined;
       const tag = typeof params?.tag === 'string' ? params.tag : undefined;
-      const shown = { ...(body !== undefined ? { body } : {}), ...(tag !== undefined ? { tag } : {}) };
-      // On Android a page can't show one itself.
-      const worker = await navigator.serviceWorker?.getRegistration?.();
-      if (worker?.active) await worker.showNotification(title, shown);
-      else new Notification(title, shown);
+      await showNote(title, { ...(body !== undefined ? { body } : {}), ...(tag !== undefined ? { tag } : {}) });
       return {
         delivered: true,
         title,

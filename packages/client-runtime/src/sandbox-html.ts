@@ -17,12 +17,9 @@ import {
  * parser-differential and mXSS bypasses for `<base>` and `<meta http-equiv=...>`.
  */
 
-/**
- * What a page may come to that is made while GoodVibes runs. It is read from end to end several times before it is shown,
- * by the service and by the app, and one without an end would hold up both.
- */
-export const MAX_SANDBOXED_HTML_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_STRIP_PASSES = 8;
+/** As much as all files of a plugin may have: a page with a map or a 3D library in it has several megabytes. */
+export const MAX_SANDBOXED_HTML_BYTES = 64 * 1024 * 1024;
+const MAX_STRIP_PASSES = 8;
 const SAFE_REVOKE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
 const VALID_MCP_APP_NAV_TOKEN_RE = /^[a-fA-F0-9]{32,128}$/;
 
@@ -49,7 +46,6 @@ export interface HardenSandboxedSrcDocOptions {
   readonly allowForms?: boolean | undefined;
   readonly allowInlineScripts?: boolean | undefined;
   readonly maxBytes?: number | undefined;
-  readonly maxStripPasses?: number | undefined;
   readonly navigationRevokeToken?: string | undefined;
   /** Comes before the page's own styles, and doesn't count towards its size. */
   readonly styleSheet?: string | undefined;
@@ -63,8 +59,8 @@ export class SandboxedHtmlTooLargeError extends Error {
 }
 
 export class SandboxedHtmlHardeningError extends Error {
-  constructor(message = 'Sandboxed HTML failed to converge to a safe state within maximum hardening passes') {
-    super(message);
+  constructor(readonly why = 'Sandboxed HTML failed to converge to a safe state within maximum hardening passes') {
+    super('The page could not be made safe, so it is not shown.');
     this.name = 'SandboxedHtmlHardeningError';
   }
 }
@@ -417,32 +413,16 @@ export function buildSandboxedSrcDocCsp(options?: {
 }
 
 /**
- * Strip all `<base>` and `<meta http-equiv=...>` elements from an untrusted HTML document
- * using the WHATWG HTML5 §13.2 parser (`parse5`), converging across BOTH `scriptingEnabled: true`
+ * Strip all `<base>` and `<meta http-equiv=...>` elements from an untrusted HTML document that was not safe after
+ * the first reading, using the WHATWG HTML5 §13.2 parser (`parse5`), converging across BOTH `scriptingEnabled: true`
  * and `scriptingEnabled: false` parse trees and failing closed if any forbidden element survives
  * post-serialization re-parsing in either mode.
  */
-function stripUntrustedHtmlToSafeDoc(
-  rawHtml: string,
-  options?: {
-    readonly primaryScriptingEnabled?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly maxStripPasses?: number | undefined;
-  },
-): DefaultTreeAdapterTypes.Document {
-  const maxBytes = options?.maxBytes ?? MAX_SANDBOXED_HTML_BYTES;
-  const byteLength = new TextEncoder().encode(rawHtml).byteLength;
-  if (byteLength > maxBytes) {
-    throw new SandboxedHtmlTooLargeError(byteLength, maxBytes);
-  }
-
-  const limit = Math.min(DEFAULT_MAX_STRIP_PASSES, Math.max(1, Math.floor(options?.maxStripPasses ?? DEFAULT_MAX_STRIP_PASSES)));
-  const primary = options?.primaryScriptingEnabled !== false;
+function stripUntrustedHtmlToSafeDoc(html: string, primary: boolean): DefaultTreeAdapterTypes.Document {
   const secondary = !primary;
+  let current = html;
 
-  let current = rawHtml.startsWith('\uFEFF') ? rawHtml.slice(1) : rawHtml;
-
-  for (let pass = 0; pass < limit; pass += 1) {
+  for (let pass = 0; pass < MAX_STRIP_PASSES; pass += 1) {
     const primaryDoc = parseHtml5(current, { scriptingEnabled: primary });
     const removedPrimary = stripForbiddenNodesFromParent(primaryDoc);
     // Always serialize with `scriptingEnabled: false` so `<noscript>` text nodes are
@@ -472,6 +452,29 @@ function stripUntrustedHtmlToSafeDoc(
   }
 
   throw new SandboxedHtmlHardeningError();
+}
+
+/**
+ * Takes out what may not be in the page and lets `finish` write and check it. That check of the page as it goes out is
+ * what counts, and nearly every page passes it after one reading, which halves the time of a large one. For the others
+ * all is read again and again until nothing more has to be taken out.
+ */
+function safePage(
+  rawHtml: string,
+  { maxBytes = MAX_SANDBOXED_HTML_BYTES, scriptingEnabled = true }: { readonly maxBytes?: number | undefined; readonly scriptingEnabled?: boolean | undefined },
+  finish: (doc: DefaultTreeAdapterTypes.Document) => string,
+): string {
+  const byteLength = new TextEncoder().encode(rawHtml).byteLength;
+  if (byteLength > maxBytes) throw new SandboxedHtmlTooLargeError(byteLength, maxBytes);
+  const html = rawHtml.startsWith('\uFEFF') ? rawHtml.slice(1) : rawHtml;
+  try {
+    const doc = parseHtml5(html, { scriptingEnabled });
+    stripForbiddenNodesFromParent(doc);
+    return finish(doc);
+  } catch (err) {
+    if (!(err instanceof SandboxedHtmlHardeningError)) throw err;
+  }
+  return finish(stripUntrustedHtmlToSafeDoc(html, scriptingEnabled));
 }
 
 interface AssertSafeFinalHtmlOptions {
@@ -548,21 +551,17 @@ export function stripDangerousSandboxedHtml(
   rawHtml: string,
   options?: {
     readonly maxBytes?: number | undefined;
-    readonly maxStripPasses?: number | undefined;
     /** Comes before the page's own styles, and doesn't count towards its size. */
     readonly styleSheet?: string | undefined;
   },
 ): string {
-  const safeDoc = stripUntrustedHtmlToSafeDoc(rawHtml, {
-    primaryScriptingEnabled: true,
-    maxBytes: options?.maxBytes,
-    maxStripPasses: options?.maxStripPasses,
+  return safePage(rawHtml, { maxBytes: options?.maxBytes }, (doc) => {
+    const styleSheet = options?.styleSheet;
+    const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(findOrCreateHeadElement(doc), 0);
+    const finalHtml = serializeHtml5(doc, { scriptingEnabled: false });
+    assertSafeFinalHtml(finalHtml, { expectCspMeta: false });
+    return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
   });
-  const styleSheet = options?.styleSheet;
-  const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(findOrCreateHeadElement(safeDoc), 0);
-  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
-  assertSafeFinalHtml(finalHtml, { expectCspMeta: false });
-  return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
 }
 
 /**
@@ -578,32 +577,28 @@ export function hardenMcpAppServedHtml(
   rawNavToken: string | null | undefined,
   options?: { readonly maxBytes?: number | undefined },
 ): string {
-  const safeDoc = stripUntrustedHtmlToSafeDoc(rawHtml, {
-    primaryScriptingEnabled: true,
-    maxBytes: options?.maxBytes,
-  });
   const trimmedToken = typeof rawNavToken === 'string' ? rawNavToken.trim() : undefined;
-  let bootstrapBody: string | undefined;
-  if (isValidMcpAppNavToken(trimmedToken)) {
-    bootstrapBody = buildNavRevokeBootstrapScriptBody(trimmedToken);
-    const head = findOrCreateHeadElement(safeDoc);
-    const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
-    defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
-    prependElementToHead(head, scriptEl);
-  }
-  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
-  assertSafeFinalHtml(finalHtml, {
-    expectCspMeta: false,
-    expectBootstrapScriptFirst: bootstrapBody !== undefined,
-    expectedBootstrapScriptBody: bootstrapBody,
+  const bootstrapBody = isValidMcpAppNavToken(trimmedToken) ? buildNavRevokeBootstrapScriptBody(trimmedToken) : undefined;
+  return safePage(rawHtml, { maxBytes: options?.maxBytes }, (doc) => {
+    if (bootstrapBody !== undefined) {
+      const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
+      defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
+      prependElementToHead(findOrCreateHeadElement(doc), scriptEl);
+    }
+    const finalHtml = serializeHtml5(doc, { scriptingEnabled: false });
+    assertSafeFinalHtml(finalHtml, {
+      expectCspMeta: false,
+      expectBootstrapScriptFirst: bootstrapBody !== undefined,
+      expectedBootstrapScriptBody: bootstrapBody,
+    });
+    return finalHtml;
   });
-  return finalHtml;
 }
 
 /**
  * Client-side CSP and size hardening for the HTML that `McpAppFrame`, `PluginPanelRenderer`, and
  * `preview-tunnel-client` put into an opaque-origin sandboxed frame (`PageFrame`):
- * - Enforces the 2 MiB safety cap.
+ * - Refuses more than `MAX_SANDBOXED_HTML_BYTES`.
  * - Strips all untrusted `<base>` and `<meta http-equiv=...>` via `parse5` dual-mode
  *   sanitization and post-serialization verification under BOTH `scriptingEnabled: true`
  *   and `scriptingEnabled: false`.
@@ -615,49 +610,46 @@ export function hardenSandboxedSrcDocHtml(
   options?: HardenSandboxedSrcDocOptions,
 ): string {
   const allowInlineScripts = options?.allowInlineScripts !== false;
-  const safeDoc = stripUntrustedHtmlToSafeDoc(rawHtml, {
-    primaryScriptingEnabled: allowInlineScripts,
-    maxBytes: options?.maxBytes,
-    maxStripPasses: options?.maxStripPasses,
-  });
-
-  const head = findOrCreateHeadElement(safeDoc);
-
-  // Prepend bootstrap <script> first, then prepend CSP <meta> before it, so final <head> order is:
-  //   1. <meta http-equiv="Content-Security-Policy" content="...">
-  //   2. <script>...</script> (if navigationRevokeToken provided and inline scripts allowed)
-  //   3. ...remaining sanitized <head> children
   let bootstrapBody: string | undefined;
   if (options?.navigationRevokeToken !== undefined && allowInlineScripts) {
     if (!SAFE_REVOKE_TOKEN_RE.test(options.navigationRevokeToken)) {
       throw new SandboxedHtmlHardeningError('Invalid navigation revocation token');
     }
     bootstrapBody = buildNavRevokeBootstrapScriptBody(options.navigationRevokeToken);
-    const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
-    defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
-    prependElementToHead(head, scriptEl);
   }
-
   const csp = buildSandboxedSrcDocCsp({
     allowForms: options?.allowForms,
     allowInlineScripts,
   });
-  const cspMetaEl = defaultTreeAdapter.createElement('meta', parse5Html.NS.HTML, [
-    { name: 'http-equiv', value: 'Content-Security-Policy' },
-    { name: 'content', value: csp },
-  ]);
-  prependElementToHead(head, cspMetaEl);
 
-  const styleSheet = options?.styleSheet;
-  const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(head, bootstrapBody === undefined ? 1 : 2);
-  const finalHtml = serializeHtml5(safeDoc, { scriptingEnabled: false });
-  assertSafeFinalHtml(finalHtml, {
-    expectCspMeta: true,
-    expectedCsp: csp,
-    expectBootstrapScriptFirst: bootstrapBody !== undefined,
-    expectedBootstrapScriptBody: bootstrapBody,
+  return safePage(rawHtml, { maxBytes: options?.maxBytes, scriptingEnabled: allowInlineScripts }, (doc) => {
+    const head = findOrCreateHeadElement(doc);
+
+    // Prepend bootstrap <script> first, then prepend CSP <meta> before it, so final <head> order is:
+    //   1. <meta http-equiv="Content-Security-Policy" content="...">
+    //   2. <script>...</script> (if navigationRevokeToken provided and inline scripts allowed)
+    //   3. ...remaining sanitized <head> children
+    if (bootstrapBody !== undefined) {
+      const scriptEl = defaultTreeAdapter.createElement('script', parse5Html.NS.HTML, []);
+      defaultTreeAdapter.insertText(scriptEl, bootstrapBody);
+      prependElementToHead(head, scriptEl);
+    }
+    prependElementToHead(head, defaultTreeAdapter.createElement('meta', parse5Html.NS.HTML, [
+      { name: 'http-equiv', value: 'Content-Security-Policy' },
+      { name: 'content', value: csp },
+    ]));
+
+    const styleSheet = options?.styleSheet;
+    const place = styleSheet === undefined ? '' : keepPlaceForStyleSheet(head, bootstrapBody === undefined ? 1 : 2);
+    const finalHtml = serializeHtml5(doc, { scriptingEnabled: false });
+    assertSafeFinalHtml(finalHtml, {
+      expectCspMeta: true,
+      expectedCsp: csp,
+      expectBootstrapScriptFirst: bootstrapBody !== undefined,
+      expectedBootstrapScriptBody: bootstrapBody,
+    });
+    return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
   });
-  return styleSheet === undefined ? finalHtml : putInStyleSheet(finalHtml, place, styleSheet);
 }
 
 export interface SandboxedHtmlInspection {

@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { MAX_SANDBOXED_HTML_BYTES, MCP_APPS_OPAQUE_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
 import { firstChars, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
+import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -30,13 +32,6 @@ import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestText, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
-import {
-  hardenMcpAppServedHtml,
-  MAX_SANDBOXED_HTML_BYTES,
-  MCP_APPS_OPAQUE_CSP,
-  SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
-} from './mcp-app-html.ts';
 import { folderWithoutChat } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
@@ -45,8 +40,6 @@ import { projectFolderOf } from './work-project.ts';
 // ---------------------------------------------------------------------------
 
 export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
-export { MCP_APPS_OPAQUE_CSP };
-export const MAX_APP_HTML_BYTES = MAX_SANDBOXED_HTML_BYTES;
 export const MAX_MCP_SSE_STREAMS_PER_SESSION = 16;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -68,58 +61,41 @@ export interface ReadBoundedMcpResourceErr {
  * - Opaque-origin MCP Apps HTML route (`GET /api/mcp/apps/:name`)
  * - `mcp.apps.readResource` RPC handler
  *
- * Enforces `maxBytes`, 2 MiB when it is missing, across text and base64-decoded blobs
- * (with pre-decode size estimation), and returns all text segments, decoded blobs
- * among them, for untrusted taint tracking. `cleanText` is for callers that give the
- * resource to a device which may not see the owner's identity.
+ * Refuses more than `maxBytes`, as much as a page may have when it is missing, and returns all
+ * text segments, decoded blobs among them, for untrusted taint tracking. `cleanText` is for
+ * callers that give the resource to a device which may not see the owner's identity.
  */
 export async function readBoundedMcpResource(input: {
   readonly client: Pick<McpClientEntry['client'], 'readResource'>;
   readonly uri: string;
-  readonly cleanText?: ((raw: string) => string) | undefined;
+  readonly cleanText?: ((raw: string) => Promise<string>) | undefined;
   readonly maxBytes?: number | undefined;
   /** The usual ones when it is missing. */
   readonly allowedSchemes?: readonly string[] | undefined;
 }): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
-  const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
-  const cleanText = input.cleanText ?? ((raw: string): string => raw);
+  const { maxBytes = MAX_SANDBOXED_HTML_BYTES, cleanText = async (raw: string): Promise<string> => raw } = input;
   let readRes: McpReadResourceResult;
   try {
     readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
-    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-    return { ok: false, code: 'UPSTREAM_ERROR', message: cleanText(err instanceof Error ? err.message : String(err)) };
+    if (err instanceof ResourceTooLargeError) return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message };
+    return { ok: false, code: 'UPSTREAM_ERROR', message: await cleanText(err instanceof Error ? err.message : String(err)) };
   }
 
-  let totalBytes = 0;
   const decodedTexts: string[] = [];
   const safeContents: McpResourceContentItem[] = [];
   for (const c of readRes.contents) {
     let nextText = c.text;
     let nextBlob = c.blob;
     if (typeof c.text === 'string') {
-      const textBytes = Buffer.byteLength(c.text, 'utf8');
-      totalBytes += textBytes;
-      if (textBytes > maxBytes || totalBytes > maxBytes) {
-        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-      }
-      nextText = cleanText(c.text);
+      nextText = await cleanText(c.text);
       if (nextText.length > 0) {
         decodedTexts.push(nextText);
       }
     }
     if (typeof c.blob === 'string') {
-      const compactBase64 = c.blob.replace(/\s+/g, '');
-      if (Math.floor((compactBase64.length * 3) / 4) > maxBytes + 4) {
-        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-      }
-      const decodedBuf = Buffer.from(compactBase64, 'base64');
-      totalBytes += decodedBuf.byteLength;
-      if (decodedBuf.byteLength > maxBytes || totalBytes > maxBytes) {
-        return { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP resource exceeds 2 MiB limit' };
-      }
-      const decoded = decodedBuf.toString('utf8');
-      const cleaned = cleanText(decoded);
+      const decoded = Buffer.from(c.blob, 'base64').toString('utf8');
+      const cleaned = await cleanText(decoded);
       if (cleaned.length > 0) {
         decodedTexts.push(cleaned);
       }
@@ -1096,16 +1072,11 @@ export class McpUpstreamGateway {
 
     const readOut = await readBoundedMcpResource({ client: resourcesOf(this.daemon, serverName, req.signal), uri: effectiveUri });
     if (!readOut.ok) {
-      if (readOut.code === 'PAYLOAD_TOO_LARGE') {
-        return helpers.withCors(
-          Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' }, { status: 413 }),
-        );
-      }
       return helpers.withCors(
-        Response.json({ ok: false, code: 'UPSTREAM_ERROR', message: readOut.message }, { status: 502 }),
+        Response.json({ ok: false, code: readOut.code, message: readOut.message }, { status: readOut.code === 'PAYLOAD_TOO_LARGE' ? 413 : 502 }),
       );
     }
-    const first = readOut.contents[0];
+    const first = readOut.contents.find(({ mimeType }) => mimeType?.toLowerCase().includes('html')) ?? readOut.contents[0];
     const html = typeof first?.text === 'string'
       ? first.text
       : typeof first?.blob === 'string'
@@ -1120,23 +1091,13 @@ export class McpUpstreamGateway {
     };
     let hardenedHtml: string;
     try {
-      hardenedHtml = hardenMcpAppServedHtml(html, helpers.url.searchParams.get('navToken'));
+      hardenedHtml = await pageMadeSafe({ from: 'mcp-server', html, navToken: helpers.url.searchParams.get('navToken') }, req.signal);
     } catch (err) {
-      if (err instanceof SandboxedHtmlTooLargeError) {
-        return helpers.withCors(
-          Response.json(
-            { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP App HTML exceeds 2 MiB limit' },
-            { status: 413, headers: opaqueHtmlHeaders },
-          ),
-        );
-      }
-      const message = err instanceof SandboxedHtmlHardeningError
-        ? 'MCP App HTML could not be safely sanitized'
-        : 'Failed to harden MCP App HTML';
+      const isTooLarge = err instanceof SandboxedHtmlTooLargeError;
       return helpers.withCors(
         Response.json(
-          { ok: false, code: 'HTML_HARDENING_FAILED', message },
-          { status: 422, headers: opaqueHtmlHeaders },
+          { ok: false, code: isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'HTML_HARDENING_FAILED', message: err instanceof Error ? err.message : String(err) },
+          { status: isTooLarge ? 413 : 422, headers: opaqueHtmlHeaders },
         ),
       );
     }

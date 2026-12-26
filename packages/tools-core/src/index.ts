@@ -144,10 +144,8 @@ export {
 export {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
-  DEFAULT_MAX_MCP_RESOURCE_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_MCP_RESOURCE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
   McpHttpClient,
   McpHttpRedirectError,

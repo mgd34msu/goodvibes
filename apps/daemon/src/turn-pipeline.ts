@@ -1512,14 +1512,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         projectId: turnCtx.projectId,
         ownerPrivateAllowed: !isNonOwner,
         searchMemories: memHandle
-          ? async (q, opts) => {
-              const hits = await memHandle.store.hybridSearch(q, {
-                scope: opts.scope,
-                scopeId: opts.scopeId,
-                limit: opts.limit,
-              });
-              return hits.map((h) => ({ record: h.record, score: h.score }));
-            }
+          ? (q, opts) => memHandle.store.hybridSearch(q, { scope: opts.scope, scopeId: opts.scopeId, limit: opts.limit })
           : undefined,
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,

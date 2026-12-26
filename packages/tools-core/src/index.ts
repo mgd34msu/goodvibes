@@ -115,6 +115,7 @@ export * from './code-index/embeddings.ts';
 export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
+export * from './code-index/entry-vectors.ts';
 import {
   assertNoUnconsumedSecretRefs,
   createRequestUserSecretTool,

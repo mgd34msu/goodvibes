@@ -168,7 +168,8 @@ async function send(
   { onFiles, onBegun }: Partial<MessageHooks> = {},
 ): Promise<string> {
   const { sessionId } = withFiles;
-  const message = withFiles.attachments ? { ...withFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withFiles;
+  const { attachments, ...withoutFiles } = withFiles;
+  const message = attachments?.length ? { ...withoutFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withoutFiles;
   const text = sentParts(message.content).text.trim();
   const there = sentMessages(client, sessionId);
   outbox.notShown = outbox.notShown.filter((id) => !there?.some((shown) => shown.id === id));

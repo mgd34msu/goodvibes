@@ -19,6 +19,9 @@ const MAX_WAITING_BYTES = 1024 * 1024;
 const MAX_HEAD_BYTES = 1024 * 1024;
 const LOOK_FOR_CONNECTION_MS = 60_000;
 
+/** Set by the owner on purpose, for a service with a certificate of its own. `fetch` heeds the same two values. */
+const takesEveryCertificate = (): boolean => ['0', 'false'].includes(process.env['NODE_TLS_REJECT_UNAUTHORIZED'] ?? '');
+
 const UNPACKERS: Readonly<Record<string, () => Transform>> = {
   gzip: createGunzip,
   'x-gzip': createGunzip,
@@ -69,7 +72,7 @@ class Arriving {
     });
     if (this.failure) throw this.failure;
     if (this.hasEnded) throw this.broken();
-    if (socket instanceof TLSSocket && !socket.authorized) throw new NoAnswerError(this.from, String(socket.authorizationError), undefined);
+    if (socket instanceof TLSSocket && !socket.authorized && !takesEveryCertificate()) throw new NoAnswerError(this.from, String(socket.authorizationError), undefined);
   }
 
   /** Somebody else reads on. */
@@ -195,7 +198,7 @@ function connectTo(url: URL, over?: Socket): Socket {
   const host = hostOf(url);
   const to = over ? { socket: over } : { host, port: portOf(url) };
   if (url.protocol !== 'https:') return createConnection({ host, port: portOf(url) });
-  return connectTls({ ...to, ...(/^[\d.]+$|:/.test(host) ? {} : { servername: host }) });
+  return connectTls({ ...to, rejectUnauthorized: !takesEveryCertificate(), ...(/^[\d.]+$|:/.test(host) ? {} : { servername: host }) });
 }
 
 async function openThrough(proxy: URL, url: URL, onOpen: (socket: Socket) => void): Promise<Socket> {

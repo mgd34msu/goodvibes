@@ -113,12 +113,14 @@ export {
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   waitsForRoom,
+  whyItWaits,
   type AcquireHomeLockOptions,
   type DetectFilesystemOptions,
   type HeldHomeLock,
   type HomeOwnerClaim,
   type MountInfoEntry,
   type ServiceState,
+  type WayOut,
 } from './home-lock.ts';
 export {
   SessionEngine,

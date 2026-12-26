@@ -304,8 +304,9 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Manage encrypted credentials and OAuth device-code sign-in (use --stdin or hidden TTY prompt rather than argv).',
   ].join('\n'),
   secrets: [
-    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]]',
+    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]',
     'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
+    'reset: when they can\'t be opened any more, start without them. The files with the old ones are kept.',
   ].join('\n'),
   remote: [
     'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
@@ -1054,7 +1055,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall>',
     '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume|import]',
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
-    '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
+    '  goodvibes modules | secrets [list|set [--stdin]|delete|reset] | config | work [list|show|create]',
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
     '  goodvibes db check|restore                                         Say whether this version can read the data | put it back as before the last update',
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Repair a damaged database while GoodVibes is stopped',

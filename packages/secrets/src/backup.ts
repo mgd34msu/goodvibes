@@ -46,7 +46,9 @@ import {
   writeFully,
 } from './backup-files.ts';
 import type { DatabaseJob, DatabaseJobName, DatabaseJobReply, DatabaseJobs } from './backup-database-worker-entry.ts';
-import { EncryptedSecretsStore, resolveKeyStorageMode, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
+import {
+  EncryptedSecretsStore, hasVaultSetAside, resolveKeyStorageMode, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode,
+} from './index.ts';
 import {
   createPlatformAsyncOsKeychainBackend,
   zeroBuffer,
@@ -693,7 +695,7 @@ export function checkImportTarget(targetDir: string, force: boolean): void {
   finishHomeReplacement(target);
   // What a transfer that was cut off has left does not count, and neither does the one that goes on.
   if (!force && readdirSync(target).some((name) => !isStageFolder(name))) {
-    throw new Error(`Refusing to import backup into non-empty target directory "${target}" without force: true`);
+    throw new Error(`There is data in "${target}" already. To replace it with the data from the backup, add --force. Nothing was changed.`);
   }
 }
 
@@ -803,7 +805,7 @@ export async function importEncryptedHomeBackup(
       ...besideDatabases(resolvedTargetDir, isNew),
     ], wholeFoldersIn(stagedHomeDir));
 
-    if (opts.force === true) {
+    if (opts.force === true && !hasVaultSetAside(resolvedTargetDir)) {
       // The key of the vault that was replaced is of no more use in the OS keychain.
       try {
         if (await keychain?.isAvailable()) await keychain?.deleteMasterKey();

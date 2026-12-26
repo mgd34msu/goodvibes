@@ -53,7 +53,7 @@ import {
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
-import { homeHolder, quickCheck } from '@goodvibes/kernel';
+import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
@@ -367,6 +367,7 @@ export async function handleDoctorCommand(input: {
 
   // Now, with the look at where it runs: the check of a large database takes a while.
   const holder = discovery ? null : homeHolder(dataDir);
+  const waitsFor = holder ? whyItWaits(dataDir, holder) : undefined;
   const containmentCaps = await detectWhatConfines();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
@@ -494,7 +495,7 @@ export async function handleDoctorCommand(input: {
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
       `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', waiting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
-      ...(holder?.why === undefined ? [] : [`             ${sanitizeDisplayText(holder.why)}`]),
+      ...(waitsFor === undefined ? [] : [`             ${sanitizeDisplayText(waitsFor)}`]),
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
@@ -833,7 +834,7 @@ export async function handleDaemonManagementCommand(input: {
       return 0;
     }
     if (sub !== undefined && sub !== 'list') {
-      return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]]`, parsed.output, out, errOut);
+      return emitUsageError(`Unknown secrets subcommand "${sub}". Usage: goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]`, parsed.output, out, errOut);
     }
     const res = await client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
     out(parsed.output === 'json'

@@ -252,9 +252,17 @@ pub struct HomeHolder {
     pub service: Option<String>,
     /// For "waiting": for what, as a sentence.
     pub why: Option<String>,
+    /// For "waiting": "without-secrets" when it can also start without the stored passwords and API
+    /// keys, which it can't open.
+    pub way_out: Option<String>,
 }
 
 impl HomeHolder {
+    pub fn can_start_without_secrets(&self) -> bool {
+        self.service.as_deref() == Some("waiting")
+            && self.way_out.as_deref() == Some("without-secrets")
+    }
+
     /// Why nothing happens yet, for the person who waits.
     pub fn describe(&self) -> String {
         let which = match self.pid {
@@ -302,6 +310,7 @@ pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
                 why: Some(format!(
                     "GoodVibes waits for room on the disk, as {why}. As soon as there is room, it starts by itself."
                 )),
+                way_out: None,
             });
         }
     }
@@ -310,6 +319,7 @@ pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
         pid,
         service: said("service"),
         why: said("why"),
+        way_out: said("wayOut"),
     })
 }
 

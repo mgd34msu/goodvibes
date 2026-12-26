@@ -24,7 +24,18 @@ export async function openVault(dataDir: string): Promise<EncryptedSecretsStore>
     import('@goodvibes/secrets'),
     import('@goodvibes/sandbox'),
   ]);
-  return EncryptedSecretsStore.open(dataDir, { leaveKeyInPlace: true, keychainRunner: createContainedKeychainRunner() });
+  try {
+    return await EncryptedSecretsStore.open(dataDir, { leaveKeyInPlace: true, keychainRunner: createContainedKeychainRunner() });
+  } catch (err) {
+    throw await withWayOut(err, dataDir);
+  }
+}
+
+/** When the stored passwords and keys can't be opened, the error names the command to go on without them, too. */
+export async function withWayOut(err: unknown, dataDir: string, copiedTo = dataDir): Promise<unknown> {
+  const [{ VaultShutError }, { whyItWaits }] = await Promise.all([import('@goodvibes/secrets'), import('@goodvibes/kernel')]);
+  if (!(err instanceof VaultShutError)) return err;
+  return new Error(whyItWaits(dataDir, { why: err.message.replaceAll(copiedTo, dataDir), wayOut: 'without-secrets' }));
 }
 
 /** What was stored under a name by hand is the key itself, without an address. */

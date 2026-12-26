@@ -53,6 +53,9 @@ pub struct DaemonBootDiagnostics {
     pub daemon_alive: bool,
     /// What is waited for while the daemon does not answer yet.
     pub waiting: Option<String>,
+    /// When that are the stored passwords and API keys and it can also start without them: the
+    /// folder in which it then keeps the old ones.
+    pub set_aside_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,8 +264,28 @@ pub fn collect_daemon_boot_diagnostics_in(
         last_error,
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
+        set_aside_in: holder
+            .as_ref()
+            .filter(|h| h.can_start_without_secrets())
+            .map(|_| data_dir.display().to_string()),
         waiting: holder.map(|h| h.describe()),
     }
+}
+
+/// Has the daemon that waits for the key to the stored passwords and API keys put them aside and
+/// start without them. It looks for this file, and does it itself.
+pub fn ask_to_start_without_secrets(data_dir: &Path) -> Result<(), String> {
+    if !home_holder(data_dir).is_some_and(|holder| holder.can_start_without_secrets()) {
+        return Err("GoodVibes does not wait for your stored passwords and API keys any more.".to_string());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(data_dir.join("secrets.start-without"))
+        .map(|_| ())
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))
 }
 
 /// A daemon that this app has started.
@@ -514,6 +537,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
                         pid: s.pid,
                         service: Some("starting".to_string()),
                         why: None,
+                        way_out: None,
                     }
                     .describe(),
                 ),
@@ -589,6 +613,7 @@ pub fn terminate_live_local_daemon_in(
         pid,
         service: Some("ending".to_string()),
         why: None,
+        way_out: None,
     };
     while is_daemon_pid_alive(pid) {
         on_wait(ending.describe());

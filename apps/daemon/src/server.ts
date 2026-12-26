@@ -21,6 +21,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
   KernelWsHub,
@@ -282,6 +283,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       clearBackupLeftovers(dataDir);
       // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
       removeUnfinishedFiles(dataDir);
+      clearWaiting(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
       serviceId = readServiceId(dataDir);

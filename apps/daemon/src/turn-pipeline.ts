@@ -2451,15 +2451,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let seenBefore = program.seenThrough;
           const instructionsBefore = program.instructionsHash;
           let isPromptSent = false;
+          /** The newest of this turn that the program knows. */
+          let newestKnown = ctx.assistantMessageId;
           const onPromptSent = (): void => {
             // Said once more after the reply, when the program may have had a further message already.
             if (isPromptSent) return;
             isPromptSent = true;
             if (isHeld) {
               // It was sent nothing, so what it had not been told by then still goes with the next message.
-              if (!hasMissedMessage) program.seenThrough = ctx.assistantMessageId;
+              if (!hasMissedMessage) program.seenThrough = newestKnown;
             } else if (!isHeldBack || program.seenThrough === undefined) {
-              program.seenThrough = ctx.assistantMessageId;
+              program.seenThrough = newestKnown;
               program.instructionsHash = currentInstructions;
             }
             if (!isHeldBack) daemon.pageContexts.told(ctx.session.id, fromPages);
@@ -2515,10 +2517,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
+            onTyped: (message) => {
+              const id = live.daemonStopped ? undefined : ownTurns.addTyped(ctx.session.id, ctx.turnId, driver.id, message);
+              if (id === undefined) return;
+              newestKnown = id;
+              if (isPromptSent && program.seenThrough !== seenBefore) program.seenThrough = id;
+            },
             ...(driver.id === 'native' ? { onConversation } : {}),
             onPromptRefused: () => {
               isPromptSent = false;
-              if (program.seenThrough === ctx.assistantMessageId) program.seenThrough = seenBefore;
+              if (program.seenThrough === newestKnown) program.seenThrough = seenBefore;
               program.instructionsHash = instructionsBefore;
               for (const message of handed) undelivered.add(ctx.session.id, message);
               if (!isHeldBack) daemon.pageContexts.notTold(ctx.session.id, fromPages);

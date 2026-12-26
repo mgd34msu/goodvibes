@@ -1,4 +1,4 @@
-import { OwnTurnReasonSchema, type DriverId, type MessageRecord, type OwnTurnReason } from '@goodvibes/contracts';
+import { OwnTurnReasonSchema, type AttachmentRecord, type DriverId, type MessageRecord, type OwnTurnReason } from '@goodvibes/contracts';
 
 /** A turn an outside program began by itself, or is to begin because its background work has ended. */
 export interface OwnTurnRequest {
@@ -9,6 +9,9 @@ export interface OwnTurnRequest {
   readonly reason: OwnTurnReason;
   /** The reason in words, or the text the program is to be sent. */
   readonly content: string;
+  /** The user wrote the content in the program's own app, and it is stored as a message of theirs. */
+  readonly isTyped?: boolean | undefined;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
 }
 
 /** Whoever made the requests hears what becomes of those that had to wait. */

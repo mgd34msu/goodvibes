@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, GitBranch, RotateCcw } from 'lucide-react';
 import type { MessageRecord, OwnTurnReason } from '@goodvibes/contracts';
-import { ownTurnDetail, ownTurnResult, shownMessage } from '@goodvibes/contracts/own-turn';
+import { shownMessage } from '@goodvibes/contracts/message-files';
+import { ownTurnDetail, ownTurnResult } from '@goodvibes/contracts/own-turn';
 
 const DOTS = { finished: 'done', failed: 'error', cancelled: '', update: 'running', unknown: '' } as const;
 

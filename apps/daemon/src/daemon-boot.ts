@@ -753,7 +753,6 @@ export function createDaemonDrivers(deps: {
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
       permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
-      compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),

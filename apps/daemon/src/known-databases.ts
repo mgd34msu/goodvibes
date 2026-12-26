@@ -6,6 +6,7 @@ import {
   CLAUDE_COST_MIGRATIONS_NAMESPACE,
   CORE_MIGRATIONS,
   getSchemaVersion,
+  listAppliedMigrations,
   runSchemaMigrations,
   type RunSchemaMigrationsOptions,
   type SchemaMigrationSpec,
@@ -31,9 +32,11 @@ export interface KnownDatabase {
 type Updates = readonly [namespace: string, updates: readonly SchemaMigrationSpec[], options?: RunSchemaMigrationsOptions];
 
 function structureAfter(db: Database, all: readonly Updates[]): 'older' | 'same' | 'newer' {
-  const missing = all.map(([namespace, updates]) => (updates.at(-1)?.version ?? 0) - getSchemaVersion(db, namespace));
-  if (missing.some((count) => count < 0)) return 'newer';
-  return missing.some((count) => count > 0) ? 'older' : 'same';
+  if (all.some(([namespace, updates]) => getSchemaVersion(db, namespace) > (updates.at(-1)?.version ?? 0))) return 'newer';
+  return all.some(([namespace, updates]) => {
+    const applied = new Set(listAppliedMigrations(db, namespace).map(({ version }) => version));
+    return updates.some(({ version }) => !applied.has(version));
+  }) ? 'older' : 'same';
 }
 
 /** The updates that GoodVibes itself makes to its main database. The modules make theirs when they start. */

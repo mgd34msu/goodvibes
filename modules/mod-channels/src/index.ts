@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { actingChat, type ActingChat, defineModule, type GoodVibesModule, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -17,7 +17,7 @@ import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hash
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
-import { inOrder, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
+import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { telegramMessageId, TelegramNumbers, textOnTelegram, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
@@ -28,7 +28,7 @@ import {
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
-import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
+import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
 import { errorText, lookedUp, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
@@ -279,9 +279,6 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   if (/[\r\n\0]/.test(value)) return true;
   return isUrlKey ? EXTERNAL_URL_SECRET_REF_RE.test(value) : UNRESOLVED_SECRET_REF_RE.test(value);
 }
-
-/** A saved token only goes to an address that was saved with it, never to one from the environment. */
-const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
 
 const notReadFromManager = (key: string): Error => new Error(`${key} is only a reference to where it is kept, such as in a password manager, and could not be read there. Put the reference right or enter what it stands for.`);
 
@@ -662,7 +659,7 @@ export class ChannelManager implements MessageTaker {
 
   private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
     const isFor = this.options?.secretStore?.savedFor?.(key);
-    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : undefined;
+    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : isFor;
   }
 
   readonly savedSecrets: SavedSecrets = {
@@ -697,22 +694,6 @@ export class ChannelManager implements MessageTaker {
       return syncVal;
     }
     return this.lookupSecretAsync(key);
-  }
-
-  private async lookupFirstVaultSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupVaultSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
-  }
-
-  private async lookupFirstEnvSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupEnvSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
   }
 
   private hasSessionsTable(): boolean {
@@ -1158,6 +1139,39 @@ export class ChannelManager implements MessageTaker {
     if (kind !== 'slack' && kind !== 'discord') return undefined;
     const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
     return token ? inOrder(await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), isUser, since)) : undefined;
+  }
+
+  /**
+   * Which of these replies of an earlier version stand in the chat, the oldest said at `since`. It has not kept under
+   * which numbers. True as well for one that is among the undelivered messages; undefined when the chat can't be asked.
+   */
+  async whichSaid(channelId: string, texts: readonly string[], since: number): Promise<readonly (boolean | undefined)[]> {
+    const isOneOf = (open: { readonly text: string }[], text: string): boolean => {
+      const at = open.findIndex((each) => isSameText(each.text, text));
+      if (at >= 0) open.splice(at, 1);
+      return at >= 0;
+    };
+    const undelivered = this.dlq.list(undefined, channelId).filter(({ createdAt }) => createdAt >= since);
+    const inTheApp = texts.map((text) => isOneOf(undelivered, text) || undefined);
+    const profile = this.getRawProfile(channelId);
+    if (!profile || inTheApp.every(Boolean)) return inTheApp;
+    // The clock of the service may go otherwise than the one here.
+    const from = since - SAID_BEFORE_MS;
+    const ask = async ([wait, ...later]: readonly number[]): Promise<readonly SaidInChat[] | undefined> => {
+      try {
+        return await this.lastSaid(profile, () => true, from);
+      } catch (err) {
+        // Told by the service itself that the app may not read there, or not reached often enough.
+        if (err instanceof z.ZodError || wait === undefined) return undefined;
+      }
+      await pause(wait, [this.end.signal]);
+      return this.end.signal.aborted ? undefined : ask(later);
+    };
+    const said = await Promise.race([ask(AGAIN_AFTER_MS), aborted(this.end.signal)]);
+    // A topic with nothing in it may be one that keeps nothing.
+    if (!said || (profile.kind === 'ntfy' && said.length === 0)) return inTheApp;
+    const open = said.filter(({ isReply, at }) => isReply && at >= from);
+    return texts.map((text, i) => inTheApp[i] ?? isOneOf(open, text));
   }
 
   async saidAround({ place, id: messageId, writtenAt, cameAt }: ArrivedMessage): Promise<readonly SaidAround[]> {
@@ -3264,73 +3278,18 @@ export class ChannelManager implements MessageTaker {
           isThere: (message, id, since) => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, since), accessToken, profile.target),
         };
       } else if (profile.kind === 'homeassistant') {
-        const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
-        const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
-        const haTokenKeys = [
-          'HOME_ASSISTANT_TOKEN',
-          'HOMEASSISTANT_TOKEN',
-          'HA_TOKEN',
-          'HOME_ASSISTANT_ACCESS_TOKEN',
-          'HOMEASSISTANT_ACCESS_TOKEN',
-          'HA_ACCESS_TOKEN',
-        ] as const;
-        const vaultHaToken = await this.lookupFirstVaultSecretAsync(haTokenKeys);
-        let rawHaUrl: string | undefined;
-        let haToken: string | undefined;
-        if (persistedHaUrl) {
-          rawHaUrl = persistedHaUrl;
-          haToken = vaultHaToken;
-          if (!haToken && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                haToken = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (!haToken) {
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        } else if (vaultHaToken) {
-          const vaultHaUrl = await this.lookupFirstVaultSecretAsync(haUrlKeys);
-          if (!vaultHaUrl) {
-            throw new Error(NO_HOME_ADDRESS_SAVED);
-          }
-          rawHaUrl = vaultHaUrl;
-          haToken = vaultHaToken;
-        } else {
-          let resolvedTokenFromAsync: string | undefined;
-          let resolvedUrlFromAsync: string | undefined;
-          if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedTokenFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-            for (const key of haUrlKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedUrlFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (resolvedTokenFromAsync) {
-            haToken = resolvedTokenFromAsync;
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys)) ?? resolvedUrlFromAsync;
-            if (!rawHaUrl) {
-              throw new Error(NO_HOME_ADDRESS_SAVED);
-            }
-          } else {
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys))
-              ?? resolvedUrlFromAsync
-              ?? (await this.lookupFirstEnvSecretAsync(haUrlKeys));
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        }
+        const { secretResolverAsync, vaultSecretResolverAsync } = this.options ?? {};
+        const { address: rawHaUrl, token: haToken } = await homeAssistantSignIn({
+          address: this.options?.resolveHomeAssistantBaseUrl?.()?.trim(),
+          readSaved: (name) => this.lookupVaultSecretAsync(name),
+          readEither: vaultSecretResolverAsync || !secretResolverAsync ? undefined : async (name) => {
+            const found = (await secretResolverAsync(name))?.trim();
+            return found ? this.resolveExternalRefOrThrow(name, found) : undefined;
+          },
+          readEnv: (name) => this.lookupEnvSecretAsync(name),
+          env: process.env,
+          savedFor: (name) => this.savedForAsync(name, 'HOME_ASSISTANT_URL'),
+        });
         addErrorSecret(haToken);
         if (!rawHaUrl || !haToken) {
           throw new Error(

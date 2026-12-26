@@ -90,8 +90,8 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
-export { beginningOfFile, countLines, readTextPart, type TextPart } from './large-files.ts';
-export { findNamedFile, sameFileAs, whyUnreadable, type NamedFile } from './named-file.ts';
+export { beginningOfFile, bytesOfFile, countLines, readTextPart, type TextPart } from './large-files.ts';
+export { asAttachment, attachedAs, findNamedFile, sameFileAs, whyUnreadable, type NamedFile } from './named-file.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
 export { ChangedMeanwhile, changeFile, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './change-files.ts';
 export type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';
@@ -144,10 +144,8 @@ export {
 export {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
-  DEFAULT_MAX_MCP_RESOURCE_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_MCP_RESOURCE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
   McpHttpClient,
   McpHttpRedirectError,

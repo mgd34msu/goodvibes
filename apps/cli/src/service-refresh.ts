@@ -194,9 +194,9 @@ export async function untilEnded(dataDir: string, pid: number, say: Say): Promis
 }
 
 /** Starts it as it was started before. When it does not come up again and again, it goes back to the version before. */
-export async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, port }: Partial<DiscoveryFile>, say: Say): Promise<DiscoveryFile | undefined> {
+export async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, listensAt = host, port }: Partial<DiscoveryFile>, say: Say): Promise<DiscoveryFile | undefined> {
   const command = old.env ? [join(folder, basename(old.file)), ...old.args] : resolveDetachedDaemonCommand() ?? [];
-  const env = old.env ?? { ...process.env, GOODVIBES_HOME: dataDir, GOODVIBES_HOST: host, GOODVIBES_PORT: port === undefined ? undefined : String(port) };
+  const env = old.env ?? { ...process.env, GOODVIBES_HOME: dataDir, GOODVIBES_HOST: listensAt, GOODVIBES_PORT: port === undefined ? undefined : String(port) };
   const cwd = old.cwd !== undefined && existsSync(old.cwd) ? old.cwd : undefined;
   const start = (): ReturnType<typeof spawnDetachedSharedDaemon> => spawnDetachedSharedDaemon(command, { cwd, env });
   await endProcess(dataDir, old.pid, say);

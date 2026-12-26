@@ -3,7 +3,6 @@
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import { storedIn } from './kept-drafts.ts';
 import { NOTICES_ID } from './modal-portal.ts';
 import {
   safeGetLocalStorage,
@@ -12,6 +11,7 @@ import {
   safeRemoveSessionStorage,
   safeSetLocalStorage,
   safeSetSessionStorage,
+  storedIn,
 } from './safe-browser.ts';
 
 declare global {

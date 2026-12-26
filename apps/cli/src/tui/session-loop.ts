@@ -4,6 +4,7 @@ import {
   approvalKind,
   approvalNetworkText,
   begunMention,
+  DeviceRemovedError,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
@@ -45,6 +46,7 @@ import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
+import type { RemovalByHost } from '../cli-hosts.ts';
 import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
@@ -162,6 +164,7 @@ import {
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
+  forgetSessionsOf,
   keepSessionView,
   noteEntered,
   noteUnsent,
@@ -218,10 +221,12 @@ import { openHomeScreen } from './home-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
 import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
+import { openMeasurementScreen } from './measurement-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
+import { openTailscaleScreen } from './tailscale-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -1106,6 +1111,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'proposals',
     'remote',
     'linked',
+    'tailscale',
+    'measurements',
     'speech',
     'work',
     'mail',
@@ -1310,6 +1317,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
     if (kind === 'remote') { openRemoteScreen(tui, actions); return; }
     if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
+    if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
+    if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
@@ -2573,8 +2582,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
       { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
       { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
-      { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it with a code, or go through a relay' },
+      { id: '__modal:remote', label: 'Remote Access', category: 'Screen', detail: 'Use this computer from a phone or another one: pair it, go through a relay, see passkeys and access keys' },
+      { id: '__modal:tailscale', label: 'Tailscale', category: 'Screen', detail: 'Open GoodVibes to the devices of your Tailscale network, see what is open to them, and close it' },
       { id: '__modal:linked', label: 'Linked Computers', category: 'Screen', detail: 'Other computers with GoodVibes that chats can move to: link one, enter its token, end a link' },
+      { id: '__modal:measurements', label: 'Measurements', category: 'Screen', detail: 'Send how long replies and tools took to a program of yours, or save it as a file' },
       { id: '__modal:speech', label: 'Speech Services', category: 'Screen', detail: 'What writes down speech and reads answers aloud: enter a key, choose the voice' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
@@ -2609,6 +2620,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:cluster') { await openWorkspaceModal('cluster'); return; }
     if (picked.id === '__modal:remote') { await openWorkspaceModal('remote'); return; }
     if (picked.id === '__modal:linked') { await openWorkspaceModal('linked'); return; }
+    if (picked.id === '__modal:tailscale') { await openWorkspaceModal('tailscale'); return; }
+    if (picked.id === '__modal:measurements') { await openWorkspaceModal('measurements'); return; }
     if (picked.id === '__modal:speech') { await openWorkspaceModal('speech'); return; }
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
@@ -2816,6 +2829,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** How messages that are on their way are shown in the conversation. */
   const shownAs = new WeakMap<EnteredLine, SentPrompt>();
   const takenBack = new WeakSet<EnteredLine>();
+  /** Those for a host that has removed this computer. */
+  const givenUp = new WeakSet<EnteredLine>();
 
   /** What happens when a message can't be sent. */
   const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
@@ -2833,6 +2848,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
+        if (givenUp.has(line) || err instanceof DeviceRemovedError) return;
         const { sessionId } = line;
         const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
@@ -3195,6 +3211,41 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     scheduleRender('frame');
   });
 
+  /** The host the window is on has removed this computer: nothing of it stays, and the window goes back to where it began. */
+  const leaveHost = async ({ serviceId = '', said, canGoBack }: RemovalByHost): Promise<void> => {
+    const sessionIds = prevObservedState.sessions.map(({ id }) => id);
+    for (const { line } of tui.entered) {
+      givenUp.add(line);
+      takenBack.add(line);
+    }
+    tui.entered = [];
+    tui.composer.clear();
+    tui.compositor.scrollToBottom();
+    screenHooks.resetHostState();
+    hydrateSessionTranscript(tui);
+    appendTextToTranscript(tui, said);
+    renderNow();
+    const back = canGoBack ? deps.switchHost?.('local') : undefined;
+    try {
+      const host = await back;
+      if (host && !tui.closed) enterSwitchedHost(tui, actions, host, said);
+    } catch (err) {
+      if (!tui.closed) showNote(tui, failureText(err), true);
+    }
+    forgetSessionsOf(tui, serviceId, sessionIds);
+    if (!tui.closed) renderNow();
+  };
+  deps.onRemovedByHost?.((removal) => {
+    const say = (err: unknown): void => {
+      if (tui.closed) return;
+      showNote(tui, `What was kept of its chats could not be deleted: ${failureText(err)}`, true);
+      renderNow();
+    };
+    removal.isForgotten.catch(say);
+    if (removal.wasOpen) void leaveHost(removal).catch(say);
+    else if (removal.serviceId) forgetSessionsOf(tui, removal.serviceId);
+  });
+
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
     // What came from the service last must stand on the screen before a key or a click counts for it.
@@ -3456,9 +3507,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, async () => {
           if (tui.closed) return;
           const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
-          const content = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`), true);
+          const message = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`), true);
+          const { content } = message;
           onSend(content);
-          await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
+          await sendMessage(tui.client, 'turn.send', { sessionId, ...message }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);

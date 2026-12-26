@@ -134,6 +134,7 @@ export {
   type PlacesNow,
   type ProjectPlaces,
 } from './project-places.ts';
+export { START_FILES, START_FOLDERS } from './run-later.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -215,6 +216,7 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
+export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { isRefused } from './rights.ts';

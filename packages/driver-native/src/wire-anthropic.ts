@@ -19,12 +19,14 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
   errorInAnswer,
@@ -48,6 +50,9 @@ import {
   type WireMessage,
   type WirePart,
 } from './wire-shared.ts';
+
+/** What Anthropic charges for also when it refuses before a word of the answer. Any other such refusal is free, though it says how many tokens it had. */
+const PAID_REFUSALS: ReadonlySet<string> = new Set(['bio', 'frontier_llm', 'reasoning_extraction']);
 
 /** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
 const BEARER_ADDRESSES = new Set<string>();
@@ -295,8 +300,11 @@ export function mergeAnthropicBetaHeader(headers: Record<string, string>, betaTo
   headers['anthropic-beta'] = [...tokens].join(',');
 }
 
+/** From Opus and Sonnet 4.6 on, Claude decides itself how much to think, from the thinking level. */
 const ANTHROPIC_EFFORT_MODEL_RE =
-  /^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[7-9]|[1-9]\d)|[5-9](?:-|$))/;
+  /^claude-(?:mythos-preview|(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[6-9]|[1-9]\d)|[5-9]))(?:-|$)/;
+/** Of those, the ones that think only when a request says so. The later ones think without being told. */
+const THINKS_WHEN_ASKED_RE = /^claude-(?:opus|sonnet|haiku)-4-/;
 const ANTHROPIC_PRE_37_MODEL_RE =
   /^claude(?:$|-(?:3-5(?:$|-)|3-(?:opus|sonnet|haiku)(?:$|-)|2(?:$|-)|v\d+(?:$|-)|instant(?:$|-)))/;
 
@@ -320,10 +328,13 @@ export function resolveAnthropicReasoningParams(
   readonly maxTokens: number;
   readonly thinkingBudget: number;
   readonly outputEffort?: Exclude<ReasoningEffort, 'none'> | undefined;
+  /** Whether the request asks for thinking. Its text comes only when asked for, too: most models leave it empty. */
+  readonly isAdaptive?: boolean | undefined;
 } {
   const modelName = stripProviderPrefix(model, options?.customProviderIds);
   const modelOutputCap = options?.maxOutputTokens ?? documentedMaxOutput(model);
-  const mode = classifyAnthropicReasoningMode(normalizedAnthropicCapKey(modelName));
+  const modelKey = normalizedAnthropicCapKey(modelName);
+  const mode = classifyAnthropicReasoningMode(modelKey);
   const requestedMaxTokens = options?.maxTokensOverride !== undefined
     ? Math.max(1, Math.floor(options.maxTokensOverride))
     : modelOutputCap;
@@ -338,7 +349,9 @@ export function resolveAnthropicReasoningParams(
   const outputEffort = mode === 'effort' && reasoningEffort && reasoningEffort !== 'none'
     ? reasoningEffort
     : undefined;
-  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
+  const isAdaptive = outputEffort !== undefined
+    || (mode === 'effort' && reasoningEffort === undefined && !THINKS_WHEN_ASKED_RE.test(modelKey));
+  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}), ...(isAdaptive ? { isAdaptive } : {}) };
 }
 
 function anthropicPart(part: WirePart): Record<string, unknown> {
@@ -501,7 +514,7 @@ async function askAnthropic(
   }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
-  const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
+  const { maxTokens, thinkingBudget, outputEffort, isAdaptive } = resolveAnthropicReasoningParams(model, reasoningEffort, {
     maxTokensOverride: cacheOpts?.maxTokensOverride,
     customProviderIds: cacheOpts?.customProviderIds,
     maxOutputTokens: cacheOpts?.maxOutputTokens,
@@ -561,6 +574,7 @@ async function askAnthropic(
     ...(placement.body.system ? { system: placement.body.system } : {}),
     messages: placement.body.messages,
     ...(placement.body.tools && placement.body.tools.length > 0 ? { tools: placement.body.tools } : {}),
+    ...(isAdaptive ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
     ...(outputEffort ? { output_config: { effort: outputEffort } } : {}),
   };
@@ -683,7 +697,7 @@ async function askAnthropic(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
@@ -814,7 +828,25 @@ async function askAnthropic(
       let cacheWriteLongTokens = 0;
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      let whyRefused: string | undefined;
+      let refusedFor: string | undefined;
+      const readRefusal = (details: unknown): void => {
+        whyRefused = nonEmptyString(asRecord(details)?.['explanation']) ?? whyRefused;
+        refusedFor = nonEmptyString(asRecord(details)?.['category']) ?? refusedFor;
+      };
       let sawMessageStop = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheWriteLongTokens,
+        ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+      });
+      // The input is said at the start, and the length of the answer only together with its end.
+      usesNow(() => (finishReason === 'refusal' && last === undefined && kept.length === 0 && !PAID_REFUSALS.has(refusedFor ?? '')
+        ? { uncounted: 0 }
+        : { said: usage(), uncounted: finishReason === undefined ? kept.length : 0 }));
 
       type AnthropicUsageWire = {
         input_tokens?: number | null;
@@ -874,6 +906,7 @@ async function askAnthropic(
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
           if (stopReason) finishReason = stopReason;
+          readRefusal(deltaRec?.['stop_details']);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
@@ -1005,6 +1038,7 @@ async function askAnthropic(
           type?: string;
           error?: { type?: string; message?: string };
           stop_reason?: string;
+          stop_details?: unknown;
           content?: Array<{ type: string; text?: string; thinking?: string; signature?: string; data?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
           usage?: AnthropicUsageWire;
         };
@@ -1014,6 +1048,7 @@ async function askAnthropic(
           throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
+        readRefusal(json.stop_details);
         if (!Array.isArray(json.content)) {
           const said = errorInAnswer(rawJson);
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
@@ -1076,7 +1111,6 @@ async function askAnthropic(
         if (json.usage) applyAnthropicUsage(json.usage, false);
       }
 
-      const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
       const bound = (): ThinkingBlockRecord[] => bindThinking(
         (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
         [...thinking.values()].at(-1),
@@ -1084,21 +1118,14 @@ async function askAnthropic(
         toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),
         thinkingBlocks,
       );
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens: totalInputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          cacheWriteLongTokens,
-          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyRefused, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

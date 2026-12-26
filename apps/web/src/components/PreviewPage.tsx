@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fetchRelayedPreviewDocument, type PreviewPart, type RelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { PageFrame } from './PageFrame.tsx';
+import { TextInBlocks } from './TextInBlocks.tsx';
 
 interface PreviewPageProps {
   readonly title: string;
@@ -28,21 +29,6 @@ export function FramedPreview({ url, title, viewportMode }: PreviewPageProps & {
       </div>
     </>
   );
-}
-
-/** About two hundred lines. */
-const BLOCK_CHARS = 20_000;
-
-/** In blocks of whole lines, so that a text of many MB takes the browser no more memory and time than what is in view. */
-function LongText({ text }: { readonly text: string }) {
-  const blocks = [];
-  for (let at = 0; at < text.length;) {
-    const lineEnd = text.indexOf('\n', at + BLOCK_CHARS);
-    const next = lineEnd === -1 ? text.length : lineEnd + 1;
-    blocks.push(<div key={at}>{text.slice(at, next)}</div>);
-    at = next;
-  }
-  return <pre className="gv-code gv-preview-text" style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>{blocks}</pre>;
 }
 
 function sizeOf(bytes: number): string {
@@ -124,7 +110,7 @@ export function RelayedPreview({ client, relayPath, title, viewportMode }: Previ
   return (
     <>
       {failure}
-      {text !== undefined && <LongText text={text} />}
+      {text !== undefined && <TextInBlocks text={text} maxHeight={360} />}
       {!doc && (
         <div className="gv-card gv-row-between">
           <span className="gv-muted" role="status">

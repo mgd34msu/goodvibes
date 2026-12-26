@@ -348,7 +348,7 @@ export async function fetchRelayedPreviewDocument(
           ok: true,
           status: res.status,
           contentType,
-          html: await harden(text, options?.signal),
+          html: await harden(text, { allowForms: true, maxBytes: Number.POSITIVE_INFINITY }, options?.signal),
           error: brokeOff,
         };
       } catch (err) {

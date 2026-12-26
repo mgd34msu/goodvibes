@@ -911,7 +911,7 @@ export class EmailAccountRegistry {
       return value.trim();
     };
     const toRecipients = parseRecipients(assertNoControlChars(params.to, 'to')).mailboxes
-      .map(({ name, address }) => ({ emailAddress: { address, ...(name ? { name } : {}) } }));
+      .map(({ name, sentTo }) => ({ emailAddress: { address: sentTo, ...(name ? { name } : {}) } }));
     const safeSubject = assertNoControlChars(params.subject, 'subject');
     if (!safeSubject) {
       throw new Error('Email subject cannot be empty');

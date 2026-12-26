@@ -14,7 +14,6 @@ import {
   waitingWork,
   whyNotDone,
   type GoodVibesClient,
-  type KeptOfChat,
   type MailOnServer,
   type ModelLists,
 } from '@goodvibes/client-runtime';
@@ -28,6 +27,7 @@ import {
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
+  sentParts,
   shownMessage,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -49,6 +49,7 @@ import {
   type CliHostsListResult,
   type CliHostSummary,
   type CliHostSwitchResult,
+  type RemovalByHost,
 } from '../cli-hosts.ts';
 import { redactCommandLineForHistory } from '../commands.ts';
 import type {
@@ -58,7 +59,6 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
-import { FilesBeside } from '../files-beside.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -67,7 +67,7 @@ import {
   arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks, type UnansweredMessage,
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
-import { filesNotice, readSentPrompt } from '../tui-helpers.ts';
+import { withItNotice } from '../tui-helpers.ts';
 import type { HeldMessage, TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -75,7 +75,7 @@ import { probeTermCaps, type Line } from './cell-grid.ts';
 import {
   ComposerBuffer, createPasteBurstGuard, isSamePaste, joinDrafts, unfoldPastes, withoutMessage, withTokens, type ComposerDraft, type PasteBlock,
 } from './composer.ts';
-import { DraftImages, withoutImages } from './draft-images.ts';
+import { withoutImages } from './draft-images.ts';
 import {
   TerminalInputDecoder,
   TuiCompositor,
@@ -92,7 +92,8 @@ import { failedReplyRows } from './failure-card.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
-import { LiveDrafts, type EnteredMessage, type UnsentText } from './live-draft.ts';
+import { forgetKept, forgetKeptOfService, keptOfChats, openKeptChats, type KeptChats } from './kept-chats.ts';
+import type { EnteredMessage, UnsentText } from './live-draft.ts';
 import type { McpForm } from './mcp-form.ts';
 import { keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
@@ -163,7 +164,6 @@ import {
   detectLaneGlyphMode,
   LANE_GLYPHS,
   WorkTreeFocusController,
-  WorkTreeFoldStore,
   type PaintedWorkTreeBlock,
   type TreeRow,
 } from './work-tree.ts';
@@ -496,8 +496,8 @@ export type TranscriptBlock =
   | {
     readonly kind: 'card';
     readonly text: string;
-    /** Which files it came with. */
-    readonly files: string;
+    /** Which files and outputs of commands it came with. */
+    readonly withIt: string;
     readonly sent?: SentPrompt | undefined;
     renderedCount: number;
     /** The rows of the text, and what they were made for. */
@@ -508,7 +508,7 @@ export type TranscriptBlock =
     readonly kind: 'markdown';
     source: string;
     renderedCount: number;
-    readonly replyId?: string | undefined;
+    readonly replyId: string;
     long?: LongMarkdown | undefined;
     /** The reply as it is now, until its text is read for the next frame. */
     newest?: MessageRecord | undefined;
@@ -629,6 +629,8 @@ export interface FullScreenTuiDeps {
   readonly getActiveHostSummary?: (() => CliHostSummary | undefined) | undefined;
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
+  /** To be told when another host has removed this computer. */
+  readonly onRemovedByHost?: ((listener: (removal: RemovalByHost) => void) => void) | undefined;
   /** Every machine whose usage can be shown; without it only the one the terminal works on. */
   readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
@@ -684,7 +686,7 @@ export interface RpcModelCatalogResponse extends ModelLists {
   readonly sources?: { readonly modelsDev?: number; readonly liveProviders?: number; readonly builtin?: number } | undefined;
 }
 
-export interface TuiSessionState {
+export interface TuiSessionState extends KeptChats {
   readonly deps: FullScreenTuiDeps;
   readonly client: GoodVibesClient;
   readonly cwd: string;
@@ -723,11 +725,6 @@ export interface TuiSessionState {
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
   readonly bookmarks: BookmarkStore;
-  /** Writes what the three after it keep. */
-  readonly files: FilesBeside;
-  readonly foldStore: WorkTreeFoldStore;
-  readonly draftImages: DraftImages;
-  readonly live: LiveDrafts;
   /** The messages on their way to their conversations. Replaced when it changes. */
   entered: readonly EnteredMessage[];
   readonly workTreeFocus: WorkTreeFocusController;
@@ -895,18 +892,17 @@ export function extractTranscriptActionBlocks(
   blocks: readonly TranscriptBlock[],
 ): Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> {
   const out: Array<{ readonly id: string; readonly kind: 'code' | 'prose'; readonly label: string; readonly ext: string; readonly content: string }> = [];
-  let seq = 0;
+  // Bookmarks are kept by these ids, so they name the message and stay the same wherever it stands in the chat.
   const replies = blocks.flatMap((blk) => {
-    if (blk.kind === 'markdown') return [{ source: blk.source }];
+    if (blk.kind === 'markdown') return [{ id: `prose:${blk.replyId}`, source: blk.source }];
     if (blk.kind !== 'tree') return [];
     return blk.tree.events.flatMap((ev) =>
-      (ev.kind === 'row' || ev.kind === 'answer') && ev.markdown !== undefined ? [{ source: ev.markdown }] : []);
+      (ev.kind === 'row' || ev.kind === 'answer') && ev.markdown !== undefined ? [{ id: ev.id, source: ev.markdown }] : []);
   });
   for (const blk of replies) {
     if (!blk.source.trim()) continue;
-    seq += 1;
-    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60) || `Reply #${seq}`;
-    out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
+    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60);
+    out.push({ id: blk.id, kind: 'prose', label: firstLine, ext: 'md', content: blk.source });
     const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
     let m: RegExpExecArray | null;
     let codeSeq = 0;
@@ -917,7 +913,7 @@ export function extractTranscriptActionBlocks(
       if (!body.trim()) continue;
       const preview = firstChars(body.trim().split('\n', 1)[0] ?? '', 48) || lang;
       out.push({
-        id: `code:${seq}:${codeSeq}`,
+        id: `${blk.id}:code:${codeSeq}`,
         kind: 'code',
         label: `Code block (${lang}): ${preview}`,
         ext: lang === 'typescript' ? 'ts' : lang === 'javascript' ? 'js' : lang === 'python' ? 'py' : lang || 'txt',
@@ -1007,8 +1003,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
   const syntaxHighlighter = new SyntaxHighlighter();
   const selection = new SelectionManager();
   const bookmarks = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
-  const files = new FilesBeside();
-  const foldStore = new WorkTreeFoldStore(join(dataDir, 'worktree-folds.json'));
   const workTreeFocus = new WorkTreeFocusController();
   const keybindings = new KeybindingsManager(join(dataDir, 'keybindings.json'));
   keybindings.registerContext({
@@ -1085,10 +1079,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     selection,
     kbSelCursor: null,
     bookmarks,
-    files,
-    foldStore,
-    draftImages: new DraftImages(join(dataDir, 'unsent-images')),
-    live: new LiveDrafts(join(dataDir, 'being-written'), files, (sessionId) => unsentOf(state, sessionId, state.entered)),
+    ...openKeptChats(dataDir, (sessionId) => unsentOf(state, sessionId, state.entered)),
     entered: [],
     workTreeFocus,
     replyId: null,
@@ -1377,7 +1368,7 @@ function lineIn(draft: ComposerDraft, { text, pasteBlocks }: ComposerDraft): str
 function messagesIn({ draft: { pasteBlocks }, unanswered }: UnsentText): readonly UnansweredMessage[] {
   return unanswered.map(({ key, text, before }) => {
     const typed = { text, cursor: 0, pasteBlocks };
-    const message = { key, text: readSentPrompt(messageOf(draftText(typed))).text.trim(), before };
+    const message = { key, text: sentParts(messageOf(draftText(typed))).text.trim(), before };
     typedAs.set(message, typed);
     return message;
   });
@@ -1559,21 +1550,9 @@ export function dropArrivedDrafts(s: TuiSessionState): void {
   }
 }
 
-/** What is kept of deleted sessions goes as well. */
-function forgetKept(s: TuiSessionState, gone: readonly KeptOfChat[]): void {
-  if (gone.length === 0) return;
-  s.files.order(s.foldStore.forget(gone));
-  const left = new Set(s.foldStore.kept().map(({ sessionId }) => sessionId));
-  for (const one of gone) {
-    s.files.order(() => s.live.forget(one));
-    // What there still is was written in the same session of another service.
-    if (left.has(one.sessionId)) continue;
-    s.drafts.delete(one.sessionId);
-    s.files.order(() => s.draftImages.forget(one.sessionId));
-  }
-}
-
-const keptOfSessions = (s: TuiSessionState): readonly KeptOfChat[] => [...s.foldStore.kept(), ...s.live.kept()];
+const forgetDrafts = (s: TuiSessionState, sessionIds: readonly string[]): void => {
+  for (const id of sessionIds) s.drafts.delete(id);
+};
 const knowsOtherServices = (s: TuiSessionState): boolean => loadSavedHostProfiles(s.dataDir).length > 0;
 
 /** The service says that this session is deleted. */
@@ -1583,16 +1562,23 @@ export async function forgetDraft(s: TuiSessionState, sessionId: string): Promis
     await s.files.soFar();
     const { serviceId } = s.client.getState();
     const hasOthers = knowsOtherServices(s);
-    forgetKept(s, keptOfSessions(s).filter((one) => one.sessionId === sessionId && isOfService(serviceId, one, hasOthers)));
+    forgetDrafts(s, forgetKept(s, keptOfChats(s).filter((one) => one.sessionId === sessionId && isOfService(serviceId, one, hasOthers))));
   } catch { /* the next start tries again */ }
+}
+
+/** Another computer has removed this one: nothing of its sessions stays. `sessionIds` are those that are known to be of it. */
+export function forgetSessionsOf(s: TuiSessionState, serviceId: string, sessionIds: readonly string[] = []): void {
+  const opened = [...s.openedOn].flatMap(([id, { service }]) => (service === serviceId ? [id] : []));
+  for (const id of opened) s.openedOn.delete(id);
+  forgetDrafts(s, forgetKeptOfService(s, serviceId, [...new Set([...sessionIds, ...opened])]));
 }
 
 /** Asks for the sessions that were deleted while no app was there to hear of it. */
 export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
   try {
     await s.files.soFar();
-    const gone = await keptOfDeleted(s.client, keptOfSessions(s), knowsOtherServices(s));
-    if (!s.closed) forgetKept(s, gone.filter(({ sessionId }) => sessionId !== s.activeSessionId));
+    const gone = await keptOfDeleted(s.client, keptOfChats(s), knowsOtherServices(s));
+    if (!s.closed) forgetDrafts(s, forgetKept(s, gone.filter(({ sessionId }) => sessionId !== s.activeSessionId)));
   } catch { /* an older service can't say */ }
 }
 
@@ -1838,9 +1824,10 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
     && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
-  const { text, files } = readSentPrompt(m.content);
+  const sent = sentParts(m.content);
+  const { text } = sent;
   const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
-  putBlock(s, { kind: 'card', text, files: filesNotice(files), renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
+  putBlock(s, { kind: 'card', text, withIt: withItNotice(sent), renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */
@@ -1852,7 +1839,7 @@ function showOwnTurn(s: TuiSessionState, m: MessageRecord): void {
 /** Show what is about to be sent from here. */
 export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
   const sent: SentPrompt = {};
-  putBlock(s, { kind: 'card', text, files: '', sent, renderedCount: 0 }, () => false);
+  putBlock(s, { kind: 'card', text, withIt: '', sent, renderedCount: 0 }, () => false);
   return sent;
 }
 
@@ -1867,8 +1854,8 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
     putBlock(s, undefined, (b) => b === card);
     return;
   }
-  const files = filesNotice(readSentPrompt(content).files);
-  if (files !== card.files) putBlock(s, { ...card, files }, (b) => b === card);
+  const withIt = withItNotice(sentParts(content));
+  if (withIt !== card.withIt) putBlock(s, { ...card, withIt }, (b) => b === card);
 }
 
 /** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
@@ -2231,7 +2218,7 @@ function cardRows(s: TuiSessionState, block: CardBlock): readonly TranscriptRow[
   const { cols } = s.getSize();
   const look = `${cols} ${themeKeyOf(s, theme)}`;
   if (block.drawn?.look !== look) block.drawn = { look, rows: userMessageRows(block.text, cols, theme, s.deps.noColor, 'message') };
-  return block.files ? [...block.drawn.rows, ...pushRenderedLines(s, block.files)] : block.drawn.rows;
+  return block.withIt ? [...block.drawn.rows, ...pushRenderedLines(s, block.withIt)] : block.drawn.rows;
 }
 
 /** The rows a block takes in `transcriptLines`. */
@@ -2392,10 +2379,6 @@ export function redrawStreamedReply(s: TuiSessionState): void {
   if (id === null) return;
   stopStream(s);
   streamReply(s, id, text);
-}
-
-export function appendMarkdownBlock(s: TuiSessionState, source: string): void {
-  putBlock(s, { kind: 'markdown', source, renderedCount: 0 }, () => false);
 }
 
 export function resetMidStreamBuffers(s: TuiSessionState): void {

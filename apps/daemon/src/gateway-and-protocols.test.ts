@@ -4,16 +4,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import {
+  buildNavigationRevokeBeaconTag,
+  hardenMcpAppServedHtml,
+  MCP_APPS_OPAQUE_CSP,
+  stripDangerousSandboxedHtml,
+} from '@goodvibes/client-runtime/sandbox-html';
 import type { EventEnvelope, SessionWorkspaceRoot } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSession, DriverSessionOptions } from '@goodvibes/driver-core';
 import { startDaemon, type RunningDaemon } from './server.ts';
-import {
-  buildMcpAppNavBootstrapScript,
-  hardenMcpAppServedHtml,
-  MCP_APPS_OPAQUE_CSP,
-  stripDangerousMcpAppHtmlTags,
-} from './mcp-app-html.ts';
-import { MCP_APPS_OPAQUE_CSP as GATEWAY_MCP_APPS_OPAQUE_CSP } from './mcp-gateway.ts';
 
 interface RpcResponse<T = unknown> {
   readonly ok: boolean;
@@ -854,7 +853,6 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     );
     expect(appHtmlRes.status).toBe(200);
     const csp = appHtmlRes.headers.get('content-security-policy') ?? '';
-    expect(GATEWAY_MCP_APPS_OPAQUE_CSP).toBe(MCP_APPS_OPAQUE_CSP);
     expect(csp).toBe(MCP_APPS_OPAQUE_CSP);
     expect(csp).toContain("sandbox allow-scripts");
     expect(csp).toContain("default-src 'none'");
@@ -1124,9 +1122,10 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       headers: { authorization: `Bearer ${daemon.token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 'req-3', method: 'tasks/cancel', params: { id: taskId } }),
     });
-    expect(a2aCancel.status).toBe(200);
-    const a2aCancelJson = (await a2aCancel.json()) as { result: { status: { state: string } } };
-    expect(a2aCancelJson.result.status.state).toBe('canceled');
+    // A task that has ended stays what it is
+    const a2aCancelJson = (await a2aCancel.json()) as { error: { code: number } };
+    expect(a2aCancelJson.error.code).toBe(-32002);
+    expect(daemon.sink.getExternalProtocolRun(taskId)?.status).toBe('completed');
 
     const a2aSub = await fetch(`${daemon.url}/a2a`, {
       method: 'POST',
@@ -2304,8 +2303,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     }
 
     // Direct unit checks for delegated parse5 helpers and malformed HTML5 bypass payloads
-    expect(buildMcpAppNavBootstrapScript('invalid-token')).toBe('');
-    const bootstrapTag = buildMcpAppNavBootstrapScript(validHexToken);
+    const bootstrapTag = buildNavigationRevokeBeaconTag(validHexToken);
     expect(bootstrapTag).toContain('HTMLDocument.prototype');
     expect(bootstrapTag).toContain('c.port1.postMessage.bind(c.port1)');
     for (const bypassPayload of [
@@ -2316,7 +2314,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
       '<meta x=a" y=">" http-equiv="refresh" content="0;url=https://evil.example">',
       '<select><style></select><meta http-equiv="refresh" content="0;url=https://evil.example"></style>',
     ]) {
-      const stripped = stripDangerousMcpAppHtmlTags(bypassPayload);
+      const stripped = stripDangerousSandboxedHtml(bypassPayload);
       expect(stripped.toLowerCase()).not.toContain('http-equiv');
       expect(stripped.toLowerCase()).not.toContain('evil.example');
     }

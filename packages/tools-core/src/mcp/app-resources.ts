@@ -46,10 +46,7 @@ export interface McpReadResourceResult {
 export interface McpReadResourceOptions {
   /** Permitted URI schemes (default `['ui', 'mcp', 'resource', 'goodvibes']`). Dangerous schemes are always refused. */
   readonly allowedSchemes?: readonly string[] | undefined;
-  /**
-   * Maximum total payload bytes across all content items (default 2 MiB, hard cap 8 MiB). With `Infinity` neither size
-   * nor number matter: what arrived had room in memory.
-   */
+  /** What all content items may come to together. Any size when it is missing: what arrived had room in memory. */
   readonly maxBytes?: number | undefined;
 }
 
@@ -62,9 +59,6 @@ export interface RawMcpToolMetaCandidate {
   readonly _meta?: unknown;
 }
 
-export const DEFAULT_MAX_MCP_RESOURCE_BYTES = 2 * 1024 * 1024;
-export const MAX_MCP_RESOURCE_BYTES = 8 * 1024 * 1024;
-export const MAX_MCP_RESOURCE_ITEMS = 64;
 export const MAX_MCP_RESOURCE_URI_CHARS = 2_048;
 
 export const DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES: readonly string[] = [
@@ -210,12 +204,14 @@ export function extractMcpToolUiResourceUri(meta: unknown): string | undefined {
   }
 }
 
-export class ResourceTooLargeError extends Error {}
+export class ResourceTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`What the MCP server sent is too large: more than ${maxBytes / 1024 / 1024} MB.`);
+    this.name = 'ResourceTooLargeError';
+  }
+}
 
-/**
- * Parse and bound the JSON-RPC result of `resources/read`, enforcing payload byte limits and
- * item count limits.
- */
+/** Reads the result of `resources/read`, and refuses one that is larger than `maxBytes`. */
 export function parseMcpReadResourceResult(
   requestedUri: string,
   raw: unknown,
@@ -223,20 +219,13 @@ export function parseMcpReadResourceResult(
 ): McpReadResourceResult {
   const allowedSchemes = options?.allowedSchemes ?? DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES;
   const safeRequestedUri = validateMcpResourceUri(requestedUri, allowedSchemes);
-  const isAnySize = options?.maxBytes === Infinity;
-  const maxBytes = isAnySize ? Infinity : Math.max(
-    1_024,
-    Math.min(MAX_MCP_RESOURCE_BYTES, Math.floor(options?.maxBytes ?? DEFAULT_MAX_MCP_RESOURCE_BYTES)),
-  );
+  const maxBytes = options?.maxBytes ?? Number.POSITIVE_INFINITY;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('MCP resources/read returned a non-object response.');
   }
   const contentsRaw = (raw as Record<string, unknown>)['contents'];
   if (!Array.isArray(contentsRaw)) {
     throw new Error('MCP resources/read response is missing a "contents" array.');
-  }
-  if (!isAnySize && contentsRaw.length > MAX_MCP_RESOURCE_ITEMS) {
-    throw new Error(`MCP resources/read returned too many content items (max ${MAX_MCP_RESOURCE_ITEMS}).`);
   }
 
   let totalBytes = 0;
@@ -268,14 +257,13 @@ export function parseMcpReadResourceResult(
       totalBytes += Buffer.byteLength(textRaw, 'utf8');
     }
     if (typeof blobRaw === 'string') {
-      totalBytes += Buffer.byteLength(blobRaw, 'utf8');
+      // What it is without the base64 around it.
+      totalBytes += Buffer.byteLength(blobRaw, 'base64');
     }
     const meta = rec['_meta'];
     const isMeta = meta !== null && typeof meta === 'object' && !Array.isArray(meta);
     if (isMeta) totalBytes += Buffer.byteLength(JSON.stringify(meta), 'utf8');
-    if (totalBytes > maxBytes) {
-      throw new ResourceTooLargeError(`MCP resource "${requestedUri}" exceeded maximum allowed size of ${maxBytes} bytes.`);
-    }
+    if (totalBytes > maxBytes) throw new ResourceTooLargeError(maxBytes);
     contents.push({
       uri: itemUri,
       ...(mimeType !== undefined ? { mimeType } : {}),

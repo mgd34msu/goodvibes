@@ -225,11 +225,13 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   };
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
+    // The names of tables and code come from what they say, which can be in another chat as well.
+    const key = blk.table || blk.code ? `${tui.activeSessionId}:${blk.id}` : blk.id;
     onDisk('The bookmark', () => {
-      const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
+      const res = tui.bookmarks.toggle(key, blk.rawContent.split('\n')[0] ?? blk.id);
       actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
       if (!res.bookmarked) return;
-      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', blk.id); }));
+      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', key); }));
     });
   } else if (action.saveBlock) {
     const blk = action.saveBlock;

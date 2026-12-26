@@ -116,8 +116,20 @@ function fetchOlder(tui: TuiSessionState, actions: TuiSessionActions, screen: Ma
   else void ask();
 }
 
+/** What became of an own mail shows by itself while it stands open. */
+async function readOpenedAgain(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
+  const { opened } = screen;
+  if (!opened || opened.isLoading || (opened.mail.folder !== 'drafts' && opened.mail.folder !== 'sent')) return;
+  // One that is not here any more stays open until it is left
+  const mail = await tui.client.call<Mail>('email.read', { id: opened.mail.id }, { isShown: true }).catch(() => undefined);
+  if (!mail || screen.opened?.mail.id !== mail.id) return;
+  screen.opened.mail = mail;
+  if (!tui.closed && tui.activeWorkspaceModal === screen) draw(actions, screen);
+}
+
 /** Reads the mails that are shown, and how it stands with the mailboxes they come from. */
 async function readMails(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
+  void readOpenedAgain(tui, actions, screen);
   await screen.mails.reload();
   // The list says why it could not be read; the mailboxes can't be asked for the same reason.
   const { accounts, configuredSender } = await loadMailAccounts(tui.client).catch(() => ({ accounts: [], configuredSender: undefined }));

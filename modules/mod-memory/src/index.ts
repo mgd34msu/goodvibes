@@ -842,7 +842,7 @@ export class MemoryStore {
     if (opts?.signal?.aborted) return [];
     const mode = opts?.mode ?? 'hybrid';
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
-    const trimmed = query.trim().slice(0, 16_384);
+    const trimmed = firstChars(query.trim(), 16_384);
     const filter = memoryFilter({
       scope: opts?.scope,
       scopeId: opts?.scopeId,
@@ -949,7 +949,7 @@ export class MemoryStore {
   /** The hits with the first ten in the order the decision model gives them, when there is one. */
   private async rerankTop(query: string, hits: RankedHit[], opts: MemorySearchOptions | undefined): Promise<RankedHit[]> {
     if (opts?.signal?.aborted) return [];
-    const trimmed = query.trim().slice(0, 16_384);
+    const trimmed = firstChars(query.trim(), 16_384);
     if (opts?.judgmentPort && trimmed.length > 0 && hits.length > 1) {
       const port = opts.judgmentPort;
       try {

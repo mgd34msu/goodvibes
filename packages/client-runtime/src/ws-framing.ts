@@ -7,6 +7,7 @@ import type {
 } from '@goodvibes/contracts';
 import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
 import type { LargerMessages } from '@goodvibes/relay-protocol';
+import type { DeviceRemovedError } from './device-removed.ts';
 import { inSteps } from './in-steps.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
 import { NotReachedError } from './not-reached.ts';
@@ -356,6 +357,8 @@ export interface ClientTransportContext {
   isRouteAllowedForCredentials(route: ClientRoute | null): boolean;
   getTokenForRoute(route: ClientRoute | null): string | undefined;
   applyAccess(access: ClientAccess): void;
+  /** The service says that it removed this device, on the connection with this number. */
+  endAsRemoved(removal: DeviceRemovedError, connectGen: number): void;
   resolveCurrentWsUrl(): string;
   resolveCurrentHttpBaseUrl(): string;
   hasMultiRouteOrRelay(): boolean;

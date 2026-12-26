@@ -1,7 +1,7 @@
 /**
- * The pairings over a relay that this browser keeps, so that they are there after a reload and after the page was closed.
- * A pairing is kept encrypted. The key for it is made here and lies in the browser's database as one that cannot be read
- * out. Signing out deletes the pairings and the key. The desktop app keeps what it signs in to other computers with here too.
+ * What this browser signs in to other computers with, over a relay or directly, so that it is there after a reload and after
+ * the page was closed. It is kept encrypted. The key for it is made here and lies in the browser's database as one that cannot
+ * be read out. Signing out deletes all of it and the key. The desktop app keeps what it signs in to its hosts with here too.
  */
 import { relayBase64UrlDecode, type ParsedRelayPairingPayload } from '@goodvibes/client-runtime';
 import {
@@ -13,14 +13,24 @@ import {
   withBrowserStore,
 } from './safe-browser.ts';
 
-export interface RelayPairing {
+interface SignIn {
   /** The connection it belongs to, as it is called in the list of connections. */
   readonly environmentId: string;
-  readonly routeId: string;
   readonly label: string;
   readonly token: string;
+}
+
+export interface RelayPairing extends SignIn {
+  readonly routeId: string;
   readonly relay: ParsedRelayPairingPayload;
 }
+
+/** For a computer that is reached by its address. */
+export interface DirectPairing extends SignIn {
+  readonly wsUrl: string;
+}
+
+export type Pairing = RelayPairing | DirectPairing;
 
 interface Sealed {
   readonly iv: Uint8Array<ArrayBuffer>;
@@ -34,7 +44,7 @@ interface KeptPairing extends Sealed {
 const KEY_ID = 'key';
 /** What a sign-out still has to end in the service is kept under names that begin with this. */
 export const SIGN_OUT = 'sign-out:';
-/** In the tab: its own connection, empty for a direct one. In the browser: the one used last, for new tabs. */
+/** In the tab: its own connection, empty for one without a pairing. In the browser: the one used last, for new tabs. */
 const LAST_RELAY_KEY = 'gv_relay_env';
 const SIGNED_OUT_KEY = 'gv_relay_signed_out';
 
@@ -102,26 +112,27 @@ export function readSealed(name: string): Promise<unknown> {
 }
 
 /** False when this browser cannot keep it: the pairing then ends with the page. */
-export function keepRelayPairing({ environmentId, routeId, label, token, relay }: RelayPairing): Promise<boolean> {
+export function keepPairing({ environmentId, ...pairing }: Pairing): Promise<boolean> {
   return inTurn(async () => {
     const key = await encryptionKey();
     if (!key) return false;
-    const { daemonStaticPub: _bytes, ...rest } = relay;
-    const kept: KeptPairing = { environmentId, ...await seal(key, environmentId, { routeId, label, token, relay: rest }) };
+    // The bytes of the relay's key can be made again from its text
+    const what = 'relay' in pairing ? { ...pairing, relay: { ...pairing.relay, daemonStaticPub: undefined } } : pairing;
+    const kept: KeptPairing = { environmentId, ...await seal(key, environmentId, what) };
     return await withPairings('readwrite', (store) => store.put(kept, `pairing:${environmentId}`)) !== undefined;
   }).catch(() => false);
 }
 
-export function readRelayPairings(): Promise<readonly RelayPairing[]> {
+export function readPairings(): Promise<readonly Pairing[]> {
   return inTurn(async () => {
     const all = await withPairings<unknown[]>('readonly', (store) => store.getAll()) ?? [];
     const key = all.find((entry) => entry instanceof CryptoKey);
     if (!key) return [];
-    const pairings = await Promise.all(all.filter(isKeptPairing).map(async ({ environmentId, ...kept }) => {
+    const pairings = await Promise.all(all.filter(isKeptPairing).map(async ({ environmentId, ...kept }): Promise<Pairing | undefined> => {
       try {
-        const { routeId, label, token, relay } = await unseal(key, environmentId, kept) as Omit<RelayPairing, 'environmentId'>;
-        const daemonStaticPub = relayBase64UrlDecode(relay.daemonStaticPubBase64Url);
-        return { environmentId, routeId, label, token, relay: { ...relay, daemonStaticPub } };
+        const pairing = { environmentId, ...await unseal(key, environmentId, kept) as Omit<RelayPairing, 'environmentId'> | Omit<DirectPairing, 'environmentId'> };
+        if (!('relay' in pairing)) return pairing;
+        return { ...pairing, relay: { ...pairing.relay, daemonStaticPub: relayBase64UrlDecode(pairing.relay.daemonStaticPubBase64Url) } };
       } catch {
         return undefined;
       }
@@ -135,10 +146,10 @@ export function forgetSealed(name: string): void {
 }
 
 /** For one that GoodVibes refuses, as after its device was removed there. */
-export const forgetRelayPairing = (environmentId: string): void => forgetSealed(`pairing:${environmentId}`);
+export const forgetPairing = (environmentId: string): void => forgetSealed(`pairing:${environmentId}`);
 
 /** For a sign-out. What a tab still has to end in the service stays. */
-export function forgetAllRelayPairings(): void {
+export function forgetAllPairings(): void {
   void inTurn(async () => {
     const names = await withPairings('readonly', (store) => store.getAllKeys()) ?? [];
     const left = names.filter((name) => String(name).startsWith(SIGN_OUT));
@@ -163,7 +174,12 @@ export function onSignOutInOtherTab(signOut: () => void): () => void {
   return () => window.removeEventListener('storage', listen);
 }
 
-/** @param environmentId the pairing this tab uses from now on, nothing for a direct connection */
+/** This tab uses no kept pairing from now on. New tabs still open with the one used last. */
+export const openWithoutPairing = (): void => {
+  safeSetSessionStorage(LAST_RELAY_KEY, '');
+};
+
+/** @param environmentId the kept pairing this tab uses from now on, nothing when it needs none */
 export function rememberConnection(environmentId: string | undefined): void {
   safeSetSessionStorage(LAST_RELAY_KEY, environmentId ?? '');
   if (environmentId) safeSetLocalStorage(LAST_RELAY_KEY, environmentId);
@@ -179,6 +195,6 @@ export function pairingToOpen(): string | undefined {
   const last = query.has('ws') || query.has('token')
     ? undefined
     : (safeGetSessionStorage(LAST_RELAY_KEY) ?? safeGetLocalStorage(LAST_RELAY_KEY));
-  if (!last) safeSetSessionStorage(LAST_RELAY_KEY, '');
+  if (!last) openWithoutPairing();
   return last || undefined;
 }

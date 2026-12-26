@@ -14,8 +14,8 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, FileInMessage, MessageRecord, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
-import { withoutFileTexts } from '@goodvibes/contracts/message-files';
+import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
@@ -150,9 +150,22 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
-/** The files that are named in a message with an `@`: those whose text went along, and why others didn't. */
+/** What the commands that were typed with `!` in the terminal before a message have put out. It went to the agent with it. */
+function CommandOutputs({ outputs }: { readonly outputs: readonly OutputInMessage[] }) {
+  return outputs.map(({ command, exit, output }, i) => (
+    <details key={i} style={{ marginTop: 6 }}>
+      <summary className="gv-muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}>
+        Output of !{command}{exit !== '0' && ` (${/^-?\d+$/.test(exit) ? 'exit ' : ''}${exit})`}
+      </summary>
+      <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto', overflowWrap: 'anywhere' }}>{output || 'It put out nothing.'}</pre>
+    </details>
+  ));
+}
+
+/** The files that are named in a message with an `@`: those whose text went along, and why others didn't. Attached ones stand above it. */
 function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
-  const isAlong = ({ missing }: FileInMessage): boolean => missing === undefined;
+  const isAlong = ({ isAttached, missing }: FileInMessage): boolean => !isAttached && missing === undefined;
+  if (files.every(({ isAttached }) => isAttached)) return null;
   return (
     <div className="gv-dest-stack" style={{ marginTop: 6, gap: 6, maxHeight: 200, overflowY: 'auto', overflowWrap: 'anywhere' }}>
       {files.some(isAlong) && (
@@ -249,8 +262,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     readonly name: string;
     readonly attachment: AttachmentRecord;
   } | null>(null);
-  const { text: displayContent, files: namedFiles } = useMemo(
-    () => (m.role === 'user' ? withoutFileTexts(content) : { text: content, files: [] }),
+  const { text: displayContent, files: namedFiles, outputs } = useMemo(
+    () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
     [m.role, content],
   );
 
@@ -442,7 +455,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         <div className="gv-markdown">
           <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
           {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
-          {namedFiles.length > 0 && <NamedFiles files={namedFiles} />}
+          <NamedFiles files={namedFiles} />
+          <CommandOutputs outputs={outputs} />
         </div>
       ) : null}
 

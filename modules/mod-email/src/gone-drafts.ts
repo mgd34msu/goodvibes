@@ -4,6 +4,7 @@
  */
 import type { Database } from 'bun:sqlite';
 import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { GrowingPauses } from './growing-pauses.ts';
 
 const GONE_DRAFTS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_email_gone_drafts (
@@ -32,12 +33,9 @@ export interface GoneDraft {
   readonly messageId?: string | undefined;
 }
 
-const SHORTEST_PAUSE_MS = 60_000;
-const LONGEST_PAUSE_MS = 24 * 3600_000;
-
 export class GoneDrafts {
   private readonly deletions = new Map<string, Promise<boolean>>();
-  private readonly refusals = new Map<string, { readonly times: number; readonly askAt: number }>();
+  private readonly pauses = new GrowingPauses();
 
   constructor(
     private readonly db: Database,
@@ -69,7 +67,7 @@ export class GoneDrafts {
   /** Asks Gmail to delete the drafts it still has. */
   deleteThem(): void {
     for (const draft of this.inGmail()) {
-      if (this.deletions.has(draft.id) || Date.now() < (this.refusals.get(draft.id)?.askAt ?? 0)) continue;
+      if (this.deletions.has(draft.id) || !this.pauses.isDue(draft.id)) continue;
       this.deletions.set(draft.id, this.delete(draft).finally(() => this.deletions.delete(draft.id)));
     }
   }
@@ -78,13 +76,10 @@ export class GoneDrafts {
     try {
       await this.deleteInGmail(draft);
       this.db.query('UPDATE mod_email_gone_drafts SET is_in_gmail = 0 WHERE id = ?').run(draft.id);
-      this.refusals.delete(draft.id);
+      this.pauses.done(draft.id);
       return true;
     } catch {
-      const times = (this.refusals.get(draft.id)?.times ?? 0) + 1;
-      // The next sync tries it again, and later ones less and less often
-      const pause = times === 1 ? 0 : Math.min(LONGEST_PAUSE_MS, SHORTEST_PAUSE_MS * 2 ** (times - 2));
-      this.refusals.set(draft.id, { times, askAt: Date.now() + pause });
+      this.pauses.failed(draft.id);
       return false;
     }
   }

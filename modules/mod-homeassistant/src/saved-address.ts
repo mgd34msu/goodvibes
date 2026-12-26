@@ -17,11 +17,7 @@ function parsed(saved: string): z.infer<typeof SavedAddress> | undefined {
   }
 }
 
-/**
- * The address Home Assistant was set up with. Versions up to 4.4 know only the one in the table, so it is still written
- * there too; the newer of the two counts, whichever version wrote it.
- */
-export function savedAddress(db: Database | undefined, saved: string | undefined): string | undefined {
+function newest(db: Database | undefined, saved: string | undefined): z.infer<typeof SavedAddress> | undefined {
   const hasTable = db?.query<{ name: string }, []>(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
   ).get();
@@ -29,5 +25,19 @@ export function savedAddress(db: Database | undefined, saved: string | undefined
     ? db?.query<{ base_url: string; updated_at: number }, []>('SELECT base_url, updated_at FROM mod_homeassistant_config WHERE id = 1').get()
     : undefined;
   const own = saved === undefined ? undefined : parsed(saved);
-  return (own && own.at >= (row?.updated_at ?? 0) ? own.url : row?.base_url.trim()) || undefined;
+  return !row || (own && own.at >= row.updated_at) ? own : { url: row.base_url.trim(), at: row.updated_at };
+}
+
+/**
+ * The address Home Assistant was set up with. Versions up to 4.4 know only the one in the table, so it is still written
+ * there too; the newer of the two counts, whichever version wrote it.
+ */
+export const savedAddress = (db: Database | undefined, saved: string | undefined): string | undefined => newest(db, saved)?.url || undefined;
+
+/** For the start: what is to stand among the keys once a version up to 4.4 has saved another address in its table. */
+export function addressToCarry(db: Database, saved: string | undefined): string | undefined {
+  const address = newest(db, saved);
+  if (!address?.url || !Number.isFinite(address.at)) return undefined;
+  const carried = addressToSave(address.url, address.at);
+  return carried === saved ? undefined : carried;
 }

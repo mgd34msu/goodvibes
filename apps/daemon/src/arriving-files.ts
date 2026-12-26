@@ -6,11 +6,11 @@ import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
-import { noRoomFor, type AttachmentRecord } from '@goodvibes/contracts';
+import { noRoomFor, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import { freeSpaceIn } from '@goodvibes/sandbox';
-import { beginningOfFile } from '@goodvibes/tools-core';
+import { beginningOfFile, bytesOfFile } from '@goodvibes/tools-core';
 import { attachmentFilesDir, isPictureOrPdf } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
 import { heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
@@ -96,6 +96,7 @@ export interface LooseFile {
   readonly path: string;
   /** For `AttachmentRecord`, once `keepWholeFile` has given it to the conversation. */
   readonly storedAs: string;
+  readonly sizeBytes: number;
   /** What it is by its first bytes, if they say so. */
   readonly mediaType: string | undefined;
 }
@@ -127,7 +128,33 @@ export async function writeLoose(
   } finally {
     await file.close();
   }
-  return { path, storedAs: hash.digest('hex'), mediaType: mediaTypeOf(beginningOfFile(await realpath(path)).head) };
+  return { path, storedAs: hash.digest('hex'), sizeBytes, mediaType: mediaTypeOf(beginningOfFile(await realpath(path)).head) };
+}
+
+async function* piecesOfFile(path: string): AsyncGenerator<Uint8Array> {
+  for (let at = 0; ;) {
+    const piece = await bytesOfFile(path, at, at + PIECE_BYTES);
+    if (piece.length === 0) return;
+    yield piece;
+    at += piece.length;
+  }
+}
+
+/** Puts the file at this real path into its attachment as the apps do: into the message, or beside it when it is large. */
+export async function attachFromDisk(
+  dataDir: string,
+  sessionId: string,
+  file: AttachmentRecord,
+  path: string,
+  others: readonly AttachmentRecord[],
+): Promise<AttachmentRecord> {
+  if (standsInMessage(file.sizeBytes, others)) {
+    const bytes = await bytesOfFile(path, 0, file.sizeBytes);
+    return { ...file, sizeBytes: bytes.length, dataBase64: bytes.toString('base64') };
+  }
+  const { path: loose, storedAs, sizeBytes } = await writeLoose(dataDir, file.name, piecesOfFile(path));
+  keepWholeFile(dataDir, sessionId, loose, storedAs);
+  return { ...file, sizeBytes, storedAs };
 }
 
 /**

@@ -3,7 +3,6 @@
  * message it has the reason. Without zod, so the web app's first load stays small; the schemas are in
  * `core-records.ts`.
  */
-import { withoutFileTexts } from './message-files.ts';
 
 /** What made the program go on: one of its helpers, a command, a watcher, other work, or itself. */
 export const OWN_TURN_KINDS = ['helper', 'command', 'monitor', 'task', 'program'] as const;
@@ -93,20 +92,6 @@ export function ownTurnText({ causes }: OwnTurnReason, program: string): string 
     return [`${count} ${word}`];
   });
   return `${causes.length} ${kind}: ${counts.join(', ')}`;
-}
-
-/**
- * What people read of a stored message: of their own what they wrote, without the texts of the files it names, and of an own
- * turn its line, not what the program was sent.
- */
-export function shownMessage({ role = 'user', content, ownTurn }: {
-  /** Missing for a message that waits to be sent. */
-  readonly role?: string | undefined;
-  readonly content: string;
-  readonly ownTurn?: OwnTurnReason | undefined;
-}): string {
-  if (ownTurn && !ownTurn.isHeld) return ownTurnText(ownTurn, 'The program');
-  return role === 'user' ? withoutFileTexts(content).text : content;
 }
 
 /** The names the line leaves something out of, whole. */

@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { failureInWords, firstChars, saysNoKeyYet, saysNoProvider, saysToolsFailed } from '@goodvibes/contracts';
+import { failureInWords, firstChars, saysNoKeyYet, saysNoProvider, saysNothingFitted, saysStoppedByRules, saysToolsFailed } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn } from '@goodvibes/contracts/programs';
 
@@ -69,6 +69,21 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
+  // The same: what the provider says of its rules can hold any of those words.
+  const reason = beginning.split(' (fallbacks failed: ')[0] ?? '';
+  const isByRules = saysStoppedByRules(reason);
+  if (isByRules || saysNothingFitted(reason)) {
+    return {
+      category: 'model',
+      title: isByRules ? 'Not allowed by the provider' : 'No room left for an answer',
+      guidance: isByRules ? `${text} No setting here changes that. Put your message in other words, or take another model.` : text,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+    };
+  }
+
   if (saysNoProvider(text)) {
     return {
       category: 'model',
@@ -93,7 +108,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     settings: 'connection',
   };
   // Before the words below, which may be in an address. What the other models said comes after the reason itself.
-  if (saysNoAnswer(beginning.split(' (fallbacks failed: ')[0] ?? '')) return connectionFailed;
+  if (saysNoAnswer(reason)) return connectionFailed;
 
   if (lower.includes(' sends requests on to another address')) {
     return {
@@ -170,11 +185,11 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  if (/ has a fault of its own| answered with an error| sent an answer that can't be read| ended its answer before /.test(lower)) {
+  if (/ has a fault of its own| answered with an error| sent an answer that can't be read| ended its answer before | says that its answer is finished, but /.test(lower)) {
     return {
       ...connectionFailed,
       title: 'The provider failed',
-      guidance: 'It was reached, but its answer was an error or could not be read. Try again in a while, or take another model.',
+      guidance: 'It was reached, but its answer was an error, was empty or could not be read. Try again in a while, or take another model.',
     };
   }
 

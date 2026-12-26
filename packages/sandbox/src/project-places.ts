@@ -11,15 +11,14 @@ import {
   browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
-  collectRelocatedWriteDeniedEnvPaths,
   isPathAtOrInside,
   isPathEqual,
   isPathStrictlyInside,
   listGoodVibesProductHomes,
   realPathsOf,
   resolveRealOrParent,
-  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { runLaterPlaces } from './run-later.ts';
 import { foldersOfPerson } from './session-folder.ts';
 
 export interface ProjectPlaces {
@@ -51,6 +50,9 @@ export function takeProjectPlaces(places: PlacesNow): void {
   for (const { led, worktrees, isAgentContained } of places) known.add({ led, worktrees, isAgentContained: () => isAgentContained });
 }
 
+/** The folders that the user has added, by the paths they are known by and where they led then. */
+export const addedFolders = (): readonly string[] => [...known].flatMap(({ led }) => [...led].flat());
+
 function realHomeFolder(): string {
   const home = process.env['HOME']?.trim() || homedir();
   return home ? resolveRealOrParent(home) : '';
@@ -72,13 +74,11 @@ function isOpenToCommands(folder: string): boolean {
   const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
   if (folder.split('/').includes('.git')) return false;
+  const system = process.platform === 'darwin' ? 'macos' : 'linux';
   const closed = [
     ...placesClosedToCommands(realHome),
-    ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux'),
-    ...alsoReal([
-      ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
-      ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),
-    ]),
+    ...browsersToCome(realHome, system),
+    ...alsoReal(runLaterPlaces(realHome, system).map(({ path }) => path)),
   ];
   return !closed.some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder));
 }

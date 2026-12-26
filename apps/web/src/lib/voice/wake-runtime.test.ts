@@ -96,17 +96,21 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       isSecureContext: false,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (state, detail) => states.push({ state, detail }),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
     await ctrl.start();
     expect(states[states.length - 1]?.state).toBe('unsupported');
   });
 
-  test('reports blocked-other-tab when Web Lock is already held by another tab', async () => {
+  test('waits while another tab listens, and listens as soon as that one no longer does', async () => {
     const states: WakeRuntimeState[] = [];
+    const otherTab = Promise.withResolvers<void>();
+    const armed = Promise.withResolvers<void>();
     const contendedLocks: WebLocksLike = {
-      async request(_name, _opts, cb) {
-        await cb(null);
+      async request(name, opts, cb) {
+        if ('ifAvailable' in opts) return cb(null);
+        await otherTab.promise;
+        return cb({ name });
       },
     };
     const ctrl = new WakeWordController({
@@ -114,11 +118,62 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       isSecureContext: true,
       locks: contendedLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
-      onStateChange: (state) => states.push(state),
-      onTranscript: () => {},
+      onStateChange: (state) => {
+        states.push(state);
+        if (state === 'armed') armed.resolve();
+      },
+      onCommand: () => undefined,
     });
     await ctrl.start();
     expect(states).toEqual(['blocked-other-tab']);
+    otherTab.resolve();
+    await armed.promise;
+    expect(states).toEqual(['blocked-other-tab', 'armed']);
+    ctrl.stop();
+  });
+
+  /** What is heard, phrase by phrase, by a recognition that goes on. */
+  const listening = async (options: Partial<ConstructorParameters<typeof WakeWordController>[0]> = {}): Promise<{
+    readonly hear: (transcript: string, isFinal?: boolean) => void;
+    readonly texts: readonly string[];
+    readonly ends: readonly boolean[];
+    readonly stop: AbortController;
+    readonly ctrl: WakeWordController;
+  }> => {
+    FakeSpeechRecognition.instances = [];
+    const texts: string[] = [];
+    const ends: boolean[] = [];
+    const stop = new AbortController();
+    const ctrl = new WakeWordController({
+      phrases: DEFAULT_WAKE_PHRASES,
+      isSecureContext: true,
+      locks: null,
+      speechRecognitionCtor: FakeSpeechRecognition,
+      onStateChange: () => {},
+      onCommand: () => ({ stop: stop.signal, onText: (text) => texts.push(text), onEnd: (isHeard) => ends.push(isHeard) }),
+      ...options,
+    });
+    await ctrl.start();
+    const hear = (transcript: string, isFinal = true): void => {
+      FakeSpeechRecognition.instances.at(-1)!.onresult?.({ resultIndex: 0, results: { length: 1, 0: { isFinal, 0: { transcript } } } });
+    };
+    return { hear, texts, ends, stop, ctrl };
+  };
+
+  test('takes all sentences after the phrase, also when the recognition ends between them', async () => {
+    const { hear, texts, ends, stop, ctrl } = await listening();
+    hear('nobody means GoodVibes with this');
+    hear('Hey GoodVibes');
+    hear('call the bank');
+    FakeSpeechRecognition.instances.at(-1)!.onend?.();
+    hear(' and then');
+    hear('hey goodvibes, write to Peter');
+    hear('and to', false);
+    stop.abort();
+    hear('and to Paul');
+    expect(texts).toEqual(['call the bank', 'and then', 'write to Peter', 'and to']);
+    expect(ends).toEqual([true]);
+    ctrl.stop();
   });
 
   test('preserves error state on fatal not-allowed / audio-capture and releases Web Lock', async () => {
@@ -141,7 +196,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       locks: fakeLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (state, detail) => states.push({ state, detail }),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
 
     await ctrl.start();
@@ -184,7 +239,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
         throw new Error('Hardware mic disconnected');
       },
       onStateChange: (state) => states.push(state),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
 
     await ctrl.start();
@@ -208,27 +263,6 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     expect(lockReleased).toBe(true);
   });
 
-  test('stops restart loop after maxConsecutiveRestarts is exceeded', async () => {
-    FakeSpeechRecognition.instances = [];
-    const states: Array<{ readonly state: WakeRuntimeState; readonly detail?: string | undefined }> = [];
-    const ctrl = new WakeWordController({
-      phrases: DEFAULT_WAKE_PHRASES,
-      isSecureContext: true,
-      locks: null,
-      speechRecognitionCtor: FakeSpeechRecognition,
-      maxConsecutiveRestarts: 0,
-      onStateChange: (state, detail) => states.push({ state, detail }),
-      onTranscript: () => {},
-    });
-
-    await ctrl.start();
-    const rec = FakeSpeechRecognition.instances[0]!;
-    rec.onend?.();
-
-    expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
-    expect(states[1]?.detail).toContain('keeps stopping');
-  });
-
   test('handles navigator.locks.request() rejection cleanly and transitions to error state', async () => {
     const states: Array<{ readonly state: WakeRuntimeState; readonly detail?: string | undefined }> = [];
     const rejectingLocks: WebLocksLike = {
@@ -242,7 +276,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       locks: rejectingLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (state, detail) => states.push({ state, detail }),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
 
     await ctrl.start();
@@ -257,8 +291,8 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     let held = false;
     const realisticLocks: WebLocksLike = {
       async request(_name, opts, cb) {
-        if (held && opts.ifAvailable) {
-          await cb(null);
+        if (held) {
+          await ('ifAvailable' in opts ? cb(null) : new Promise<void>(() => {}));
           return;
         }
         held = true;
@@ -278,7 +312,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       locks: realisticLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (s) => states1.push(s),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
     const ctrl2 = new WakeWordController({
       phrases: ['hey vibe'],
@@ -286,7 +320,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       locks: realisticLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (s) => states2.push(s),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
 
     void ctrl1.start();
@@ -310,7 +344,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       locks: realisticLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
       onStateChange: (s) => states3.push(s),
-      onTranscript: () => {},
+      onCommand: () => undefined,
     });
     await ctrl3.start();
     expect(states3).toEqual(['blocked-other-tab']);
@@ -339,7 +373,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     expect(dispatched).toEqual([{ type: 'gv-wake-settings-changed', detail: { enabled: true, phrase: 'yo vibes' } }]);
   });
 
-  test('quiet-room no-speech cycles do not exhaust maxConsecutiveRestarts and transient errors are not double-counted', async () => {
+  test('goes on listening in a quiet room, and goes on trying while the recognition does not work', async () => {
     FakeSpeechRecognition.instances = [];
     const origSetTimeout = globalThis.setTimeout;
     const origClearTimeout = globalThis.clearTimeout;
@@ -357,15 +391,13 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
         isSecureContext: true,
         locks: null,
         speechRecognitionCtor: FakeSpeechRecognition,
-        maxConsecutiveRestarts: 2,
         onStateChange: (state, detail) => states.push({ state, detail }),
-        onTranscript: () => {},
+        onCommand: () => undefined,
       });
 
       await ctrl.start();
       expect(states.map((s) => s.state)).toEqual(['armed']);
 
-      // Simulate 5 quiet-room no-speech + onend cycles (> maxConsecutiveRestarts of 2)
       for (let i = 0; i < 5; i += 1) {
         const current = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
         current.onerror?.({ error: 'no-speech' });
@@ -376,20 +408,17 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       }
       expect(states.some((s) => s.state === 'error')).toBe(false);
 
-      // Now simulate transient 'network' error + onend twice (should NOT double-count to 4 and fail early)
-      for (let i = 0; i < 2; i += 1) {
-        const current = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
-        current.onerror?.({ error: 'network' });
-        current.onend?.();
-        expect(states.some((s) => s.state === 'error')).toBe(false);
-        scheduled.shift()?.();
+      // However long the internet is away, it goes on trying and says what is in the way
+      for (let i = 0; i < 20; i += 1) {
+        FakeSpeechRecognition.instances.at(-1)!.onerror?.({ error: 'network' });
+        FakeSpeechRecognition.instances.at(-1)!.onend?.();
+        scheduled.pop()?.();
       }
-
-      // Third consecutive transient failure exceeds maxConsecutiveRestarts (2) -> fatal error
-      const third = FakeSpeechRecognition.instances[FakeSpeechRecognition.instances.length - 1]!;
-      third.onerror?.({ error: 'network' });
-      third.onend?.();
-      expect(states[states.length - 1]?.state).toBe('error');
+      expect(states.some((s) => s.state === 'error')).toBe(false);
+      expect(states.at(-1)).toEqual({ state: 'waiting', detail: expect.stringContaining('can\'t reach its service') });
+      FakeSpeechRecognition.instances.at(-1)!.onerror?.({ error: 'no-speech' });
+      FakeSpeechRecognition.instances.at(-1)!.onend?.();
+      expect(states.at(-1)?.state).toBe('armed');
 
       ctrl.stop();
     } finally {
@@ -412,6 +441,10 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     expect(pieces([...Array.from({ length: 20 }, (_, i) => 0.1 + 0.05 * (i % 3)), ...minutes.map(() => 0.002)])).toBe(26);
     // Beside a loud fan
     expect(pieces([...Array.from({ length: 20 }, (_, i) => 0.2 + 0.1 * (i % 3)), ...minutes.map(() => 0.03)])).toBe(26);
-    expect(pieces(minutes.map((_, i) => 0.1 + 0.01 * (i % 2)))).toBeLessThan(20);
+    // Whoever thinks before the first word is waited for, and nobody speaks when only a fan is heard
+    const command = [...Array.from({ length: 12 }, (_, i) => 0.1 + 0.05 * (i % 3)), ...minutes.map(() => 0.002)];
+    expect(pieces([...Array.from({ length: 24 }, () => 0.002), ...command])).toBe(42);
+    expect(pieces(minutes.map((_, i) => 0.1 + 0.01 * (i % 2)))).toBe(40);
+    expect(pieces(minutes.map(() => 0.002))).toBe(40);
   });
 });

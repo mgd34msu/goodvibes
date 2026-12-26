@@ -89,6 +89,7 @@ import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { DeviceRequests } from './device-requests.ts';
+import type { FormerSummaries } from './former-summaries.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { LentDevices } from './lent-devices.ts';
 import type { ModelChoices } from './model-choices.ts';
@@ -178,6 +179,8 @@ export interface RunningDaemon {
   readonly port: number;
   readonly host: string;
   readonly url: string;
+  /** For the browser and the apps on this computer. The same as `url`, unless it listens at an address in the network. */
+  readonly localUrl: string;
   readonly wsUrl: string;
   readonly token: string;
   readonly dataDir: string;
@@ -551,6 +554,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly formerSummaries: FormerSummaries;
   readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
   readonly programConversations: ProgramConversations;

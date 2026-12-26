@@ -124,6 +124,20 @@ function needsOf(args: readonly string[], { env, input }: GitExecOptions): Needs
 
 const WITHOUT_NOTES: readonly string[] = ['-c', 'core.logAllRefUpdates=false'];
 
+/** What Git stores has its content on the disk before it gets its name, see `writeOut`. By itself, Git doesn't see to that. */
+const WRITTEN_OUT: readonly string[] = ['-c', 'core.fsync=loose-object,reference', '-c', 'core.fsyncMethod=writeout-only'];
+/** Git before 2.36 knows only this, which takes longer. Later ones complain about it. */
+const WRITTEN_OUT_BEFORE: readonly string[] = ['-c', 'core.fsyncObjectFiles=true'];
+
+let writtenOut: Promise<readonly string[]> | undefined;
+
+async function findHowToWriteOut(): Promise<readonly string[]> {
+  // It is about no project, and `/` is always there.
+  const { stdout } = await runContained(['git', '--version'], { cwd: '/', isWorkFolder: true, useBubblewrap: false, boundary: 'host-allowed' });
+  const [major = 0, minor = 0] = /^git version (\d+)\.(\d+)/.exec(stdout)?.slice(1).map(Number) ?? [];
+  return major === 1 || (major === 2 && minor < 36) ? WRITTEN_OUT_BEFORE : WRITTEN_OUT;
+}
+
 let closed: { readonly at: number; readonly places: readonly string[] } | undefined;
 /** What commands can't read. To find that out takes as long as a short run of Git, and one checkpoint makes ten of them. */
 function closedPlaces(): readonly string[] {
@@ -293,6 +307,7 @@ export async function runGit(safeCwd: string, args: readonly string[], options: 
   const flags = [
     ...(hookRun ? (isApart ? hookRun.asking.flags : hookRun.flags) : exactFiles ? OWN_INDEX_FLAGS : []),
     ...(needs?.stores.includes('refs') && !(needs.stores.includes('logs') && existsSync(join(repository.layout.commonDir ?? repository.layout.gitDir ?? '', 'logs'))) ? WITHOUT_NOTES : []),
+    ...(needs !== undefined && needs.stores.length > 0 && !needs.isAboutRemotes ? await (writtenOut ??= findHowToWriteOut().catch(() => WRITTEN_OUT)) : []),
   ];
   const filters = await planGitFilters({
     cwd: safeCwd, safetyFlags, args: [...flags, ...args], env, ...repository, worktree: options.filesWorktree, exactFiles, contained: keeper === 'policy',

@@ -5,7 +5,7 @@ import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { MAIL_FOLDERS, maxMailScroll, shownMails, type Mail, type MailFile, type MailFolder, type OpenedMail } from './modals/mail.ts';
-import { saveToDownloads, writeToOpen } from './received-files.ts';
+import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -109,16 +109,18 @@ async function openMail(tui: TuiSessionState, actions: TuiSessionActions, screen
   }
 }
 
-/** Get a file of a mail and do something with it, once at a time for each. */
+/** Do something with a file of a mail, once at a time for each. */
 async function withFile(
   tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, file: MailFile,
-  use: (bytes: Uint8Array) => Promise<string | undefined>,
+  use: (read: () => Promise<Uint8Array>) => Promise<string | undefined>,
 ): Promise<void> {
   if (screen.filesOnTheWay.has(file.id)) return;
   screen.filesOnTheWay.add(file.id);
-  say(tui, actions, screen, `Fetching ${file.filename}…`);
   try {
-    const said = await use(await readMailFile(tui.client, file.id));
+    const said = await use(() => {
+      say(tui, actions, screen, `Fetching ${file.filename}…`);
+      return readMailFile(tui.client, file.id);
+    });
     if (said !== undefined) say(tui, actions, screen, said);
   } catch (err) {
     say(tui, actions, screen, messageOf(err), true);
@@ -134,15 +136,17 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
     screen.notice = undefined;
     return draw(actions, screen);
   }
-  void withFile(tui, actions, screen, file, async (bytes) => {
-    // Closed meanwhile
-    if (tui.activeWorkspaceModal !== screen || screen.opened !== mail) return undefined;
+  void withFile(tui, actions, screen, file, async (read) => {
+    const isClosed = (): boolean => tui.activeWorkspaceModal !== screen || screen.opened !== mail;
     if (FOR_THE_DESKTOP.test(file.filename)) {
-      const path = await writeToOpen(file.id, file.filename, bytes);
+      const path = await placeToOpen(tui.dataDir, file, read);
+      if (isClosed()) return undefined;
       return tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)
         ? `Opened ${file.filename}`
         : `There is no desktop here to open ${file.filename}. Press s to save it.`;
     }
+    const bytes = await read();
+    if (isClosed()) return undefined;
     const text = fileText(bytes, file.contentType);
     if (text === undefined) return `${file.filename} holds no text that can be shown. Press s to save it.`;
     screen.opened = {
@@ -164,8 +168,8 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
   const file = files[opened.fileIndex];
   if ((nav === 'choose' || ev.name === 'return') && file) return openFile(tui, actions, screen, opened, file);
   if (ev.char === 's' && !ev.ctrl && !ev.alt && file) {
-    void withFile(tui, actions, screen, file, async (bytes) => {
-      const path = await saveToDownloads(file.filename, bytes);
+    void withFile(tui, actions, screen, file, async (read) => {
+      const path = await saveToDownloads(file.filename, await read());
       return `Saved as ${basename(path)} in ${collapseHome(dirname(path))}`;
     });
     return;

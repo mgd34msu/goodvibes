@@ -8,8 +8,7 @@ const MAX_REDIRECTS = 5;
 async function answerOf(address: string, signal: AbortSignal): Promise<Response> {
   let next = address;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const { url, addresses } = await resolveSafePublicDestination(next);
-    signal.throwIfAborted();
+    const { url, addresses } = await resolveSafePublicDestination(next, undefined, { signal });
     const answer = await pinnedHttpRequestAnyAddress(url, addresses, { signal, headers: { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` } });
     const location = answer.headers.get('location');
     if (!LEADS_ON.has(answer.status) || !location) return answer;

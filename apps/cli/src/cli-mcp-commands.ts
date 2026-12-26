@@ -33,7 +33,7 @@ import {
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
-import { hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted } from '@goodvibes/sandbox';
+import { endSignals, hasOsContainmentBackend, letCommandsFinish, markWhatIsStarted } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -618,9 +618,7 @@ export async function handleMcpServeCommand(input: {
         onClose: () => {
           if (drainStarted) return;
           drainStarted = true;
-          process.off('SIGINT', onSig);
-          process.off('SIGTERM', onSig);
-          process.off('SIGHUP', onSig);
+          for (const signal of endSignals()) process.off(signal, onSig);
           triggerShutdown();
           const drain = Promise.allSettled([...inflightLines]);
           const timeout = new Promise<void>((r) => {
@@ -630,9 +628,7 @@ export async function handleMcpServeCommand(input: {
           void Promise.race([drain, timeout]).finally(resolveMcp);
         },
       });
-      process.on('SIGINT', onSig);
-      process.on('SIGTERM', onSig);
-      process.on('SIGHUP', onSig);
+      for (const signal of endSignals()) process.on(signal, onSig);
     });
     return 0;
   } finally {

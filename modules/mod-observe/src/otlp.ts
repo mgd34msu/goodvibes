@@ -498,8 +498,10 @@ export class OtlpExporter {
       try {
         dest = await resolveSafeServiceDestination(targetUrl, 'OTLP collector endpoint', {
           ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+          signal: stopSignal,
         });
       } catch (err) {
+        if (stopSignal?.aborted) return { ok: false, error: 'OTLP exporter stopped' };
         return { ok: false, error: this.redactError(err instanceof Error ? err.message : String(err), auth) };
       }
       if (auth && dest.url.protocol === 'http:') {

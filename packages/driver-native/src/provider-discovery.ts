@@ -457,6 +457,7 @@ export async function resolveLiveProviderEndpoint(
       if (willConnect) {
         const dest = await resolveSafeServiceDestination(ep.baseUrl, `Provider endpoint for "${model}"`, {
           ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+          signal,
         });
         const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
         ep = {
@@ -511,7 +512,7 @@ export async function resolveLiveProviderEndpoint(
       const vertexDest = await resolveSafeServiceDestination(
         rawVertexBase,
         'Vertex AI base URL',
-        { ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}) },
+        { ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}), signal },
       );
       const vertexBase = `${vertexDest.url.origin}${vertexDest.url.pathname.replace(/\/$/, '')}`;
       const token = await ctx.vertexAuth.getAccessToken(ep.apiKey, signal);
@@ -563,6 +564,7 @@ export async function resolveLiveProviderEndpoint(
       const session = await ctx.copilotAuth.resolveSession(ep.apiKey, signal);
       const dynamicDest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, {
         requireHttps: true,
+        signal,
       });
       const dynamicBase = `${dynamicDest.url.origin}${dynamicDest.url.pathname.replace(/\/$/, '')}`;
       const isCopilotClaude = /^claude-/i.test(parsed.bareModel);

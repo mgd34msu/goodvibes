@@ -1989,6 +1989,7 @@ export class CalendarStore {
         ? assertSafeServiceBaseUrlResolved(raw, label, {
             preserveTrailingSlash: true,
             ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+            signal: this.disposeController.signal,
           })
         : assertSafeServiceBaseUrl(raw, label, { preserveTrailingSlash: true });
 

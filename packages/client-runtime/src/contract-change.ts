@@ -21,6 +21,7 @@ export interface ContractAttemptState {
   readonly id: string;
   readonly label: string;
   readonly driverId: string;
+  readonly sessionId?: string | undefined;
   readonly summary: string;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
   readonly isPaused?: boolean | undefined;

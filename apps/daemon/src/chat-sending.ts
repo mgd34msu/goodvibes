@@ -10,10 +10,9 @@ import { join } from 'node:path';
 import { isUnknownMethod } from '@goodvibes/client-runtime';
 import { RefusedThereError } from '@goodvibes/client-runtime/other-service';
 import { StoppedError, type RpcCall } from '@goodvibes/contracts';
-import { redactExportText } from '@goodvibes/redaction';
 import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
-import { buildDefaultExportRedactionContext, withKeyedLock } from './auth-principals.ts';
+import { withKeyedLock } from './auth-principals.ts';
 import { MOVE_NOTE, writeChat, type WrittenChat } from './chat-file.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
@@ -239,8 +238,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     const sessions = handoffTree(sink.listSessions(), sessionId);
     const root = sessions[0];
     if (!root) throw new Error(`Session not found: ${sessionId}`);
-    const ctx = buildDefaultExportRedactionContext({ profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [] });
-    const described = await describeHandoffFolders(daemon, sessions, { includeGit, cleanText: (text) => redactExportText(text, ctx) });
+    const described = await describeHandoffFolders(daemon, sessions, { includeGit });
     signal.throwIfAborted();
 
     const kept = await keptHistories(folder);
@@ -288,7 +286,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
       bundles: [...bundles.values()].flat(),
       targetProjectId,
       warnings: [...described.warnings, ...[...packed.values()].flatMap(({ warnings }) => warnings)],
-    }, ctx, lines, { isWhole: false, signal });
+    }, lines, { isWhole: false, signal });
     const left = await other.send([...chat.files, chat.file], { until: until?.(), onSending: (sending: Sending) => show(moving, sending) }).catch((err: unknown) => {
       // It was deleted in the chat in the meantime. The next round goes without it.
       if (err instanceof FileGoneError) return [chat.file];
@@ -307,8 +305,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
 
   /** Sends all of it at once, as far as an earlier version takes it. */
   const sendToOlder = async ({ sessionId, targetProjectId, includeGit }: ChatMove, moving: Moving, other: OtherComputer): Promise<MovedChat> => {
-    const ctx = buildDefaultExportRedactionContext({ profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [] });
-    const { id, body, messageCount, agentCount, warnings, filesWent } = await chatForOlder(daemon, { sessionId, targetProjectId, includeGit, signal: moving.stop.signal }, ctx);
+    const { id, body, messageCount, agentCount, warnings, filesWent } = await chatForOlder(daemon, { sessionId, targetProjectId, includeGit, signal: moving.stop.signal });
     const sha256 = createHash('sha256').update(body).digest('hex');
     moving.isUnderWay = true;
     const remote = await takenIn(moving, other.upload('/api/handoff/upload', body, { 'x-handoff-sha256': sha256 }));

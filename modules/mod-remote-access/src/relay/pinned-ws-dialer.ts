@@ -1,11 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
 import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { redactLocalText } from '@goodvibes/redaction';
-import { isRestrictedHost, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
+import { isRestrictedHost, lookUpName, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   DEFAULT_MAX_RELAY_MESSAGE_BYTES,
   isLoopbackRelayHost,
@@ -949,7 +948,7 @@ export async function connectRelayWebSocket(
     if (net.isIP(bareHost) !== 0) {
       addresses = [bareHost];
     } else {
-      const lookupFn = options.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
+      const lookupFn = options.dnsLookupFn ?? lookUpName;
       const records = await lookupFn(bareHost);
       if (records.length === 0) {
         throw new Error(`Blocked relay loopback host "${bareHost}": DNS resolution returned no addresses`);

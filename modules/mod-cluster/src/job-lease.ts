@@ -1064,10 +1064,9 @@ export class ClusterJobLeaseManager {
     readonly status?: JobLeaseStatus | undefined;
     readonly workerNodeId?: string | undefined;
     readonly sessionId?: string | undefined;
-    readonly limit?: number | undefined;
   }): JobLeaseRecord[] {
     const clauses: string[] = [];
-    const params: (string | number)[] = [];
+    const params: string[] = [];
     if (filter?.status) {
       clauses.push('status = ?');
       params.push(filter.status);
@@ -1081,14 +1080,10 @@ export class ClusterJobLeaseManager {
       params.push(filter.sessionId);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = Math.max(1, Math.min(500, Math.floor(filter?.limit ?? 200)));
-    params.push(limit);
-    const rows = this.db
-      .query<RawJobLeaseRow, (string | number)[]>(
-        `SELECT * FROM mod_cluster_job_leases ${where} ORDER BY updated_at DESC, job_id ASC LIMIT ?`,
-      )
-      .all(...params);
-    return rows.map(rowToJobLeaseRecord);
+    return this.db
+      .query<RawJobLeaseRow, string[]>(`SELECT * FROM mod_cluster_job_leases ${where} ORDER BY updated_at DESC, job_id ASC`)
+      .all(...params)
+      .map(rowToJobLeaseRecord);
   }
 
   /**

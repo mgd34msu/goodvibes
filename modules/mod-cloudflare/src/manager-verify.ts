@@ -169,6 +169,7 @@ export async function verifyOperation(
       if (usePinnedRealSocket || ctx.dnsLookupFn) {
         const dest = await resolveSafePublicDestination(verifiedHealthUrl.toString(), ctx.dnsLookupFn, {
           requireHttps: true,
+          signal,
         });
         if (usePinnedRealSocket) {
           resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {

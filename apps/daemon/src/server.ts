@@ -408,7 +408,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
       isStartNoted: isNoted,
       runningModules: () => runningModules(),
-      onWaiting: sayWaiting,
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
@@ -423,7 +422,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     if (dbPath !== ':memory:') {
       if (isCounted) {
         const noted = bootRollback.notedUndo();
-        const gone = await goBack(dataDir, bootRollback, checkout);
+        const { start } = options;
+        const gone = await goBack(dataDir, bootRollback, checkout, start && ((why, work) => start.mayWait((signal, onWaiting) => {
+          onWaiting();
+          sayWaiting(why);
+          return work(signal);
+        })));
         if (gone !== undefined) throw new BootRollbackTriggeredError(gone);
         if (noted) {
           console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing with this one`);

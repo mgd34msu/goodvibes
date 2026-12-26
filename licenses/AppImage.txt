@@ -1,0 +1,49 @@
+What makes the AppImage start
+=============================
+
+type2-runtime, the first part of the AppImage file, https://github.com/AppImage/type2-runtime
+  Copyright (c) 2004-23 probonopd
+  MIT.txt
+
+It is built with:
+
+libfuse, https://github.com/libfuse/libfuse
+  Copyright (C) 2001-2007 Miklos Szeredi and the contributors
+  LGPL-2.1.txt
+  Your version of it: build type2-runtime with it, as its page describes, and pack the AppImage again with
+  `appimagetool --runtime-file <your runtime>` (https://github.com/AppImage/appimagetool).
+
+musl, https://musl.libc.org
+  Copyright (c) 2005-2020 Rich Felker, et al.
+  MIT.txt
+
+squashfuse, https://github.com/vasi/squashfuse
+  Copyright (c) 2012 Dave Vasilevsky, Phillip Lougher. All rights reserved.
+  BSD-2-Clause.txt
+
+Zstandard, https://github.com/facebook/zstd
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+  BSD-3-Clause.txt
+
+zlib, https://zlib.net
+  (C) 1995-2026 Jean-loup Gailly and Mark Adler
+  Zlib.txt
+
+mimalloc, https://github.com/microsoft/mimalloc
+  Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+  MIT.txt
+
+
+AppRun.wrapped, https://github.com/AppImage/AppImageKit
+  Copyright (c) 2004-20 Simon Peter
+  MIT.txt
+
+AppRun and apprun-hooks, https://github.com/linuxdeploy
+  Copyright 2018-2019 TheAssassin and the linuxdeploy contributors
+  MIT.txt
+
+usr/lib/gstreamer-1.0/libgsttauriasset.so, https://github.com/tauri-apps/tauri-gstreamer-plugin
+  Copyright (c) 2017 - Present Tauri Apps Contributors
+  MIT.txt or Apache-2.0.txt
+  Built with the Rust crates of https://gitlab.freedesktop.org/gstreamer/gstreamer-rs and
+  https://github.com/gtk-rs/gtk-rs-core, by their contributors, under the same licenses.

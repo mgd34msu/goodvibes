@@ -252,7 +252,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'The machines in your Tailscale network, and GoodVibes at an address of its own there',
-    capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveEnable', 'tailscale.serveDisable'],
+    capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveList', 'tailscale.serveEnable', 'tailscale.serveDisable'],
   },
   'mod-cloudflare': {
     id: 'mod-cloudflare',

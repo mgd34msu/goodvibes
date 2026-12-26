@@ -6,26 +6,19 @@ import {
   type HandoffSecurityState,
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
-import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 import { linkSessionLimit, readSessionCeiling, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { isOwnWordsExposure } from './daemon-migrations.ts';
 
-export function toHandoffContextEdits(
-  edits: readonly ContextEditEntry[] | undefined,
-  exportCtx: ExportRedactionContext,
-): HandoffContextEdit[] {
-  if (!edits || edits.length === 0) return [];
+export function toHandoffContextEdits(edits: readonly ContextEditEntry[] = []): HandoffContextEdit[] {
   return edits.map((e, idx) => ({
     type: 'context_edit' as const,
     editId: e.editId,
     ...(e.targetMessageId !== undefined ? { targetMessageId: e.targetMessageId } : {}),
     ...(e.targetIndex !== undefined ? { targetIndex: e.targetIndex } : {}),
     operation: e.operation,
-    ...(e.replacementContent !== undefined
-      ? { replacementContent: redactExportText(e.replacementContent, exportCtx) }
-      : {}),
-    ...(e.reason !== undefined ? { reason: redactExportText(e.reason, exportCtx) } : {}),
+    ...(e.replacementContent !== undefined ? { replacementContent: e.replacementContent } : {}),
+    ...(e.reason !== undefined ? { reason: e.reason } : {}),
     createdAt: e.createdAt,
     sequence: e.sequence ?? idx,
   }));

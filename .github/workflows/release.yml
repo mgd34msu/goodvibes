@@ -283,7 +283,9 @@ jobs:
             os: linux
             arch: x64
             rust_triple: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            # The AppImage brings the libraries of this Ubuntu, but not its C library. On systems with an older one it
+            # doesn't start, so this stays at the oldest Ubuntu that has everything it needs.
+            runner: ubuntu-24.04
             bundles: deb,appimage
           - target: darwin-arm64
             os: darwin
@@ -319,8 +321,36 @@ jobs:
             patchelf \
             libssl-dev \
             pkg-config \
-            file
+            file \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-alsa
           sudo apt-get install -y libappindicator3-dev || true
+
+      # Without plugins WebKit plays nothing. Those of the user's system are made for another version of GStreamer.
+      - name: Choose what the AppImage plays sound and videos with
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FROM=/usr/lib/x86_64-linux-gnu
+          TO="${GITHUB_WORKSPACE}/media-framework"
+          mkdir -p "${TO}/plugins" "${TO}/helpers"
+          cp "${FROM}/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner" "${TO}/helpers/"
+          # What WebKit itself is made of; then WAV, MP3, Opus, Vorbis, FLAC, AAC, VP8, VP9, H.264, H.265 and AV1, in the files
+          # and streams that these come in.
+          for PLUGIN in \
+            coreelements app debugutilsbad gio playback typefindfunctions autodetect alsa pulseaudio \
+            audioconvert audiofx audioresample interleave volume deinterlace subenc videoconvertscale videofilter \
+            apetag audioparsers icydemux id3demux isomp4 matroska ogg opusparse videoparsersbad wavparse \
+            aom flac libav mpg123 opus vorbis vpx
+          do
+            cp "${FROM}/gstreamer-1.0/libgst${PLUGIN}.so" "${TO}/plugins/"
+          done
+          echo "GSTREAMER_PLUGINS_DIR=${TO}/plugins" >> "${GITHUB_ENV}"
+          echo "GSTREAMER_HELPERS_DIR=${TO}/helpers" >> "${GITHUB_ENV}"
 
       - name: Download web-dist artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -361,12 +391,39 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
           NO_STRIP: 'true'
+          CONFIG: >-
+            {
+              "bundle": {
+                "externalBin": ["binaries/goodvibes-daemon"],
+                "resources": { "../../web/dist/licenses/": "licenses/" },
+                "linux": { "appimage": { "bundleMediaFramework": true } }
+              }
+            }
+          APPIMAGE_PARTS: >-
+            {
+              "bundle": {
+                "linux": {
+                  "appimage": {
+                    "files": {
+                      "/usr/lib/GoodVibes/licenses/ubuntu-packages.txt": "target/appimage-parts/ubuntu-packages.txt",
+                      "/usr/share/common-licenses": "target/appimage-parts/common-licenses",
+                      "/usr/share/doc": "target/appimage-parts/doc"
+                    }
+                  }
+                }
+              }
+            }
         run: |
           set -euo pipefail
           cd apps/desktop
-          bunx --bun @tauri-apps/cli@2 build \
-            --bundles "${{ matrix.bundles }}" \
-            --config '{"bundle":{"externalBin":["binaries/goodvibes-daemon"],"resources":{"../../web/dist/licenses/":"licenses/"}}}'
+          bunx --bun @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}" --config "${CONFIG}"
+          if [ "${{ matrix.os }}" = linux ]; then
+            # Which files of Ubuntu the AppImage takes is only known now. It is packed again with their names and licenses.
+            bun ../../scripts/appimage-parts.ts \
+              --collect src-tauri/target/release/bundle/appimage/GoodVibes.AppDir \
+              --out src-tauri/target/appimage-parts
+            bunx --bun @tauri-apps/cli@2 bundle --bundles appimage --config "${CONFIG}" --config "${APPIMAGE_PARTS}"
+          fi
 
       - name: Stage normalized Linux desktop install images
         if: matrix.os == 'linux'
@@ -394,8 +451,10 @@ jobs:
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-daemon"
           test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/LIST.txt"
           test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/desktop-crates.txt"
-          # The system libraries in the AppImage bring their licenses with them.
-          ls "${CHECK_DIR}/squashfs-root/usr/share/doc/" | grep -E '^libwebkit2gtk'
+          # It starts with the C library that the docs name, and the files of Ubuntu in it bring their licenses with them.
+          bun scripts/appimage-parts.ts --check "${CHECK_DIR}/squashfs-root"
+          test -s "${CHECK_DIR}/squashfs-root/usr/lib/gstreamer-1.0/libgstplayback.so"
+          test -x "${CHECK_DIR}/squashfs-root/usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"
           cp "${APPIMAGE_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           chmod 0755 "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           cp "${DEB_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.deb"

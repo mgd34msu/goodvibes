@@ -67,7 +67,7 @@ export async function sendViaSmtp(config: {
   readonly onLastStep?: (() => void | Promise<void>) | undefined;
 }): Promise<{ readonly messageId: string }> {
   const resolved = !config.socketFactory || config.dnsLookupFn
-    ? await resolveSafeMailDestination(config.host, 'SMTP', config.dnsLookupFn)
+    ? await resolveSafeMailDestination(config.host, 'SMTP', config.dnsLookupFn, config.signal)
     : { host: config.host.trim(), addresses: [] as readonly string[] };
   const host = resolved.host;
   const fromAddr = assertNoHeaderInjection(config.from, 'from');

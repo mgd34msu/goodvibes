@@ -98,6 +98,7 @@ export class LinearTrackerService {
       return resolveSafeServiceDestination(safeUrl, 'Linear API URL', {
         preserveTrailingSlash: true,
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeUrl), addresses: [] };

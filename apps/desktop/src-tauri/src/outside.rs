@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "linux")]
+use crate::hosts::ensure_safe_state_dir;
+
 type Environment = HashMap<OsString, OsString>;
 
 /// The AppImage this app came in.
@@ -43,9 +46,39 @@ pub(crate) fn own_app_image() -> Option<&'static AppImage> {
     OWN.get_or_init(|| app_image_of(&std::env::current_exe().ok()?, &std::env::vars_os().collect())).as_ref()
 }
 
+/// The AppImage brings its own plugins for sound and videos. GStreamer starts each one it doesn't know yet, which takes more than
+/// a second for all, and notes them with their place in a file. That is another place each time the AppImage starts, so they get
+/// one that stays. The file is another one than for the programs of the system, which would drop these plugins from it, as this
+/// app theirs. To be called when no other app uses the data folder, and before there are threads.
+#[cfg(target_os = "linux")]
+pub(crate) fn remember_plugins(state_dir: &Path) {
+    let Some(content) = own_app_image().and(std::env::var_os("APPDIR")) else {
+        return;
+    };
+    let cache = state_dir.join("cache");
+    let libraries = cache.join("appimage-lib");
+    let next = cache.join(format!("appimage-lib.{}", std::process::id()));
+    let is_placed = ensure_safe_state_dir(state_dir, "data folder").is_ok()
+        && fs::create_dir_all(&cache).is_ok()
+        && std::os::unix::fs::symlink(Path::new(&content).join("usr/lib"), &next).is_ok()
+        && fs::rename(&next, &libraries).is_ok();
+    if is_placed {
+        for name in ["GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_PATH_1_0"] {
+            std::env::set_var(name, libraries.join("gstreamer-1.0"));
+        }
+    }
+    std::env::set_var("GST_REGISTRY", cache.join("gstreamer.bin"));
+    // The AppImage has "no" there, which starts a program for each plugin.
+    std::env::set_var(GST_REGISTRY_REUSE_PLUGIN_SCANNER, "yes");
+}
+
+const GST_REGISTRY_REUSE_PLUGIN_SCANNER: &str = "GST_REGISTRY_REUSE_PLUGIN_SCANNER";
+
 /// It sets these whatever the user has in them.
-const ITS_NAMES: [&str; 7] =
-    ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "FUSERMOUNT_PROG", "GTK_THEME", "PYTHONDONTWRITEBYTECODE"];
+const ITS_NAMES: [&str; 8] = [
+    "APPIMAGE", "APPDIR", "ARGV0", "OWD", "FUSERMOUNT_PROG", "GTK_THEME", "PYTHONDONTWRITEBYTECODE",
+    GST_REGISTRY_REUSE_PLUGIN_SCANNER,
+];
 /// These can be another one as well: its start script may choose the display, it may have a folder beside it that takes the
 /// place of the user's home, and the shell the script runs in has some of its own.
 #[cfg(unix)]

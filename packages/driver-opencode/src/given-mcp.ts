@@ -4,12 +4,11 @@
  * under names of its own, is kept out of what the others brought, and takes its own away when it closes.
  */
 import { createHash } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
 import { readFileSync, rmSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { doneOrAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { lookUpName, writeFileAtomic } from '@goodvibes/sandbox';
 import { attachableName } from './attached-servers.ts';
 import { BroughtServers } from './brought-servers.ts';
 import { removeTerminal, type TerminalRecord } from './far-gateway.ts';
@@ -50,7 +49,7 @@ function inPlace(servers: readonly DriverMcpServerSpec[], place: number): readon
 async function runsOnThisComputer(address: string): Promise<boolean> {
   const host = new URL(address).hostname.replace(/^\[|\]$/g, '');
   const own = new Set(Object.values(networkInterfaces()).flatMap((all) => (all ?? []).map((entry) => entry.address)));
-  const found = await lookup(host, { all: true }).catch(() => []);
+  const found = await lookUpName(host).catch(() => []);
   return found.some((entry) => own.has(entry.address) || /^(?:127\.|::1$|0\.0\.0\.0$|::$)/.test(entry.address));
 }
 

@@ -25,7 +25,8 @@ export interface SignInStage {
 export type SignInRun = (stage: SignInStage) => Promise<void>;
 
 /** What `work` gives, or the reason of the signal as soon as that is aborted. */
-export async function orAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function orAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
   const aborted = Promise.withResolvers<never>();
   const stop = (): void => aborted.reject(signal.reason);
   if (signal.aborted) stop();

@@ -23,7 +23,10 @@ export function programParams({ driverId, acpAgentId }: ProgramRef): Record<stri
   return { driverId, ...(acpAgentId ? { acpAgentId } : {}) };
 }
 
-/** Hands over the list known now and, when it is due or asked for, the one the program gives. */
+/**
+ * Hands over the list known now and, when it is due or asked for, the one the program gives as soon as it
+ * has started and answered. `forceRefresh` starts a program again that has not answered yet.
+ */
 export async function loadProgramModels(
   call: ProgramRpcCall,
   program: ProgramRef,

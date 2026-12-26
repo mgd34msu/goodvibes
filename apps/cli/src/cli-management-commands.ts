@@ -595,7 +595,10 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError(`Usage: goodvibes drivers models <${programs}|acp:<agent>>`, parsed.output, out, errOut);
       }
       let list: ProgramModels | undefined;
-      await loadPrograms(client, { driverId, acpAgentId: agent }, (next) => { list = next; });
+      await loadPrograms(client, { driverId, acpAgentId: agent }, (next, isAsking) => {
+        list = next;
+        if (isAsking && parsed.output !== 'json') errOut(`Asking ${sanitizeDisplayText(named)} for its models…\n`);
+      });
       if (parsed.output === 'json') { out(`${JSON.stringify(list, null, 2)}\n`); return list?.models.length ? 0 : 1; }
       for (const group of groupProgramModels(list?.models ?? [])) {
         if (group.name) out(`${sanitizeDisplayText(group.name)}:\n`);

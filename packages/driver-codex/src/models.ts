@@ -3,14 +3,12 @@ import { SPEED_OPTION, type ModelChoice } from '@goodvibes/contracts';
 import { isListedModel, thinkingOption, type DriverModelInfo, type ModelOption } from '@goodvibes/driver-core';
 import { list, record, words, type Fields } from './fields.ts';
 
-export type CodexRequest = (method: string, params: Fields, timeoutMs?: number) => Promise<unknown>;
+export type CodexRequest = (method: string, params: Fields) => Promise<unknown>;
 
 /** The option of Codex that says what it does for work on security. */
 export const CYBER_OPTION = 'cyberAccess';
 /** What Codex calls its normal speed. */
 export const STANDARD_TIER = 'default';
-
-const CONFIG_TIMEOUT_MS = 3_000;
 
 /** The id Codex knows a model by: one of its own list as it is, any other without the provider in front. */
 export function normalizeCodexModelId(raw: string): string | undefined {
@@ -29,7 +27,7 @@ export interface CodexOffer {
 
 /** The user's own settings of Codex, with those of a project's folder; undefined when Codex does not say them. */
 export async function readCodexConfig(request: CodexRequest, cwd?: string): Promise<Fields | undefined> {
-  const answer = await request('config/read', cwd === undefined ? {} : { cwd }, CONFIG_TIMEOUT_MS).catch(() => undefined);
+  const answer = await request('config/read', cwd === undefined ? {} : { cwd }).catch(() => undefined);
   return record(record(answer)?.['config']);
 }
 

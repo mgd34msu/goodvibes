@@ -12,7 +12,6 @@ export const CODEX_SIGN_IN_METHODS: ReadonlyArray<SignInMethod & { readonly id: 
   { id: 'api-key', label: 'API key', description: 'An OpenAI API key, billed by use. Codex keeps it.' },
 ];
 
-const START_TIMEOUT_MS = 15_000;
 const CANCEL_TIMEOUT_MS = 5_000;
 
 /** How an account that is not a ChatGPT one signs in. */
@@ -127,7 +126,7 @@ async function signInWithKey(server: CodexAppServer, stage: SignInStage): Promis
     const apiKey = answer.kind === 'form' ? answer.values['apiKey']?.trim() : undefined;
     if (!apiKey) throw new Error('Enter the API key.');
     // What Codex says about a key it refuses can contain the key.
-    await server.request('account/login/start', { type: 'apiKey', apiKey }).catch((err: unknown) => {
+    await orAborted(server.request('account/login/start', { type: 'apiKey', apiKey }), stage.signal).catch((err: unknown) => {
       throw new Error(isTooOld(err) ? CODEX_TOO_OLD : 'Codex did not take this API key.');
     });
   });
@@ -149,7 +148,7 @@ export async function withOwnServer(
     onEnd: () => gone.reject(server.endedError('Codex ended before the sign-in was finished')),
   });
   try {
-    await Promise.race([orAborted(server.initialize(START_TIMEOUT_MS), signal).then(() => work(server)), gone.promise]);
+    await Promise.race([orAborted(server.initialize(), signal).then(() => work(server)), gone.promise]);
   } finally {
     await server.close();
     await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });

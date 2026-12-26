@@ -1196,7 +1196,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         : undefined,
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
-    daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    daemonShutdownAbort.signal.addEventListener('abort', () => {
+      programSetups.dispose();
+      harnessProviderService.dispose();
+    }, { once: true });
     const programServers = new ProgramServers(
       sink,
       drivers,

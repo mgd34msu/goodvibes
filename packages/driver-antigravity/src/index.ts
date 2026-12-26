@@ -30,6 +30,7 @@ import {
   type DriverUsageLimits,
   type FoundProgram,
   type ProgramInstaller,
+  type ProgramQuestion,
   type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import { removeTree } from '@goodvibes/sandbox';
@@ -75,8 +76,6 @@ export { isAntigravityAuthMethod } from './auth.ts';
 export const ANTIGRAVITY_TESTING_NOTE =
   'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
 
-/** It unpacks itself when it starts, which takes some machines more than a minute. */
-const START_LIMIT_MS = 90_000;
 const SILENCE_LIMIT_MS = 15 * 60_000;
 /** `agy` can need this long to end a reply it was told to stop, and is stuck in it after that. */
 const STOP_LIMIT_MS = 15_000;
@@ -363,7 +362,6 @@ export class AntigravityAgentDriver implements AgentDriver {
       spawnContainedImpl,
       extraRoBinds: this.readableFolders(),
       extraRwBinds: [paths.geminiDir],
-      handshakeTimeoutMs: START_LIMIT_MS,
       signInFirst: auth.method,
       beforeFirstPrompt: (stopped) => profileMcpServersSettled(paths.geminiDir, logFile, stopped),
       exitError: (code) => antigravityDiskFull(code, logFile),
@@ -535,18 +533,17 @@ export class AntigravityAgentDriver implements AgentDriver {
   }
 
   /** The models of the account. Only a wish to refresh starts the program for them, and a sign-in that none are known of yet. */
-  async probeModels(options?: { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList> {
-    if (options?.forceRefresh || this.state()?.models.length === 0) {
-      const late = AbortSignal.timeout(START_LIMIT_MS);
+  async probeModels(options: ProgramQuestion & { readonly forceRefresh?: boolean | undefined } = {}): Promise<DriverModelList> {
+    if (options.forceRefresh || this.state()?.models.length === 0) {
       try {
         await this.flows.withAccount(async (signal) => {
           const auth = await this.wantedAuth();
           await this.prepare(auth);
-          const account = await this.readAccount({ auth, signal: AbortSignal.any([signal, late]) });
+          // It unpacks itself when it starts, which takes some machines more than a minute.
+          const account = await this.readAccount({ auth, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal });
           writeAntigravityState(this.paths, { signedIn: true, method: auth.method, ...account });
         });
       } catch (err) {
-        if (late.aborted) throw new AntigravityError(`Antigravity did not list its models within ${START_LIMIT_MS / 1_000} seconds.`);
         const inner = innerError(err);
         if (inner instanceof AcpRequestError && inner.details && !isSignInNeeded(err)) throw new AntigravityError(inner.details);
         throw this.explain(err);

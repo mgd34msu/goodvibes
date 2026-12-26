@@ -10,9 +10,6 @@ import type { DriverTurnUsage } from '@goodvibes/driver-core';
 
 /** What GoodVibes speaks when it is the agent itself. */
 export const ACP_PROTOCOL_VERSION = 1;
-export const ACP_HANDSHAKE_TIMEOUT_MS = 15_000;
-/** A sign-in may have to be finished by a person in a browser. */
-export const ACP_SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 /** JSON-RPC error code an agent answers with when it needs a sign-in. */
 export const ACP_AUTH_REQUIRED_CODE = -32000;
 

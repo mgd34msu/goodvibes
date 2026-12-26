@@ -1268,6 +1268,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
+      programAccounts.noteWhatReferencesAreFor();
     }
     const driversBundle = createDaemonDrivers({
       programAccounts,

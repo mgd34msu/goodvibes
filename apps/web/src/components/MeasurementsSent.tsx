@@ -2,10 +2,11 @@
 import { useState } from 'react';
 import { Download, Send } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { AS_TYPED, Field, WARNING } from './FormField.tsx';
+import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 
 export interface SendingStatus {
@@ -18,6 +19,8 @@ export interface SendingStatus {
   readonly droppedTotal: number;
   readonly lastExportAt?: number | undefined;
   readonly lastError?: string | undefined;
+  /** The address that the stored key is for. Missing without one. */
+  readonly headerIsFor?: string | undefined;
 }
 
 const SPANS_OF_TIME = [[24, 'the last day'], [168, 'the last 7 days'], [720, 'the last 30 days']] as const;
@@ -53,21 +56,29 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
   /** What is typed; as it is stored while that is missing. */
   const [address, setAddress] = useState<string>();
   const [name, setName] = useState<string>();
+  /** What is typed as the key; null removes the stored one. */
+  const [key, setKey] = useState<string | null>();
   const [hours, setHours] = useState<number>(SPANS_OF_TIME[0][0]);
   const { act, isBusy } = useAct(client, onNotify);
   const isOff = isBusy || !isConnected;
   const endpoint = (address ?? status.endpoint).trim();
-  const isChanged = address !== undefined || name !== undefined;
+  const newKey = key === null ? null : key?.trim() || undefined;
+  const isChanged = address !== undefined || name !== undefined || newKey !== undefined;
+  const hasKey = isAtServerOf(endpoint, status.headerIsFor);
+  const keyHelp = status.headerIsFor && endpoint && !hasKey && newKey === undefined
+    ? keyIsForLine(status.headerIsFor)
+    : 'Only if the program asks for one. It is sent as the Authorization header.';
 
   const save = (isOn: boolean, said: string): void => {
     void act(async () => {
       const serviceName = (name ?? status.serviceName).trim();
       const saved = await call('observe.otlp.configure', {
-        enabled: isOn, endpoint, ...(serviceName ? { serviceName } : {}),
+        enabled: isOn, endpoint, ...(serviceName ? { serviceName } : {}), ...(newKey === undefined ? {} : { authorization: newKey }),
       }) as { readonly status: SendingStatus };
       onStatus(saved.status);
       setAddress((now) => (now === address ? undefined : now));
       setName((now) => (now === name ? undefined : now));
+      setKey((now) => (now === key ? undefined : now));
       return said;
     });
   };
@@ -96,6 +107,15 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
           onChange={(event) => setAddress(event.target.value)}
         />
       </Field>
+      <KeyField
+        typed={key ?? ''}
+        isRemoved={key === null}
+        hasKey={hasKey}
+        isRemovable={status.headerIsFor !== undefined && !key}
+        placeholder="Bearer …"
+        help={keyHelp}
+        onChange={(typed, isRemoved) => setKey(isRemoved ? null : typed || undefined)}
+      />
       <Field label="Name it is sent under">
         <input {...AS_TYPED} className="gv-input" value={name ?? status.serviceName} onChange={(event) => setName(event.target.value)} />
       </Field>
@@ -105,7 +125,7 @@ export function MeasurementsSent({ client, call, isConnected, status, onStatus, 
         <button
           type="button"
           className="gv-btn gv-btn-accent"
-          disabled={isOff || !isChanged || (status.enabled && !endpoint)}
+          disabled={isOff || !isChanged || (!endpoint && (status.enabled || Boolean(newKey)))}
           onClick={() => save(status.enabled, 'Saved.')}
         >
           Save

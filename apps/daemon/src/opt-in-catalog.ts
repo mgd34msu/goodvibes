@@ -2005,6 +2005,7 @@ export function createDefaultOptInCatalog(deps: {
           decisionLog: deps.decisionLog,
           getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
           getOtlpAuthHeaderAsync: () => resolveSecretAsync('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+          secretStore: resolvedSecretPort,
           ...(deps.onVolumeAlert ? { onVolumeAlert: deps.onVolumeAlert } : {}),
         },
         deps.onObserveReady,

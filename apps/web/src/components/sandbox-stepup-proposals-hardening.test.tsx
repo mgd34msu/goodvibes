@@ -942,7 +942,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     await act(async () => {
-      clickElement(rootEl.querySelector('[data-plugin-verify="p1"]')!);
+      clickElement(rootEl.querySelector('[data-plugin-verify="plugin:p1"]')!);
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Your Passkey Is Needed');

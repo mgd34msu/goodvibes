@@ -721,7 +721,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         await flushMicrotasks();
       });
     }
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="p1"]');
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="plugin:p1"]');
     expect(verifyBtn).not.toBeNull();
     await act(async () => {
       clickElement(verifyBtn!);

@@ -9,7 +9,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
-import { ConfirmDialog,StepUpVerificationModal } from './Overlays.tsx';
+import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -61,7 +61,7 @@ export interface PluginRuntimeStatusEntry {
 }
 
 /** A plugin and a skill may have the same id. */
-const pluginKeyOf = ({ kind = 'plugin', id }: PluginRuntimeStatusEntry): string => `${kind}:${id}`;
+const pluginKeyOf = ({ kind = 'plugin', id }: Pick<PluginRuntimeStatusEntry, 'id' | 'kind'>): string => `${kind}:${id}`;
 
 export interface PluginStatusResponse {
   readonly allowThirdPartyPlugins?: boolean | undefined;
@@ -553,7 +553,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const cleanId = id.trim();
     if (!cleanId) return;
     const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
-    await runMutating(`trust:${cleanId}:${tier}`, async (reqClient, reqHostGen) => {
+    await runMutating(`trust:${pluginKeyOf({ id: cleanId, kind: validKind })}:${tier}`, async (reqClient, reqHostGen) => {
       const trimmedPem = verifyPubkeyPem.trim();
       const res = await invokeAdminRpc<PluginStatusResponse | undefined>('plugins.trust.set', {
         id: cleanId,
@@ -604,7 +604,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       message: `"${cleanId}" then doesn't run until you choose Limited or Trusted for it again.`,
       confirmLabel: 'Take It Back',
       run: async () => {
-        await runMutating(`revoke:${cleanId}`, async (reqClient, reqHostGen) => {
+        await runMutating(`revoke:${pluginKeyOf({ id: cleanId, kind: validKind })}`, async (reqClient, reqHostGen) => {
           await invokeAdminRpc('plugins.trust.revoke', {
             id: cleanId,
             ...(validKind ? { kind: validKind } : {}),
@@ -616,12 +616,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     });
   };
 
-  const handleVerifyPlugin = async (id: string, kind?: string): Promise<void> => {
+  const handleVerifyPlugin = async (plugin: PluginRuntimeStatusEntry): Promise<void> => {
+    const { id, kind } = plugin;
+    const key = pluginKeyOf(plugin);
     const reqClient = activeClientRef.current;
     const reqHostGen = hostGenRef.current;
     if (!reqClient || !connected) return;
     const validKind = kind && VALID_BUNDLE_KINDS.has(kind) ? kind : undefined;
-    setBusyKey(`verify:${id}`);
+    setBusyKey(`verify:${key}`);
     setError(null);
     try {
       const trimmedPem = verifyPubkeyPem.trim();
@@ -634,12 +636,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       const parsed = normalizePluginVerifyResult(id, res);
       setVerifyResults((prev) => ({
         ...prev,
-        [id]: parsed,
+        [key]: parsed,
       }));
       onNotify(
         parsed.valid
           ? passedLine(id, trimmedPem !== '')
-          :`"${id}" did not pass the check: ${parsed.reason ?? 'its signature is not right'}`,
+          : `"${id}" did not pass the check: ${parsed.reason ?? 'its signature is not right'}`,
         parsed.valid ? 'success' : 'error',
       );
     } catch (err) {
@@ -768,14 +770,14 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
-              const verification = verifyResults[p.id];
               const key = pluginKeyOf(p);
+              const verification = verifyResults[key];
               const isLogOpen = openLogs.has(key);
               const loadAction = pluginLoadAction(p);
               return (
                 <div
                   key={key}
-                  data-plugin-status-row={p.id}
+                  data-plugin-status-row={key}
                   style={{
                     padding: 8,
                     borderRadius: 6,
@@ -788,7 +790,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
                     <div className="gv-row" style={{ gap: 6, flexWrap: 'wrap' }}>
                       <strong>{p.displayName || p.name || p.id}</strong>
-                      {p.version && <span className="gv-pill">v{p.version}</span>}
+                      {p.kind && p.kind !== 'plugin' && <span className="gv-pill">{KIND_NAMES[p.kind] ?? p.kind}</span>}
+                      {p.version &&<span className="gv-pill">v{p.version}</span>}
                       <span className={`gv-pill ${p.state === 'active' ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
                         {pluginStateLabel(p.state)}
                       </span>
@@ -807,9 +810,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       <button
                         type="button"
                         className="gv-btn"
-                        data-plugin-verify={p.id}
+                        data-plugin-verify={key}
                         disabled={!connected || busyKey !== null}
-                        onClick={() => void handleVerifyPlugin(p.id, p.kind)}
+                        onClick={() => void handleVerifyPlugin(p)}
                       >
                         <ShieldCheck size={12} /> Check It
                       </button>
@@ -817,7 +820,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         <button
                           type="button"
                           className="gv-btn gv-btn-accent"
-                          data-plugin-load={p.id}
+                          data-plugin-load={key}
                           disabled={!connected || busyKey !== null}
                           onClick={() => handleLoad(p)}
                         >
@@ -828,7 +831,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
-                          data-plugin-unload={p.id}
+                          data-plugin-unload={key}
                           disabled={!connected || busyKey !== null}
                           onClick={() => handleUnload(p)}
                         >
@@ -843,7 +846,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   )}
                   {verification && (
                     <div
-                      data-plugin-verify-result={p.id}
+                      data-plugin-verify-result={key}
                       className={verification.valid ? 'gv-muted' : 'gv-banner-warn'}
                       style={{ fontSize: 12, overflowWrap: 'anywhere' }}
                     >
@@ -1015,10 +1018,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {trustRecords.map((rec) => {
               const displayTier = rec.effectiveTier ?? rec.tier;
+              const key = pluginKeyOf({ id: rec.pluginName, kind: rec.kind });
               return (
                 <div
-                  key={`${rec.kind ?? 'plugin'}:${rec.pluginName}`}
-                  data-trust-row={rec.pluginName}
+                  key={key}
+                  data-trust-row={key}
                   className="gv-row-between"
                   style={{ padding: 6, borderRadius: 6, border: '1px solid var(--line)', gap: 8, flexWrap: 'wrap' }}
                 >
@@ -1055,7 +1059,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     <button
                       type="button"
                       className="gv-btn gv-btn-danger"
-                      data-trust-revoke={rec.pluginName}
+                      data-trust-revoke={key}
                       disabled={!connected || busyKey !== null}
                       onClick={() => handleRevokeTrust(rec.pluginName, rec.kind)}
                     >

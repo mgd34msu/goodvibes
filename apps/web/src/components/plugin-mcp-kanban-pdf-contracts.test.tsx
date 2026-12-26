@@ -626,8 +626,8 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       await flushMicrotasks();
     });
 
-    expect(rootEl.querySelector('[data-trust-row="my-skill-bundle"]')).not.toBeNull();
-    const revokeBtn = rootEl.querySelector('[data-trust-revoke="my-skill-bundle"]')!;
+    expect(rootEl.querySelector('[data-trust-row="skill:my-skill-bundle"]')).not.toBeNull();
+    const revokeBtn = rootEl.querySelector('[data-trust-revoke="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(revokeBtn);
       await flushMicrotasks();
@@ -639,7 +639,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     });
     expect(client.calls.some((c) => c.method === 'plugins.trust.revoke' && c.params?.['id'] === 'my-skill-bundle' && c.params?.['kind'] === 'skill')).toBe(true);
 
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="my-skill-bundle"]')!;
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(verifyBtn);
       await flushMicrotasks();

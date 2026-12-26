@@ -1367,6 +1367,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
 
   const handleSignOut = useCallback(() => {
     let detachedPool: MultiEnvironmentConnectionPool | null = null;
+    const isSignedInByLink = isSharePage();
     performSignOutReset({
       detachClient: () => {
         cancelAllGlobalStepUps();
@@ -1419,7 +1420,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       onLogoutDone: () => {
         // Only now: signing out takes the link's sign-in as well.
         if (signedOutRef.current) setSharePageState(undefined);
-        forgetShareSignIn();
+        // The browser's own sign-out leaves the link's alone: a tab opened later still joins with it.
+        if (isSignedInByLink) forgetShareSignIn();
         if (detachedPool && !detachedPool.isDisposed) {
           detachedPool.dispose();
         }

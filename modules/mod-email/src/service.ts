@@ -898,14 +898,14 @@ export class EmailService {
   async aboutPdf(attachmentId: string, question: PdfQuestion): Promise<object> {
     const row = this.attachmentRow(attachmentId);
     if (!this.transport?.pdfAnswer) throw new Error('The pages of a PDF cannot be drawn here.');
-    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row), question);
+    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row, Infinity), question);
   }
 
   /** One page of a picture that came with a mail, for a browser that does not show its kind. */
   async pictureToShow(attachmentId: string, page: number): Promise<object> {
     const row = this.attachmentRow(attachmentId);
     if (!this.transport?.pictureAnswer) throw new Error('This kind of picture cannot be read here.');
-    return this.transport.pictureAnswer(row.id, () => this.attachmentBytes(row), page);
+    return this.transport.pictureAnswer(row.id, () => this.attachmentBytes(row, Infinity), page);
   }
 
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {

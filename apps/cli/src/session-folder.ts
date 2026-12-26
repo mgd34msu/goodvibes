@@ -1,6 +1,5 @@
 import { basename } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ShellSnapshot } from '@goodvibes/contracts';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -23,7 +22,7 @@ export function projectToStartIn(client: Pick<GoodVibesClient, 'call'>, folder: 
  */
 export async function placeOnHost(
   client: Pick<GoodVibesClient, 'call'>,
-  { projects, sessions }: Pick<ShellSnapshot, 'projects' | 'sessions'>,
+  { projects, sessions }: Pick<ReturnType<Client['getState']>, 'projects' | 'sessions'>,
   folder: string,
 ): Promise<{ readonly folder: string; readonly isSame: boolean }> {
   const there = await client

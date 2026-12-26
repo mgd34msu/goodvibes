@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
 import { chmod, readdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { removeTree } from './fs-safety.ts';
@@ -13,30 +13,69 @@ import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './path
  */
 const PARTS = ['tmp', 'shm', 'run'] as const;
 
-/** Where the folders of all sessions are. `dataDir` is where GoodVibes keeps its data. */
-const allSessions = (dataDir?: string): string => {
+/** Where GoodVibes keeps its data. */
+const dataFolder = (dataDir?: string): string => {
   const [standIns = ''] = dataDir ? [] : listStandInRoots();
-  return join(dataDir ?? dirname(standIns), 'session-tmp');
+  return dataDir ?? dirname(standIns);
 };
 
+/** Where the folders of all sessions are, and for each session a link with its name that leads to its folder. */
+const allSessions = (dataDir?: string): string => join(dataFolder(dataDir), 'temp');
+
 const nameOf = (sessionId: string): string => encodeURIComponent(sessionId).replaceAll('.', '%2E');
+
+/**
+ * No path to a socket can be longer than 107 bytes, on macOS 103, and programs that make one in their folder for
+ * temporary files count on a short path there. So these folders have short names, and none that a session can have.
+ */
+function newFolder(all: string): string {
+  for (;;) {
+    const name = `.${Math.random().toString(36).slice(2, 6).padEnd(4, '0')}`;
+    try {
+      mkdirSync(join(all, name), { mode: 0o700 });
+      return name;
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && err.code === 'EEXIST')) throw err;
+    }
+  }
+}
+
+function linkedTo(link: string): string | null {
+  try {
+    return readlinkSync(link);
+  } catch {
+    return null;
+  }
+}
 
 /** Makes the folder of a session if it isn't there yet. Undefined where that isn't possible. */
 export function sessionFolder(sessionId: string, dataDir?: string): string | undefined {
   if (!sessionId) return undefined;
   try {
-    const folder = join(allSessions(dataDir), nameOf(sessionId));
-    if (PARTS.every((part) => existsSync(join(folder, part)))) return realpathSync(folder);
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const all = allSessions(dataDir);
+    const link = join(all, nameOf(sessionId));
+    if (PARTS.every((part) => existsSync(join(link, part)))) return realpathSync(link);
+    mkdirSync(all, { recursive: true, mode: 0o700 });
+    let name = linkedTo(link);
+    if (name === null) symlinkSync(name = newFolder(all), link);
+    const folder = join(all, name);
     for (const part of PARTS) {
       mkdirSync(join(folder, part), { recursive: true, mode: 0o700 });
       // Programs expect `/tmp` to look like this. Nobody else gets through the folder above it.
       if (part !== 'run') chmodSync(join(folder, part), 0o1777);
     }
-    return realpathSync(folder);
+    chmodSync(folder, 0o700);
+    return realpathSync(link);
   } catch {
     return undefined;
   }
+}
+
+/** Where the temporary files of a session are, if it has a folder already. */
+export function temporaryFolderOf(sessionId: string, dataDir: string): string | undefined {
+  const all = allSessions(dataDir);
+  const name = sessionId ? linkedTo(join(all, nameOf(sessionId))) : null;
+  return name === null ? undefined : join(all, name, 'tmp');
 }
 
 /** An agent works in the folder of the session that started it, so that each finds what the other says it has put there. */
@@ -68,6 +107,12 @@ export interface SharedTmp {
 const TMP = '/tmp';
 const NS = 1_000_000_000n;
 
+/** What tells an entry in `/tmp` from a later one with its name, as the helper's list has it. */
+function idOf(path: string): string | null {
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` : null;
+}
+
 /** A name from one of the helper's lists. */
 const unescaped = (name: string): string => name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char));
 
@@ -81,6 +126,34 @@ export const sharedTmp = (folder: string): SharedTmp => ({
   poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
   above: join(folder, 'above'),
 });
+
+/** Browsers need the most of the path to a socket for themselves: 48 bytes after the folder for temporary files. */
+const LONGEST_TMP = (process.platform === 'darwin' ? 103 : 107) - 48;
+
+const hasShortPath = (path: string | null, tmp: string): path is string =>
+  path !== null && linkedTo(path) === tmp && lstatSync(path, { throwIfNoEntry: false })?.uid === process.getuid?.();
+
+/**
+ * What programs that don't see it as `/tmp` are told is their folder for temporary files: the one in the folder of the
+ * session, or a link to it in `/tmp` where the home folder has too long a path. The link goes with the session.
+ */
+export function temporaryPath(folder: string): string {
+  const tmp = join(folder, 'tmp');
+  if (Buffer.byteLength(tmp) <= LONGEST_TMP) return tmp;
+  const note = join(folder, 'short');
+  const known = linkedTo(note);
+  if (hasShortPath(known, tmp)) return known;
+  try {
+    const link = join(TMP, `gv-${randomUUID().slice(0, 8)}`);
+    symlinkSync(tmp, link);
+    appendFileSync(sharedTmp(folder).names, `${idOf(link)} ${basename(link)}\n`);
+    if (known !== null) unlinkSync(note);
+    symlinkSync(link, note);
+    return link;
+  } catch {
+    return tmp;
+  }
+}
 
 /**
  * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
@@ -148,20 +221,13 @@ async function removeFromTmp(folder: string): Promise<void> {
     const [, id, name] = /^(\S+) (.+)$/.exec(line) ?? [];
     if (!id || !name) continue;
     const path = join(TMP, unescaped(name));
-    const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    if (st && dirname(path) === TMP && `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` === id) await removeWithContents(path);
+    if (dirname(path) === TMP && idOf(path) === id) await removeWithContents(path);
   }
 }
 
 /** The folders that `links` lead to. */
 const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
-  new Set(links.flatMap((link) => {
-    try {
-      return link.isSymbolicLink() ? [readlinkSync(join(all, link.name))] : [];
-    } catch {
-      return [];
-    }
-  }));
+  new Set(links.flatMap((link) => (link.isSymbolicLink() ? linkedTo(join(all, link.name)) ?? [] : [])));
 
 /** What is being deleted has a name that no session can have. */
 const DISCARDED = '.old-';
@@ -206,21 +272,28 @@ export async function discardFolder(folder: string, dataDir?: string): Promise<v
 /** Deletes the folder of a session that has been deleted, unless an agent it started still has it. */
 export async function removeSessionFolder(sessionId: string, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
-  if (!sessionId || sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) return;
-  const old = moveAway(join(all, nameOf(sessionId)), all);
+  const link = join(all, nameOf(sessionId));
+  const name = sessionId ? linkedTo(link) : null;
+  if (name === null) return;
+  unlinkSync(link);
+  if (sharedBy(all, entriesOf(all)).has(name)) return;
+  const old = moveAway(join(all, name), all);
   if (old) await deleteFolder(old);
 }
 
+/** Something else in GoodVibes' data can have such a folder too, under its own path there. It lasts as long as that. */
+const isOfOther = (name: string, dataDir?: string): boolean => name.includes('%2F') && existsSync(join(dataFolder(dataDir), decodeURIComponent(name)));
+
 /**
  * Deletes the folders that belong to none of the sessions there are. From the call on, a program that starts gets a new
- * one, also under a name that is there from the last time. Returns false when something is still there.
+ * one, also under a name that is there from the last time.
  */
-export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<boolean> {
+export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
   const entries = entriesOf(all);
-  if (entries.length === 0) return true;
+  if (entries.length === 0) return;
   const kept = new Set([...sessionIds()].map(nameOf));
-  const old = entries.filter((entry) => !kept.has(entry.name));
+  const old = entries.filter(({ name }) => !kept.has(name) && !isOfOther(name, dataDir));
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));
   // All of them before the first is deleted: until then this doesn't let anything else run.
   const discarded = old.flatMap(({ name }) => {
@@ -228,10 +301,8 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
     const folder = join(all, name);
     return (name.startsWith(DISCARDED) ? folder : moveAway(folder, all)) ?? [];
   });
-  let isDone = true;
   // One that can't be deleted now is tried again at the next start.
-  for (const folder of discarded) await deleteFolder(folder).catch(() => { isDone = false; });
-  return isDone;
+  for (const folder of discarded) await deleteFolder(folder).catch(() => {});
 }
 
 /** What the commands of a session see of its folder. */

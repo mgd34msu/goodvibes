@@ -13,6 +13,7 @@ import {
   removeTreeSync,
   resolveSafeServiceDestination,
   signalCommand,
+  temporaryPath,
   wasConnectionLost,
   wrapContainedCommand,
   type DnsLookupFn,
@@ -1055,7 +1056,7 @@ export class McpStdioPluginClient extends McpClientBase {
       // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
       if (wrapped.sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
-      const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && join(sessionFolder, 'tmp'));
+      const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
       this.sandboxedWithBwrap = wrapped.sandboxedWithBwrap;
       proc = Bun.spawn([...wrapped.cmd], {
         cwd: this.config.cwd,

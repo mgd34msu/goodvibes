@@ -88,6 +88,10 @@
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"
     },
+    "./ssh-runs": {
+      "types": "./src/ssh-runs.ts",
+      "default": "./src/ssh-runs.ts"
+    },
     "./text-language": {
       "types": "./src/text-language.ts",
       "default": "./src/text-language.ts"

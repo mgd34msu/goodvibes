@@ -1,6 +1,7 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
+  firstChars,
   PERMISSION_MODES,
   type AutonomyLevel,
   type PermissionMode,
@@ -122,10 +123,10 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
         });
         const lines = Array.isArray(invoked?.output) ? invoked.output.map((l) => String(l)).filter(Boolean) : [];
         if (lines.length > 0) {
-          ctx.notify(lines.join(' · ').slice(0, 280), 'success');
+          ctx.notify(firstChars(lines.join(' · '), 280), 'success');
         } else if (invoked?.result !== undefined) {
           const text = typeof invoked.result === 'string' ? invoked.result : JSON.stringify(invoked.result);
-          ctx.notify(text.slice(0, 280), 'success');
+          ctx.notify(firstChars(text, 280), 'success');
         } else {
           ctx.notify(`Ran plugin command /${match.name}`, 'success');
         }

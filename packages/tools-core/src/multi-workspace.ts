@@ -9,8 +9,9 @@ import {
   openInPlace,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { firstChars } from '@goodvibes/contracts';
 import { readableFileText } from './file-text.ts';
-import { isSensitiveWorkspaceFilePath, sliceUtf16SafeStart } from './sensitive-files.ts';
+import { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
@@ -845,7 +846,7 @@ export function expandWorkspaceAtFileMentions(
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      const content = sliceUtf16SafeStart(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
+      const content = firstChars(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
       const safePath = rawRel.replace(/"/g, '&quot;');
       blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
       attachedFiles.push(rawRel);

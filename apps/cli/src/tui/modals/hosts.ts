@@ -113,7 +113,7 @@ export function buildHostsModal(input: {
     : `${input.hosts.length} host${input.hosts.length === 1 ? '' : 's'}`;
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Hosts & Remote Daemons',
+    title: 'Hosts',
     sub,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
@@ -135,33 +135,33 @@ export function buildHostsModal(input: {
       focusedField: 0,
     };
     const formRows: KitRow[] = [
-      { header: 'save host profile (0600 hosts.json)' },
+      { header: 'another computer with GoodVibes' },
       {
-        label: 'Label',
+        label: 'Name',
         right: formatEditableField(f.label, f.focusedField === 0, 'e.g. prod-gpu'),
         selected: f.focusedField === 0,
         hitId: 'host-field:0',
       },
       {
-        label: 'Daemon URL',
+        label: 'Address',
         right: formatEditableField(f.url, f.focusedField === 1, 'wss://host:4878/ws'),
         selected: f.focusedField === 1,
         hitId: 'host-field:1',
       },
       {
-        label: 'Relay URL',
-        right: formatEditableField(f.relayUrl, f.focusedField === 2, 'optional wss://relay...'),
+        label: 'Address of a relay',
+        right: formatEditableField(f.relayUrl, f.focusedField === 2, 'none, or wss://…'),
         selected: f.focusedField === 2,
         hitId: 'host-field:2',
       },
       {
-        label: 'Route Tier',
+        label: 'Reached over',
         right: `◀ ${formatRouteTierBadge(f.routeTier)} ▶`,
         selected: f.focusedField === 3,
         hitId: 'host-field:3',
       },
       {
-        label: 'Default Host',
+        label: 'Default',
         right: `◀ ${f.isDefault ? 'yes' : 'no'} ▶`,
         selected: f.focusedField === 4,
         hitId: 'host-field:4',
@@ -184,12 +184,9 @@ export function buildHostsModal(input: {
       if (detailW >= 12 && detailH >= 4) {
         const p = inset(frame.canvas, listX1 + 3, curTop, detailW, detailH);
         const lines: InsetLine[] = [
-          { text: 'Saved Host Profile', style: { fg: tokens.text, bold: true } },
-          { text: 'Stored in <dataDir>/hosts.json (mode 0600)', style: { fg: tokens.brand } },
+          { text: 'The address begins with wss:// or https://. Only one on this computer may begin with ws:// or http://.', style: { fg: tokens.textMuted } },
           { text: '' },
-          { text: '• Remote hosts require wss:// or https://.', style: { fg: tokens.textMuted } },
-          { text: '• Plaintext ws:// / http:// allowed for loopback only.', style: { fg: tokens.textMuted } },
-          { text: '• Credentials are never saved in plaintext.', style: { fg: tokens.textMuted } },
+          { text: 'It is kept in hosts.json, which only you can read. Keys and passwords do not belong into the address.', style: { fg: tokens.textMuted } },
         ];
         insetLines(frame.canvas, p, p.l, p.top, lines);
       }
@@ -204,13 +201,13 @@ export function buildHostsModal(input: {
     frame,
     frame.top,
     input.query,
-    'Filter hosts by label, id, URL, tier, or power state',
+    'Search the hosts',
     `${filtered.length}/${input.hosts.length} host${input.hosts.length === 1 ? '' : 's'}`,
   );
 
   const bodyTop = Math.min(frame.bottom, frame.top + 2);
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No hosts match. Press Ctrl+N to add a host profile.', muted: true }]
+    ? [{ label: 'No host with this name. Ctrl+N adds one.', muted: true }]
     : filtered.map((h, idx) => {
         const tierBadge = formatRouteTierBadge(h.routeTier);
         const mark = h.active
@@ -251,7 +248,7 @@ export function buildHostsModal(input: {
       const noticeLines: InsetLine[] = [];
       if (input.confirmRemoveId) {
         noticeLines.push(
-          { text: `Remove saved profile "${sanitizeModalInput(input.confirmRemoveId)}"? (y/⏎ confirm · n/esc cancel)`, style: { fg: tokens.warning, bold: true } },
+          { text: `Remove the host "${sanitizeModalInput(input.confirmRemoveId)}"? (y/⏎ remove · n/esc keep)`, style: { fg: tokens.warning, bold: true } },
           { text: '' },
         );
       } else if (input.statusNotice) {
@@ -262,18 +259,18 @@ export function buildHostsModal(input: {
         ...(focused
           ? [
               { text: sanitizeModalInput(focused.label), style: { fg: tokens.text, bold: true } },
-              { text: `${sanitizeModalInput(focused.id)}${focused.active ? ' · active' : ''}${focused.isDefault ? ' · default' : ''}`, style: { fg: focused.active ? tokens.success : tokens.brand } },
+              { text: `${sanitizeModalInput(focused.id)}${focused.active ? ' · in use' : ''}${focused.isDefault ? ' · default' : ''}`, style: { fg: focused.active ? tokens.success : tokens.brand } },
               { text: '' },
-              { text: `URL: ${sanitizeModalInput(focused.url)}`, style: { fg: tokens.textMuted } },
+              { text: `Address: ${sanitizeModalInput(focused.url)}`, style: { fg: tokens.textMuted } },
               ...(focused.relayUrl ? [{ text: `Relay: ${sanitizeModalInput(focused.relayUrl)}`, style: { fg: tokens.textMuted } }] : []),
-              { text: `Route Tier: ${formatRouteTierBadge(focused.routeTier)}`, style: { fg: tokens.textMuted } },
-              { text: `Power State: ${focused.powerState} (${focused.status})`, style: { fg: focused.powerState === 'online' ? tokens.success : tokens.warning } },
+              { text: `Reached over: ${formatRouteTierBadge(focused.routeTier)}`, style: { fg: tokens.textMuted } },
+              { text: `State: ${focused.powerState}${focused.status === focused.powerState ? '' : `, ${focused.status}`}`, style: { fg: focused.powerState === 'online' ? tokens.success : tokens.warning } },
               { text: `Connection: ${sanitizeModalInput(focused.connection)}`, style: { fg: tokens.textFaint } },
-              ...(focused.saved ? [{ text: 'Profile: saved in hosts.json (0600)', style: { fg: tokens.textFaint } }] : []),
-              ...(focused.tokenRef ? [{ text: `Auth Ref: ${sanitizeModalInput(focused.tokenRef)}`, style: { fg: tokens.textFaint } }] : []),
-              ...(input.powerSummary ? [{ text: '' }, { text: `Local Power: ${sanitizeModalInput(input.powerSummary)}`, style: { fg: tokens.textFaint } }] : []),
+              ...(focused.saved ? [{ text: 'You added it. Ctrl+D removes it.', style: { fg: tokens.textFaint } }] : []),
+              ...(focused.tokenRef ? [{ text: `Its key: ${sanitizeModalInput(focused.tokenRef)}`, style: { fg: tokens.textFaint } }] : []),
+              ...(input.powerSummary ? [{ text: '' }, { text: `This computer: ${sanitizeModalInput(input.powerSummary)}`, style: { fg: tokens.textFaint } }] : []),
             ]
-          : [{ text: 'Select a host to switch active daemon, or press Ctrl+N to save a host profile.', style: { fg: tokens.textFaint } }]),
+          : [{ text: 'Enter goes on with the selected host. Ctrl+N adds one.', style: { fg: tokens.textFaint } }]),
       ];
       insetLines(frame.canvas, p, p.l, p.top, detailLines);
     }

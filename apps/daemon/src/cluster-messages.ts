@@ -6,6 +6,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { firstChars } from '@goodvibes/contracts';
 import type { ArrivedMessage, MessageSharing, MessageTaker } from '@goodvibes/mod-channels';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
@@ -413,7 +414,7 @@ export class SharedMessages implements MessageSharing {
   private async offer(nodeId: string, message: ArrivedMessage, place: string): Promise<boolean> {
     const { id, content, isGroup, isDirect, writtenAt } = message;
     const about = {
-      what: 'offer', place, id, sender: message.sender.slice(0, MAX_SENDER_CHARS),
+      what: 'offer', place, id, sender: firstChars(message.sender, MAX_SENDER_CHARS),
       ...(isGroup ? { isGroup } : {}), ...(isDirect ? { isDirect } : {}), ...(writtenAt ? { writtenAt } : {}),
       ...(this.claimed.has(claimKey(place, id)) ? { isClaimed: true } : {}),
     };

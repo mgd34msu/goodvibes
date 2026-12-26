@@ -22,12 +22,14 @@ import {
   hasOsContainmentBackend,
   isPathAtOrInside,
   JoinedOutput,
+  listenForPushes,
   openFolder,
   openInPlace,
   openOrMakeFolder,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
+  removeIfUnfinished,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
@@ -39,6 +41,7 @@ import {
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
+  type GitPush,
   type HeldFolder,
   type ResolvedDestination,
   type SafeRegex,
@@ -52,7 +55,6 @@ import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
   isSensitiveWorkspaceFilePath,
   SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-  sliceUtf16SafeStart,
 } from './sensitive-files.ts';
 import {
   escapesWorkspaceRelative,
@@ -65,7 +67,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
@@ -349,7 +351,7 @@ function shownChange(path: string, before: string, after: string): ToolOutput | 
 const MAX_LABEL_COMMAND_CHARS = 160;
 
 const shortCommand = (command: string): string =>
-  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${command.slice(0, MAX_LABEL_COMMAND_CHARS - 1)}…`);
+  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
@@ -615,6 +617,19 @@ export interface DelegateWaitResponse {
   readonly branchName?: string | undefined;
 }
 
+export interface EndedCommand {
+  readonly sessionId: string;
+  /** As the shell got it. None for code of another language. */
+  readonly text?: string | undefined;
+  readonly folder: string;
+  readonly startedAt: number;
+  readonly isDone: boolean;
+  /** The agent went on meanwhile. */
+  readonly isBackground?: boolean | undefined;
+  /** What every Git of it has pushed. Undefined when that can't be told, see `listenForPushes`. */
+  readonly pushes?: readonly GitPush[] | undefined;
+}
+
 export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
@@ -626,6 +641,8 @@ export function createBuiltinCoreTools(options?: {
   readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  /** Whether somebody wants to hear of a command that starts now, once it has ended. */
+  readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -865,7 +882,8 @@ export function createBuiltinCoreTools(options?: {
   const namesInFolder = async (realPath: string): Promise<string[]> => {
     const folder = openFolder(realPath);
     try {
-      return (await folder.entries()).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
+      return (await folder.entries()).filter((entry) => !removeIfUnfinished(join(realPath, entry.name)))
+        .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
     } finally {
       folder.close();
     }
@@ -1519,6 +1537,7 @@ export function createBuiltinCoreTools(options?: {
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const folder = sessionState.folderOf(ctx.sessionId);
+      const tell = options?.whoWatches?.();
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContainedFn(resolveShellCommandArgv(input.command), {
@@ -1529,6 +1548,7 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.useSandbox ? { sessionFolder: folder } : {}),
+          ...(tell ? { pushesOf: folder } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -1548,6 +1568,10 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const durationMs = Date.now() - startedAt;
+      const isDone = res.exitCode === 0 && !res.timedOut && !res.aborted;
+      if (tell) {
+        void Promise.resolve(res.pushes).then((pushes) => tell({ sessionId: ctx.sessionId, text: input.command, folder: cwd, startedAt, isDone, pushes }));
+      }
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
       const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
       const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
@@ -1560,7 +1584,7 @@ export function createBuiltinCoreTools(options?: {
         {
           cmd: input.command,
           exit_code: res.exitCode,
-          success: res.exitCode === 0 && !res.timedOut && !res.aborted,
+          success: isDone,
           stdout: res.stdout,
           stderr: res.stderr,
           ...(res.wholeStdout ? { stdout_whole: res.wholeStdout } : {}),
@@ -1658,6 +1682,7 @@ export function createBuiltinCoreTools(options?: {
             } catch {
               continue;
             }
+            if (removeIfUnfinished(full)) continue;
             if (matches.length >= limit) {
               truncated = true;
               break;
@@ -1750,7 +1775,7 @@ export function createBuiltinCoreTools(options?: {
       }
       const maxMatches = input.maxMatches ?? 100;
       const formatLine = (l: string): string =>
-        l.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
+        l.length > MAX_GREP_LINE_CHARS ? `${firstChars(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
         const linesOfFiles = new Map<string, readonly string[]>();
@@ -1957,7 +1982,7 @@ export function createBuiltinCoreTools(options?: {
       maxResults: z.number().int().min(1).max(15).optional(),
     }),
     describeActivity(input) {
-      return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
+      return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'web_search tool input');
@@ -2249,7 +2274,7 @@ export function createBuiltinCoreTools(options?: {
               .map((line, i) => ({ line: line.trim(), num: i + 1 }))
               .filter((l) => SYMBOL_LINE_RE.test(l.line))
               .slice(0, 12)
-              .map((l) => `  L${l.num}: ${l.line.slice(0, 100)}`);
+              .map((l) => `  L${l.num}: ${firstChars(l.line, 100)}`);
             entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
             if (entries.length >= maxFiles) return;
           }
@@ -2461,7 +2486,9 @@ export function createBuiltinCoreTools(options?: {
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
       const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
+      const tell = options?.whoWatches?.();
       let release: (() => readonly string[]) | undefined;
+      let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
@@ -2480,9 +2507,11 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
+        const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+        hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
         proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
+          env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
@@ -2490,6 +2519,7 @@ export function createBuiltinCoreTools(options?: {
         }));
       } catch (err) {
         release?.();
+        void hearPushes?.();
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -2532,6 +2562,10 @@ export function createBuiltinCoreTools(options?: {
         }, 250);
         unrefTimer(drainGraceTimer);
         const newFileNotes = release?.() ?? [];
+        if (tell) {
+          const { sessionId, command: text, cwd: started, startedAt } = rec;
+          void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
+        }
         try {
           await drainPromise;
         } finally {
@@ -2585,7 +2619,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${input.title.slice(0, 64)}`,
+        label: `Delegating subagent: ${firstChars(input.title, 64)}`,
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },
@@ -2662,6 +2696,19 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const plainReplTool = createReplTool(sessionState.replHistory, sessionState.folderOf);
+  const replTool: typeof plainReplTool = {
+    ...plainReplTool,
+    async execute(input, ctx) {
+      const tell = options?.whoWatches?.();
+      const startedAt = Date.now();
+      const res = await plainReplTool.execute(input, ctx);
+      // The code can have started programs.
+      tell?.({ sessionId: ctx.sessionId, folder: ctx.workspaceRoot, startedAt, isDone: res.ok });
+      return res;
+    },
+  };
+
   const coreTools: CoreToolDefinition[] = [
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
@@ -2677,7 +2724,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
-    createReplTool(sessionState.replHistory, sessionState.folderOf),
+    replTool,
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];

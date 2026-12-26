@@ -1,4 +1,5 @@
 import { spokenText } from './spoken-text.ts';
+import { cutAt } from './text-piece.ts';
 
 /** Short enough that the first sound comes soon, long enough to make the next part while this one plays. */
 const PART_CHARS = 600;
@@ -31,9 +32,7 @@ function endOfPart(text: string, { maxChars, maxSentences, longestWord }: PartSi
     end = after;
   }
   end ||= text.length;
-  if (end <= longestWord) return end;
-  // Not between the halves of a sign
-  return /[\uD800-\uDBFF]/.test(text[longestWord - 1]!) ? longestWord - 1 : longestWord;
+  return end <= longestWord ? end : cutAt(text, longestWord);
 }
 
 function partsOf(text: string, sizes: PartSizes): string[] {

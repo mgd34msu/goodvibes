@@ -388,7 +388,7 @@ describe('intake journal and worktree', () => {
 
     ctrl!.feedInput('\x0b'); // Ctrl+K opens Command Palette
     await flushMicrotasks();
-    ctrl!.feedInput('Switch Session');
+    ctrl!.feedInput('Chats');
     ctrl!.feedInput('\r'); // open session picker
     await flushMicrotasks();
     ctrl!.feedInput('Beta Empty');

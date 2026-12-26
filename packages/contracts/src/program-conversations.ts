@@ -1,4 +1,5 @@
 import type { DriverId } from './programs.ts';
+import { firstChars } from './text-piece.ts';
 
 /**
  * The conversations other programs keep themselves, as the user picks from them to import some.
@@ -74,5 +75,5 @@ export const UNTITLED_CONVERSATION = 'Untitled conversation';
 /** The first line of a text that says something, at the length of a title. */
 export function titleFrom(text: string, maxChars = 100): string {
   const line = text.split('\n').map((l) => l.replace(/\s+/g, ' ').trim()).find(Boolean) ?? '';
-  return line.length <= maxChars ? line : `${line.slice(0, maxChars - 1).trimEnd()}…`;
+  return line.length <= maxChars ? line : `${firstChars(line, maxChars - 1).trimEnd()}…`;
 }

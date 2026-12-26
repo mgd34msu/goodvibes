@@ -72,7 +72,7 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 
 Inside the TUI:
 - `/login` or `/providers` — sign in to OpenAI ChatGPT/Codex (PKCE OAuth), GitHub Copilot (Device Flow), Claude Code, or configure any of the 54 built-in providers
-- `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `multi-provider synthetic`, `models`), and persisted default selection
+- `/model` — provider-first picker with live `models.dev` refresh, separated search (`providers`, `several providers`, `models`), and persisted default selection
 - `/settings` — configure Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System
 - `Ctrl+K` — Command Palette · `Shift+Tab` — cycle Autonomy · `Ctrl+O` — Fleet & Agents pane · `/hosts` — switch daemon hosts
 

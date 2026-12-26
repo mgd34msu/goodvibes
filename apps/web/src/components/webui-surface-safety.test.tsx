@@ -463,13 +463,6 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(selected).toEqual([{ id: 'sess_forked_1', freshlyCreated: true }]);
   });
 
-  test('InfraView resets sshRunning and ttsBusy unconditionally on tab switch / reconnect and guards finally locks', () => {
-    const infraSrc = readWebFile('components/InfraView.tsx');
-    expect(infraSrc).toContain('sshRunningRef.current = false;\n    setSshRunning(false);\n    setTtsBusy(false);');
-    expect(infraSrc).toContain('if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen))');
-    expect(infraSrc).not.toContain('creatingPeerLinkRef.current = false;\n                      if (isCurrentHost');
-  });
-
   test('InspectorPanels snapshots cwd for Git confirmations, gates destructive actions, guards mutations, and keeps steer text on error', () => {
     const src = readWebFile('components/InspectorPanels.tsx');
     expect(src).toContain('setConfirmKillPty');

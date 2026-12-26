@@ -88,6 +88,20 @@ export const ONBOARDING_TOPICS = [
 
 export type OnboardingTopic = (typeof ONBOARDING_TOPICS)[number];
 
+const TOPIC_NAMES: Readonly<Record<OnboardingTopic, string>> = {
+  model: 'Model',
+  'sign-in': 'Sign-in',
+  'chat-apps': 'Channels',
+  cloudflare: 'Cloudflare',
+  safety: 'Autonomy',
+  memory: 'Memory',
+  telemetry: 'Measurements',
+  automation: 'Schedules',
+  'devices-voice': 'Devices and voice',
+  'provider-behaviour': 'Reasoning',
+  advanced: 'More',
+};
+
 export type OnboardingFieldKind =
   | 'checklist' | 'radio' | 'action' | 'text' | 'masked' | 'modelPicker' | 'acknowledgement' | 'status';
 
@@ -116,8 +130,8 @@ export function buildOnboardingWizardModal(input: {
   const focused = input.fields[clamped];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'GoodVibes Onboarding & Setup',
-    crumbs: [input.topic],
+    title: 'Setup',
+    crumbs: [TOPIC_NAMES[input.topic]],
     sub: `${topicIdx + 1}/${ONBOARDING_TOPICS.length}`,
     hints: [['↑↓', 'field'], ['←→', 'topic'], ['⏎', 'edit'], ['ctrl+s', 'save'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
@@ -131,8 +145,8 @@ export function buildOnboardingWizardModal(input: {
     if (f.kind === 'checklist' || f.kind === 'acknowledgement') displayVal = f.value ? '● on' : '○ off';
     else if (f.kind === 'radio') displayVal = f.value ? '◉' : '○';
     else if (f.kind === 'action') displayVal = '▶';
-    else if (f.kind === 'masked') displayVal = f.value ? '••••••••' : '(unset)';
-    else displayVal = sanitizeModalInput(String(f.value || '(unset)'));
+    else if (f.kind === 'masked') displayVal = f.value ? '••••••••' : 'none';
+    else displayVal = sanitizeModalInput(String(f.value || 'none'));
     return {
       mark: f.dirty ? '◇' : undefined,
       markFg: tokens.warning,
@@ -148,7 +162,7 @@ export function buildOnboardingWizardModal(input: {
     const railW = 22;
     const railX1 = frame.l + railW - 1;
     const topicRows: KitRow[] = ONBOARDING_TOPICS.map((t, idx) => ({
-      label: t,
+      label: TOPIC_NAMES[t],
       current: idx === topicIdx,
       mark: idx === topicIdx ? '▸' : undefined,
       markFg: tokens.brand,
@@ -369,7 +383,7 @@ export function buildSettingsModal(input: {
   const effectiveFocusRegion = showSidebar ? focusRegion : 'rows';
   const bodyTop = frame.top + 2;
   const rowItems: KitRow[] = filtered.length === 0
-    ? [{ label: 'No settings match this query.', muted: true }]
+    ? [{ label: 'No setting has these words.', muted: true }]
     : filtered.map((entry, idx) => {
         const isOn = entry.value === 'on' || entry.value === 'enabled';
         const isOff = entry.value === 'off' || entry.value === 'disabled';
@@ -491,7 +505,7 @@ export function buildSettingsModal(input: {
           frame.canvas.put(
             p.l + mw + 2,
             y,
-            clipText(`${usedTok.toLocaleString()} / ${live.contextWindow.toLocaleString()} tok (${Math.round(frac * 100)}%)`, Math.max(1, p.r - (p.l + mw + 2) + 1)),
+            clipText(`${usedTok.toLocaleString()} / ${live.contextWindow.toLocaleString()} tokens (${Math.round(frac * 100)}%)`, Math.max(1, p.r - (p.l + mw + 2) + 1)),
             { fg: tokens.text, bold: true, bg: p.bg },
           );
           y += 2;
@@ -508,21 +522,21 @@ export function buildSettingsModal(input: {
         } else if (focused?.id === 'open:changes' && live && y <= p.bottom) {
           showedWidget = true;
           const summary = live.gitBranch
-            ? `branch ${live.gitBranch}${live.gitDirty ? ' (modified)' : ' (clean)'}`
-            : 'no git repository detected';
+            ? `Branch ${live.gitBranch}, ${live.gitDirty ? 'with changes that are not committed' : 'everything committed'}`
+            : 'This folder is not in a Git repository.';
           frame.canvas.put(p.l, y, clipText(summary, p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:sessions' && typeof live?.sessionCount === 'number' && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `${live.sessionCount} active session${live.sessionCount === 1 ? '' : 's'} in daemon`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `${live.sessionCount} chat${live.sessionCount === 1 ? '' : 's'}`, { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:mcp' && live?.mcpServerCount !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Configured MCP servers: ${live.mcpServerCount}`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `${live.mcpServerCount} MCP server${live.mcpServerCount === 1 ? '' : 's'}`, { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:modules' && live?.modulesTotal !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Opt-in modules: ${live.modulesEnabled ?? 0}/${live.modulesTotal} enabled`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `${live.modulesEnabled ?? 0} of ${live.modulesTotal} modules are on`, { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:setup' && live && y <= p.bottom) {
           const summary = [live.version ? `GoodVibes ${live.version}` : '', live.connectionLabel ?? ''].filter(Boolean).join(' · ');
@@ -539,7 +553,7 @@ export function buildSettingsModal(input: {
           insetLines(frame.canvas, p, p.l, y, [
             ...(!showedWidget && !input.statusNotice ? [{ text: focused.label, style: { fg: tokens.text, bold: true } }] : []),
             { text: focusedDesc, style: { fg: tokens.textMuted } },
-            ...(focused.settingKey ? [{ text: `Key: ${focused.settingKey} · Current: ${focused.value}`, style: { fg: tokens.textFaint } }] : []),
+            ...(focused.settingKey ? [{ text: `Its key: ${focused.settingKey}`, style: { fg: tokens.textFaint } }] : []),
           ]);
         }
       }
@@ -631,7 +645,7 @@ export function buildAutonomyModal(input: {
   const rows: KitRow[] = AUTONOMY_LEVEL_SPECS.map((spec, idx) => ({
     label: spec.label,
     right: spec.level === input.currentLevel
-      ? 'active'
+      ? 'in use'
       : (spec.level === 'medium' || spec.level === 'high')
         ? 'decision model'
         : undefined,
@@ -651,7 +665,7 @@ export function buildAutonomyModal(input: {
     const lines: InsetLine[] = [
       { text: focused.label, style: { fg: stopColors[clamped] ?? tokens.brand, bold: true } },
       ...(input.confirmingYolo
-        ? [{ text: '▲ Confirm YOLO! Press Enter again to auto-approve all actions (hard floor still enforced), or Esc to cancel.', style: { fg: tokens.error, bold: true } }]
+        ? [{ text: '▲ Press Enter again to confirm YOLO!, or Esc to leave it. Then you are only asked about purchases. Commands that never run stay refused.', style: { fg: tokens.error, bold: true } }]
         : []),
       { text: focused.description, style: { fg: tokens.text } },
       ...(modelLine ? [{ text: '' }, { text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
@@ -713,8 +727,8 @@ export function buildThemePickerModal(input: {
   const focused = input.themes[clamped];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Theme Picker',
-    sub: `${input.themes.length} themes · live preview`,
+    title: 'Themes',
+    sub: `${input.themes.length} themes`,
     hints: [['↑↓', 'preview'], ['⏎', 'apply'], ['esc', 'revert']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
@@ -734,7 +748,7 @@ export function buildThemePickerModal(input: {
         { text: '  ' },
         { text: t.name },
       ],
-      right: t.id === input.activeThemeId ? 'active' : t.id,
+      right: t.id === input.activeThemeId ? 'in use' : t.id,
       rightFg: t.id === input.activeThemeId ? tokens.success : tokens.textFaint,
       selected: idx === clamped,
       current: t.id === input.activeThemeId,

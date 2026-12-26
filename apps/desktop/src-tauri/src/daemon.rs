@@ -375,8 +375,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
             let mut cmd = Command::new(&bun);
-            // Bun would otherwise read the `.env` of whatever folder it is started in.
-            cmd.arg("--no-env-file");
+            // `whole-checkout.ts` says what Bun would otherwise read in the folder it is started in.
+            cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);
             let label = format!("{} {}", bun.display(), entry.display());
             if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {

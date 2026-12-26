@@ -15,7 +15,7 @@ import {
   PERMISSION_OPTIONS,
   type AcpPermissionOption,
 } from './protocol.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Full bidirectional ACP Agent / Server host (`goodvibes acp`) lifted from
@@ -105,7 +105,7 @@ const MAX_ACP_HOST_ERROR_CHARS = 512;
 
 function sanitizeDriverErrorText(raw: unknown): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
-  return str.length <= MAX_ACP_HOST_ERROR_CHARS ? str : `${str.slice(0, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
+  return str.length <= MAX_ACP_HOST_ERROR_CHARS ? str : `${firstChars(str, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
 }
 
 const FORBIDDEN_RECORD_KEYS = FORBIDDEN_MCP_RECORD_KEYS;

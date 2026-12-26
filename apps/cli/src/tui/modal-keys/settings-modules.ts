@@ -1,3 +1,4 @@
+import { nameOfProgram } from '@goodvibes/client-runtime';
 import {
   acpSelection,
   AUTONOMY_LEVELS,
@@ -25,7 +26,7 @@ import { isSearching, readMoreFound, searchMessages, shownSessions } from '../fo
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
-import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
+import { MODULE_SWITCH_OVER_SSH, moduleBehind, PROGRAM_OVER_SSH, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
@@ -72,13 +73,20 @@ export function activateSettingsEntry(
   if (entry.kind === 'action') {
     const target = entry.id.slice('open:'.length) as WorkspaceModalKind;
     void actions.openWorkspaceModal(target).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
   }
   if (entry.kind === 'info') {
-    wm.statusNotice = 'Edit this setting inside the Onboarding & Setup Wizard (System → Onboarding & Setup Wizard)';
-    actions.renderNow();
+    void actions.openWorkspaceModal('setup').then(() => {
+      const setup = tui.activeWorkspaceModal;
+      if (setup?.kind !== 'setup' || !entry.settingKey) return;
+      const topic = ONBOARDING_TOPICS.findIndex((name) => setup.fieldsByTopic[name]?.some(({ id }) => id === entry.settingKey));
+      if (topic < 0) return;
+      setup.topicIndex = topic;
+      setup.selectedIndex = Math.max(0, setup.fieldsByTopic[ONBOARDING_TOPICS[topic]!]?.findIndex(({ id }) => id === entry.settingKey) ?? 0);
+      actions.renderNow();
+    });
     return;
   }
   const hostGen = tui.hostGen;
@@ -110,7 +118,7 @@ export function activateSettingsEntry(
         if (rawIdx >= 0) wm.entries[rawIdx] = entry;
         if (entry.id === 'toggle:showThinking') setReplyDetails(tui, prevShowThinking, tui.showUsage);
         if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, prevShowUsage);
-        tellOutcome(tui, actions, wm, failedNotice, `Setting error: ${err instanceof Error ? err.message : String(err)}`);
+        tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
       });
     actions.renderNow();
     return;
@@ -122,12 +130,12 @@ export function activateSettingsEntry(
       if (delta < 0) {
         if (wm.pendingYoloConfirm) {
           wm.pendingYoloConfirm = false;
-          wm.statusNotice = 'Cancelled YOLO! confirmation';
+          wm.statusNotice = 'Nothing changed';
           actions.renderNow();
           return;
         }
         if (curIdx === 0) {
-          wm.statusNotice = `${entry.label}: off (already at minimum)`;
+          wm.statusNotice = `${entry.label}: off, the lowest level`;
           actions.renderNow();
           return;
         }
@@ -139,7 +147,7 @@ export function activateSettingsEntry(
       if (nextLvl === 'yolo' && !wm.pendingYoloConfirm) {
         wm.pendingYoloConfirm = true;
         tui.onePress.spend(PRESS_AGAIN_MS);
-        wm.statusNotice = 'Press Enter/→ again to confirm YOLO! (← to cancel; hard floor still enforced)';
+        wm.statusNotice = 'Press Enter or → again to confirm YOLO!, or ← to leave it. Commands that never run stay refused.';
         actions.renderNow();
         return;
       }
@@ -164,14 +172,14 @@ export function activateSettingsEntry(
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.syncSpinner();
-          tellOutcome(tui, actions, wm, failedNotice, `Autonomy error: ${err instanceof Error ? err.message : String(err)}`);
+          tellOutcome(tui, actions, wm, failedNotice, `The autonomy level could not be changed: ${err instanceof Error ? err.message : String(err)}`);
         });
       actions.renderNow();
       return;
     }
     const nextChoice = entry.choices[(curIdx + delta + entry.choices.length) % entry.choices.length]!;
     if (entry.id === 'cycle:driver' && tui.deps.sshActive && nextChoice !== 'native') {
-      wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
+      wm.statusNotice = failedNotice(PROGRAM_OVER_SSH);
       actions.renderNow();
       return;
     }
@@ -185,13 +193,13 @@ export function activateSettingsEntry(
       void tui.client.call('settings.set', { key: 'display.theme', value: nextChoice })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          tellOutcome(tui, actions, wm, doneNotice, `Theme set to "${nextChoice}"`);
+          tellOutcome(tui, actions, wm, doneNotice, `${entry.label}: ${nextChoice}`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.setThemeId(prevThemeId);
-          tellOutcome(tui, actions, wm, failedNotice, `Theme error: ${err instanceof Error ? err.message : String(err)}`);
+          tellOutcome(tui, actions, wm, failedNotice, `The theme could not be changed: ${err instanceof Error ? err.message : String(err)}`);
         });
     } else if (entry.id === 'cycle:driver') {
       const targetSessionId = wm.sessionId ?? tui.activeSessionId;
@@ -199,12 +207,12 @@ export function activateSettingsEntry(
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           void tui.client.call('settings.set', { key: 'drivers.default', value: nextChoice }).catch(() => {});
-          tellOutcome(tui, actions, wm, doneNotice, `Driver set to "${nextChoice}"`);
+          tellOutcome(tui, actions, wm, doneNotice, `This chat now uses ${nameOfProgram(nextChoice as DriverId)}`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `Driver error: ${err instanceof Error ? err.message : String(err)}`);
+          tellOutcome(tui, actions, wm, failedNotice, `This chat could not be switched to ${nameOfProgram(nextChoice as DriverId)}: ${err instanceof Error ? err.message : String(err)}`);
         });
     } else if (entry.settingKey) {
       const parsedVal =
@@ -219,7 +227,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          tellOutcome(tui, actions, wm, failedNotice, `Setting error: ${err instanceof Error ? err.message : String(err)}`);
+          tellOutcome(tui, actions, wm, failedNotice, `${entry.label} could not be changed: ${err instanceof Error ? err.message : String(err)}`);
         });
     }
     actions.renderNow();
@@ -233,7 +241,7 @@ export function toggleModuleEntry(
   picked: ModuleModalEntry,
 ): void {
   if (tui.deps.sshActive) {
-    tellOutcome(tui, actions, wm, failedNotice, 'Opt-in modules cannot be enabled or disabled while --ssh remote-only isolation is active.');
+    tellOutcome(tui, actions, wm, failedNotice, MODULE_SWITCH_OVER_SSH);
     return;
   }
   const hostGen = tui.hostGen;
@@ -241,17 +249,17 @@ export function toggleModuleEntry(
   const nextEnabled = !picked.enabled;
   const rawIdx = wm.modules.findIndex((m) => m.id === picked.id);
   if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled, bootError: undefined };
-  wm.statusNotice = `${nextEnabled ? 'Enabling' : 'Disabling'} ${picked.id}…`;
+  wm.statusNotice = `Switching ${picked.id} ${nextEnabled ? 'on' : 'off'}…`;
   actions.renderNow();
   void tui.client.call('modules.setEnabled', { moduleId: picked.id, enabled: nextEnabled })
     .then(() => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
-      tellOutcome(tui, actions, wm, doneNotice, `${nextEnabled ? 'Enabled' : 'Disabled'} module "${picked.id}"`);
+      tellOutcome(tui, actions, wm, doneNotice, `Switched ${picked.id} ${nextEnabled ? 'on' : 'off'}`);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
       if (rawIdx >= 0) wm.modules[rawIdx] = picked;
-      tellOutcome(tui, actions, wm, failedNotice, `Module error: ${err instanceof Error ? err.message : String(err)}`);
+      tellOutcome(tui, actions, wm, failedNotice, `${picked.id} could not be switched ${nextEnabled ? 'on' : 'off'}: ${err instanceof Error ? err.message : String(err)}`);
     });
 }
 
@@ -451,6 +459,35 @@ export function handleThemeModalKey(
   return;
 }
 
+/** Opens a chat of the list. With `--ssh` only those GoodVibes answers itself can be opened. */
+export function goToListedChat(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  chat: { readonly id: string; readonly title: string; readonly driverId: string },
+): void {
+  if (tui.deps.sshActive && chat.driverId !== 'native') {
+    actions.setTransientStatus(PROGRAM_OVER_SSH);
+    return;
+  }
+  actions.closeModal(null);
+  const hostGen = tui.hostGen;
+  const switchGen = ++tui.sessionSwitchGen;
+  const isPast = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
+  void tui.client.loadSessionDetail(chat.id).then((detail) => {
+    if (isPast()) return;
+    if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
+      actions.setTransientStatus(PROGRAM_OVER_SSH);
+      return;
+    }
+    tui.activeModeOverride = undefined;
+    actions.setSessionId(chat.id);
+    actions.setTransientStatus(`Switched to "${chat.title}"`);
+  }).catch((err) => {
+    if (isPast()) return;
+    actions.setTransientStatus(`"${chat.title}" could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
+
 export function handleSessionsModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -487,7 +524,7 @@ export function handleSessionsModalKey(
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
     void actions.executeSlashLine('/new').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`New session error: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(`The new chat could not be opened: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
   }
@@ -497,29 +534,8 @@ export function handleSessionsModalKey(
   }
   if (nav === 'choose') {
     const picked = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
-    if (!picked && isSearching(wm)) return;
-    if (picked && tui.deps.sshActive && picked.driverId !== 'native') {
-      actions.setTransientStatus(`Refused switching to "${picked.title}" (driver "${picked.driverId}") while --ssh is active`);
-      return;
-    }
-    actions.closeModal(null);
-    if (picked) {
-      const hostGen = tui.hostGen;
-      const switchGen = ++tui.sessionSwitchGen;
-      void tui.client.loadSessionDetail(picked.id).then((detail) => {
-        if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-        if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
-          actions.setTransientStatus(`Refused switching to "${picked.title}" while --ssh is active (non-native or unknown driver)`);
-          return;
-        }
-        tui.activeModeOverride = undefined;
-        actions.setSessionId(picked.id);
-        actions.setTransientStatus(`Switched to "${picked.title}"`);
-      }).catch((err) => {
-        if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-        actions.setTransientStatus(`Switch session error: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    }
+    if (picked) goToListedChat(tui, actions, picked);
+    else if (!isSearching(wm)) actions.closeModal(null);
     return;
   }
   if (ev.char && !ev.ctrl && !ev.alt) search(wm.query + ev.char);
@@ -625,7 +641,7 @@ export function handleOnboardingModalKey(
         const next = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
         fields[wm.selectedIndex] = { ...f, value: next, dirty: true, validationError: undefined };
         if (next === 'yolo') {
-          actions.setTransientStatus('YOLO! selected — saving will require pressing Ctrl+S twice to confirm.');
+          actions.setTransientStatus('YOLO! has to be confirmed: press Ctrl+S twice to save it.');
         }
       } else if (f.id === 'driver') {
         const allowed: readonly DriverId[] = tui.deps.sshActive
@@ -692,39 +708,39 @@ export function handleOnboardingModalKey(
         if (f.id === 'driver') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!allowedDrivers.includes(val as DriverId)) {
-            validationError = `Invalid driver "${val}". Allowed: ${allowedDrivers.join(', ')}`;
+            validationError = tui.deps.sshActive ? PROGRAM_OVER_SSH : `There is no program "${val}". There are: ${allowedDrivers.join(', ')}`;
           }
         } else if (f.id === 'autonomy') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!parseAutonomyLevel(val)) {
-            validationError = `Invalid autonomy "${val}". Allowed: ${AUTONOMY_LEVELS.join(', ')}`;
+            validationError = `There is no level "${val}". There are: ${AUTONOMY_LEVELS.join(', ')}`;
           }
         } else if (f.id === 'model.reasoningEffort') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!REASONING_EFFORTS.includes(val as (typeof REASONING_EFFORTS)[number])) {
-            validationError = `Invalid reasoning effort "${val}". Allowed: ${REASONING_EFFORTS.join(', ')}`;
+            validationError = `There is no reasoning effort "${val}". There are: ${REASONING_EFFORTS.join(', ')}`;
           }
         } else if (f.id === 'context.autoCompactThreshold') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           const num = Number(val);
           if (!/^\d+$/.test(val) || !Number.isInteger(num) || num < 1 || num > 100) {
-            validationError = `Invalid auto-compact threshold "${val}". Enter an integer percentage from 1 to 100.`;
+            validationError = 'It needs a whole number from 1 to 100.';
           }
         } else if (f.id === 'agent.maxToolRounds') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           const num = Number(val);
-          if (!/^\d+$/.test(val) || !Number.isInteger(num) || num < 0 || num > 1000) {
-            validationError = `Invalid max tool rounds "${val}". Enter 0 for unlimited or an integer from 1 to 1000.`;
+          if (!/^\d+$/.test(val) || !Number.isSafeInteger(num)) {
+            validationError = 'It needs a whole number, or 0 for as many as a reply needs.';
           }
         } else if (f.id === 'theme') {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!allowedThemes.includes(val)) {
-            validationError = `Invalid theme "${val}". Allowed: ${allowedThemes.join(', ')}`;
+            validationError = `There is no theme "${val}". There are: ${allowedThemes.join(', ')}`;
           }
         } else if (f.id === SIGN_IN_SETTING) {
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!SIGN_IN_PROVIDERS.some((name) => name === val)) {
-            validationError = `Unknown provider "${val}". Allowed: ${SIGN_IN_PROVIDERS.join(', ')}`;
+            validationError = `There is no provider "${val}". There are: ${SIGN_IN_PROVIDERS.join(', ')}`;
           }
         }
         topicFields[fIdx] = { ...f, validationError };
@@ -738,7 +754,7 @@ export function handleOnboardingModalKey(
       wm.pendingYoloConfirm = false;
       wm.topicIndex = firstInvalid.topicIdx;
       wm.selectedIndex = firstInvalid.fieldIdx;
-      actions.setTransientStatus(`Validation error (${firstInvalid.label}): ${firstInvalid.error}`);
+      actions.setTransientStatus(`${firstInvalid.label}: ${firstInvalid.error}`);
       actions.renderNow();
       return;
     }
@@ -762,7 +778,7 @@ export function handleOnboardingModalKey(
       tui.onePress.spend(PRESS_AGAIN_MS);
       wm.topicIndex = pendingYoloLocation.topicIdx;
       wm.selectedIndex = pendingYoloLocation.fieldIdx;
-      actions.setTransientStatus('Confirm YOLO! autonomy (skips confirmations; hard floor enforced): press Ctrl+S again to apply, or edit Autonomy to cancel.');
+      actions.setTransientStatus('Press Ctrl+S again to confirm YOLO!. Then you are only asked about purchases. Commands that never run stay refused.');
       actions.renderNow();
       return;
     }
@@ -929,9 +945,9 @@ export function handleOnboardingModalKey(
         );
         if (tui.activeWorkspaceModal === wm && !hasRemainingDirty) {
           actions.closeModal(null);
-          actions.setTransientStatus('Saved Onboarding Wizard configuration');
+          actions.setTransientStatus('Your setup is saved');
         } else {
-          actions.setTransientStatus('Saved earlier changes — unsaved edits remain (press Ctrl+S to save)');
+          actions.setTransientStatus('What you had changed is saved. Press Ctrl+S to save the rest');
           actions.renderNow();
         }
         return;
@@ -941,7 +957,7 @@ export function handleOnboardingModalKey(
         wm.topicIndex = firstFail.task.topicIdx;
         wm.selectedIndex = firstFail.task.fieldIdx;
       }
-      actions.setTransientStatus(`Onboarding save failed (${failures.length}): ${firstFail.error}`);
+      actions.setTransientStatus(`${failures.length === 1 ? 'One change was' : `${failures.length} changes were`} not saved: ${firstFail.error}`);
       actions.renderNow();
     }).finally(() => {
       setModalInFlight(wm, 'setup:save', false);

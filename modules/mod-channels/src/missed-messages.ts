@@ -409,10 +409,11 @@ export function slackHistory({ call, token, channel, own, hearsAll }: {
     if (error === 'missing_scope') {
       throw new HistoryHiddenError(`What is written while GoodVibes is off can't be fetched: the Slack app needs the permission ${SLACK_SCOPES[channel[0] ?? ''] ?? SLACK_SCOPES['C']}.`);
     }
-    if (SLACK_FOR_GOOD.test(error)) throw new HistoryHiddenError(`What is written while GoodVibes is off can't be fetched: ${refusalSaid('Slack', error)}.`);
+    if (SLACK_FOR_GOOD.test(error)) throw new HistoryHiddenError(`What is written while GoodVibes is off can't be fetched: ${refusalSaid('Slack', error).text}.`);
     // It was deleted meanwhile.
     if (error === 'thread_not_found') return { ok: true };
-    throw SLACK_FOR_NOW.test(error) ? new HistoryLaterError(refusalSaid('Slack', error), undefined) : new HistoryRefusedError(refusalSaid('Slack', error));
+    const { text: why } = refusalSaid('Slack', error);
+    throw SLACK_FOR_NOW.test(error) ? new HistoryLaterError(why, undefined) : new HistoryRefusedError(why);
   }, asking);
 
   async function* pages(method: string, params: Readonly<Record<string, string>>, asking: Asking): AsyncGenerator<SlackMessage[]> {

@@ -4,6 +4,7 @@
  * lifted from `main@0793f5bee:terminal-shell/src/renderer/inline-images.ts`.
  */
 
+import { firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 
 export type InlineImageProtocol = 'kitty' | 'iterm2' | 'none';
@@ -102,7 +103,7 @@ export interface InlineImageRenderOptions {
 }
 
 export function sanitizeImageAlt(raw: string | undefined): string {
-  const clean = sanitizeDisplayText(raw ?? 'image').slice(0, 120);
+  const clean = firstChars(sanitizeDisplayText(raw ?? 'image'), 120);
   return clean || 'image';
 }
 

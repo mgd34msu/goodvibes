@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   foldedSearchTerms,
   foldSearchText,
   type GoodVibesModule,
@@ -369,7 +370,7 @@ export function createBookmarksModule(
           notes: z.string().max(MAX_BOOKMARK_NOTES_CHARS).optional(),
           tags: z.array(z.string().max(MAX_BOOKMARK_TAG_CHARS)).max(MAX_BOOKMARK_TAGS).optional(),
         }),
-        activityLabel: (i) => `Saving bookmark: ${(i as { title?: string }).title ?? ''}`.slice(0, 120),
+        activityLabel: (i) => firstChars(`Saving bookmark: ${(i as { title?: string }).title ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
@@ -400,7 +401,7 @@ export function createBookmarksModule(
         description: 'Search saved bookmarks by keyword or tag.',
         riskClass: 'read',
         inputSchema: z.object({ query: z.string().max(MAX_BOOKMARK_QUERY_CHARS) }),
-        activityLabel: (i) => `Searching bookmarks: ${(i as { query?: string }).query ?? ''}`.slice(0, 120),
+        activityLabel: (i) => firstChars(`Searching bookmarks: ${(i as { query?: string }).query ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';

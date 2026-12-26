@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { join, relative } from 'node:path';
 import type { CheckpointRecord } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, Pace, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, hasUnfinishedName, Pace, removeIfUnfinished, removeTreeSync } from '@goodvibes/sandbox';
 import {
   beginIndex, compareIndexes, contentOf, isStillLast, keepIndex, linkOrCopy, rememberCheckpoint, repositoriesAfter, takeLastIndex,
   type ChangedFiles, type LastCheckpoint, type LastIndex,
 } from './checkpoint-index.ts';
 import { findIgnoredNow, findLeftOut, isReadable, makeReadable, readIgnoreRules, storeNotes, type IgnoreRules } from './checkpoint-notes.ts';
 import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, type OwnBytes, type Worktree } from './exact-files.ts';
-import { folderOf, isSafeName, listAllGit, listGit, look, placeOf, readGit, textName } from './file-names.ts';
+import { folderOf, isSafeName, listAllGit, listGit, look, nameText, placeOf, readGit, textName } from './file-names.ts';
 import { readFileSettings } from './file-settings.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { indexEntries, type HashSize } from './index-file.ts';
@@ -408,6 +408,13 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
     index = onCommit;
     leftOut = await addAll(onCommit, hashSize);
     files = await readChanges(onCommit);
+  }
+  const named = files.changed.map(({ name }) => name).filter(hasUnfinishedName);
+  const known = await findInIndex(top, named, c);
+  const unfinished = named.filter((name) => !known.has(name) && removeIfUnfinished(join(top, nameText(name)), true));
+  if (unfinished.length > 0) {
+    await updateIndex(top, ['--force-remove'], unfinished, optionsFor(index));
+    files = await readChanges(index);
   }
 
   if (beforeRestoring !== undefined && leftOut.length > 0) {

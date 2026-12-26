@@ -4,10 +4,12 @@ import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import type { Sent } from './outgoing.ts';
 import { movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
@@ -146,7 +148,8 @@ export async function sendWhatsAppMessage(params: {
   readonly accessToken: string;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined; readonly error?: string | undefined }> {
+  readonly stop?: AbortSignal | undefined;
+}): Promise<Sent> {
   const accessToken = params.accessToken.trim();
   if (!accessToken || isUnresolvedSecretValue(accessToken)) {
     throw new Error('WhatsApp accessToken is missing, malformed, or contains an unresolved secret reference');
@@ -173,34 +176,17 @@ export async function sendWhatsAppMessage(params: {
     type: 'text',
     text: { body: params.text },
   });
-  const signal = AbortSignal.timeout(15_000);
-  let resp: Response;
-  if (fetchImpl === fetch) {
-    const dest = await resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true });
-    resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(movedText('WhatsApp', resp.status));
-    }
-  } else {
-    resp = await fetchImpl(url, {
-      method: 'POST',
-      redirect: 'error',
-      headers,
-      body,
-      signal,
-    });
+  const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true }) : undefined;
+  const resp = await requestUntilSilent('WhatsApp', (signal) => (dest
+    ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal })
+    : fetchImpl(url, { method: 'POST', redirect: 'error', headers, body, signal })), params.stop);
+  if (dest && resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(movedText('WhatsApp', resp.status));
   }
-  if (!resp.ok) return { delivered: false, error: (await refusalOf('WhatsApp', resp)).text };
-  const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'WhatsApp send');
-  const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
-    ? (rawData as { messages?: unknown })
-    : {};
-  const firstMsg = Array.isArray(data.messages) ? data.messages[0] : undefined;
-  const messageId = (firstMsg && typeof firstMsg === 'object' && typeof (firstMsg as { id?: unknown }).id === 'string')
-    ? (firstMsg as { id: string }).id
-    : undefined;
-  return { delivered: true, ...(messageId ? { messageId } : {}) };
+  if (!resp.ok) return { refusal: await refusalOf('WhatsApp', resp) };
+  await resp.body?.cancel().catch(() => {});
+  return {};
 }
 
 export interface NtfyInboundEvent {
@@ -220,7 +206,10 @@ export async function publishNtfy(params: {
   readonly accessToken?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean; readonly error?: string | undefined; /** The number ntfy gave it. */ readonly id?: string | undefined }> {
+  /** The number of this message here. A phone shows a second one with the same number in the place of the first. */
+  readonly sequenceId?: string | undefined;
+  readonly stop?: AbortSignal | undefined;
+}): Promise<Sent & { /** The number ntfy gave it. */ readonly id?: string | undefined }> {
   const accessToken = params.accessToken?.trim();
   if (accessToken && isUnresolvedSecretValue(accessToken)) {
     throw new Error('ntfy accessToken is malformed or contains an unresolved secret reference');
@@ -240,31 +229,19 @@ export async function publishNtfy(params: {
   if (params.title) headers['x-title'] = params.title.replace(/[\r\n]/g, ' ');
   if (params.priority !== undefined) headers['x-priority'] = String(Math.max(1, Math.min(5, Math.round(params.priority))));
   if (accessToken) headers['authorization'] = `Bearer ${accessToken}`;
-  const signal = AbortSignal.timeout(15_000);
-  let resp: Response;
-  if (fetchImpl === fetch && dest.addresses.length > 0) {
-    resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-      method: 'POST',
-      headers,
-      body: params.message,
-      signal,
-    });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(movedText('ntfy', resp.status));
-    }
-  } else {
-    resp = await fetchImpl(dest.url.toString(), {
-      method: 'POST',
-      redirect: 'error',
-      headers,
-      body: params.message,
-      signal,
-    });
+  if (params.sequenceId) headers['x-sequence-id'] = params.sequenceId;
+  const isPinned = fetchImpl === fetch && dest.addresses.length > 0;
+  const init = { method: 'POST', headers, body: params.message };
+  const resp = await requestUntilSilent('ntfy', (signal) => (isPinned
+    ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, signal })
+    : fetchImpl(dest.url.toString(), { ...init, redirect: 'error', signal })), params.stop);
+  if (isPinned && resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(movedText('ntfy', resp.status));
   }
-  if (!resp.ok) return { delivered: false, error: (await refusalOf('ntfy', resp)).text };
+  if (!resp.ok) return { refusal: await refusalOf('ntfy', resp) };
   const said = await readBoundedJsonStrict(resp, 64 * 1024, 'ntfy').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
-  return { delivered: true, ...(typeof said?.id === 'string' ? { id: said.id } : {}) };
+  return { id: typeof said?.id === 'string' ? said.id : undefined };
 }
 
 /**

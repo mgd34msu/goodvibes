@@ -1,5 +1,5 @@
 import type { DriverId, ProgramSetup, ProgramSetupJob } from '@goodvibes/contracts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { AgentDriver } from './index.ts';
 import { programIdentity } from './program-check.ts';
 import { runCommand, type CommandRunner } from './run-command.ts';
@@ -98,7 +98,7 @@ function reasonIn(output: string): string | undefined {
 }
 
 function plainLine(line: string): string {
-  return Bun.stripANSI(line).trim().slice(0, MAX_LINE_CHARS);
+  return firstChars(Bun.stripANSI(line).trim(), MAX_LINE_CHARS);
 }
 
 /** Installs and updates programs, one job per program at a time. */

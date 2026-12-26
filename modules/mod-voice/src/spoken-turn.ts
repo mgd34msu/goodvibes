@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { spokenText } from '@goodvibes/contracts';
+import { lastChars, spokenText } from '@goodvibes/contracts';
 import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /**
@@ -413,7 +413,7 @@ export class StreamingVoiceSessionManager {
       s.failedChunks += 1;
       return;
     }
-    s.message = `${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
+    s.message = lastChars(`${s.message} ${text}`.trimStart(), MAX_MESSAGE_CHARS);
     const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language })
       .then((res) => {
         this.bufferChunkOrFail(s, index, text, res);

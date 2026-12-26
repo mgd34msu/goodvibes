@@ -157,6 +157,7 @@ export class CodexConversation implements DriverSession {
       () => { this.onWorkChanged(); },
       (ended) => { this.endedWork.add(ended); },
       () => this.turn !== undefined,
+      input.sessionOpts.onShellCommand,
     );
   }
 

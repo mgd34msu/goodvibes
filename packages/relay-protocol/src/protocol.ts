@@ -437,6 +437,8 @@ type RelayTunnelMessageKind =
   | { readonly kind: 'request-cancel'; readonly id: string }
   /** The charges of all frames that the client has read since the handshake. */
   | { readonly kind: 'read'; readonly id: string; readonly total: number }
+  /** The client asks the service to keep the rest of one answer back, or to go on with it. */
+  | { readonly kind: 'stream-hold'; readonly id: string; readonly isHeld: boolean }
   | {
       readonly kind: 'response';
       readonly id: string;
@@ -449,6 +451,8 @@ type RelayTunnelMessageKind =
       readonly id: string;
       readonly status: number;
       readonly headers: Readonly<Record<string, string>>;
+      /** The service understands `stream-hold` for this answer. To one that doesn't say so it is never sent. */
+      readonly canHold?: true | undefined;
     }
   | { readonly kind: 'stream-data'; readonly id: string; readonly chunkBase64: string }
   | { readonly kind: 'stream-overflow'; readonly id: string; readonly droppedChunks: number }
@@ -594,6 +598,11 @@ function decodeMessageOfKind(kind: string, id: string, rec: Record<string, unkno
       }
       return { kind: 'read', id, total };
     }
+    case 'stream-hold': {
+      const isHeld = rec['isHeld'];
+      if (typeof isHeld !== 'boolean') throw new Error('Malformed relay tunnel stream-hold: invalid isHeld');
+      return { kind: 'stream-hold', id, isHeld };
+    }
     case 'response': {
       const status = rec['status'];
       const bodyBase64 = rec['bodyBase64'];
@@ -618,7 +627,7 @@ function decodeMessageOfKind(kind: string, id: string, rec: Record<string, unkno
         throw new Error('Malformed relay tunnel stream-open: invalid status');
       }
       const headers = validateTunnelHeaders(rec['headers']);
-      return { kind: 'stream-open', id, status, headers };
+      return { kind: 'stream-open', id, status, headers, ...(rec['canHold'] === true ? { canHold: true } : {}) };
     }
     case 'stream-data': {
       const chunkBase64 = rec['chunkBase64'];

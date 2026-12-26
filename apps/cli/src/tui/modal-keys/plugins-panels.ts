@@ -2,7 +2,6 @@ import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
-  formatPluginPanelActionResult,
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
 } from '../../plugin-command.ts';
@@ -474,7 +473,7 @@ function handlePluginListKey(
       wm.confirmAction = undefined;
       tui.onePress.spend();
       const hostGen = tui.hostGen;
-      wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
+      wm.statusNotice = `Stopping "${sanitizeDisplayText(pending.pluginId)}"…`;
       actions.renderNow();
       void tui.client
         .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
@@ -482,20 +481,20 @@ function handlePluginListKey(
           if (tui.closed || tui.hostGen !== hostGen) return;
           await actions.refreshPluginCommands?.();
           if (tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`Unloaded "${sanitizeDisplayText(pending.pluginId)}"`);
+            wm.statusNotice = doneNotice(`Stopped "${sanitizeDisplayText(pending.pluginId)}". Ctrl+R loads it again.`);
             await refreshActivePluginModal(tui, actions);
           }
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          wm.statusNotice = sanitizeDisplayText(failure(err, 'Unload failed'));
+          wm.statusNotice = sanitizeDisplayText(failure(err, `"${pending.pluginId}" could not be stopped`));
           actions.renderNow();
         });
       return;
     }
     if (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'n') {
       wm.confirmAction = undefined;
-      wm.statusNotice = 'Cancelled';
+      wm.statusNotice = undefined;
       actions.renderNow();
     }
     return;
@@ -533,7 +532,7 @@ function handlePluginListKey(
   }
   if (ev.ctrl && ev.name === 'r') {
     const hostGen = tui.hostGen;
-    wm.statusNotice = 'Reloading plugins…';
+    wm.statusNotice = 'Loading the plugins again…';
     actions.renderNow();
     void tui.client
       .call<Record<string, unknown>>('plugins.reload', {})
@@ -542,8 +541,9 @@ function handlePluginListKey(
         const summary = summarizePluginsReloadResponse(res);
         await actions.refreshPluginCommands?.();
         if (tui.activeWorkspaceModal !== wm) return;
-        const text = `Reloaded ${summary.count ?? 0} plugin(s)`;
-        wm.statusNotice = summary.failedCount > 0 ? failedNotice(`${text} (${summary.failedCount} failed)`) : doneNotice(text);
+        wm.statusNotice = summary.failedCount > 0
+          ? failedNotice(summary.failedCount === 1 ? 'One plugin could not be loaded. It says why.' : `${summary.failedCount} plugins could not be loaded. Each says why.`)
+          : doneNotice('Loaded the plugins again');
         const problem = await refreshActivePluginModal(tui, actions);
         if (!problem || tui.closed || tui.activeWorkspaceModal !== wm) return;
         wm.statusNotice = problem;
@@ -560,7 +560,7 @@ function handlePluginListKey(
     if (focused?.entryKind === 'plugin') {
       wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
     } else {
-      wm.statusNotice = 'Select a runtime plugin to unload';
+      wm.statusNotice = 'Select a plugin first. A bundle by itself does not run.';
     }
     actions.renderNow();
     return;
@@ -577,7 +577,7 @@ function handlePluginListKey(
         selectedTier: currentTier,
       };
     } else {
-      wm.statusNotice = 'Select a plugin or bundle to set its trust';
+      wm.statusNotice = 'Select a plugin first.';
     }
     actions.renderNow();
     return;
@@ -599,6 +599,12 @@ function handlePluginListKey(
   }
 }
 
+/** What the plugin says about what it did, in its own words. */
+function pluginSaid({ message, result }: Record<string, unknown>): string | undefined {
+  const said = [message, result].find((text): text is string => typeof text === 'string' && text.trim() !== '');
+  return said === undefined ? undefined : sanitizeDisplayText(said.trim());
+}
+
 function invokePanelActionAndRefresh(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -608,7 +614,7 @@ function invokePanelActionAndRefresh(
   payload?: unknown,
 ): void {
   const hostGen = tui.hostGen;
-  wm.statusNotice = `Running "${sanitizeDisplayText(actionId)}"…`;
+  wm.statusNotice = 'Waiting for the plugin…';
   actions.renderNow();
   void tui.client
     .call<Record<string, unknown>>('plugins.invokePanelAction', {
@@ -618,12 +624,12 @@ function invokePanelActionAndRefresh(
     })
     .then((res) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = doneNotice(formatPluginPanelActionResult(panelKey, actionId, res).trim());
+      wm.statusNotice = doneNotice(pluginSaid(res) ?? 'Done');
       renderSelectedPluginPanel(tui, actions, wm, true);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = sanitizeDisplayText(failure(err, 'Action failed'));
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'It did not work'));
       actions.renderNow();
     });
 }

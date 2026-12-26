@@ -3,12 +3,13 @@ import type * as tls from 'node:tls';
 import type { PdfQuestion } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
-import type { DnsLookupFn } from '@goodvibes/sandbox';
+import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
 } from './inbound-supervisor.ts';
+import type { WriteInSteps } from './kept-files.ts';
 import {
   decodeRfc2047,
   sanitizeMimeContentType,
@@ -100,6 +101,8 @@ export interface EmailTransportOptions {
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
   readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
+  /** Writes much into the database, a small piece at a time. */
+  readonly writeInSteps?: WriteInSteps | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
@@ -334,12 +337,45 @@ export function outgoingFile({ filename, contentType, bytes }: OutgoingFile): Ou
   };
 }
 
-export function readAttachment({ filename, contentType, contentBase64 }: MimeAttachmentSpec): OutgoingFile {
-  const text = contentBase64.replace(/\s+/g, '');
-  if (text.length > 0 && (text.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(text))) {
-    throw new Error(`Email attachment "${filename}" contains invalid base64 content`);
+const BASE64_STEP_CHARS = 1024 * 1024;
+
+/** Reads a file that is given as base64 text, a part of it with each step. */
+function* readingOf({ filename, contentType, contentBase64 }: MimeAttachmentSpec): Generator<void, OutgoingFile> {
+  const bytes = Buffer.allocUnsafe(Math.ceil(contentBase64.length / 4) * 3);
+  let size = 0;
+  let held = '';
+  for (let at = 0; at < contentBase64.length; at += BASE64_STEP_CHARS) {
+    const text = held + contentBase64.slice(at, at + BASE64_STEP_CHARS).replace(/\s+/g, '');
+    const isLast = at + BASE64_STEP_CHARS >= contentBase64.length;
+    // The four characters that come last can hold the end.
+    const end = isLast ? text.length : Math.max(0, Math.ceil(text.length / 4) - 1) * 4;
+    if (end % 4 !== 0 || !(isLast ? /^[A-Za-z0-9+/]*={0,2}$/ : /^[A-Za-z0-9+/]*$/).test(text.slice(0, end))) {
+      throw new Error(`Email attachment "${filename}" contains invalid base64 content`);
+    }
+    size += bytes.write(text.slice(0, end), size, 'base64');
+    held = text.slice(end);
+    yield;
   }
-  return outgoingFile({ filename, contentType, bytes: Buffer.from(text, 'base64') });
+  return outgoingFile({ filename, contentType, bytes: bytes.subarray(0, size) });
+}
+
+export function readAttachment(spec: MimeAttachmentSpec): OutgoingFile {
+  const reading = readingOf(spec);
+  for (;;) {
+    const step = reading.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** The same for one that can be large, with everything else going on in between. */
+export async function readLargeAttachment(spec: MimeAttachmentSpec): Promise<OutgoingFile> {
+  const reading = readingOf(spec);
+  const pace = new Pace();
+  for (;;) {
+    const step = reading.next();
+    if (step.done) return step.value;
+    if (pace.isDue()) await pace.rest();
+  }
 }
 
 export function normalizeEmailSessionId(sessionId?: string): string | undefined {

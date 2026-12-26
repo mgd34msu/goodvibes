@@ -156,7 +156,11 @@ const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Pr
 
 export async function retryFailedTurn(params: {
   readonly client: {
-    readonly call: <TResult = unknown>(method: string, params?: Record<string, unknown>) => Promise<TResult>;
+    readonly call: <TResult = unknown>(
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { readonly idempotencyKey: string },
+    ) => Promise<TResult>;
     readonly loadSessionDetail: GoodVibesClient['loadSessionDetail'];
   };
   readonly sessionId: string;
@@ -177,17 +181,10 @@ export async function retryFailedTurn(params: {
   if (!targetUser || targetUser.ownTurn) return false;
   if (shouldContinue && !shouldContinue()) return false;
   const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
-  if (beforeUser !== undefined) {
-    await client.call('session.rewind', {
-      sessionId,
-      upToMessageId: beforeUser.id,
-    });
-  } else {
-    await client.call('session.rewind', {
-      sessionId,
-      clearAll: true,
-    });
-  }
+  await client.call('session.rewind', {
+    sessionId,
+    ...(beforeUser !== undefined ? { upToMessageId: beforeUser.id } : { clearAll: true }),
+  }, { idempotencyKey: newIdempotencyKey() });
   const postRewindGuard = shouldContinueAfterRewind ?? shouldContinue;
   if (postRewindGuard && !postRewindGuard()) return false;
   await client.loadSessionDetail(sessionId);
@@ -198,7 +195,7 @@ export async function retryFailedTurn(params: {
     ...(targetUser.attachments && targetUser.attachments.length > 0
       ? { attachments: targetUser.attachments }
       : {}),
-  });
+  }, { idempotencyKey: newIdempotencyKey() });
   return true;
 }
 
@@ -1111,7 +1108,7 @@ export function ChatView(props: {
         sessionId: reqSessionId,
         upToMessageId: msg.id,
         title: `${activeSession?.title ?? 'Chat'} (fork)`,
-      });
+      }, { idempotencyKey: newIdempotencyKey() });
       if (
         unmountedRef.current
         || activeClientRef.current !== reqClient
@@ -1150,7 +1147,7 @@ export function ChatView(props: {
       const res = await callWithStepUp<{ removedMessages: number }>('session.rewind', {
         sessionId: reqSessionId,
         upToMessageId: msg.id,
-      });
+      }, { idempotencyKey: newIdempotencyKey() });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       await reqClient.loadSessionDetail(reqSessionId);
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1190,7 +1187,7 @@ export function ChatView(props: {
           sessionId: reqSessionId,
           upToMessageId: prevMsg.id,
           title: `${activeSession?.title ?? 'Chat'} (branch)`,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
       } else {
         // First message (index 0): create a sibling branch linked via parentSessionId so Branch Switcher & Compare see it
         targetBranch = await callWithStepUp<SessionRecord>('session.create', {
@@ -1199,7 +1196,7 @@ export function ChatView(props: {
           title: `${activeSession?.title ?? 'Chat'} (branch)`,
           driverId: activeSession?.driverId ?? defaultDriver,
           ...(activeSession?.model ? { model: activeSession.model } : {}),
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
       }
       if (
         unmountedRef.current
@@ -1215,7 +1212,7 @@ export function ChatView(props: {
         sessionId: targetBranch.id,
         content: newText.trim(),
         ...(attachments?.length ? { attachments } : {}),
-      });
+      }, { idempotencyKey: newIdempotencyKey() });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {

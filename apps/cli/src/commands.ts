@@ -7,6 +7,7 @@ import {
   commitDoneLine,
   commitRunLine,
   lookForUpdate,
+  newIdempotencyKey,
   readWholeList,
   sendToChannel,
   unofferedApprovalText,
@@ -71,6 +72,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -184,6 +186,8 @@ export interface WorkspaceModalOptions {
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
+  /** Where a message may wait for a connection. Without them a command waits itself. */
+  readonly messageHooks?: MessageHooks | undefined;
   readonly sessionId: string;
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
@@ -225,6 +229,31 @@ export interface SlashCommandDef {
   readonly secretArgIndices?: readonly number[] | undefined;
   readonly complete?: ((partialArgs: readonly string[], approvals?: readonly ApprovalRecord[]) => readonly string[]) | undefined;
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
+}
+
+/** Sends a message for a command. True when it is there, false when it waits for a connection or failed. */
+async function sendFrom(
+  { client, sessionId, messageHooks }: SlashCommandContext,
+  method: 'turn.send' | 'turn.steer',
+  content: string,
+  onFailed: () => void = () => {},
+): Promise<boolean> {
+  const message = { sessionId, content };
+  if (messageHooks) {
+    return sendMessage(client, method, message, {
+      ...messageHooks,
+      onFailed: (err) => {
+        onFailed();
+        messageHooks.onFailed(err);
+      },
+    });
+  }
+  try {
+    return await sendMessage(client, method, message);
+  } catch (err) {
+    onFailed();
+    throw err;
+  }
 }
 
 /** The folder of the project, also while the session works in a worktree of it. */
@@ -548,7 +577,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: msgId,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.write(`Rewound session (${res.removedMessages} messages removed).\n`);
       },
@@ -577,7 +606,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
         if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -597,8 +626,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const prompt = ctx.popUndoPrompt?.();
         if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`Re-sent undone prompt.\n`);
+        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write(`Re-sent undone prompt.\n`);
       },
     }),
     defineCommand({
@@ -617,10 +645,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
+        const leftAlone = formatLeftAlone(rewound);
+        if (leftAlone) ctx.write(leftAlone);
+        // The prompt is no longer in the conversation, so /redo has to know it when it can't be sent.
+        const isSent = await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt));
+        if (isSent) ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
       },
     }),
     defineCommand({
@@ -631,8 +662,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = args.join(' ').trim();
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        await ctx.client.call('turn.steer', { sessionId: ctx.sessionId, content });
-        ctx.write('Steered active turn.\n');
+        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Steered active turn.\n');
       },
     }),
     defineCommand({

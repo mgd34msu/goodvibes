@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   constants,
-  createWriteStream,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -14,8 +13,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { pipeline } from 'node:stream/promises';
 
 /**
  * Ensure `dirPath` exists as a private (`0700`) real directory, refusing symlinks or
@@ -93,15 +92,30 @@ export function readRegularPrivateFile(filePath: string): string | null {
 
 const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
 
+const PART_CHARS = 1024 * 1024;
+
 /**
- * Writes the parts of a long text while other work goes on, under the name of an unfinished file in the same folder.
- * Whoever has a use for it gives it its own name.
+ * Writes a long text while other work goes on, under the name of an unfinished file in the same folder. Whoever has a use
+ * for it gives it its own name. In one piece, 20 MB hold up the window for 0.2 s on a busy disk.
  */
-export async function writePrivatePartsAside(filePath: string, parts: Iterable<string>, label: string): Promise<string> {
+export async function writePrivateTextAside(filePath: string, text: string, label: string, onPart = (_part: string): void => {}): Promise<string> {
   ensurePrivateStateDir(dirname(filePath), label);
   const tmpPath = unfinishedPath(filePath);
   try {
-    await pipeline(parts, createWriteStream(tmpPath, { mode: 0o600, flags: 'wx' }));
+    // Bun's `createWriteStream` leaves out what a full disk didn't take, without an error.
+    const file = await open(tmpPath, 'wx', 0o600);
+    try {
+      for (let from = 0, to = 0; from < text.length; from = to) {
+        to = from + PART_CHARS;
+        // A character of two halves stays whole.
+        if (/[\ud800-\udbff]/.test(text.charAt(to - 1))) to += 1;
+        const part = text.slice(from, to);
+        onPart(part);
+        await file.appendFile(part);
+      }
+    } finally {
+      await file.close();
+    }
     return tmpPath;
   } catch (err) {
     rmSync(tmpPath, { force: true });

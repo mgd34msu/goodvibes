@@ -41,22 +41,28 @@ export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
+export { type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
 export {
   addModelMessages,
-  besideThatGoes,
-  besideTogether,
   changeModelMessages,
-  copyModelConversation,
   dropSummaries,
+  keysOfTurns,
   listContextEdits,
   listModelMessageParts,
-  putBackBesideMessages,
-  readKeptBesideMessages,
+  ofChatThatGoes,
+  ofChatTogether,
+  putBackTurns,
+  readKeptModelMessages,
+  readKeptOfChat,
+  readKeptToolOutput,
   readModelMessages,
   setContextEdits,
+  setKeptOfChat,
   withMessageIds,
   type KeptBesideMessages,
   type KeptContextEdit,
+  type KeptOfChat,
+  type KeptOfTurns,
   type ModelMessage,
   type ModelMessagesPart,
 } from './model-conversation.ts';

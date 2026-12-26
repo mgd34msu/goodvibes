@@ -662,7 +662,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(source.model !== undefined ? { model: source.model } : {}),
         source: 'fork',
       });
-      const forked = engine.forkSession(p.sessionId, {
+      const forked = await engine.forkSession(p.sessionId, {
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
@@ -1819,7 +1819,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ) {
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
-        storeSummary(sink, dataDir, made, stored, compacted);
+        await storeSummary(sink, dataDir, made, stored, compacted, call?.signal);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -2370,7 +2370,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = summaryCalled(p.snapshotRef, all);
       if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessages = undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
+      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
       await evictCachedDriver(p.sessionId);
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),

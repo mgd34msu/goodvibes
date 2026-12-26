@@ -246,8 +246,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
   /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
   z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
-  /** `branchSwitched` when other messages of its tree are shown from now on. */
-  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional() }),
+  /**
+   * `branchSwitched` when other messages are shown from now on: those of another branch of its tree, or, with `isShortened`,
+   * the ones that are left after the chat was made shorter, or all of them again.
+   */
+  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional(), isShortened: z.boolean().optional() }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
   z.object({
     type: z.literal('session.rewound'),

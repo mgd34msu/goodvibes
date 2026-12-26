@@ -1,55 +1,38 @@
 /**
  * What a summary made by hand does to the stored conversation, and how it is undone. The messages it takes the place of
- * leave the chat in the same step in which they are kept with the summary, so they are always in one of the two.
+ * leave the chat in the same step in which they are kept with the summary, so they are always in one of the two. A chat can
+ * have thousands of them, so all that takes time is done before that step, and everything else goes on meanwhile.
  */
 import type { BranchSummaryRecord, MessageRecord, SessionEvent } from '@goodvibes/contracts';
 import type { CompactableMessage, CompactionSnapshot, ConversationMessage } from '@goodvibes/driver-native';
 import {
   addChatSummary,
-  besideThatGoes,
-  besideTogether,
   dropChatSummaries,
   dropSummaries,
+  keysOfTurns,
   listChatSummaries,
-  putBackBesideMessages,
-  readKeptBesideMessages,
-  readSummaryPieces,
+  ofChatThatGoes,
+  ofChatTogether,
+  putBackTurns,
+  readKeptModelMessages,
+  readKeptOfChat,
+  readKeptToolOutput,
   type EventSink,
-  type KeptBesideMessages,
+  type KeptModelMessages,
+  type KeptOfChat,
+  type KeptOfTurns,
+  type KeptToolOutput,
+  type MessagePlace,
 } from '@goodvibes/kernel';
-import { isDiskFull, withReason } from '@goodvibes/sandbox';
+import { doAtOnce, isDiskFull, rest, withReason } from '@goodvibes/sandbox';
+import { leftFor, packLeaving, packPiece, type LeftChat, type LeftModel } from './left-chat.ts';
 import { messagesOfModel } from './messages-of-model.ts';
 import { keepConversation } from './model-conversation.ts';
 
-type SessionEntry = { readonly sessionId: string; readonly event: SessionEvent };
-
-/** Messages of a session, on every branch, with all that belongs to them. */
+/** Messages of a session, on every branch, in their order. */
 interface Chat {
   readonly messages: readonly MessageRecord[];
   readonly activeLeafId?: string | undefined;
-  readonly branchSummaries: readonly BranchSummaryRecord[];
-  readonly beside: KeptBesideMessages;
-}
-
-/** What a message belongs to, which a summary changes for those that stay. */
-type Links = Pick<MessageRecord, 'parentId' | 'branchId' | 'turnId'>;
-
-interface Left {
-  /** The messages that stand for those that left. Not said for a summary by version 4.4.0 or older; see `standInsOf`. */
-  readonly standIns?: readonly string[] | undefined;
-}
-
-/** What left a chat for a summary. Version 4.4.0 kept the whole chat, without the rest of this. */
-export interface LeftChat extends Chat, Left {
-  /** The messages that stayed, each with its place among all of them. */
-  readonly stayed?: ReadonlyArray<Links & { readonly id: string; readonly at: number }> | undefined;
-  /** The message the chat ended with from then on. */
-  readonly lastId?: string | undefined;
-}
-
-/** Of a summary by version 4.3.0 or older only what the model had before is kept. */
-export interface LeftModel extends Left {
-  readonly model: readonly CompactableMessage[];
 }
 
 /** The messages of a chat that stand for those that left it for a summary. */
@@ -62,22 +45,9 @@ export function standInsOf({ snapshotId, timestamp }: CompactionSnapshot, left: 
   return messages.flatMap(({ id }) => (isOne(id) ? [id] : []));
 }
 
-/** What a summary made of a chat is kept with, as it is stored. */
-export const packLeft = (left: LeftChat | LeftModel): Uint8Array => Bun.zstdCompressSync(JSON.stringify(left));
-
-/** Of a summary the agent made by itself there is nothing: it changed only what the model has. Nor is there of a damaged one. */
-export function leftFor(sink: EventSink, summaryId: string): LeftChat | LeftModel | undefined {
-  const [piece] = readSummaryPieces(sink.db, summaryId);
-  try {
-    return piece && JSON.parse(Bun.zstdDecompressSync(piece).toString('utf8')) as LeftChat | LeftModel;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Keep what is said about a summary, with what left the chat for it. */
-export function addSummary(sink: EventSink, { snapshotId, sessionId, timestamp, ...about }: CompactionSnapshot, left?: Uint8Array): boolean {
-  return addChatSummary(sink.db, { id: snapshotId, sessionId, createdAt: timestamp, about: JSON.stringify(about) }, left ? [left] : []);
+export function addSummary(sink: EventSink, { snapshotId, sessionId, timestamp, ...about }: CompactionSnapshot, left: readonly Uint8Array[] = []): boolean {
+  return addChatSummary(sink.db, { id: snapshotId, sessionId, createdAt: timestamp, about: JSON.stringify(about) }, left);
 }
 
 /** The summaries of a session, or of all, oldest first. */
@@ -104,57 +74,112 @@ export function summaryCalled(ref: string, all: readonly CompactionSnapshot[]): 
 }
 
 function storedChat(sink: EventSink, sessionId: string): Chat {
-  const { nodes, activeLeafId, summaries } = sink.getSessionTree(sessionId);
-  return {
-    messages: nodes.map((node) => node.message),
-    activeLeafId,
-    branchSummaries: summaries,
-    beside: readKeptBesideMessages(sink.db, sessionId),
-  };
+  const { nodes, activeLeafId } = sink.getSessionTree(sessionId);
+  return { messages: nodes.map((node) => node.message), activeLeafId };
 }
 
-/** Replace a session's messages; `then` runs in the same step. Without room on the disk nothing changes, and it says `what`. */
-function replaceTranscript(
-  sink: EventSink,
-  dataDir: string,
-  sessionId: string,
-  messages: readonly MessageRecord[],
-  activeLeafId: string | undefined,
-  what: string,
-  then: () => void,
-): void {
-  const session = sink.getSession(sessionId);
-  if (!session) throw new Error(`Session not found: ${sessionId}`);
-  const { activeLeafId: _before, ...rest } = session;
-  const entries: SessionEntry[] = [
-    { sessionId, event: { type: 'session.rewound', sessionId, clearAll: true, removedCount: sink.listMessages(sessionId).length } },
-    ...messages.map((message): SessionEntry => ({ sessionId, event: { type: 'message.upserted', message } })),
-    { sessionId, event: { type: 'session.updated', session: { ...rest, ...(activeLeafId ? { activeLeafId } : {}), updatedAt: Date.now() } } },
-  ];
+const idsOf = (messages: readonly MessageRecord[]): string[] => messages.map(({ id }) => id);
+
+/**
+ * The messages with times that put them in this order. Of two with the same time the one that was stored first comes first,
+ * and `stored` are those that are there already.
+ */
+function inOrder(messages: readonly MessageRecord[], stored: readonly MessageRecord[]): MessageRecord[] {
+  const places = new Map(stored.map(({ id }, i) => [id, i]));
+  const ordered = [...messages];
+  let isNextMoved = false;
+  for (let i = ordered.length - 2; i >= 0; i -= 1) {
+    const [message, next] = [ordered[i]!, ordered[i + 1]!];
+    const [place, nextPlace] = [places.get(message.id), places.get(next.id)];
+    const isStoredBefore = nextPlace === undefined || (place !== undefined && place < nextPlace && !isNextMoved);
+    const latest = isStoredBefore ? next.createdAt : next.createdAt - 1;
+    isNextMoved = message.createdAt > latest;
+    if (isNextMoved) ordered[i] = { ...message, createdAt: latest };
+  }
+  return ordered;
+}
+
+const isSamePlace = (a: MessagePlace, b: MessagePlace): boolean =>
+  a.parentId === b.parentId && a.branchId === b.branchId && a.turnId === b.turnId && a.createdAt === b.createdAt;
+
+interface ChatChange extends Chat {
+  /** The chat is made shorter, and otherwise what had left it for that is back. */
+  readonly isShortened: boolean;
+  /** Stores what belongs to messages that come into the chat, one small piece each time it is asked. */
+  readonly ahead?: Iterable<void> | undefined;
+  /** For the user: what is the case when there is no room for it on the disk. */
+  readonly unchanged: string;
+  /**
+   * Asked right before the chat changes: the notes and edits it has then, if not only those of the messages that stay, and
+   * what else is done in that step.
+   */
+  readonly atChange: (now: KeptOfChat) => { readonly ofChat?: KeptOfChat; readonly alongside: () => void };
+}
+
+/** For the user. */
+const WRITTEN_MEANWHILE = 'Something was written in the chat meanwhile. Nothing was changed. Try again.';
+
+/** Gives a session the messages of `change` in the place of those in `stored`. */
+async function changeChat(sink: EventSink, dataDir: string, sessionId: string, stored: Chat, change: ChatChange): Promise<void> {
+  const before = new Map(stored.messages.map((m) => [m.id, m]));
+  const messages = inOrder(change.messages, stored.messages);
+  const staying = new Set(idsOf(messages));
   try {
-    sink.commit(entries, [], then);
+    await sink.chatChanges.store(sessionId, messages.filter(({ id }) => !before.has(id)), change.ahead);
+    const session = sink.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    if (session.status !== 'idle' || session.activeTurnId || sink.messageIds(sessionId).some((id) => !before.has(id))) {
+      throw new Error(WRITTEN_MEANWHILE);
+    }
+    const { ofChat, alongside } = change.atChange(readKeptOfChat(sink.db, sessionId));
+    const { activeLeafId: _before, ...rest } = session;
+    const event: SessionEvent = {
+      type: 'session.updated',
+      session: { ...rest, ...(change.activeLeafId ? { activeLeafId: change.activeLeafId } : {}), updatedAt: Date.now() },
+      branchSwitched: true,
+      isShortened: change.isShortened,
+    };
+    sink.commit([{ sessionId, event }], [], () => {
+      sink.chatChanges.exchange(sessionId, {
+        gone: idsOf(stored.messages).filter((id) => !staying.has(id)),
+        placed: messages.filter((m) => before.has(m.id) && !isSamePlace(m, before.get(m.id)!)),
+        ofChat,
+      });
+      alongside();
+    });
   } catch (err) {
-    throw isDiskFull(err) ? new Error(withReason(what, err, dataDir)) : err;
+    throw isDiskFull(err) ? new Error(withReason(change.unchanged, err, dataDir)) : err;
   }
 }
 
-const withLinks = ({ parentId: _parent, branchId: _branch, turnId: _turn, ...message }: MessageRecord, { parentId, branchId, turnId }: Links): MessageRecord => ({
-  ...message,
-  ...(parentId === undefined ? {} : { parentId }),
-  ...(branchId === undefined ? {} : { branchId }),
-  ...(turnId === undefined ? {} : { turnId }),
-});
+function movedTo(message: MessageRecord, { parentId, branchId, turnId, createdAt }: MessagePlace): MessageRecord {
+  const { parentId: _parent, branchId: _branch, turnId: _turn, ...rest } = message;
+  return {
+    ...rest,
+    ...(parentId === undefined ? {} : { parentId }),
+    ...(branchId === undefined ? {} : { branchId }),
+    ...(turnId === undefined ? {} : { turnId }),
+    createdAt,
+  };
+}
+
+/** A chat without some of its summaries, with what comes back into it. */
+interface WholeAgain extends Chat, KeptOfTurns {
+  readonly branchSummaries: readonly BranchSummaryRecord[];
+  /** The notes and edits it has then, when it has these now. */
+  readonly ofChat: (now: KeptOfChat) => KeptOfChat;
+}
 
 /** The chat without a summary: what left it for that is there again, with everything that was written since. */
-function withoutSummary(chat: Chat, summary: CompactionSnapshot, left: LeftChat): Chat {
+function withoutSummary(chat: WholeAgain, summary: CompactionSnapshot, left: LeftChat): WholeAgain {
   const here = new Map(chat.messages.map((m) => [m.id, m]));
   const standIns = new Set(standInsOf(summary, left, chat.messages));
-  const before = left.messages.map((m) => ({ id: m.id, message: here.has(m.id) ? withLinks(here.get(m.id)!, m) : m }));
   // One that stayed and is not here any more was taken back since.
-  const places: Array<{ readonly id: string; readonly message: MessageRecord | undefined }> = before;
-  for (const { id, at, ...links } of left.stayed ?? []) {
-    const message = here.get(id);
-    places.splice(at, 0, { id, message: message && withLinks(message, links) });
+  const places: Array<{ readonly id: string; readonly message: MessageRecord | undefined }> =
+    left.messages.map((m) => ({ id: m.id, message: here.has(m.id) ? movedTo(here.get(m.id)!, m) : m }));
+  for (const { at, ...place } of left.stayed ?? []) {
+    const message = here.get(place.id);
+    places.splice(at, 0, { id: place.id, message: message && movedTo(message, place) });
   }
   const known = new Set(places.map(({ id }) => id));
   const since = chat.messages.filter(({ id }) => !known.has(id) && !standIns.has(id));
@@ -170,37 +195,35 @@ function withoutSummary(chat: Chat, summary: CompactionSnapshot, left: LeftChat)
       .sort((a, b) => a.createdAt - b.createdAt),
     activeLeafId: activeLeafId !== undefined && !wasEnd(activeLeafId) ? activeLeafId : left.activeLeafId && end,
     branchSummaries: [...left.branchSummaries, ...chat.branchSummaries],
-    beside: besideTogether(
+    // Of what both have, the first one is put back: that is the later one.
+    toolOutputs: [...chat.toolOutputs, ...left.beside.toolOutputs],
+    modelMessages: [...chat.modelMessages, ...left.beside.modelMessages],
+    ofChat: (now) => ofChatTogether(
       // For a message that stayed, what the person left out or replaced since holds.
       { ...left.beside, contextEdits: left.beside.contextEdits.filter(({ targetMessageId }) => targetMessageId === undefined || !here.has(targetMessageId)) },
-      chat.beside,
+      chat.ofChat(now),
       (id, createdAt) => (standIns.has(id) || (id === left.lastId && createdAt > summary.timestamp) ? end : id),
     ),
   };
 }
 
-const NOTHING_BESIDE: KeptBesideMessages = { toolOutputs: [], modelMessages: [], contextEdits: [], notes: [] };
+const NOTHING_BESIDE = { toolOutputs: [], modelMessages: [], contextEdits: [], notes: [] };
 
-/**
- * Undo a summary and those made after it, and give the number of messages the session has then. `since` are these
- * summaries, oldest first.
- */
-export function undoSummaries(sink: EventSink, dataDir: string, sessionId: string, since: readonly CompactionSnapshot[]): number {
-  const undone = since.map(({ snapshotId }) => snapshotId);
-  // One the agent made by itself changed what the model has, and nothing on screen.
-  const byHand = since.filter(({ trigger }) => trigger === 'manual');
-  if (byHand.length === 0) {
-    sink.db.transaction(() => {
-      dropSummaries(sink.db, sessionId, undone);
-      dropChatSummaries(sink.db, undone);
-    })();
-    return sink.listMessages(sessionId).length;
-  }
-  let chat = storedChat(sink, sessionId);
+/** Undoes `byHand`, newest first. `undone` are the ids of all summaries that go, oldest first, and `dropAll` lets go of them. */
+async function undoByHand(
+  sink: EventSink,
+  dataDir: string,
+  sessionId: string,
+  byHand: readonly CompactionSnapshot[],
+  undone: readonly string[],
+  dropAll: () => void,
+): Promise<void> {
+  const stored = storedChat(sink, sessionId);
+  let chat: WholeAgain = { ...stored, toolOutputs: [], modelMessages: [], branchSummaries: [], ofChat: (now) => now };
   let whole: { readonly last: MessageRecord; readonly messages: readonly CompactableMessage[]; readonly summaryId: string } | undefined;
-  for (const summary of byHand.reverse()) {
+  for (const summary of byHand) {
     const { snapshotId } = summary;
-    const left = leftFor(sink, snapshotId);
+    const left = await leftFor(sink, snapshotId);
     if (!left) {
       if (snapshotId === undone[0]) throw new Error(NOT_KEPT);
     } else if ('model' in left) {
@@ -212,18 +235,50 @@ export function undoSummaries(sink: EventSink, dataDir: string, sessionId: strin
     } else {
       chat = withoutSummary(chat, summary, left);
     }
+    await rest();
   }
-  const { messages, activeLeafId, branchSummaries, beside } = chat;
-  const ids = new Set(messages.map(({ id }) => id));
-  replaceTranscript(sink, dataDir, sessionId, messages, activeLeafId, 'The summary stays', () => {
-    putBackBesideMessages(sink.db, sessionId, {
-      ...beside,
-      modelMessages: beside.modelMessages.filter(([, , summaryId]) => summaryId === null || !undone.includes(summaryId)),
-    });
-    for (const summary of branchSummaries) if (ids.has(summary.leafMessageId)) sink.saveBranchSummary(summary);
-    if (whole) keepWhole(sink, dataDir, whole.last, whole.messages, whole.summaryId);
-    dropChatSummaries(sink.db, undone);
+  const { messages, activeLeafId, branchSummaries, toolOutputs, ofChat } = chat;
+  const modelMessages = chat.modelMessages.filter(([, , summaryId]) => summaryId === null || !undone.includes(summaryId));
+  // What belongs to a turn the chat has already would be seen at once.
+  const turnsHere = new Set(stored.messages.map(({ turnId }) => turnId));
+  const ofTurns = (isHere: boolean): KeptOfTurns => ({
+    toolOutputs: toolOutputs.filter(([turnId]) => turnsHere.has(turnId) === isHere),
+    modelMessages: modelMessages.filter(([turnId]) => turnsHere.has(turnId) === isHere),
   });
+  await changeChat(sink, dataDir, sessionId, stored, {
+    messages,
+    activeLeafId,
+    isShortened: false,
+    ahead: putBackTurns(sink.db, sessionId, ofTurns(false)),
+    unchanged: 'The summary stays',
+    atChange: (now) => ({
+      ofChat: ofChat(now),
+      alongside: () => {
+        doAtOnce(putBackTurns(sink.db, sessionId, ofTurns(true)));
+        const ids = new Set(idsOf(messages));
+        for (const summary of branchSummaries) if (ids.has(summary.leafMessageId)) sink.saveBranchSummary(summary);
+        dropAll();
+        if (whole) keepWhole(sink, dataDir, whole.last, whole.messages, whole.summaryId);
+      },
+    }),
+  });
+}
+
+/**
+ * Undo a summary and those made after it, and give the number of messages the session has then. `since` are these
+ * summaries, oldest first.
+ */
+export async function undoSummaries(sink: EventSink, dataDir: string, sessionId: string, since: readonly CompactionSnapshot[]): Promise<number> {
+  const undone = since.map(({ snapshotId }) => snapshotId);
+  const dropAll = (): void => {
+    dropSummaries(sink.db, sessionId, undone);
+    dropChatSummaries(sink.db, undone);
+  };
+  // One the agent made by itself changed what the model has, and nothing on screen.
+  const byHand = since.filter(({ trigger }) => trigger === 'manual').reverse();
+  if (byHand.length === 0) sink.db.transaction(dropAll)();
+  else await sink.chatChanges.during(sessionId, () => undoByHand(sink, dataDir, sessionId, byHand, undone, dropAll));
+  await rest();
   return sink.listMessages(sessionId).length;
 }
 
@@ -240,17 +295,49 @@ function keepWhole(sink: EventSink, dataDir: string, last: MessageRecord, messag
 const withTurn = (messages: readonly MessageRecord[], summaryId: string): MessageRecord[] =>
   messages.map((m, i) => (i === messages.length - 1 && m.turnId === undefined ? { ...m, turnId: `summary_${summaryId}` } : m));
 
+function* readEach<Key, Row>(keys: readonly Key[], read: (key: Key) => Row | undefined): Generator<Row> {
+  for (const key of keys) {
+    const row = read(key);
+    if (row !== undefined) yield row;
+  }
+}
+
+/** What belongs to some turns of a session, read one after the other. */
+function besideTurns(sink: EventSink, sessionId: string, turnIds: ReadonlySet<string | undefined>): {
+  readonly toolOutputs: Iterable<KeptToolOutput>;
+  readonly modelMessages: Iterable<KeptModelMessages>;
+} {
+  const { toolOutputs, modelMessages } = keysOfTurns(sink.db, sessionId, turnIds);
+  return {
+    toolOutputs: readEach(toolOutputs, (key) => readKeptToolOutput(sink.db, sessionId, key)),
+    modelMessages: readEach(modelMessages, (key) => readKeptModelMessages(sink.db, sessionId, key)),
+  };
+}
+
+/** What of these messages was written after they were read, such as how far a workflow is. */
+function changedSince(sink: EventSink, sessionId: string, messages: readonly MessageRecord[]): Uint8Array[] {
+  const now = new Map(storedChat(sink, sessionId).messages.map((m) => [m.id, m]));
+  const changed = messages.flatMap((m) => {
+    const message = now.get(m.id);
+    return message && JSON.stringify(message) !== JSON.stringify(m) ? [message] : [];
+  });
+  if (changed.length === 0) return [];
+  const { toolOutputs, modelMessages } = besideTurns(sink, sessionId, new Set(changed.map(({ turnId }) => turnId)));
+  return [packPiece({ messages: changed, beside: { toolOutputs: [...toolOutputs], modelMessages: [...modelMessages] } })];
+}
+
 /**
  * Store the summary in the place of the messages it stands for, and keep those with it. The messages the model still has,
  * in whole or in part, stay as they are with all that belongs to them.
  */
-export function storeSummary(
+export async function storeSummary(
   sink: EventSink,
   dataDir: string,
   made: CompactionSnapshot,
   before: readonly MessageRecord[],
   compacted: readonly CompactableMessage[],
-): void {
+  signal?: AbortSignal,
+): Promise<void> {
   const { sessionId, snapshotId: summaryId } = made;
   const now = Date.now();
   const byId = new Map(before.map((m) => [m.id, m]));
@@ -285,18 +372,49 @@ export function storeSummary(
     .map(({ parentId: _before, ...m }, i, all): MessageRecord => (i === 0 ? m : { ...m, parentId: all[i - 1]!.id }));
   const last = rows.at(-1);
   if (!last) throw new Error('The summary is empty');
-  const chat = storedChat(sink, sessionId);
-  const left = packLeft({
-    ...chat,
-    messages: chat.messages.filter((m) => !keptIds.has(m.id)),
-    beside: besideThatGoes(chat.beside, rows),
-    stayed: chat.messages.flatMap(({ id, parentId, branchId, turnId }, place) => (keptIds.has(id) ? [{ id, at: place, parentId, branchId, turnId }] : [])),
-    standIns: summary.map(({ id }) => id),
-    lastId: last.id,
-  });
-  replaceTranscript(sink, dataDir, sessionId, rows, sink.getSession(sessionId)?.activeLeafId ? last.id : undefined, 'The chat was not shortened', () => {
-    putBackBesideMessages(sink.db, sessionId, chat.beside);
-    keepWhole(sink, dataDir, last, conversation, summaryId);
-    addSummary(sink, made, left);
+  const rowIds = new Set(idsOf(rows));
+  const idsBefore = new Set(sink.messageIds(sessionId));
+  await rest();
+  await sink.chatChanges.during(sessionId, async () => {
+    const stored = storedChat(sink, sessionId);
+    if (stored.messages.some(({ id }) => !idsBefore.has(id))) throw new Error(WRITTEN_MEANWHILE);
+    let isWritten = false;
+    const stopLooking = sink.subscribe((said) => {
+      if (said.sessionId === sessionId) isWritten = true;
+    });
+    try {
+      const leaving = stored.messages.filter(({ id }) => !keptIds.has(id));
+      const turnsStaying = new Set(rows.map(({ turnId }) => turnId));
+      const turnsLeaving = new Set(leaving.map(({ turnId }) => turnId).filter((turnId) => !turnsStaying.has(turnId)));
+      const { toolOutputs, modelMessages } = besideTurns(sink, sessionId, turnsLeaving);
+      const pieces = await packLeaving(leaving, toolOutputs, modelMessages);
+      await changeChat(sink, dataDir, sessionId, stored, {
+        messages: rows,
+        activeLeafId: stored.activeLeafId ? last.id : undefined,
+        isShortened: true,
+        unchanged: 'The chat was not shortened',
+        atChange: (ofChat) => {
+          signal?.throwIfAborted();
+          const head = packPiece({
+            activeLeafId: stored.activeLeafId,
+            branchSummaries: sink.listBranchSummaries(sessionId).filter(({ leafMessageId }) => !rowIds.has(leafMessageId)),
+            beside: ofChatThatGoes(ofChat, rowIds),
+            stayed: stored.messages.flatMap(({ id, parentId, branchId, turnId, createdAt }, place) =>
+              (keptIds.has(id) ? [{ id, at: place, parentId, branchId, turnId, createdAt }] : [])),
+            standIns: idsOf(summary),
+            lastId: last.id,
+          });
+          const left = [head, ...pieces, ...(isWritten ? changedSince(sink, sessionId, leaving) : [])];
+          return {
+            alongside: () => {
+              keepWhole(sink, dataDir, last, conversation, summaryId);
+              addSummary(sink, made, left);
+            },
+          };
+        },
+      });
+    } finally {
+      stopLooking();
+    }
   });
 }

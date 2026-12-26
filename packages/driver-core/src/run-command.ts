@@ -39,7 +39,7 @@ function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () =
     void processorTime(pid).catch(() => undefined).then((used = 0) => {
       if (progress.isStuck(used, bytesMoved(pid))) onStuck();
     });
-  }, stuckAfterMs / 20);
+  }, progress.lookEveryMs);
   unrefTimer(timer);
   return () => clearInterval(timer);
 }

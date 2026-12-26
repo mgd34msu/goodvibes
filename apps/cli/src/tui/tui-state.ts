@@ -3,18 +3,20 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   backgroundWorkLine,
   elsewhereLine,
+  formatRunning,
   isStopping,
+  stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
   waitingWork,
   type GoodVibesClient,
   type RouteKind,
-  type WaitingWork,
 } from '@goodvibes/client-runtime';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
   endedForSignIn,
+  MAX_SESSION_NOTE_CHARS,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -47,13 +49,13 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
-import { LineQueue } from '../line-queue.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { arrivedMessages, rememberUnanswered, unansweredMessage, type FilesOnTheWay, type MessageHooks } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
+import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import { ComposerBuffer, createPasteBurstGuard, unfoldPastes, type ComposerDraft } from './composer.ts';
@@ -65,9 +67,11 @@ import {
   TuiCompositor,
   type CompositorModalState,
   type CompositorSearchState,
+  type RunningKey,
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import { EnteredLines } from './entered-lines.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
@@ -437,7 +441,14 @@ export interface SentPrompt {
 
 export type TranscriptBlock =
   /** Text as it was shown; with a `replyId`, what has arrived so far of a reply that is all text. */
-  | { readonly kind: 'lines'; readonly lines: readonly TranscriptRow[]; renderedCount: number; readonly replyId?: string | undefined }
+  | {
+    readonly kind: 'lines';
+    readonly lines: readonly TranscriptRow[];
+    renderedCount: number;
+    readonly replyId?: string | undefined;
+    /** The command that is still writing this. */
+    readonly command?: RunningCommand | undefined;
+  }
   /** A message of the user's; with `sent`, one the session does not have yet. */
   | {
     readonly kind: 'card';
@@ -495,6 +506,7 @@ export interface FullScreenTuiDeps {
       /** The line goes out as a message, and then again with the id the message got. */
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly messageHooks: MessageHooks;
+      readonly commandView: CommandView;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
       readonly getThemeId: () => string;
@@ -692,7 +704,11 @@ export interface TuiSessionState {
   mcpLoadSeq: number;
   finishLoop: (() => void) | null;
   /** What was entered and has not ended. */
-  readonly lines: LineQueue;
+  readonly lines: EnteredLines;
+  /** What was typed with `!` and runs now, by its chat. */
+  readonly typedCommands: Map<string, RunningCommand>;
+  /** Text shown here that is on its way to be kept with its chat. */
+  readonly notesOnTheWay: Set<Promise<unknown>>;
   paletteProbeListener: ((chunk: string) => void) | null;
   paletteProbeRunning: boolean;
   readonly pasteTrackerState: BracketedPasteTrackerState;
@@ -1005,7 +1021,9 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     changesLoadSeq: 0,
     mcpLoadSeq: 0,
     finishLoop: null,
-    lines: new LineQueue(client),
+    lines: new EnteredLines(client),
+    typedCommands: new Map(),
+    notesOnTheWay: new Set(),
     paletteProbeListener: null,
     paletteProbeRunning: false,
     pasteTrackerState: createBracketedPasteTrackerState(),
@@ -1080,15 +1098,50 @@ export function shownElsewhere(s: TuiSessionState): string | undefined {
   return line && sanitizeDisplayText(line);
 }
 
-/** What GoodVibes works on for long, apart from replies, with what Esc ends of it now. */
-export function shownWaiting(s: TuiSessionState): { readonly text: string; readonly stops?: WaitingWork | undefined } | undefined {
+/** What is worked on for long, apart from replies. */
+export interface WaitingLine {
+  readonly text: string;
+  /** The key that ends it now. */
+  readonly stops?: { readonly key: RunningKey; readonly run: () => void } | undefined;
+}
+
+function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningCommand, others: number): WaitingLine {
+  const whole = sanitizeDisplayText(command);
+  const hasWaiting = s.lines.hasWaiting(s.activeSessionId);
+  // All of the line fits in 80 columns.
+  const most = hasWaiting ? 24 : 50;
+  const name = whole.length > most ? `${whole.slice(0, most)}…` : whole;
+  const files = shownFilesOnTheWay(s);
+  // In an agent's session Esc goes back, and Ctrl+C stops the reply first.
+  const key = files ? undefined : s.openedFrom.length === 0 ? 'esc' : isTurnRunning(s) ? undefined : 'ctrl+c';
+  return {
+    text: [
+      `$ ${name}`,
+      formatRunning(Date.now() - startedAt),
+      ...(hasWaiting ? ['what you typed next waits'] : []),
+      ...(others > 0 ? [`and ${others} more`] : []),
+    ].join(' · '),
+    ...(key ? { stops: { key: { key, does: 'stop' }, run: stop } } : {}),
+  };
+}
+
+/** The line about what takes long, with the key that ends it: a command typed with `!`, or what GoodVibes works on. */
+export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
   const st = s.client.getState();
-  const [first, ...more] = waitingWork(st.waitingCalls);
+  const work = waitingWork(st.waitingCalls);
+  const command = s.typedCommands.get(s.activeSessionId);
+  if (command) return shownCommand(s, command, work.length);
+  const [first, ...more] = work;
   if (!first) return undefined;
   const isEscFree = s.openedFrom.length === 0 && !isTurnRunning(s) && shownBackgroundWork(s) === undefined && shownFilesOnTheWay(s) === undefined;
   return {
     text: `${waitingLine(first, st.connection)}${more.length > 0 ? ` · and ${more.length} more` : ''}`,
-    ...(isEscFree ? { stops: first } : {}),
+    ...(isEscFree ? {
+      stops: {
+        key: { key: 'esc', does: stopWaitingLabel(first).toLowerCase() },
+        run: () => { for (const callId of first.callIds) s.client.stopCall(callId); },
+      },
+    } : {}),
   };
 }
 
@@ -1524,9 +1577,12 @@ export function treeBlockAt(s: TuiSessionState, historyRow: number): PaintedWork
   return row < 0 ? undefined : s.cachedWorkTree.blocks.find((b) => row >= b.startRow && row <= b.endRow);
 }
 
-/** The key that stops what runs in the session. In an agent's session Esc goes back to where it was opened from. */
+/**
+ * The key that stops the reply that runs in the session. In an agent's session Esc goes back to where it was opened from,
+ * and beside a command typed with `!` it stops that.
+ */
 export function stopKey(s: TuiSessionState): 'esc' | 'ctrl+c' {
-  return s.openedFrom.length > 0 ? 'ctrl+c' : 'esc';
+  return s.openedFrom.length > 0 || s.typedCommands.has(s.activeSessionId) ? 'ctrl+c' : 'esc';
 }
 
 /** What is going on right now, for the line above the composer. */
@@ -1666,14 +1722,55 @@ export function appendTextToTranscript(s: TuiSessionState, raw: string, isError 
   putBlock(s, { kind: 'lines', lines, renderedCount: lines.length }, () => false);
 }
 
-/** Show text that no message holds, and have the session keep it so it is there when the session is opened again. */
-export function showNote(s: TuiSessionState, text: string, isError = false, id: string = crypto.randomUUID()): void {
-  if (s.shownNotes.has(id)) return;
-  s.shownNotes.add(id);
-  appendTextToTranscript(s, text, isError);
-  if (!text.trim()) return;
+function keepNote(s: TuiSessionState, note: { readonly sessionId: string; readonly id: string; readonly text: string; readonly tone: 'plain' | 'error' }): void {
   // The text is on screen either way; it is only missing after the session is opened again.
-  void s.client.call('session.note', { sessionId: s.activeSessionId, id, text, tone: isError ? 'error' : 'plain' }).catch(() => {});
+  const kept: Promise<unknown> = s.client.call('session.note', note).catch(() => {}).finally(() => s.notesOnTheWay.delete(kept));
+  s.notesOnTheWay.add(kept);
+}
+
+/** Show text that no message holds, and have the session keep it so it is there when the session is opened again. */
+export function showNote(
+  s: TuiSessionState,
+  text: string,
+  isError = false,
+  id: string = crypto.randomUUID(),
+  sessionId = s.activeSessionId,
+): void {
+  if (sessionId === s.activeSessionId) {
+    if (s.shownNotes.has(id)) return;
+    s.shownNotes.add(id);
+    appendTextToTranscript(s, text, isError);
+  }
+  if (text.trim()) keepNote(s, { sessionId, id, text, tone: isError ? 'error' : 'plain' });
+}
+
+function putCommand(s: TuiSessionState, running: RunningCommand, text: string, hasEnded: boolean): void {
+  const lines = pushRenderedLines(s, text);
+  putBlock(
+    s,
+    { kind: 'lines', lines, renderedCount: lines.length, ...(hasEnded ? {} : { command: running }) },
+    (b) => b.kind === 'lines' && b.command === running,
+  );
+}
+
+const commandText = (running: RunningCommand, shown?: number, note = ''): string =>
+  [`$ ${running.command}`, running.text(shown).replace(/\n$/, ''), note].filter(Boolean).join('\n');
+
+/** Show what the command that runs in the session on screen has written so far. */
+export function showRunningCommand(s: TuiSessionState): void {
+  const running = s.typedCommands.get(s.activeSessionId);
+  if (running) putCommand(s, running, commandText(running), false);
+}
+
+/** Show how a command has ended, and have its session keep it with as much of its output as a note holds. */
+export function showEndedCommand(s: TuiSessionState, sessionId: string, running: RunningCommand, note: string): void {
+  const id = crypto.randomUUID();
+  if (sessionId === s.activeSessionId) {
+    s.shownNotes.add(id);
+    putCommand(s, running, commandText(running, undefined, note), true);
+  }
+  const room = Math.max(4096, MAX_SESSION_NOTE_CHARS - running.command.length - note.length - 1024);
+  keepNote(s, { sessionId, id, text: commandText(running, room, note), tone: 'plain' });
 }
 
 /** Show a note that came from the daemon, unless it was shown from here. */
@@ -1731,6 +1828,7 @@ export function hydrateSessionTranscript(s: TuiSessionState): void {
     if (m === newest && !hasEnded(m)) s.turnStartedAt = m.createdAt;
     showNotes(m.id);
   }
+  showRunningCommand(s);
   if (s.pendingPluginPrompts.length > 0) {
     appendTextToTranscript(s, formatPluginPromptLines(s.pendingPluginPrompts[0]!));
   }

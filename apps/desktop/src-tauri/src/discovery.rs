@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::routes::validate_external_url;
@@ -682,10 +683,23 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
     )
 }
 
+/// The process of the service a window was on last.
+static LAST_SERVICE: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn discover_daemon_blocking() -> Result<DaemonDiscovery, String> {
     let disc = resolve_daemon_discovery(&resolve_v4_home())?;
     if !is_daemon_reachable(&disc) {
         return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
     }
+    LAST_SERVICE.store(disc.pid, Ordering::Relaxed);
     Ok(disc)
+}
+
+/// Whether the service starts again although nobody has the data folder now: after an update the
+/// one before stays until the new one runs, where no service manager starts it.
+pub(crate) fn is_started_again() -> bool {
+    match LAST_SERVICE.load(Ordering::Relaxed) {
+        0 => false,
+        pid => is_daemon_pid_alive(pid),
+    }
 }

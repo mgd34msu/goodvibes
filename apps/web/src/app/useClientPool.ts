@@ -258,7 +258,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const connection = useConnectionState(clientStore);
   const lastError = useLastError(clientStore);
   const [poolEnvironments, setPoolEnvironments] = useState<readonly EnvironmentPoolRecord[]>([]);
-  const [discoveryPending, setDiscoveryPending] = useState(false);
   const [signedOut, setSignedOut] = useState(false);
   const [pluginStatuses, setPluginStatuses] = useState<readonly PluginStatusEntry[]>([]);
   const [pluginWidgets, setPluginWidgets] = useState<readonly PluginWidgetEntry[]>([]);
@@ -508,7 +507,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       if (cfg.blockedExternalWs) {
         setBlockedExternalNotice(cfg.blockedExternalWs);
       }
-      setDiscoveryPending(Boolean(cfg.discoveryPending));
       const initialValidated = validateDaemonWsUrl(cfg.wsUrl);
       const isDefaultLocalTarget = initialValidated.ok && isDefaultLocalDaemonTarget(initialValidated);
       const isPrimaryDefaultOrigin =
@@ -854,7 +852,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       try {
         const info = await discoverLocalDaemon();
         if (cancelled || hostEpochRef.current !== reqEpoch || signedOutRef.current || manualRemoteOverrideRef.current || activeEnvIdRef.current !== 'default' || !info?.wsUrl) return;
-        setDiscoveryPending(false);
         const currentRawClient = rawClientRef.current;
         const trackedTarget = activeConnectionTargetRef.current?.envId === 'default'
           ? activeConnectionTargetRef.current
@@ -877,14 +874,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         polling = false;
       }
     };
-    const interval = setInterval(() => {
-      void poll();
-    }, discoveryPending ? 1000 : 2500);
+    // Each try of the client to connect again begins this anew, so it can't only look after a while.
+    if (rawClientRef.current) void poll();
+    const interval = setInterval(() => void poll(), 1_000);
     return () => {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, connection, discoveryPending, goOnWith, hostEpochRef, rawClientRef, signedOut]);
+  }, [activeEnvId, activeEnvIdRef, connectClient, connection, goOnWith, hostEpochRef, rawClientRef, signedOut]);
 
   // Reconcile Web Push subscription on app startup / reconnect strictly for the push-owning host
   // (either the explicit `gv_push_owner_scope` owner after `forceTakeover`, or legacy `'default'` when unscoped),

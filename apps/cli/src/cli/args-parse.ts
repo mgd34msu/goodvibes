@@ -346,7 +346,7 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
     '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
     '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
-    '  goodvibes plugin status | reload | panel [<panelId> [actionId]] [--json]',
+    '  goodvibes plugin status | reload [<id>] | unload <id> | panel [<panelId> [actionId]] [--json]',
   ].join('\n'),
 };
 

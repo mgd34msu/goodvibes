@@ -61,7 +61,7 @@ export function PluginPageView(props: PluginPageViewProps) {
           <div>
             <h2 style={{ margin: 0, fontSize: 18 }}>Pages of Plugins</h2>
             <div className="gv-muted" style={{ fontSize: 12 }}>
-              Sandboxed plugin full-page surfaces (<code>#/plugins/&lt;pluginId&gt;:&lt;panelId&gt;</code>)
+              What your plugins show, one at a time on the whole page.
             </div>
           </div>
           <div className="gv-row" style={{ gap: 8 }}>
@@ -105,7 +105,7 @@ export function PluginPageView(props: PluginPageViewProps) {
 
         {panels?.length === 0 && !isLoading && !panel && (
           <div className="gv-card gv-muted">
-            No sandboxed plugin panels are currently registered. Install or reload plugins in Settings &rarr; Plugins &amp; Bundles.
+            No plugin shows a panel now. You install and load plugins in the settings, under Plugins.
           </div>
         )}
 

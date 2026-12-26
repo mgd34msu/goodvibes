@@ -992,6 +992,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
       },
+      onPluginEnded: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
+      },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },

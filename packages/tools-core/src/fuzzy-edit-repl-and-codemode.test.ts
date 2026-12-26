@@ -1736,7 +1736,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
             { status: 302, headers: { location: 'https://evil.example/' } },
           )) as unknown as typeof fetch,
       }),
-    ).rejects.toThrow(/redirect/i);
+    ).rejects.toThrow(/points to another address \(HTTP 302\)/);
     expect(oauthRedirectCancelled).toBe(true);
 
     // Cross-origin `latest` from `loadLatestToken` MUST NOT hijack `active.tokenEndpoint`!
@@ -2263,7 +2263,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       { id: 'empty-sse', url: 'https://mcp-empty.example.com/mcp', cwd: tmpdir() },
       emptySseFetch,
     );
-    await expect(emptySseClient.request('tools/list', {})).rejects.toThrow(/ended without a matching JSON-RPC reply/i);
+    await expect(emptySseClient.request('tools/list', {})).rejects.toThrow(/ended the connection without an answer to "tools\/list"/);
 
     const makeOversizedJsonStream = (): ReadableStream<Uint8Array> => {
       const oneMb = new Uint8Array(1024 * 1024);

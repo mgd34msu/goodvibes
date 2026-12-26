@@ -19,7 +19,8 @@ export interface ParsedPluginNotifyEvent {
 
 export interface ParsedPluginChangedEvent {
   readonly pluginId?: string | undefined;
-  readonly action?: string | undefined;
+  /** It ran and doesn't run any more: what it showed goes with it. */
+  readonly hasEnded: boolean;
 }
 
 export interface ParsedPluginPromptEvent {
@@ -60,13 +61,7 @@ export function parsePluginChangedEvent(rawEvent: unknown): ParsedPluginChangedE
   const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
     ? rec['pluginId'].trim()
     : undefined;
-  const action = typeof rec['action'] === 'string' && rec['action'].trim()
-    ? rec['action'].trim().toLowerCase()
-    : undefined;
-  return {
-    ...(pluginId !== undefined ? { pluginId } : {}),
-    ...(action !== undefined ? { action } : {}),
-  };
+  return { ...(pluginId !== undefined ? { pluginId } : {}), hasEnded: rec['reason'] === 'ended' };
 }
 
 export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEvent | null {

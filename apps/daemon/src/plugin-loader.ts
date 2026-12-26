@@ -62,7 +62,7 @@ import {
   type PluginTrustTier,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { unrefTimer } from '@goodvibes/contracts';
+import { pluginStateSentence, unrefTimer } from '@goodvibes/contracts';
 import { PanelTables } from './panel-tables.ts';
 import { PluginLogs } from './plugin-logs.ts';
 
@@ -319,6 +319,8 @@ export interface DaemonPluginHostOptions {
   readonly readSetting?: ((key: string) => unknown) | undefined;
   /** A plugin that was shown as being loaded has come up or has been turned away. */
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
+  /** A plugin that ran doesn't run any more: it was unloaded, blocked or removed. */
+  readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
@@ -577,7 +579,7 @@ export class DaemonPluginHost {
       this.pendingUiPrompts.delete(promptId);
       const errMsg = reason
         ? `Plugin "${pending.request.pluginId}" UI prompt cancelled: ${reason}`
-        : `Plugin "${pending.request.pluginId}" was unloaded or quarantined while UI prompt was pending.`;
+        : `Plugin "${pending.request.pluginId}" was stopped before its question was answered.`;
       try {
         pending.reject(new Error(errMsg));
       } catch {
@@ -956,6 +958,7 @@ export class DaemonPluginHost {
           this.cancelPendingPromptsForPlugin(pluginId, reason);
           this.noteSettled();
         },
+        onPluginEnded: options.onPluginEnded,
         onPluginSettled: (pluginId) => {
           options.onPluginSettled?.(pluginId);
           this.noteSettled();
@@ -993,11 +996,7 @@ export class DaemonPluginHost {
           : {}),
         onHotReloaded: (changedPluginIds, statuses) => {
           this.reconcileStaleSkillBundles();
-          for (const st of statuses) {
-            if (st.state === 'quarantined' || st.state === 'error') {
-              this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
-            }
-          }
+          this.logWhatDoesNotRun(statuses);
           try {
             options.onHotReloaded?.(changedPluginIds, statuses);
           } catch {
@@ -1580,11 +1579,7 @@ export class DaemonPluginHost {
       try {
         const statuses = await this.host.loadAll();
         this.reconcileStaleSkillBundles();
-        for (const st of statuses) {
-          if (st.state === 'quarantined' || st.state === 'error') {
-            this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
-          }
-        }
+        this.logWhatDoesNotRun(statuses);
         return statuses;
       } catch (err) {
         this.recordLog('plugin-host', 'error', `Failed to load plugins: ${err instanceof Error ? err.message : String(err)}`);
@@ -1596,6 +1591,12 @@ export class DaemonPluginHost {
       if (this.loading === run) this.loading = undefined;
     });
     return run;
+  }
+
+  private logWhatDoesNotRun(statuses: readonly PluginRuntimeStatus[]): void {
+    for (const { id, state, reason } of statuses) {
+      if (state === 'quarantined' || state === 'error') this.recordLog(id, 'warn', `Plugin ${pluginStateSentence(id, state, reason)}`);
+    }
   }
 
   private noteSettled(): void {
@@ -1618,21 +1619,20 @@ export class DaemonPluginHost {
   }
 
   /**
-   * Atomically reload all installed plugins and non-plugin bundles in fresh QuickJS-WASM sandboxes.
+   * Atomically reload installed plugins and non-plugin bundles in fresh QuickJS-WASM sandboxes.
+   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at.
    */
-  async reload(): Promise<readonly PluginRuntimeStatus[]> {
+  async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
+    // What is unloaded while this waits for its turn stays unloaded.
+    this.host.want(wanted);
     return this.enqueueOp(async () => {
       if (this.disposed) {
         throw new Error('DaemonPluginHost has been disposed.');
       }
-      this.cancelPendingPromptsForPlugin();
-      const statuses = await this.host.reload();
+      this.cancelPendingPromptsForPlugin(only);
+      const statuses = await this.host.reload([], only);
       this.reconcileStaleSkillBundles();
-      for (const st of statuses) {
-        if (st.state === 'quarantined' || st.state === 'error') {
-          this.recordLog(st.id, 'warn', `Plugin "${st.id}" ${st.state}${st.reason ? `: ${st.reason}` : ''}`);
-        }
-      }
+      this.logWhatDoesNotRun(statuses);
       return statuses;
     });
   }
@@ -1641,33 +1641,21 @@ export class DaemonPluginHost {
    * Immediately unload a single plugin or non-plugin bundle, freeing its QuickJS WASM VM immediately.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
-    const ended = this.host.endLoad(pluginId);
-    return this.enqueueOp(async () => {
-      if (this.disposed) return false;
-      this.cancelPendingPromptsForPlugin(pluginId);
-      return await this.host.unloadPlugin(pluginId) || ended.length > 0;
-    });
+    return (await this.unload(pluginId)).unloaded.length > 0;
   }
 
   /**
-   * Unload a specific plugin (or all active plugins/bundles when `pluginId` is omitted),
-   * serialized behind `pendingOp` so concurrent `reload()`/`loadAll()` cannot race teardown.
+   * Unload a specific plugin (or all plugins/bundles when `pluginId` is omitted), at once also while others are
+   * being loaded. It stays unloaded until it is loaded again.
    */
   async unload(pluginId?: string): Promise<{ readonly unloaded: readonly string[]; readonly statuses: readonly PluginRuntimeStatus[] }> {
-    const ended = this.host.endLoad(pluginId);
-    return this.enqueueOp(async () => {
-      if (this.disposed) {
-        return { unloaded: [], statuses: [] };
-      }
-      this.cancelPendingPromptsForPlugin(pluginId);
-      if (pluginId) {
-        const removed = await this.host.unloadPlugin(pluginId) || ended.length > 0;
-        return { unloaded: removed ? [pluginId] : [], statuses: this.getStatus() };
-      }
-      const rawUnloaded = [...ended, ...await this.host.unloadAll()];
-      const unloaded = rawUnloaded.map((id) => (id.includes(':') ? id : `plugin:${id}`));
-      return { unloaded, statuses: this.getStatus() };
-    });
+    if (this.disposed) return { unloaded: [], statuses: [] };
+    this.cancelPendingPromptsForPlugin(pluginId);
+    const unloaded = await this.host.unload(pluginId);
+    return {
+      unloaded: pluginId === undefined ? unloaded : unloaded.length > 0 ? [pluginId] : [],
+      statuses: this.disposed ? [] : this.getStatus(),
+    };
   }
 
   /**

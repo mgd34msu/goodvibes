@@ -313,7 +313,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       errOut: () => {},
     });
     expect(rc1).toBe(0);
-    expect(out1).toContain('Completed MCP OAuth sign-in for "linear"');
+    expect(out1).toContain('Signed in to "linear".');
     expect(client.calls[0]).toEqual({
       method: 'mcp.oauthComplete',
       params: { state: 'st-pos-1', code: 'code-pos-1', iss: 'https://auth.linear.example' },

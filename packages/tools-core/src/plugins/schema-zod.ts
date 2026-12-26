@@ -374,7 +374,10 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   /** The folders attached to a session besides its own. */
   readonly attachedFoldersOf?: ((sessionId: string) => readonly string[]) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
+  /** An instance has ended; when its files have changed, the new one runs already. */
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;
+  /** One that ran doesn't run any more: it was unloaded, blocked or removed. */
+  readonly onPluginEnded?: ((pluginId: string) => void) | undefined;
   /** One that was shown as being loaded has come up or has been turned away. */
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
   readonly hostFsRead?: ((pluginId: string, relPath: string) => Promise<string> | string) | undefined;
@@ -431,6 +434,8 @@ export interface PluginRuntimeStatus {
   readonly state: PluginRuntimeState;
   /** Why it is not active. Of an active one, why its hooks that run a command do not run. */
   readonly reason?: string | undefined;
+  /** This version did not start, and the one before goes on running. */
+  readonly olderRuns?: boolean | undefined;
   readonly tools: readonly string[];
   readonly commands: readonly string[];
   readonly hooks: readonly string[];

@@ -376,13 +376,15 @@ export async function resolveMcpRecordSecretRefs(
     const resolved = await secrets.resolveSecretStringAsync(v);
     if (resolved === undefined) {
       throw new Error(
-        `MCP server "${serverId}" ${kindLabel} "${k}" references an unresolvable secret; refusing to pass literal secret reference.`,
+        `The ${kindLabel === 'env' ? 'variable' : 'header'} "${k}" of the MCP server "${serverId}" takes its value from a stored key that isn't there.`,
       );
     }
     out[k] = resolved;
   }
   return out;
 }
+
+const noServerText = (id: string): string => `There is no MCP server "${id}".`;
 
 type McpClient = McpClientEntry['client'];
 
@@ -967,7 +969,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const row = change.renames || change.replace ? loadSavedMcpServerRow(change.renames ?? change.id) : null;
     if (!row) {
       if (change.renames || (change.replace && !change.url && !change.command)) {
-        throw new Error(`Persisted MCP server not found: ${change.renames ?? change.id}`);
+        throw new Error(noServerText(change.renames ?? change.id));
       }
       return change;
     }
@@ -1013,8 +1015,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const assertIsNew = ({ id, persist, replace }: McpConnectConfig): void => {
     if (replace) return;
-    if (persist !== false && loadSavedMcpServerRow(id)) throw new Error(`MCP server already configured: ${id}`);
-    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
+    if ((persist !== false && loadSavedMcpServerRow(id)) || mcpClients.has(id)) throw new Error(`There is already an MCP server "${id}".`);
   };
 
   const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> => {
@@ -1245,7 +1246,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (cfg.persist !== false && !cfg.waitsUnderLock && !goesOnMeanwhile) {
         assertRunning();
         if (isProgram && !cfg.command?.length) throw new Error(`The MCP server "${cfg.id}" needs a command or an address.`);
-        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP HTTP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
+        if (!isProgram) assertSafeServiceBaseUrl(cfg.url ?? '', `MCP server "${cfg.id}" URL`, { allowQuery: true, preserveTrailingSlash: true });
         save();
         dropOldSignIns();
         startNow(cfg.id);
@@ -1452,7 +1453,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const reasonOf = (err: unknown): string => redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
-    .replace(/^MCP (?:plugin|server) "[^"]*" (?:disconnected|is not running): /, '');
+    .replace(/^MCP server "[^"]*" is not running: /, '');
 
   /** The server has no connection any more, and its tools go at once. */
   const letGo = async (id: string): Promise<void> => {
@@ -1619,7 +1620,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       assertRunning();
       const row = loadSavedMcpServerRow(id);
       if (!row) {
-        throw new Error(`Persisted MCP server not found: ${id}`);
+        throw new Error(noServerText(id));
       }
       const digest = row.expected_digest ?? '';
       // Meanwhile it may have been connected anew.
@@ -1675,7 +1676,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const signOutOfMcpServer: DaemonMcpManager['signOutOfMcpServer'] = (id) => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (isStopping()) throw new Error('Daemon shutting down');
-    if (!loadSavedMcpServerRow(id)) throw new Error(`Persisted MCP server not found: ${id}`);
+    if (!loadSavedMcpServerRow(id)) throw new Error(noServerText(id));
     endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
     secrets.delete(mcpOAuthSecretKey(id));
     // It may work without a sign-in too.

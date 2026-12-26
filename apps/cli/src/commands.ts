@@ -2309,7 +2309,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       aliases: ['plugin'],
       category: 'modules',
       summary: 'Plugins: install, start, stop or remove one',
-      usage: '/plugins [status|reload|unload <id>]',
+      usage: '/plugins [status|reload [<id>]|unload <id>]',
       complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
       run: (args, ctx) => runPluginsSlashCommand(args, ctx),
     }),

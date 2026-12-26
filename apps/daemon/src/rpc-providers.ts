@@ -8,12 +8,14 @@ import {
   effortSettingKey,
   isSignInOver,
   joinCommandLine,
+  MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
   type DriverId,
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
   type PageOfServer,
+  type PanelRowsAnswer,
   type ProgramModels,
   type ProgramSignIn,
   unrefTimer,
@@ -58,11 +60,10 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
-import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
+import { placeOf, savedValues, shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
-  parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
   sameStringRecord,
@@ -460,8 +461,8 @@ export function registerProviderRpcs(
       };
       const device = askingDevice();
       /** What the user gave a server, as it is saved, or as it runs when it isn't. */
-      const given = (id: string, kind: 'headers' | 'env', running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
-        return parseSaved(secrets.get(`mcp.${id}.${kind}`)) ?? (running ?? {}) as Record<string, string>;
+      const given = (id: string, kind: 'headers' | 'env', place: string, running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
+        return savedValues(secrets, id, kind, place).values ?? (running ?? {}) as Record<string, string>;
       };
       /** How a server stands with its sign-in: missing or there, and the one that runs now or has failed. */
       const signInOf = (id: string, state: McpServerConnectionState | undefined) => {
@@ -488,7 +489,7 @@ export function registerProviderRpcs(
         readonly attemptCount: number;
         readonly changedTools?: readonly string[] | undefined;
         readonly needsSignIn?: boolean | undefined;
-        readonly needsKey?: 'missing' | 'refused' | undefined;
+        readonly needsKey?: McpServerConnectionState['needsKey'];
         readonly signedIn?: boolean | undefined;
         readonly signIn?: ProgramSignIn | undefined;
         /** The key of an address; absent when it has none. */
@@ -532,8 +533,9 @@ export function registerProviderRpcs(
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
         const project = row ? row.project : entry?.project;
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
-        const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
-        const env = url ? {} : given(id, 'env', entry?.client.config.env);
+        const place = placeOf({ url, command });
+        const key = url ? shownKey(given(id, 'headers', place, entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
+        const env = url ? {} : given(id, 'env', place, entry?.client.config.env);
         const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
         servers.push({
           id,
@@ -664,8 +666,8 @@ export function registerProviderRpcs(
       if (connected) return undefined;
       const isAsSaved = saved?.command_json === (spec.command ? JSON.stringify(spec.command) : null)
         && saved.url === (spec.url ?? null)
-        && (!spec.env || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.env`)), spec.env))
-        && (!spec.headers || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.headers`)), spec.headers));
+        && (!spec.env || sameStringRecord(savedValues(secrets, name, 'env', placeOf(spec)).values, spec.env))
+        && (!spec.headers || sameStringRecord(savedValues(secrets, name, 'headers', placeOf(spec)).values, spec.headers));
       if (isAsSaved && daemon.mcpServerStates.get(name)?.isStarting) return undefined;
       return { name, replace: saved?.project === project && saved.cwd === root && saved.expected_digest === null };
     }
@@ -906,18 +908,9 @@ export function registerProviderRpcs(
           if (!url && (!command || command.length === 0)) {
             throw new Error(`Cannot repin MCP server "${p.id}": provide explicit tools or configure/connect the server first`);
           }
-          const savedHeadersRaw = secrets.get(`mcp.${p.id}.headers`);
-          const savedEnvRaw = secrets.get(`mcp.${p.id}.env`);
-          let savedHeaders: Record<string, string> | undefined;
-          let savedEnv: Record<string, string> | undefined;
-          if (savedHeadersRaw) {
-            try { savedHeaders = JSON.parse(savedHeadersRaw) as Record<string, string>; } catch { /* ignore */ }
-          }
-          if (savedEnvRaw) {
-            try { savedEnv = JSON.parse(savedEnvRaw) as Record<string, string>; } catch { /* ignore */ }
-          }
-          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedHeaders ?? liveHeaders, 'header');
-          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedEnv ?? liveEnv, 'env');
+          const place = placeOf({ url, command });
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'headers', place).values ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'env', place).values ?? liveEnv, 'env');
           const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
           const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
@@ -1196,7 +1189,23 @@ export function registerProviderRpcs(
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.panelRows',
+    riskClass: 'read',
+    description: 'Read more rows of a long table in a plugin panel',
+    inputSchema: z.object({
+      tableId: z.string().min(1).max(64),
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
+    }),
+    handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
+      const caller = assertPluginSurfaceCaller('render plugin panels');
+      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
     },
   });
 
@@ -1353,7 +1362,7 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'providers.discoverLocal',
     riskClass: 'read',
-    description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
+    description: 'Look for model servers on this computer, for the chat and for the decision model',
     inputSchema: z.object({
       timeoutMs: z.number().int().min(250).max(10_000).optional(),
       includeDefaults: z.boolean().optional(),
@@ -1548,9 +1557,9 @@ export function registerProviderRpcs(
       pruneSubscriptionFlows(Date.now(), true);
       const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const flowEpoch = bumpProviderFlowEpoch(p.provider);
-      cancelActiveFlowsForProvider(p.provider, 'Superseded by a newer sign-in attempt.', false);
+      cancelActiveFlowsForProvider(p.provider, 'Another sign-in was started since.', false);
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Sign-in start was superseded or cancelled');
+        throw new Error('This sign-in was cancelled, or another one was started since.');
       }
       if (p.provider === 'openai-codex') {
         const pkce = createOpenAiCodexPkceFlow();
@@ -1589,7 +1598,7 @@ export function registerProviderRpcs(
             }
             if (rec.status === 'authorized') {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in</h2><p>GoodVibes can use your ChatGPT subscription now. You can close this tab.</p></body></html>',
                 { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1598,7 +1607,7 @@ export function registerProviderRpcs(
             const presentedState = url.searchParams.get('state')?.trim() ?? '';
             if (!presentedState || !constantTimeEqualUtf8(presentedState, rec.state)) {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Invalid sign-in state</h2><p>Missing or mismatched OAuth state parameter.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This page does not belong to the sign-in you started. Begin again in GoodVibes.</p></body></html>',
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1610,13 +1619,13 @@ export function registerProviderRpcs(
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in flow inactive</h2><p>This sign-in attempt is no longer active. Please restart sign-in from GoodVibes.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This sign-in has ended. Begin again in GoodVibes.</p></body></html>',
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
             if (handlingCallback || rec.completing) {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Completing sign-in…</h2><p>GoodVibes is finishing your OpenAI ChatGPT / Codex sign-in. You can return to GoodVibes.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signing in…</h2><p>GoodVibes is signing you in to ChatGPT. You can go back to GoodVibes.</p></body></html>',
                 { status: 202, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1633,24 +1642,19 @@ export function registerProviderRpcs(
               if (!isSubscriptionFlowStillCommitable(flowId, rec, flowEpoch)) {
                 cleanupSubscriptionFlow(flowId, { graceful: true });
                 return new Response(
-                  '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in cancelled</h2><p>This sign-in flow was cancelled, superseded, or signed out before completion.</p></body></html>',
+                  '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This sign-in was cancelled, or another one was started since.</p></body></html>',
                   { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
                 );
               }
-              secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-              if (bundle.refreshToken) {
-                secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-              } else {
-                secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-              }
+              secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+              rec.message = 'You are signed in to ChatGPT.';
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in</h2><p>GoodVibes can use your ChatGPT subscription now. You can close this tab.</p></body></html>',
                 { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             } catch (err) {
@@ -1663,7 +1667,7 @@ export function registerProviderRpcs(
               }
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
-                `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
+                `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             } finally {
@@ -1700,7 +1704,7 @@ export function registerProviderRpcs(
         || daemonShutdownAbort.signal.aborted
         || sink.isClosed()
       ) {
-        throw new Error('GitHub Copilot sign-in start was cancelled or superseded');
+        throw new Error('This sign-in was cancelled, or another one was started since.');
       }
       const ttlMs = flow.expiresInSec * 1000;
       const rec: ActiveSubscriptionFlow = {
@@ -1773,7 +1777,7 @@ export function registerProviderRpcs(
               nativeDriver?.providerHealth.clearProvider('github-copilot');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'Signed in to GitHub Copilot.';
+              rec.message = 'You are signed in to GitHub Copilot.';
               cleanupSubscriptionFlow(p.flowId);
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
             } else if (polled.status === 'error') {
@@ -1847,18 +1851,13 @@ export function registerProviderRpcs(
           // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
           if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             cleanupSubscriptionFlow(p.flowId);
-            throw new Error(`Sign-in flow "${p.flowId}" was cancelled, superseded, or signed out before completion`);
+            throw new Error('This sign-in was cancelled, or another one was started since.');
           }
-          secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-          if (bundle.refreshToken) {
-            secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-          } else {
-            secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-          }
+          secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
           nativeDriver?.providerHealth.clearProvider('openai-codex');
           rec.status = 'authorized';
           rec.completedAt = Date.now();
-          rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+          rec.message = 'You are signed in to ChatGPT.';
           cleanupSubscriptionFlow(p.flowId);
           void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };

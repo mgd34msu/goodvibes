@@ -39,6 +39,7 @@ import { claudeCompaction, claudeConfigDir } from '@goodvibes/driver-claude-code
 import { accountEnv, AccountUnavailableError, codexHomeDir, expandHome, type AccountStart } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { saveWithKeys } from './save-with-keys.ts';
 
 export interface StoredAccount {
   readonly name?: string | undefined;
@@ -216,14 +217,21 @@ export class ProgramAccounts {
   private readNow(program: ProgramRef): { readonly start?: AccountStart | undefined; readonly problem?: string | undefined } {
     if (!this.rows.has(keyOf(program))) return {};
     const { driverId } = program;
-    const { fields = {}, storedFields = {}, variables = [], profile } = this.stored(program);
+    const stored = this.stored(program);
+    const { fields = {}, storedFields = {}, variables = [], profile } = stored;
     let problem: string | undefined;
+    const secret = (label: string, kind: AccountSecret['kind'], of: string): string | undefined => {
+      const name = accountSecretName(program, kind, of);
+      if (this.isFor(name, stored)) return this.secret(name);
+      problem ??= `"${label}" was saved for another address or program. Enter it again.`;
+      return undefined;
+    };
     const values: Record<string, string> = {};
     for (const field of shownFields(driverId, fields)) {
       const text = fields[field.id];
       if (field.kind === 'secret') {
         if (!text && storedFields[field.id] === undefined) continue;
-        const value = text ? this.resolved.get(text) : this.secret(accountSecretName(program, 'field', field.id));
+        const value = text ? this.resolved.get(text) : secret(field.label, 'field', field.id);
         if (value) values[field.id] = value;
         if (text ? this.unread.has(text) : !value) problem ??= unreadable(field.label, text);
       } else if (text?.trim()) {
@@ -235,7 +243,7 @@ export class ProgramAccounts {
     const env: Record<string, string | undefined> = {};
     for (const { name, value, isStored } of variables) {
       const isReference = value !== undefined && this.isReference(value);
-      const read = isStored ? this.secret(accountSecretName(program, 'variable', name)) : isReference ? this.resolved.get(value) : value;
+      const read = isStored ? secret(name, 'variable', name) : isReference ? this.resolved.get(value) : value;
       env[name] = read || undefined;
       if (isReference ? this.unread.has(value) : !read) problem ??= unreadable(name, value);
     }
@@ -441,6 +449,21 @@ export class ProgramAccounts {
     return this.deps.secrets.get(`drivers.account.${name}`);
   }
 
+  /** Under which names the secrets of the accounts are stored, and the place each account has. */
+  secretPlaces(): Record<string, string> {
+    return Object.fromEntries([...this.rows.values()].flatMap(({ program, stored }) =>
+      accountSecretNames(program, stored).map((name) => [`drivers.account.${name}`, placeOf(stored)])));
+  }
+
+  /**
+   * Whether a secret was saved for the place this account has. It is another one when the service ended while both
+   * were saved, and then the secret goes nowhere.
+   */
+  private isFor(name: string, account: StoredAccount): boolean {
+    const savedFor = this.deps.secrets.savedFor(`drivers.account.${name}`);
+    return savedFor === undefined || savedFor === placeOf(account);
+  }
+
   /** What this account was called in the version before, while that can come back: it looks for the secrets under that name. */
   private formerIds({ driverId, acpAgentId = '' }: ProgramRef): readonly string[] {
     return this.deps.sink.db
@@ -454,30 +477,30 @@ export class ProgramAccounts {
   private save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): void {
     const { secrets, sink } = this.deps;
     const formerIds = changes.length > 0 ? this.formerIds(program) : [];
-    const all = changes.flatMap(({ kind, of, value }) =>
-      [undefined, ...formerIds].map((id) => ({ name: accountSecretName(program, kind, of, id), value })));
-    const before = all.map(({ name }) => ({ name, value: this.secret(name) }));
-    const put = ({ name, value }: (typeof before)[number]): void => {
-      if (value) secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
-      else secrets.delete(`drivers.account.${name}`);
-    };
-    try {
-      all.forEach(put);
-      const { driverId, acpAgentId = '' } = program;
+    const before = this.stored(program);
+    const place = stored && placeOf(stored);
+    // Those that stay go on being for this account, wherever it is now.
+    const kept = stored && (changes.length > 0 || place !== placeOf(before))
+      ? secretsIn(stored).map(({ kind, of }) => accountSecretName(program, kind, of)).filter((name) => this.isFor(name, before))
+      : [];
+    const secretChanges = Object.fromEntries<string | null | undefined>([
+      ...kept.map((name) => [`drivers.account.${name}`, this.secret(name)] as const),
+      ...changes.flatMap(({ kind, of, value }) =>
+        [undefined, ...formerIds].map((id) => [`drivers.account.${accountSecretName(program, kind, of, id)}`, value || null] as const)),
+    ]);
+    const { driverId, acpAgentId = '' } = program;
+    saveWithKeys(sink.db, () => {
       if (stored) {
         sink.db.query(
           `INSERT INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, ?, ?)
            ON CONFLICT (driver_id, acp_agent_id) DO UPDATE SET account_json = excluded.account_json`,
         ).run(driverId, acpAgentId, JSON.stringify(stored));
-        this.rows.set(keyOf(program), { program, stored });
       } else {
         sink.db.query('DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?').run(driverId, acpAgentId);
-        this.rows.delete(keyOf(program));
       }
-    } catch (err) {
-      before.reverse().forEach(put);
-      throw err;
-    }
+    }, () => secrets.setAll(secretChanges, place));
+    if (stored) this.rows.set(keyOf(program), { program, stored });
+    else this.rows.delete(keyOf(program));
   }
 }
 
@@ -505,6 +528,12 @@ function secretsIn({ variables = [], storedFields = {} }: StoredAccount): readon
     ...variables.filter(({ isStored }) => isStored).map(({ name }) => ({ kind: 'variable' as const, of: name })),
     ...Object.keys(storedFields).map((field) => ({ kind: 'field' as const, of: field })),
   ];
+}
+
+/** Where the secrets of an account go: to its server, to those its variables name, and to its program. */
+function placeOf({ fields = {}, variables = [] }: StoredAccount): string {
+  const servers = variables.flatMap(({ name, value }) => (value && /^https?:/i.test(value) ? [`${name}=${serverOf(value)}`] : []));
+  return JSON.stringify([serverOf(fields[ADDRESS_FIELD]), fields[PATH_FIELD]?.trim() ?? '', ...servers.sort()]);
 }
 
 /** The names of all secrets stored for an account. */

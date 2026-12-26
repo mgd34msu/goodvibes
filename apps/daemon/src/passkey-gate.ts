@@ -2,6 +2,10 @@
 import { toPrincipalKey, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 
+export const PASSKEYS_ARE_OFF = 'This needs a passkey, and the module “Remote Access”, which checks passkeys, is switched off.';
+export const PASSKEY_NOT_CHECKED = 'The passkey could not be checked. Try again.';
+export const RELAY_KEY_IS_NEW = 'The relay got a new key while the passkey was checked. Try again.';
+
 export interface CallFromElsewhere {
   readonly method: string;
   readonly riskClass: string;
@@ -22,7 +26,8 @@ const PARTS: ReadonlySet<string> = new Set([
   'drivers.auth.flow',
   // What became of a draft that was sent or deleted with a passkey
   'email.drafts.gone',
-  // A file in many calls. It does nothing until a message is sent with it.
+  // A file in many calls. It does nothing until a mail or a message is sent with it.
+  'email.files.add',
   'session.addFile',
   // A chat on its way to another machine, in many calls
   'session.handoff.chunk',

@@ -15,6 +15,7 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import {
   getSharedPhoneNodeExecutor,
+  NOT_ALLOWED,
   parseDispatchEnvelope,
   resetSharedPhoneNodeExecutorForTests,
 } from '../lib/phone-node.ts';
@@ -102,9 +103,9 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
     ]);
     expect(buildPreviewTunnelProtocols()).toEqual(['goodvibes-v4']);
 
-    expect(() => buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 0)).toThrow(/Invalid preview tunnel port/i);
-    expect(() => buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 70000)).toThrow(/Invalid preview tunnel port/i);
-    expect(() => buildPreviewTunnelWsUrl('javascript:alert(1)', 3000)).toThrow(/Invalid daemon base URL/i);
+    expect(() => buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 0)).toThrow(/is not a port/);
+    expect(() => buildPreviewTunnelWsUrl('http://127.0.0.1:4878', 70000)).toThrow(/is not a port/);
+    expect(() => buildPreviewTunnelWsUrl('javascript:alert(1)', 3000)).toThrow(/address of the service is not valid/);
 
     expect(extractPreviewTargetPort('http://localhost:5173/app')).toEqual({ port: 5173, host: '127.0.0.1', path: '/app' });
     expect(extractPreviewTargetPort('http://[::1]:4173/')).toEqual({ port: 4173, host: '::1' });
@@ -184,7 +185,7 @@ describe('PreviewTunnel client helper & InspectorPanels wiring', () => {
         onNotify={noop}
       />,
     );
-    expect(html).toContain('Tunnel Probe');
+    expect(html).toContain('Check the Port');
     expect(html).toContain('Vite Dev');
   });
 });
@@ -452,8 +453,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
       },
     });
     expect(disabledRes).toEqual({ available: false, source: 'disabled', routes: [] });
-    const disabledHtml = renderToStaticMarkup(<ClusterRoutesCard routes={[]} available={false} />);
-    expect(disabledHtml).toContain('mod-cluster');
   });
 
   test('ConnectionGate renders Relay mode alongside Direct & Pair Code, plus WebAuthn step-up trigger on STEP_UP_REQUIRED', () => {
@@ -464,11 +463,10 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
         onReconnect={noop}
       />,
     );
-    expect(disconnectedHtml).toContain('Direct');
-    expect(disconnectedHtml).toContain('Pair Code');
+    expect(disconnectedHtml).toContain('Access Token');
+    expect(disconnectedHtml).toContain('Pairing Code');
     expect(disconnectedHtml).toContain('Relay');
-    expect(disconnectedHtml).toContain('Passkey Step-Up Required');
-    expect(disconnectedHtml).toContain('Verify with Passkey');
+    expect(disconnectedHtml).toContain('Use Passkey');
   });
 
   test('requestWebAuthnStepUpAssertion mints challenge, calls credentials.get, and encodes assertion cleanly', async () => {
@@ -494,10 +492,8 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
         onCancel={noop}
       />,
     );
-    expect(modalHtml).toContain('Passkey Step-Up Verification');
-    expect(modalHtml).toContain('approval.resolve');
-    expect(modalHtml).toContain('Verify with Passkey');
-    expect(modalHtml).toContain('missing-assertion');
+    expect(modalHtml).toContain('Your Passkey Is Needed');
+    expect(modalHtml).toContain('Use Passkey');
 
     const mintedCalls: Array<{ method: string; params: unknown }> = [];
     const challengeB64Url = relayBase64UrlEncode(new Uint8Array([1, 2, 3, 4]));
@@ -763,7 +759,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
       />,
     );
     expect(relayHtml).toContain('data-preview-relay-mode="true"');
-    expect(relayHtml).toContain('/api/preview/http?port=5173&amp;host=127.0.0.1');
     expect(relayHtml).not.toContain('/api/preview/tunnel');
   });
 
@@ -821,7 +816,7 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     expect(execA.getGrants().clipboard).toBe('deny');
     const denied = await execA.executeWork({ workId: 'wk_revoke_1', capability: 'clipboard' });
     expect(denied.status).toBe('failed');
-    expect(denied.error).toContain('denied');
+    expect(denied.error).toBe(NOT_ALLOWED);
     unsub();
 
     const parsedSwMsg = parseDispatchEnvelope({

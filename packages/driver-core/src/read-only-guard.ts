@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { normalizeCandidatePath } from '@goodvibes/policy';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, isCaseInsensitivePlatform, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 
 function isPlainObj(val: unknown): val is Readonly<Record<string, unknown>> {
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
@@ -33,7 +33,7 @@ function canonicalizeBindRootBestEffort(rawPath: string, baseDir?: string): stri
 function normalizeBindCompare(p: string): string {
   const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
   const fwd = norm.replaceAll('\\', '/');
-  return process.platform === 'darwin' || process.platform === 'win32' ? fwd.toLowerCase() : fwd;
+  return isCaseInsensitivePlatform() ? foldCase(fwd) : fwd;
 }
 
 function isBindPathAtOrInside(rootPath: string, candidatePath: string): boolean {

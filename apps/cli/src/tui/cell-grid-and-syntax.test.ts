@@ -76,6 +76,7 @@ import {
   WorkTreeFoldStore,
   type LaneEvent,
 } from './work-tree.ts';
+import { isLine } from './wrap-cache.ts';
 
 describe('2D Cell-grid, COW buffers, modal dimming, and DiffEngine', () => {
   test('TerminalBuffer COW aliasing clones lazily on mutation and keeps idempotent writes clean', () => {
@@ -302,7 +303,7 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
       expandedIds: ctrl.getExpandedIds(),
       focusedId: ctrl.getFocusedId(),
     });
-    const shown = (lines: typeof paintedExpanded.lines): string => lines.map((row) => row.map((c) => c.char).join('')).join('\n');
+    const shown = (lines: typeof paintedExpanded.lines): string => lines.filter(isLine).map((row) => row.map((c) => c.char).join('')).join('\n');
     expect(shown(paintedExpanded.lines)).toContain('51   line 12');
     expect(shown(paintedExpanded.lines)).toContain('8 more lines');
     ctrl.handleKey({ name: 'right' }, paintedExpanded.blocks);
@@ -370,7 +371,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
     sel.updateDrag(10, 1);
     sel.endDrag(10, 1);
     expect(sel.hasSelection()).toBe(true);
-    const extracted = sel.getSelectedText(grid.cells);
+    const extracted = await sel.getSelectedText(grid.cells);
     expect(extracted).toBe('hello world');
 
     // SSH guard forces empty local clipboard programs and uses bare OSC 52
@@ -820,12 +821,13 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       for (let i = 0; i < 10; i += 1) await Promise.resolve();
       expect(fetched).toEqual([{ sessionId: 'sess-1', turnId: 't1', callIds: ['c2'] }]);
       const history = controller!.getLastFrame()!.historyLines;
-      const removedRow = history.findIndex((l) => l.map((c) => c.char).join('').includes('42 − const limit = 100;'));
-      expect(history[removedRow + 1]!.map((c) => c.char).join('')).toContain('42 + const limit = 250;');
+      const shownRows = history.map((l) => l.map((c) => c.char).join(''));
+      const removedRow = shownRows.findIndex((row) => row.includes('42 − const limit = 100;'));
+      expect(shownRows[removedRow + 1]).toContain('42 + const limit = 250;');
       const drag = new SelectionManager();
       drag.startDrag(0, removedRow - 1);
       drag.endDrag(100, removedRow + 2);
-      expect(drag.getSelectedText(history)).toBe('one\nconst limit = 100;\nconst limit = 250;\nthree');
+      expect(await drag.getSelectedText(history)).toBe('one\nconst limit = 100;\nconst limit = 250;\nthree');
       emit(10, { type: 'turn.delta', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', delta: 'The file is fine.' });
       emit(11, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', content: 'The file is fine.' });
       emit(12, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't2', assistantMessageId: 'am-3', content: 'A later reply' });

@@ -31,7 +31,7 @@ export interface ClassifiedTurnFailure {
 const MAX_CLASSIFY_CHARS = 8192;
 
 export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
-  const text = rawError.trim() || 'Unknown turn error';
+  const text = rawError.trim() || 'No reason was given.';
   const lower = text.slice(0, MAX_CLASSIFY_CHARS).toLowerCase();
 
   if (lower.startsWith('your message is too large for')) {
@@ -60,8 +60,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
 
   const connectionFailed: ClassifiedTurnFailure = {
     category: 'network',
-    title: 'Upstream connection failed',
-    guidance: 'Check your network or local runtime endpoint, then retry the turn.',
+    title: 'The model could not be reached',
+    guidance: 'Check your connection, or whether the model on this computer is running, and try again.',
     rawDetail: text,
     canRetry: true,
     canSwitchModel: true,
@@ -75,8 +75,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   ) {
     return {
       category: 'auth',
-      title: 'Authentication required',
-      guidance: 'Your provider API key or subscription session is missing or expired. Sign in or update credentials in Settings.',
+      title: 'Sign-in needed',
+      guidance: 'The API key or the sign-in for this model is missing or no longer valid.',
       rawDetail: text,
       canRetry: true,
       canSwitchModel: true,
@@ -87,8 +87,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (/\b(429|rate[_\s-]?limit|too many requests|quota|overloaded|capacity)\b/.test(lower)) {
     return {
       category: 'rate-limit',
-      title: 'Rate limit or quota reached',
-      guidance: 'Wait a moment and retry, or switch to another configured model/harness.',
+      title: 'Limit reached',
+      guidance: 'The provider takes no more requests for now. Wait a while and try again, or take another model.',
       rawDetail: text,
       canRetry: true,
       canSwitchModel: true,
@@ -99,8 +99,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (/\b(context[_\s-]?length|maximum context|too many tokens|prompt is too long|token limit)\b/.test(lower)) {
     return {
       category: 'context-length',
-      title: 'Context window exceeded',
-      guidance: 'Compact the conversation or switch to a model with a larger context window, then retry.',
+      title: 'The chat is too long for this model',
+      guidance: 'Shorten the chat, or take a model that takes more at once, and try again.',
       rawDetail: text,
       canRetry: true,
       canSwitchModel: true,
@@ -111,8 +111,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (/\b(policy|denied|never-run|blocked|approval|tainted|exposure)\b/.test(lower)) {
     return {
       category: 'policy',
-      title: 'Action blocked by safety policy',
-      guidance: 'Adjust your Autonomy level or review your Never-Run rules in Settings if this action was intended.',
+      title: 'Not allowed',
+      guidance: 'If you want it done, change the permission level or the never-run list in Settings under Permissions.',
       rawDetail: text,
       canRetry: false,
       canSwitchModel: false,
@@ -127,8 +127,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (/\b(404|model not found|does not exist|unsupported model|invalid model)\b/.test(lower)) {
     return {
       category: 'model',
-      title: 'Model unavailable',
-      guidance: 'The selected model was rejected by the provider. Pick another model and retry.',
+      title: 'The provider does not have this model',
+      guidance: 'Take another model.',
       rawDetail: text,
       canRetry: false,
       canSwitchModel: true,
@@ -138,8 +138,8 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
 
   return {
     category: 'unknown',
-    title: 'Turn failed',
-    guidance: 'Inspect the technical details below, retry the request, or switch models.',
+    title: 'The agent could not finish',
+    guidance: 'The details say why. Try again, or take another model.',
     rawDetail: text,
     canRetry: true,
     canSwitchModel: true,

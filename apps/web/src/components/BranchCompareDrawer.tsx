@@ -14,6 +14,7 @@ import { ListEnd } from './ListEnd.tsx';
 
 export { collectBranchLineage };
 export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
+const SPEAKERS = { user: 'You', assistant: 'Agent', system: 'System' };
 
 /** The files that differ between two branches, and which ones these are. */
 interface BranchDiff {
@@ -264,7 +265,7 @@ export function BranchCompareDrawer(props: {
       return { rows: [], additions: 0, deletions: 0, truncated: false };
     }
     const format = (msgs: readonly MessageRecord[]): string =>
-      msgs.map((m) => `[${m.role.toUpperCase()}] ${m.content}`).join('\n\n');
+      msgs.map((m) => `${SPEAKERS[m.role]}: ${m.content}`).join('\n\n');
     return computeLineDiff(format(activeMessages), format(targetMessages));
   }, [activeMessages, targetMessages, loadingChat, chatError, otherSiblings.length, targetSessionId]);
 
@@ -292,7 +293,7 @@ export function BranchCompareDrawer(props: {
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
-      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-branch-drawer" role="dialog" aria-modal="true" aria-label="Branch Comparison" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal gv-branch-drawer" role="dialog" aria-modal="true" aria-label="Compare Branches" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
           <h3><GitBranch size={16} /> Compare Branches</h3>
           <div className="gv-row">
@@ -302,7 +303,7 @@ export function BranchCompareDrawer(props: {
                 className={`gv-btn ${mode === 'chat' ? 'gv-btn-accent' : ''}`}
                 onClick={() => setMode('chat')}
               >
-                Chat Branches
+                Chats
               </button>
             )}
             <button
@@ -321,17 +322,17 @@ export function BranchCompareDrawer(props: {
         {mode === 'chat' ? (
           otherSiblings.length === 0 ? (
             <div className="gv-muted" style={{ padding: 16 }}>
-              No sibling conversation branches found for this session. Fork from any message to compare chat branches, or switch to <strong>Git Branches</strong> above.
+              This chat has no branches yet. Fork it at a message, and you can compare the two here. <strong>Git Branches</strong> above compares those of the project.
             </div>
           ) : (
             <>
               <div className="gv-row-between">
                 <span className="gv-muted" style={{ fontSize: 12 }}>
-                  Current: <strong>{activeSession?.title ?? 'Session'}</strong> vs
+                  <strong>{activeSession?.title || 'This chat'}</strong> compared with
                 </span>
                 <div className="gv-row">
                   <select
-                    aria-label="Comparison branch session"
+                    aria-label="Chat to compare with"
                     className="gv-select"
                     value={targetSessionId}
                     onChange={(e) => setTargetSessionId(e.target.value)}
@@ -346,7 +347,7 @@ export function BranchCompareDrawer(props: {
                       className="gv-btn"
                       onClick={() => { onSelectSession(targetSessionId); onClose(); }}
                     >
-                      Switch To Branch
+                      Open This Chat
                     </button>
                   )}
                 </div>
@@ -355,21 +356,21 @@ export function BranchCompareDrawer(props: {
                 <div className="gv-row" style={{ fontSize: 12 }}>
                   <span className="gv-text-success">+{chatDiff.additions} lines</span>
                   <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
-                  {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
+                  {chatDiff.truncated && <span className="gv-muted">The chats are too long to match line by line: all between the first and the last difference is shown as changed.</span>}
                 </div>
               )}
               <div className="gv-branch-diff-scroll">
                 {loadingChat ? (
-                  <div className="gv-muted" style={{ padding: 12 }}>Loading branch transcript…</div>
+                  <div className="gv-muted" style={{ padding: 12 }}>Loading the other chat…</div>
                 ) : chatError !== null ? (
                   <div className="gv-banner-warn gv-row-between" role="alert" style={{ margin: 8 }}>
-                    <span>Failed to load branch transcript: {chatError}</span>
+                    <span>The other chat could not be loaded: {chatError}</span>
                     <button type="button" className="gv-btn" onClick={() => setChatRefreshNonce((n) => n + 1)}>
                       <RefreshCw size={12} /> Retry
                     </button>
                   </div>
                 ) : chatDiff.rows.length === 0 ? (
-                  <div className="gv-muted" style={{ padding: 12 }}>Transcripts are identical.</div>
+                  <div className="gv-muted" style={{ padding: 12 }}>Both chats say the same.</div>
                 ) : (
                   <>
                     {visibleChatRows.map((row, idx) => (
@@ -381,10 +382,10 @@ export function BranchCompareDrawer(props: {
                     {hiddenRowCount > 0 && (
                       <div className="gv-row-between" style={{ padding: 10, borderTop: '1px solid var(--border)' }}>
                         <span className="gv-muted">
-                          Showing first {visibleChatRows.length.toLocaleString()} of {chatDiff.rows.length.toLocaleString()} diff lines.
+                          The first {visibleChatRows.length.toLocaleString()} of {chatDiff.rows.length.toLocaleString()} lines
                         </span>
                         <button type="button" className="gv-btn" onClick={() => setShowAllDiffRows(true)}>
-                          Show remaining {hiddenRowCount.toLocaleString()} lines
+                          Show the other {hiddenRowCount.toLocaleString()}
                         </button>
                       </div>
                     )}
@@ -396,12 +397,12 @@ export function BranchCompareDrawer(props: {
         ) : (
           <>
             <div className="gv-row-wrap">
-              <select className="gv-select" aria-label="Base branch" value={baseRef} onChange={(e) => setBaseRef(e.target.value)}>
-                {gitBranches.map((b) => <option key={b} value={b}>Base: {b}</option>)}
+              <select className="gv-select" aria-label="From this branch" value={baseRef} onChange={(e) => setBaseRef(e.target.value)}>
+                {gitBranches.map((b) => <option key={b} value={b}>From: {b}{b === currentGitBranch ? ' (checked out)' : ''}</option>)}
               </select>
               <span className="gv-muted">→</span>
-              <select className="gv-select" aria-label="Target branch" value={targetRef} onChange={(e) => setTargetRef(e.target.value)}>
-                {gitBranches.map((b) => <option key={b} value={b}>Target: {b}{b === currentGitBranch ? ' (HEAD)' : ''}</option>)}
+              <select className="gv-select" aria-label="To this branch" value={targetRef} onChange={(e) => setTargetRef(e.target.value)}>
+                {gitBranches.map((b) => <option key={b} value={b}>To: {b}{b === currentGitBranch ? ' (checked out)' : ''}</option>)}
               </select>
               <button type="button" className="gv-btn" onClick={() => void loadGitBranches()}>
                 <RefreshCw size={12} /> Refresh
@@ -409,11 +410,11 @@ export function BranchCompareDrawer(props: {
             </div>
             <div className="gv-branch-diff-scroll" style={{ padding: 8 }}>
               {loadingGit ? (
-                <div className="gv-muted">Loading git diff…</div>
+                <div className="gv-muted">Loading the changes…</div>
               ) : gitError ? (
                 <div className="gv-banner-warn" role="alert">{gitError}</div>
               ) : gitDiff.files.length === 0 ? (
-                <div className="gv-muted">No differences between <code>{baseRef}</code> and <code>{targetRef}</code>.</div>
+                <div className="gv-muted"><code>{baseRef}</code> and <code>{targetRef}</code> are the same.</div>
               ) : (
                 <div className="gv-dest-stack">
                   <div className="gv-muted">{gitDiff.files.length.toLocaleString()} changed file{gitDiff.files.length === 1 ? '' : 's'}</div>

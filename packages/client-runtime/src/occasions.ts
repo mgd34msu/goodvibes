@@ -53,7 +53,7 @@ export const OCCASION_REMINDERS: Readonly<Record<OccasionReminders, string>> = {
   neither: 'Never',
 };
 /** For a new date nobody has chosen that for. */
-export const REMINDERS_BY_ITSELF = 'GoodVibes chooses by the kind and the name';
+export const REMINDERS_BY_ITSELF = 'As fits its kind and name';
 
 const DAY = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', timeZone: 'UTC' });
 const WHOLE_DAY = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeZone: 'UTC' });

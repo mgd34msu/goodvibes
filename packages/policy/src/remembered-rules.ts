@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
 import {
+  foldCase,
   isCaseInsensitivePlatform,
   isPathEqual,
   isWindowsStylePath,
@@ -136,8 +137,8 @@ export function pathMatchesPrefix(
   let c = stripTrailingSlashes(candidate).replace(/\\/g, '/');
   let p = stripTrailingSlashes(prefix).replace(/\\/g, '/');
   if (caseInsensitive) {
-    c = c.toLowerCase();
-    p = p.toLowerCase();
+    c = foldCase(c);
+    p = foldCase(p);
   }
   if (p === '/') return c.startsWith('/');
   if (/^[a-zA-Z]:\/$/.test(p)) return c === p || c.startsWith(p);

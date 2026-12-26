@@ -3,8 +3,9 @@
  * the person does brings up that question; a reading that starts by itself says that it waits for a press.
  */
 import { useEffect, useRef, useState } from 'react';
-import { whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import { isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
+import { isRefused, refusalOf, whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import type { RefusalCode } from '@goodvibes/contracts';
+import { isRpcNotFound } from './rpc-helpers.ts';
 import {
   askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
 } from './step-up-rpc.ts';
@@ -18,6 +19,8 @@ export interface Reading {
   readonly isOff?: boolean | undefined;
   /** This device or sign-in may not see it. */
   readonly isRefused?: boolean | undefined;
+  /** What kind of refusal the problem is, when it was refused. */
+  readonly code?: RefusalCode | undefined;
   /** Why it waits for a press; `closed` when the person closed the question for the passkey. */
   readonly waits?: 'unread' | 'changed' | 'unsure' | 'more' | 'search' | 'closed' | undefined;
 }
@@ -37,7 +40,15 @@ export const countOf = (total: number, more = ''): string => (total > 0 ? ` (${t
 export function readingAfter(before: Reading | undefined, err: unknown, isChanged: boolean): Reading {
   const isShown = before?.isShown === true;
   if (isStepUpCancelledError(err)) return { isShown, waits: 'closed' };
-  if (!isStepUpRequiredError(err)) return { isShown, problem: whyNotLoaded(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
+  if (!isStepUpRequiredError(err)) {
+    return {
+      isShown,
+      problem: whyNotLoaded(err),
+      isOff: isRpcNotFound(err),
+      isRefused: isRefused(err, 'FORBIDDEN'),
+      code: refusalOf(err),
+    };
+  }
   if (!isShown) return before?.waits ? before : { isShown, waits: 'unread' };
   return { isShown, waits: isChanged || before?.waits === 'changed' ? 'changed' : 'unsure' };
 }

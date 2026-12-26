@@ -35,22 +35,10 @@ export function setWakeSettingsInStorage(enabled: boolean, phrase?: string): voi
   }
 }
 
-/**
- * Picks the best supported MediaRecorder MIME type across Chromium, Firefox, and Safari/iOS.
- */
+/** What the recorder of this browser makes that every speech service reads, or GoodVibes can turn into that. MP4 is not among it. */
 export function selectSupportedAudioMimeType(
   isSupported: (mime: string) => boolean = (m) =>
     typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m),
 ): string | undefined {
-  const candidates = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4',
-    'audio/ogg;codecs=opus',
-    'audio/ogg',
-  ];
-  for (const c of candidates) {
-    if (isSupported(c)) return c;
-  }
-  return undefined;
+  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/ogg'].find((mime) => isSupported(mime));
 }

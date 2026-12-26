@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
+import type { EventEnvelope, ModuleContext, ModuleToolRegistration, SecretChanges } from '@goodvibes/contracts';
 import {
   AzureDevOpsForgeService,
   createAzureDevOpsForgeModule,
@@ -39,9 +39,16 @@ function makeHarness() {
   };
 }
 
+const storeOf = (vault: Map<string, string>) => ({
+  get: (k: string) => vault.get(k),
+  setAll: (changes: SecretChanges) => {
+    for (const [k, v] of Object.entries(changes)) if (typeof v === 'string') vault.set(k, v);
+  },
+});
+
 describe('forge-azure-devops', () => {
   test('all registered RPCs and tools succeed with stubbed fetch and vault credentials', async () => {
-    const vault = new Map<string, { value: string; scope?: string | undefined }>();
+    const vault = new Map<string, string>();
     const calls: Array<{ url: string; method: string; auth: string | null }> = [];
     const fetchStub: AzureDevOpsFetchLike = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -97,11 +104,8 @@ describe('forge-azure-devops', () => {
 
     const recordedExposure: Array<{ sid: string; surface: string; origin: string }> = [];
     const service = new AzureDevOpsForgeService(fetchStub, {}, {
-      secretStore: {
-        get: (k) => vault.get(k)?.value,
-        set: (k, v, scope) => { vault.set(k, { value: v, scope }); },
-      },
-      vaultSecretResolver: (k) => vault.get(k)?.value,
+      secretStore: storeOf(vault),
+      vaultSecretResolver: (k) => vault.get(k),
       hasVaultKey: (k) => vault.has(k),
     });
     const mod = createAzureDevOpsForgeModule(service, {
@@ -112,14 +116,14 @@ describe('forge-azure-devops', () => {
     const harness = makeHarness();
     await mod.setup(harness.ctx);
 
-    // azdo.configure stores vault keys with daemon-needed scope
+    // azdo.configure stores the vault keys
     const cfg = await harness.call('azdo.configure', {
       pat: 'azdo-synthetic-pat-001',
       webhookSecret: 'azdo-synthetic-webhook-secret-001',
     });
     expect(cfg).toEqual({ configuredPat: true, configuredWebhookSecret: true });
-    expect(vault.get('AZURE_DEVOPS_PAT')).toEqual({ value: 'azdo-synthetic-pat-001', scope: 'daemon-needed' });
-    expect(vault.get('AZURE_DEVOPS_WEBHOOK_SECRET')).toEqual({ value: 'azdo-synthetic-webhook-secret-001', scope: 'daemon-needed' });
+    expect(vault.get('AZURE_DEVOPS_PAT')).toBe('azdo-synthetic-pat-001');
+    expect(vault.get('AZURE_DEVOPS_WEBHOOK_SECRET')).toBe('azdo-synthetic-webhook-secret-001');
 
     // azdo.prs.list
     const prsRes = await harness.call('azdo.prs.list', {
@@ -188,15 +192,15 @@ describe('forge-azure-devops', () => {
       async () => new Response('{}', { status: 200 }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002', AZURE_DEVOPS_API_BASE: 'http://93.184.216.34' },
     );
-    await expect(publicHttpSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/cleartext http/i);
+    await expect(publicHttpSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('is not sent to 93.184.216.34 without encryption');
 
     const redirectSvc = new AzureDevOpsForgeService(
       async () => new Response(null, { status: 301, headers: { location: 'https://evil.example' } }),
       { AZURE_DEVOPS_PAT: 'azdo-synthetic-pat-002' },
     );
-    await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/redirect rejected/i);
+    await expect(redirectSvc.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('leads on to another address (HTTP 301)');
 
-    await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow(/Invalid Azure DevOps organization/i);
+    await expect(redirectSvc.listPullRequests('../bad', 'core', 'repo')).rejects.toThrow("can't be the organization at Azure DevOps");
 
     expect(verifyAzureDevOpsWebhook({ secret: 'sec', rawBody: 'a', signatureHeader: 'bad' })).toBe(false);
     expect(verifyAzureDevOpsWebhook({ secret: 'sec' })).toBe(false);
@@ -207,13 +211,8 @@ describe('forge-azure-devops', () => {
   });
 
   test('persists AZURE_DEVOPS_API_BASE across restarts, fails closed on unresolvable vault apiBase, and never falls back to raw secretStore when vaultSecretResolver is provided', async () => {
-    const vault = new Map<string, { value: string; scope?: string | undefined }>();
-    const secretStore = {
-      get: (k: string) => vault.get(k)?.value,
-      set: (k: string, value: string, scope?: 'daemon-needed' | 'surface-local') => {
-        vault.set(k, { value, scope });
-      },
-    };
+    const vault = new Map<string, string>();
+    const secretStore = storeOf(vault);
     const hitUrls: string[] = [];
     const fetchStub = async (input: string | URL | Request): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -226,16 +225,13 @@ describe('forge-azure-devops', () => {
       pat: 'azdo-selfhosted-pat-001',
       apiBase: 'https://tfs.internal.example/DefaultCollection',
     });
-    expect(vault.get('AZURE_DEVOPS_API_BASE')).toEqual({
-      value: 'https://tfs.internal.example/DefaultCollection',
-      scope: 'daemon-needed',
-    });
+    expect(vault.get('AZURE_DEVOPS_API_BASE')).toBe('https://tfs.internal.example/DefaultCollection');
 
     // Fresh instance (simulating daemon restart) reads AZURE_DEVOPS_API_BASE from vault, NEVER dev.azure.com
     const svc2 = new AzureDevOpsForgeService(fetchStub, {}, {
       secretStore,
       hasVaultKey: (k) => vault.has(k),
-      vaultSecretResolver: (k) => vault.get(k)?.value,
+      vaultSecretResolver: (k) => vault.get(k),
     });
     await svc2.listPullRequests('contoso', 'core', 'repo');
     expect(hitUrls).toHaveLength(1);
@@ -245,9 +241,9 @@ describe('forge-azure-devops', () => {
     const svcBrokenBase = new AzureDevOpsForgeService(fetchStub, {}, {
       secretStore,
       hasVaultKey: (k) => vault.has(k),
-      vaultSecretResolver: (k) => (k === 'AZURE_DEVOPS_API_BASE' ? undefined : vault.get(k)?.value),
+      vaultSecretResolver: (k) => (k === 'AZURE_DEVOPS_API_BASE' ? undefined : vault.get(k)),
     });
-    await expect(svcBrokenBase.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_API_BASE.*could not be resolved/i);
+    await expect(svcBrokenBase.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow("can't be read from where it is kept (AZURE_DEVOPS_API_BASE)");
     expect(hitUrls).toHaveLength(1);
 
     // When vaultSecretResolver is provided and returns undefined for PAT, MUST NOT fall back to raw secretStore.get()
@@ -256,7 +252,7 @@ describe('forge-azure-devops', () => {
       hasVaultKey: () => false,
       vaultSecretResolver: () => undefined,
     });
-    await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow(/AZURE_DEVOPS_PAT is not configured/i);
+    await expect(svcBlockedPat.listPullRequests('contoso', 'core', 'repo')).rejects.toThrow('is not entered yet (AZURE_DEVOPS_PAT)');
   });
 
   test('azdo.configure works with and without a session, and tools enforce caller session binding and isKnownSession', async () => {
@@ -265,10 +261,7 @@ describe('forge-azure-devops', () => {
       async () => Response.json({ value: [], workItems: [] }),
       { pat: 'azdo-pat-guard' },
       {
-        secretStore: {
-          get: (k) => vault.get(k),
-          set: (k, v) => { vault.set(k, v); },
-        },
+        secretStore: storeOf(vault),
       },
     );
     const knownSessions = new Set<string>(['sess_clean', 'sess_peer']);

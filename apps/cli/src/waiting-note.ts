@@ -34,6 +34,12 @@ export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'su
   }
 }
 
+/** How many tokens the model of a chat takes. Only known of GoodVibes' own agent. */
+export async function contextWindowOf(client: Pick<GoodVibesClient, 'getState' | 'subscribeState' | 'call'>, sessionId: string): Promise<number | undefined> {
+  const asked = client.call<{ contextWindow?: number }>('session.contextUse', { sessionId }).catch(() => undefined);
+  return (await answerSoon(client, asked))?.contextWindow;
+}
+
 /** Writes a line for everything GoodVibes works on for long. Gives a function that ends this. */
 export function noteWaiting(client: WaitingClient, write: (text: string) => void): () => void {
   let noted: readonly string[] = [];

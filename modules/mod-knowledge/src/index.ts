@@ -10,7 +10,7 @@ import {
   textPiece,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { rowsWithWord, runSchemaMigrations, searchedWords, type IndexedTexts } from '@goodvibes/kernel';
+import { matchOfWord, rowsWithWord, runSchemaMigrations, searchedWords, wordsOf, type IndexedTexts } from '@goodvibes/kernel';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, type KnowledgeConnections } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
@@ -1558,8 +1558,9 @@ export class KnowledgeGraphStore {
     const ftsExtraWhere = ftsClauses.length > 0 ? ` AND ${ftsClauses.join(' AND ')}` : '';
     const terms = searchedWords(query);
     if (terms.length > 0) {
-      const ftsExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
       try {
+        const words = wordsOf(this.db, 'mod_knowledge_fts');
+        const ftsExpr = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         const ftsRows = this.db.query<
           RawKnowledgeNodeRow & { readonly bm25_rank: number },
           (string | number)[]
@@ -2086,7 +2087,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.aliases.resolve',
         riskClass: 'write',
-        description: 'Resolve an entity name or abbreviation to its canonical knowledge node via alias table or System One',
+        description: 'Find the note a name or abbreviation stands for',
         inputSchema: z.object({
           name: z.string().trim().min(1).max(MAX_KNOWLEDGE_ALIAS_CHARS),
           context: z.string().max(2_000).optional(),
@@ -2219,7 +2220,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.rank',
         riskClass: 'read',
-        description: 'Select retrieval scope and rank candidate knowledge nodes or text snippets via System One batteries',
+        description: 'Have the decision model put notes or pieces of text in order of how well they fit',
         inputSchema: z.object({
           query: z.string().trim().min(1).max(4_000),
           candidates: z.array(z.string().min(1).max(4_000)).max(20).optional(),

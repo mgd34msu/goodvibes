@@ -23,12 +23,13 @@ import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/noti
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
-import { copyToClipboard } from '../selection-clipboard.ts';
+import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { askToDeleteWorkflow } from '../workflow-screen.ts';
 import {
-  formatCopyReceipt,
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,
@@ -265,6 +266,13 @@ export function switchChangesScope(
   void refreshChanges(tui, actions, wm);
 }
 
+function shortenChat(tui: TuiSessionState, actions: TuiSessionActions): void {
+  actions.closeModal(null);
+  void actions.executeSlashLine('/compact').catch((err) => {
+    if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
+
 export function handleContextModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -289,10 +297,7 @@ export function handleContextModalKey(
     wm.scrollBack = Math.max(0, Math.min(maxScrollBack, wm.scrollBack) - step);
     actions.renderNow();
   } else if (ev.char === 'c') {
-    actions.closeModal(null);
-    void actions.executeSlashLine('/compact').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    shortenChat(tui, actions);
   } else if (ev.char === 'q') {
     actions.closeModal(null);
   }
@@ -312,12 +317,12 @@ export function handleCompactionModalKey(
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + listStep(ev));
+    wm.selectedIndex = Math.min(wm.entries.length, wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
     if (!snap) {
-      actions.setTransientStatus('This chat was not shortened yet, so there is nothing to bring back.');
+      shortenChat(tui, actions);
       return;
     }
     const opKey = `compaction:restore:${snap.snapshotId}`;
@@ -566,7 +571,7 @@ export function handleChangesModalKey(
           actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
         }
       } catch (err) {
-        actions.setTransientStatus(`Cannot open file: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(`${cur.path} could not be opened: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   } else if (ev.char === 'm') {
@@ -575,7 +580,7 @@ export function handleChangesModalKey(
     if (cur) {
       const nextRev = !cur.reviewed;
       wm.files[wm.selectedIndex] = { ...cur, reviewed: nextRev };
-      wm.statusNotice = doneNotice(`${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`);
+      wm.statusNotice = doneNotice(nextRev ? `Marked ${cur.path} as reviewed` : `${cur.path} is not marked as reviewed any more`);
       actions.renderNow();
     }
   } else if (ev.char === 'g') {
@@ -647,7 +652,7 @@ export function handleBookmarksModalKey(
     }
   } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
     if (wm.query.length > 0 && ev.name === 'delete') {
-      actions.setTransientStatus('Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove bookmark');
+      actions.setTransientStatus('Empty the search with Ctrl+U first, or press Ctrl+D twice to remove the bookmark');
       actions.renderNow();
       return;
     }
@@ -710,7 +715,7 @@ export function handleInspectorModalKey(
   nav: ModalNav,
 ): void {
   if (isForItemBefore(wm, ev, nav)) {
-    wm.statusNotice = 'The list has only just changed. Press the key again if you mean this one.';
+    wm.statusNotice = 'Press the key again: the list has just changed';
     actions.renderNow();
     return;
   }
@@ -721,8 +726,10 @@ export function handleInspectorModalKey(
     return;
   }
   if ((selected?.isNew || selected?.isRunning) && (nav === 'choose' || ev.name === 'return')) {
+    clearModalConfirm(wm);
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
-    else openSchedule(tui, actions, wm);
+    else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
+    else openNewEntry(tui, actions, wm);
     return;
   }
   const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
@@ -851,6 +858,8 @@ export function handleInspectorModalKey(
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
+    } else if (focused.template) {
+      fillInTemplate(tui, actions, wm, focused.template);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;
@@ -918,10 +927,10 @@ export function handleInspectorModalKey(
         void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus([`Restored checkpoint ${target.id}`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
+            actions.setTransientStatus([`The files are as they were at "${focused.label}"`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
           })
           .catch((err) => {
-            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`The files could not be put back: ${err instanceof Error ? err.message : String(err)}`);
           })
           .finally(() => {
             setModalInFlight(wm, opKey, false);
@@ -934,12 +943,16 @@ export function handleInspectorModalKey(
     }
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && focused) {
     if (wm.query.length > 0 && wm.readFrom === undefined && ev.name === 'delete') {
-      wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove';
+      wm.statusNotice = 'Empty the search with Ctrl+U first, or press Ctrl+D twice to remove it';
       actions.renderNow();
       return;
     }
     if (wm.resourceKind === 'worktrees') {
       void removeWorktree(tui, actions, wm, focused);
+      return;
+    }
+    if (wm.resourceKind === 'workflows') {
+      askToDeleteWorkflow(tui, actions, wm, focused);
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);

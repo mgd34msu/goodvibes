@@ -24,6 +24,7 @@ import {
   type HostModalEntry,
 } from '../modals/hosts.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
+import { HOST_OVER_SSH } from '../setting-switches.ts';
 import { forgetDeletedSessions, goOnOnOtherService, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
@@ -107,7 +108,7 @@ export async function loadHostsForModal(tui: TuiSessionState): Promise<{
   const conn = tui.client.getState().connection;
   const localEntry: HostModalEntry = {
     id: activeRoute?.id ?? 'local',
-    label: activeRoute?.label ?? 'Local Daemon',
+    label: activeRoute?.label ?? 'This computer',
     url: activeHttpUrl,
     wsUrl: activeWsUrl,
     routeTier: activeRoute?.kind ?? inferRouteKindFromUrl(activeWsUrl),
@@ -261,7 +262,7 @@ function triggerSwitchToHost(
   target: Pick<HostModalEntry, 'id' | 'label' | 'active'>,
 ): void {
   if (tui.deps.sshActive) {
-    wm.statusNotice = failedNotice('Another host cannot be chosen while GoodVibes works over --ssh.');
+    wm.statusNotice = failedNotice(HOST_OVER_SSH);
     actions.renderNow();
     return;
   }

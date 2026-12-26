@@ -49,6 +49,10 @@ export interface CopySource {
 
 export type Line = Cell[];
 
+/** What stood between this row and the one before when both are one line of the text that was wrapped, or else undefined. */
+export const wrapJoinOf = (line: Line | undefined): string | undefined =>
+  line?.[0]?.wrapJoin ?? line?.find((cell) => cell.chrome !== true)?.wrapJoin;
+
 export type ColorCapability = 'truecolor' | 'ansi256' | 'basic16' | 'none';
 
 export interface TerminalCapabilities {

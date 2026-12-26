@@ -538,7 +538,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         stdout: (s) => { pairOut += s; },
         standaloneDaemonOptions: { dataDir: dir },
       })).toBe(0);
-      expect(pairOut).toContain('Single-use pairing code:');
+      expect(pairOut).toContain('Pairing code:');
       expect(pairOut).toContain('██');
 
       // Audit Round-1 regression checks:

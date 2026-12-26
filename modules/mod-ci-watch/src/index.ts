@@ -17,7 +17,7 @@ import { importedHome, onceAfterImport, runSchemaMigrations } from '@goodvibes/k
 import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import type { VcsContainmentOptions } from '@goodvibes/vcs-git';
+import type { ForgeAddresses, VcsContainmentOptions } from '@goodvibes/vcs-git';
 import {
   fillInPush,
   readCommand,
@@ -91,6 +91,12 @@ export interface CiWatchTarget {
    */
   readonly isFromBackup?: true | undefined;
   readonly updatedAt: number;
+}
+
+/** A watch as the lists show it. */
+export interface CiWatchRow extends CiWatchTarget {
+  /** Why the forge couldn't be asked the last time. */
+  readonly lastError?: string | undefined;
 }
 
 /** What checks the latest commit of a watched ref. */
@@ -194,6 +200,8 @@ export interface CiWatchServiceOptions {
   readonly newestCommit?: ((target: CiWatchTarget) => Promise<string | undefined>) | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly sessions?: CiRepairSessions | undefined;
+  /** Where the forges are asked. Only what is pushed there is watched. */
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
 }
 
 /** What is known where the repairing agents work. */
@@ -570,11 +578,13 @@ export class CiWatchService {
 
   readonly knownFailures: KnownCiFailures;
   /** Told of the commands that run, it watches what they push. */
-  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options));
+  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options), () => this.forgeAddresses());
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
   private readonly countedElsewhere = new Map<string, number>();
+  /** Why the last look at the forge failed, by watch. */
+  private readonly lastErrors = new Map<string, string>();
   private readonly keptPerWatch: ReadonlyArray<{ delete(id: string): boolean; clear(): void }> = [
     this.targetMutationRevs,
     this.stillRunning,
@@ -587,6 +597,7 @@ export class CiWatchService {
     this.newestCommits,
     this.checkedCommits,
     this.countedElsewhere,
+    this.lastErrors,
   ];
   /** The watches whose forge is being asked after a repair. */
   private readonly lookedAfter = new Set<string>();
@@ -607,6 +618,10 @@ export class CiWatchService {
     }
     this.knownFailures = new KnownCiFailures(this.db);
     void this.takeUpRepairs().catch(() => {});
+  }
+
+  private forgeAddresses(): ForgeAddresses {
+    return this.options?.forgeAddresses?.() ?? {};
   }
 
   /** `now` as it is reported; `before` is the last that was known of the watch. */
@@ -885,7 +900,7 @@ export class CiWatchService {
   /** Watches what the words of a command push, or the branch of the pull request that they make. The answer is about one of them. */
   async autoMintFromCommand(command: string, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
     const results: AutoMintResult[] = [];
-    for (const push of readCommand(command, cwd).pushes) {
+    for (const push of readCommand(command, cwd, this.forgeAddresses()).pushes) {
       const meant = opts?.resolveTarget ? push : await fillInPush(cwd, push, opts);
       if (meant) results.push(await this.autoMint(meant, cwd, opts));
     }
@@ -907,7 +922,7 @@ export class CiWatchService {
     const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
-      : await resolveGitPushTarget(cwd, detected, opts);
+      : await resolveGitPushTarget(cwd, detected, opts, this.forgeAddresses());
     if (this.disposed || gen !== this.stateGeneration) {
       return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
     }
@@ -985,6 +1000,13 @@ export class CiWatchService {
   list(includeRetired = false): CiWatchTarget[] {
     const all = [...this.targets.values()];
     return includeRetired ? all : all.filter((t) => t.retiredAt === undefined);
+  }
+
+  rows(includeRetired?: boolean): CiWatchRow[] {
+    return this.list(includeRetired).map((target) => {
+      const lastError = this.lastErrors.get(target.id);
+      return lastError === undefined || target.retiredAt !== undefined ? target : { ...target, lastError };
+    });
   }
 
   get(id: string): CiWatchTarget | undefined {
@@ -1528,14 +1550,21 @@ export class CiWatchService {
     const startMutationRev = this.targetMutationRevs.get(id) ?? 0;
     const myCheckSeq = (this.targetCheckSeqs.get(id) ?? 0) + 1;
     this.targetCheckSeqs.set(id, myCheckSeq);
+    const isNewestLook = (): boolean => this.targetCheckSeqs.get(id) === myCheckSeq && this.targets.has(id);
     let rawChecks: readonly CiCheckRun[];
-    if (this.options?.forgeCheckFetcher) {
-      rawChecks = await this.options.forgeCheckFetcher(existing);
-    } else if (existing.forge === 'github') {
-      rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
-    } else {
-      throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
+    try {
+      if (this.options?.forgeCheckFetcher) {
+        rawChecks = await this.options.forgeCheckFetcher(existing);
+      } else if (existing.forge === 'github') {
+        rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
+      } else {
+        throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
+      }
+    } catch (err) {
+      if (isNewestLook()) this.lastErrors.set(id, firstChars(err instanceof Error ? err.message : String(err), 500));
+      throw err;
     }
+    if (isNewestLook()) this.lastErrors.delete(id);
     if (this.disposed || gen !== this.stateGeneration) {
       throw new Error('CiWatchService disposed or cleared during check');
     }
@@ -1715,7 +1744,7 @@ export function createCiWatchModule(
         riskClass: 'read',
         description: 'List CI watch targets',
         inputSchema: z.object({ includeRetired: z.boolean().optional() }).optional(),
-        handler: async (p) => ({ targets: assertActive().list(p?.includeRetired ?? false) }),
+        handler: async (p) => ({ targets: assertActive().rows(p?.includeRetired) }),
       });
       ctx.registerRpc({
         method: 'ci.watch.check',

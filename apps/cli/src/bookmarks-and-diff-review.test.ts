@@ -15,7 +15,7 @@ import { NativeConversationIntakeJournal, validateIntakeBinding } from './intake
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
 } from './ssh-remote.ts';
 import { followEvent } from './test-live-state.ts';
@@ -37,6 +37,7 @@ import { SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { getDisplayWidth, stripAnsi } from './tui/width.ts';
 import { paintWorkTree, type LaneEvent } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -376,7 +377,7 @@ describe('All 12 Findings', () => {
     }
   });
 
-  test('PYTHON_SSH_TOOL_SHIM native grep respects .goodvibes/ and symlinks, caps edit at 2 MiB, and installSshToolOverrides routes grep to native method (not exec)', async () => {
+  test('the program sent over SSH: native grep respects .goodvibes/ and symlinks, edit takes files of any size, and installSshToolOverrides routes grep to native method (not exec)', async () => {
     const remoteDir = makeTmp('gv-ssh-r2-remote-');
     const localDir = makeTmp('gv-ssh-r2-local-');
     writeFileSync(join(remoteDir, 'app.ts'), 'export const needle = "found-it";\n', 'utf8');
@@ -385,8 +386,9 @@ describe('All 12 Findings', () => {
     const outsideFile = join(localDir, 'outside.txt');
     writeFileSync(outsideFile, 'needle outside via symlink\n', 'utf8');
     symlinkSync(outsideFile, join(remoteDir, 'escape-link.txt'));
-    // Oversize file (> 2 MiB) for edit cap test
-    writeFileSync(join(remoteDir, 'huge.txt'), 'A'.repeat(2 * 1024 * 1024 + 64), 'utf8');
+    // Larger than what is fetched at once, and with a byte that is no text in UTF-8
+    const huge = Buffer.concat([Buffer.alloc(1024 * 1024 + 64, 'A'), Buffer.from([0xe9]), Buffer.from('needed'), Buffer.alloc(1024 * 1024, 'B')]);
+    writeFileSync(join(remoteDir, 'huge.txt'), huge);
 
     const authorizedCalls: string[] = [];
     const sshClient = new SshToolShimClient(
@@ -398,7 +400,7 @@ describe('All 12 Findings', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',
@@ -432,10 +434,15 @@ describe('All 12 Findings', () => {
       await expect(sshClient.invokeTool('grep', { pattern: 'needle', path: '.goodvibes' })).rejects.toThrow(/\.goodvibes/i);
       await expect(sshClient.invokeTool('grep', { pattern: 'needle', path: 'escape-link.txt' })).rejects.toThrow(/symlink/i);
 
-      // Edit on file > 2 MiB must fail closed instead of unbounded read
-      await expect(
-        sshClient.invokeTool('edit', { path: 'huge.txt', oldString: 'AAA', newString: 'BBB' }),
-      ).rejects.toThrow(/limit/i);
+      const edited = await registry.get('edit')!.execute({ path: 'huge.txt', target: 'needed', replacement: 'ünneeded' }, {
+        sessionId: 's-ssh',
+        workspaceRoot: localDir,
+        signal: new AbortController().signal,
+      });
+      expect(edited.ok).toBe(true);
+      const at = huge.indexOf('needed');
+      const wanted = Buffer.concat([huge.subarray(0, at), Buffer.from('ünneeded', 'latin1'), huge.subarray(at + 'needed'.length)]);
+      expect(readFileSync(join(remoteDir, 'huge.txt')).equals(wanted)).toBe(true);
     } finally {
       await sshClient.close();
     }
@@ -552,7 +559,7 @@ describe('All 12 Findings', () => {
     const sel = new SelectionManager();
     sel.startDrag(0, 0);
     sel.endDrag(frame.cols, frame.historyLines.length - 1);
-    const extracted = sel.getSelectedText(frame.historyLines);
+    const extracted = await sel.getSelectedText(frame.historyLines);
     expect(extracted).toContain(lineTrailingSpace);
     expect(extracted).toContain(lineLeadingSpace);
 
@@ -787,7 +794,7 @@ describe('All 12 Findings', () => {
       foldedIds: new Set(['spawn:c1']),
       glyphMode: 'ascii',
     });
-    const plainRows = painted.lines.map((l) => l.map((c) => c.char).join('').trimEnd());
+    const plainRows = painted.lines.filter(isLine).map((l) => l.map((c) => c.char).join('').trimEnd());
     const joined = plainRows.join('\n');
     expect(joined).toContain('Child 1');
     expect(joined).not.toContain('leaked row');

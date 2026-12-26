@@ -9,12 +9,14 @@ import {
   EMPTY_MAIL_ACCOUNT,
   forgetAwaitedMail,
   howAwaitedMailStands,
+  IMAP_SERVER_HELP,
   loadAwaitedMails,
   loadMailAccounts,
   MAIL_PROVIDERS,
   mailAccountAgain,
   mailAccountProblem,
   NEW_AWAITED_MAIL,
+  SMTP_SERVER_HELP,
   waitForMail,
   type AwaitedMail,
   type AwaitedMailDraft,
@@ -258,9 +260,9 @@ class MailboxesScreen extends PagesScreen<Page> {
             ]),
         ...(isImap
           ? [
-              this.field({ id: 'imap', label: 'IMAP server', value: draft.imapHost, help: 'Such as imap.example.com.' }, (imapHost) => this.fill({ imapHost })),
+              this.field({ id: 'imap', label: 'IMAP server', value: draft.imapHost, help: IMAP_SERVER_HELP }, (imapHost) => this.fill({ imapHost })),
               this.field(
-                { id: 'smtp', label: 'SMTP server', value: draft.smtpHost, help: 'Such as smtp.example.com.', whenEmpty: 'to send mails' },
+                { id: 'smtp', label: 'SMTP server', value: draft.smtpHost, help: SMTP_SERVER_HELP, whenEmpty: 'to send mails' },
                 (smtpHost) => this.fill({ smtpHost }),
               ),
               this.field(

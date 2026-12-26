@@ -524,7 +524,7 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kApprDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp).toLowerCase();
 
   const lines = [
-    line(kPalette, 'Open the Command Palette, with every screen and command'),
+    line(kPalette, 'Search the screens and actions'),
     line(kHistory, 'Search what you wrote before, and take it into the message'),
     line(kSearch, 'Search in this chat (Enter next · Esc close)'),
     line(kMode, 'Next autonomy level (YOLO! asks once more)'),

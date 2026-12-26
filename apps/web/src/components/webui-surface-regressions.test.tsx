@@ -5,14 +5,13 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { RefusedError, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import {
   evaluateAppGlobalShortcut,
   evaluateChatSearchKeydown,
   isEditableKeyTarget,
 } from '../lib/keyboard-shortcut-guards.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
-import { isRpcForbidden } from '../lib/rpc-helpers.ts';
 import { StepUpCancelledError, type StepUpChallengePrompt, type StepUpRpcClient } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -941,13 +940,6 @@ describe('H4: ConnectionGate Passkey Step-Up Dismiss button & defensive non-stri
 });
 
 describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDevices', () => {
-  test('isRpcForbidden recognizes daemon scope denial & HTTP 403 while ignoring non-forbidden errors', () => {
-    expect(isRpcForbidden(new Error('Paired device "dev-1" lacks "admin" scope required for "remote.listDevices"'))).toBe(true);
-    expect(isRpcForbidden(new Error('HTTP 403 Forbidden'))).toBe(true);
-    expect(isRpcForbidden(new Error('Unknown RPC method: remote.listDevices'))).toBe(false);
-    expect(isRpcForbidden(new Error('Request timed out'))).toBe(false);
-  });
-
   test('resolveSelectedPushDeviceId preserves saved deviceId on empty/403 list and clears when all listed devices are revoked', () => {
     expect(
       resolveSelectedPushDeviceId({
@@ -971,7 +963,7 @@ describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDe
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     const client = makeMockClient(async (method) => {
       if (method === 'remote.listDevices') {
-        throw new Error('Paired device "dev-phone-99" lacks "admin" scope required for "remote.listDevices"');
+        throw new RefusedError('FORBIDDEN', 'Paired device "dev-phone-99" lacks "admin" scope required for "remote.listDevices"');
       }
       return {};
     });
@@ -1135,29 +1127,40 @@ describe('M12 & M13: ChatView search key guards and App global shortcut modal/co
   });
 });
 
-describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR button', () => {
-  test('clicking Load while github.pr.create is in-flight still resets Creating… and notifies on completion', async () => {
+describe('M14: GitHub on the repository of the open project', () => {
+  test('lists load by themselves, also while a pull request is created, and the form is empty once it is there', async () => {
     const { doc, rootEl } = installMiniDom();
     const notifications: Array<{ msg: string; tone?: string | undefined }> = [];
     let resolveCreate!: () => void;
     const createDeferred = new Promise<void>((res) => {
       resolveCreate = res;
     });
-    let listCalls = 0;
+    const pullRequest = { number: 42, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/app/pull/42' };
+    const listed: unknown[] = [];
+    let created: unknown;
 
-    const client = makeMockClient(async (method) => {
+    const client = makeMockClient(async (method, params) => {
       if (method === 'git.status') return { branch: 'feat/test', ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [] };
       if (method === 'git.diff') return { diff: '' };
       if (method === 'git.worktree.list') return { worktrees: [] };
       if (method === 'git.checkpoint.list') return { checkpoints: [] };
+      if (method === 'git.remotes') {
+        return {
+          branch: 'feat/test',
+          repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, mainBranch: 'trunk', owner: 'acme', repo: 'app' }],
+        };
+      }
       if (method === 'github.pr.create') {
+        created = params;
         await createDeferred;
-        return { number: 42 };
+        return pullRequest;
       }
       if (method === 'github.pr.list') {
-        listCalls += 1;
-        return { pullRequests: [{ number: 42, title: 'Fix widget', state: 'open', url: 'https://github.com/acme/app/pull/42' }] };
+        listed.push(params);
+        return { pullRequests: created ? [pullRequest] : [] };
       }
+      if (method === 'github.issues.list') return { issues: [{ number: 5, title: 'Widget is askew', state: 'open', url: 'https://github.com/acme/app/issues/5' }] };
+      if (method === 'github.checks') return { checks: [{ name: 'build', status: 'completed', conclusion: 'success' }] };
       return {};
     });
 
@@ -1178,38 +1181,33 @@ describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR but
         await flushMicrotasks();
       });
 
-      const repoInput = findInputByPlaceholder(doc.body, 'owner/repo');
-      const titleInput = findInputByPlaceholder(doc.body, 'PR title...');
-      await act(async () => {
-        fireInputChange(repoInput, 'acme/app');
-        fireInputChange(titleInput, 'Fix widget');
-      });
+      await act(async () => { await flushMicrotasks(); });
+      expect(findInputByPlaceholder(doc.body, 'owner/name').value).toBe('acme/app');
+      expect(doc.body.textContent).toContain('No pull requests.');
+      expect(doc.body.textContent).toContain('#5 Widget is askew');
+      expect(doc.body.textContent).toContain('1 passed');
+      expect(listed).toEqual([{ owner: 'acme', repo: 'app', cursor: '' }]);
 
-      // Start Create PR (stays in-flight)
-      const createBtn = findButton(doc.body, 'Create PR');
+      const titleInput = findInputByPlaceholder(doc.body, 'New pull request: title');
+      await act(async () => fireInputChange(titleInput, 'Fix widget'));
+      const form = doc.body.querySelector('form[data-testid="forge-new-pull-request"]');
+      const submit = getReactProps(form!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        createBtn.click();
+        submit({ preventDefault: noop });
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain('Creating…');
+      expect(created).toEqual({ owner: 'acme', repo: 'app', title: 'Fix widget', head: 'feat/test', base: 'trunk' });
 
-      // Click Load while Create PR is still in-flight
-      const loadBtn = findButton(doc.body, 'Load');
-      await act(async () => {
-        loadBtn.click();
-        await flushMicrotasks();
-      });
-      expect(listCalls).toBe(1);
-
-      // Now complete Create PR — button MUST reset to "Create PR" and emit success toast!
       await act(async () => {
         resolveCreate();
         await flushMicrotasks();
       });
+      await act(async () => { await flushMicrotasks(); });
       expect(doc.body.textContent).not.toContain('Creating…');
-      expect(findButton(doc.body, 'Create PR').disabled).toBe(true); // disabled only because title cleared to ''
       expect(titleInput.value).toBe('');
-      expect(notifications.some((n) => n.msg.includes('Created GitHub pull request') && n.tone === 'success')).toBe(true);
+      expect(doc.body.textContent).toContain('#42 Fix widget');
+      expect(notifications).toEqual([{ msg: 'Created the pull request #42: Fix widget', tone: 'success' }]);
     } finally {
       act(() => root.unmount());
     }
@@ -1296,7 +1294,7 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
       });
 
       const bodyText = doc.body.textContent;
-      expect(bodyText).toContain('Failed to load branch transcript: Session branch B not found');
+      expect(bodyText).toContain('The other chat could not be loaded: Session branch B not found');
       expect(bodyText).toContain('Retry');
       expect(bodyText).not.toContain('Hello from Branch A');
       expect(notifications.some((n) => n.msg.includes('Session branch B not found') && n.tone === 'error')).toBe(true);
@@ -1335,13 +1333,9 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         return { issues: [...linearIssues] };
       }
       if (method === 'jira.issues.create') {
-        jiraIssues.push({
-          id: 'jira-1',
-          key: 'ENG-202',
-          summary: String(params?.['summary'] ?? ''),
-          status: 'Open',
-        });
-        return { id: 'jira-1' };
+        const issue = { id: 'jira-1', key: 'ENG-202', summary: String(params?.['summary'] ?? ''), status: 'Open' };
+        jiraIssues.push(issue);
+        return issue;
       }
       if (method === 'jira.issues.search') {
         return { issues: [...jiraIssues] };
@@ -1384,13 +1378,16 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         await flushMicrotasks();
       });
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Project, such as'), 'ENG');
+        fireInputChange(findInputByPlaceholder(doc.body, 'Project, as ENG'), 'ENG');
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
       });
+      const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes('New Issue on Jira'));
+      const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
       await act(async () => {
-        findButton(doc.body, 'Create Issue').click();
+        submit({ preventDefault: noop });
         await flushMicrotasks();
       });
+      await act(async () => { await flushMicrotasks(); });
       expect(doc.body.textContent).toContain('ENG-202');
       expect(doc.body.textContent).toContain('Audit mobile layout');
     } finally {
@@ -1521,7 +1518,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
     const artifactsHtml = renderToStaticMarkup(
       <ArtifactsPanel open onClose={noop} messages={[]} onNotify={noop} />,
     );
-    expect(artifactsHtml).toContain('aria-label="Close session artifacts"');
+    expect(artifactsHtml).toContain('aria-label="Close the files of this chat"');
 
     const shortcutsHtml = renderToStaticMarkup(<ShortcutsModal open onClose={noop} />);
     expect(shortcutsHtml).toContain('aria-label="Close keyboard shortcuts"');
@@ -1562,6 +1559,9 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
       if (method === 'git.diff') return { diff: '' };
       if (method === 'git.worktree.list') return { worktrees: [] };
       if (method === 'git.checkpoint.list') return { checkpoints: [] };
+      if (method === 'git.remotes') {
+        return { repositories: [{ remote: 'origin', forge: 'github', server: 'https://github.com', isSetUp: true, owner: 'acme', repo: 'app' }] };
+      }
       if (method === 'github.pr.list') {
         return { pullRequests: [{ number: 7, title: 'Improve a11y', state: 'open', url: 'https://github.com/acme/app/pull/7' }] };
       }
@@ -1607,14 +1607,9 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
         );
         await flushMicrotasks();
       });
-      await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'owner/repo'), 'acme/app');
-      });
-      await act(async () => {
-        findButton(doc.body, 'Load').click();
-        await flushMicrotasks();
-      });
-      expect(doc.body.querySelector('button[aria-label="Open pull request #7"]')).not.toBeNull();
+      await act(async () => { await flushMicrotasks(); });
+      expect(findButton(doc.body, '#7 Improve a11y')).toBeDefined();
+      expect(doc.body.querySelector('button[aria-label="Review #7"]')).not.toBeNull();
     } finally {
       act(() => root.unmount());
     }
@@ -1630,7 +1625,7 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
     const errors: string[] = [];
     const client = makeMockClient(async (method) => {
       if (method === 'remote.listDevices') {
-        throw new Error('Paired device "dev-solo-1" lacks "admin" scope required for "remote.listDevices"');
+        throw new RefusedError('FORBIDDEN', 'Paired device "dev-solo-1" lacks "admin" scope required for "remote.listDevices"');
       }
       return {};
     });

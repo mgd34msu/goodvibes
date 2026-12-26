@@ -3,6 +3,7 @@ import { Cloud, Globe, KeyRound, Lock, Play, RefreshCw, Shield, Square, Trash2, 
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
@@ -327,7 +328,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy}
               onClick={() => {
                 const tokenToSend = bootstrapToken.trim();
-                setBootstrapToken('');
+                const emptied = emptiedSince();
                 void runOp(
                   'cloudflare.token.create',
                   () => callWithStepUp('cloudflare.token.create', {
@@ -341,6 +342,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                     storeApiToken: true,
                   }),
                   'Created narrow-scoped Cloudflare operational token',
+                  () => setBootstrapToken(emptied(bootstrapToken)),
                 );
               }}
             >
@@ -638,7 +640,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                 'Deleted DNS record',
                 () => {
                   setDnsRows((old) => old && { ...old, rows: old.rows.filter(({ id }) => id !== dnsRecordId.trim()) });
-                  setDnsRecordId('');
+                  setDnsRecordId((now) => (now === dnsRecordId ? '' : now));
                 },
               )}
             >
@@ -870,7 +872,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy || !accessJwt.trim()}
               onClick={() => {
                 const jwtToSend = accessJwt.trim();
-                setAccessJwt('');
+                const emptied = emptiedSince();
                 void runOp(
                   'cloudflare.access.jwt.verify',
                   () => callWithStepUp('cloudflare.access.jwt.verify', {
@@ -879,6 +881,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                     ...(accessAud.trim() ? { expectedAud: accessAud.trim() } : {}),
                   }),
                   'Verified Cloudflare Access JWT',
+                  () => setAccessJwt(emptied(accessJwt)),
                 );
               }}
             >

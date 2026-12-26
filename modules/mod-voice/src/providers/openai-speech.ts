@@ -1,6 +1,6 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { wavHeader } from '@goodvibes/contracts/wav';
 import { proxyTo, SILENCE_MS } from '@goodvibes/sandbox';
-import { wavHeader } from '../capture/noise-suppression.ts';
 import { refusal, roomForSound, type SpokenSound } from './answers.ts';
 
 /*

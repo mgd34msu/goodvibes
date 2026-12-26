@@ -13,6 +13,7 @@ import {
   freeSpaceIn,
   prepareHomeReplacement,
   startThread,
+  stopCommand,
 } from '@goodvibes/sandbox';
 import {
   assertNotSymlinkIfExists,
@@ -123,6 +124,7 @@ const PortableVaultSchema = z.object({
       value: z.string(),
       scope: z.enum(['daemon-needed', 'surface-local']),
       updatedAt: z.number().nonnegative(),
+      isFor: z.string().optional(),
     }),
   ),
 });
@@ -132,6 +134,8 @@ interface PortableVaultEntry {
   readonly value: string;
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
+  /** See `savedFor` of the store. Versions up to 4.4 write none and leave it out when they read one. */
+  readonly isFor?: string | undefined;
 }
 
 export interface PrepareHomeBackupOptions {
@@ -207,9 +211,9 @@ function acquireOfflineWriterGuard(dataDir: string): () => void {
   } catch (err) {
     try { db.close(); } catch { /* ignore */ }
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `"${dataDir}" is locked by an active writer: GoodVibes is running there (${msg}). Stop it first, or take the backup from it with \`goodvibes backup transfer <its address> --out <file.gvbackup>\`.`,
-    );
+    throw new Error(/locked|busy/i.test(msg)
+      ? `GoodVibes runs with the data in ${dataDir}. End it first with ${stopCommand(dataDir)}, or take the backup from it while it runs: goodvibes backup transfer <its address> --out <file.gvbackup>`
+      : `The data in ${dataDir} can't be read: ${msg}`);
   }
   return () => {
     try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
@@ -261,7 +265,7 @@ async function readVault(dataDir: string, options: EncryptedSecretsStoreAsyncOpt
     try {
       for (const { key, scope, updatedAt } of store.list()) {
         const value = store.get(key);
-        if (value !== undefined) entries.push({ key, value, scope, updatedAt });
+        if (value !== undefined) entries.push({ key, value, scope, updatedAt, isFor: store.savedFor(key) });
       }
     } finally {
       store.dispose();
@@ -785,9 +789,7 @@ export async function importEncryptedHomeBackup(
       // The key goes into `secrets.key`, where every service can read it. One that has an OS keychain moves it there itself.
       const newVault = new EncryptedSecretsStore(stagedHomeDir, { keyStorage: 'file' });
       try {
-        for (const entry of entriesToImport) {
-          newVault.set(entry.key, entry.value, entry.scope);
-        }
+        newVault.putFromBackup(entriesToImport);
       } finally {
         newVault.dispose();
       }

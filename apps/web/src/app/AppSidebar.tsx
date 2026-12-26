@@ -352,7 +352,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-nav-item"
-              title="Search / Command Palette (Ctrl+K)"
+              title="Search and actions (Ctrl+K)"
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>

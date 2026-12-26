@@ -185,7 +185,6 @@ export {
 export {
   DynamicAcpRegistry,
   FIRST_PARTY_ACP_ADAPTERS,
-  MAX_ACP_REGISTRY_ENTRIES,
   MAX_ACP_REGISTRY_MANIFEST_BYTES,
   type AcpAdapterCapabilitiesHint,
   type AcpRegistryAgentDescriptor,
@@ -2125,7 +2124,8 @@ export class AcpAgentDriver implements AgentDriver {
               }
             }
             if (openTurn && !effectiveTurnSignal.aborted) void openTurn.promptAnswered(isCancelled);
-            else settle(resultNow(isCancelled));
+            // With work that goes on, the end of the answer is not yet that of the reply.
+            else settle({ ...resultNow(isCancelled), ...(!openTurn && stopReason === 'end_turn' ? { isComplete: true } : {}) });
           };
           /** True when the prompt was written and waits for its answer. */
           const sendPrompt = (text: string, attachments: readonly AttachmentRecord[] | undefined, isFirst: boolean): boolean => {

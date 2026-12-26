@@ -58,7 +58,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         readonly nav: 'Work' | 'Places' | 'Library' | 'Personal' | 'Chat';
         readonly heading?: string;
       }> = [
-        { nav: 'Work', heading: 'Work & Autonomy' },
+        { nav: 'Work', heading: 'Work' },
         { nav: 'Places', heading: 'Places, Automation & Infrastructure' },
         { nav: 'Library', heading: 'Library' },
         { nav: 'Personal', heading: 'Personal' },
@@ -150,7 +150,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       expect(rootInertAfterClose).toBe(false);
 
       // 3. xterm key passthrough: Ctrl+B and Ctrl+K inside .gv-xterm-host MUST NOT toggle sidebar or open palette
-      // Close mobile drawer if open so Developer Cockpit toggle is unobstructed
+      // Close the drawer of a phone, which would cover the button
       if (isPhone) {
         const backdrop = page.locator('button.gv-mobile-backdrop');
         if (await backdrop.isVisible()) {
@@ -159,12 +159,12 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         }
       }
 
-      await page.getByRole('button', { name: 'Toggle Developer Cockpit' }).click();
+      await page.getByRole('button', { name: 'Side panel', exact: true }).click();
       const inspector = page.locator('aside.gv-inspector');
       await expect(inspector).toBeVisible();
 
       await inspector.getByRole('button', { name: 'Terminal', exact: true }).click();
-      await inspector.getByRole('button', { name: /New Tab/i }).click();
+      await inspector.getByRole('button', { name: 'New Terminal' }).click();
 
       const xtermHost = inspector.locator('.gv-xterm-host[data-terminal-surface="true"]');
       await expect(xtermHost).toBeVisible({ timeout: 15_000 });
@@ -178,20 +178,20 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await page.keyboard.press('Control+b');
       expect(await page.locator('aside.gv-sidebar').isVisible()).toBe(sidebarVisibleBefore);
 
-      // Press Ctrl+K inside xterm — Command Palette MUST NOT open
+      // Press Ctrl+K inside xterm — Search and actions MUST NOT open
       await page.keyboard.press('Control+k');
-      await expect(page.getByRole('dialog', { name: 'Command Palette' })).toHaveCount(0);
+      await expect(page.getByRole('dialog', { name: 'Search and actions' })).toHaveCount(0);
 
       // The tab about the open chat loads without console errors
       await inspector.getByRole('button', { name: 'Chat', exact: true }).click();
       await expect(inspector.locator('[data-testid="session-ops-panel"]')).toBeVisible({ timeout: 10_000 });
 
       // Close inspector and verify Ctrl+K works normally outside xterm
-      await inspector.getByRole('button', { name: 'Close inspector' }).click();
+      await inspector.getByRole('button', { name: 'Close the side panel' }).click();
       await expect(inspector).toHaveCount(0);
       await page.locator('.gv-chat-root').click();
       await page.keyboard.press('Control+k');
-      const paletteDialog = page.getByRole('dialog', { name: 'Command Palette' });
+      const paletteDialog = page.getByRole('dialog', { name: 'Search and actions' });
       await expect(paletteDialog).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(paletteDialog).toHaveCount(0);

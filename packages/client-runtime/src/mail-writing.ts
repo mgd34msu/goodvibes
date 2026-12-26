@@ -13,6 +13,17 @@ export interface UnsentMail {
   readonly answers?: { readonly id?: string | undefined; readonly subject: string } | undefined;
   /** The stored draft that is gone on with. */
   readonly draftId?: string | undefined;
+  /** The files that were added to it. The service has them. */
+  readonly files?: readonly MailFile[] | undefined;
+  /** The ids of files of the stored draft that are not to go along any more. */
+  readonly takenOff?: readonly string[] | undefined;
+}
+
+/** A file that goes along with a mail. */
+export interface MailFile {
+  readonly id: string;
+  readonly name: string;
+  readonly sizeBytes: number;
 }
 
 export interface MailDraft {
@@ -22,6 +33,7 @@ export interface MailDraft {
   readonly body: string;
   readonly accountId?: string | undefined;
   readonly inReplyTo?: string | undefined;
+  readonly attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string; readonly sizeBytes: number }> | undefined;
 }
 
 /** An address the user can send from; '' is the mailbox set up in the settings of the service. */
@@ -72,6 +84,23 @@ export function draftToWrite({ id, toAddr, subject, body, accountId, inReplyTo }
   };
 }
 
+/** The files that go along with a mail as it is now: those of the stored draft first. */
+export function filesOfMail({ files = [], takenOff = [] }: UnsentMail, draft: Pick<MailDraft, 'attachments'> | undefined): readonly MailFile[] {
+  const ofDraft = (draft?.attachments ?? []).filter(({ id }) => !takenOff.includes(id));
+  return [
+    ...ofDraft.map(({ id, filename, sizeBytes }) => ({ id, name: filename, sizeBytes })),
+    ...files.filter(({ id }) => !ofDraft.some((file) => file.id === id)),
+  ];
+}
+
+const changedFiles = ({ files = [], takenOff = [] }: UnsentMail): {
+  readonly files?: ReadonlyArray<Pick<MailFile, 'id' | 'name'>>;
+  readonly takenOff?: readonly string[];
+} => ({
+  ...(files.length > 0 ? { files: files.map(({ id, name }) => ({ id, name })) } : {}),
+  ...(takenOff.length > 0 ? { takenOff } : {}),
+});
+
 /** What ties a mail to the one it answers. Nothing is said about a draft that is still an answer. */
 function threadOf<None>({ answers, draftId }: UnsentMail, none: None): { readonly repliesTo?: string; readonly inReplyTo?: string; readonly references?: None } {
   if (answers) return answers.id ? { repliesTo: answers.id } : {};
@@ -92,6 +121,7 @@ export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: 
     body: mail.body,
     ...(from?.id ? { accountId: from.id } : {}),
     ...(draftId ? { draftId } : {}),
+    ...changedFiles(mail),
     ...threadOf(mail, []),
   });
   if (!stillIn || !draftId) return {};
@@ -113,6 +143,7 @@ export async function saveDraft(client: GoodVibesClient, mail: UnsentMail, from:
     body: mail.body,
     accountId: from?.id || 'default',
     syncRemote: false,
+    ...changedFiles(mail),
     ...threadOf(mail, ''),
   });
   return {};

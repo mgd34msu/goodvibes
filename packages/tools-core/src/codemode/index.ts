@@ -1,9 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import { z } from 'zod';
-import { firstChars, lastChars } from '@goodvibes/contracts';
+import { firstChars } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
@@ -82,7 +79,6 @@ const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
 const MAX_CODEMODE_SCRIPT_BYTES = 256 * 1024;
 const MAX_CLASSIFY_PROMPT_CHARS = 16_384;
 const MAX_CLASSIFY_LABEL_CHARS = 256;
-const MAX_SPILL_FILES = 64;
 
 const BUNDLED_CODEMODE_WORKER_PATH = '/$bunfs/root/packages/tools-core/src/codemode/sandbox-worker.js';
 
@@ -92,49 +88,6 @@ function resolveCodemodeWorkerSpecifier(): string | undefined {
     return existsSync(BUNDLED_CODEMODE_WORKER_PATH) ? BUNDLED_CODEMODE_WORKER_PATH : undefined;
   }
   return new URL('./sandbox-worker.ts', import.meta.url).href;
-}
-const SPILL_TTL_MS = 60 * 60 * 1_000;
-
-const spillRegistry: Array<{ readonly path: string; readonly createdAt: number }> = [];
-let spillCleanupRegistered = false;
-
-function registerSpillCleanup(): void {
-  if (spillCleanupRegistered) return;
-  spillCleanupRegistered = true;
-  process.once('exit', () => {
-    for (const entry of spillRegistry) {
-      try { unlinkSync(entry.path); } catch { /* ignore */ }
-    }
-    spillRegistry.length = 0;
-  });
-}
-
-function spillOverflowOutput(fullText: string, maxChars: number): { readonly text: string; readonly spillPath?: string | undefined } {
-  if (fullText.length <= maxChars) return { text: fullText };
-  registerSpillCleanup();
-  const now = Date.now();
-  while (spillRegistry.length > 0 && (spillRegistry.length >= MAX_SPILL_FILES || now - spillRegistry[0]!.createdAt > SPILL_TTL_MS)) {
-    const oldest = spillRegistry.shift()!;
-    try { unlinkSync(oldest.path); } catch { /* ignore */ }
-  }
-  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID()}.txt`);
-  try {
-    writeFileSync(spillPath, fullText, { mode: 0o600, flag: 'wx' });
-    spillRegistry.push({ path: spillPath, createdAt: now });
-  } catch {
-    // Fall back to head/tail truncation without spill file if tmpdir write fails
-    const headLen = Math.floor(maxChars * 0.75);
-    const tailLen = Math.floor(maxChars * 0.15);
-    return {
-      text: `${firstChars(fullText, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars truncated] ...\n\n${lastChars(fullText, tailLen)}`,
-    };
-  }
-  const headLen = Math.floor(maxChars * 0.75);
-  const tailLen = Math.floor(maxChars * 0.15);
-  return {
-    text: `${firstChars(fullText, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars omitted; full output saved to ${spillPath}] ...\n\n${lastChars(fullText, tailLen)}`,
-    spillPath,
-  };
 }
 
 /**
@@ -166,6 +119,8 @@ export interface CodemodeOptions {
   readonly maxMemoryMb?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly callTool: CodemodeToolCaller;
+  /** Gets what the script prints, in order and while it runs. The script goes on no faster than what this returns, but for a few MB. */
+  readonly onPrinted?: ((text: string) => Promise<void> | void) | undefined;
   readonly useWorker?: boolean | undefined;
   readonly deterministic?: CodemodeDeterministicOptions | undefined;
   /** Optional replay journal port for crash-resumable deterministic replay. */
@@ -186,6 +141,8 @@ export interface CodemodeSandboxResult extends CodemodeExecutionResult {
   readonly diverged?: boolean | undefined;
 }
 
+const FAILED = { ok: false, images: [], storeUpdates: {} } as const;
+
 /**
  * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
  * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
@@ -198,15 +155,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
   const initialStore = options.initialStore ?? {};
 
   if (options.signal?.aborted) {
-    return {
-      ok: false,
-      consoleLines: [],
-      textOutputs: [],
-      images: [],
-      storeUpdates: {},
-      error: 'codemode execution aborted',
-      aborted: true,
-    };
+    return { ...FAILED, error: 'codemode execution aborted', aborted: true };
   }
 
   let replayController: CodemodeReplayController | undefined;
@@ -278,6 +227,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         interruptBuf,
         ...(options.deterministic ? { deterministic: options.deterministic } : {}),
         callTool: effectiveCallTool,
+        onPrinted: (text) => void options.onPrinted?.(text),
       });
       return await finalizeWithJournal(raw);
     } finally {
@@ -293,11 +243,13 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const worker = startThread(workerSpecifier);
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Runs from when the script begins. */
+    let hardLimit: ScriptClock | undefined;
 
     const finish = (result: CodemodeExecutionResult): void => {
       if (settled) return;
       settled = true;
-      hardLimit.stop();
+      hardLimit?.stop();
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
         graceTimer = undefined;
@@ -314,11 +266,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       graceTimer = setTimeout(() => {
         graceTimer = undefined;
         finish({
-          ok: false,
-          consoleLines: [],
-          textOutputs: [],
-          images: [],
-          storeUpdates: {},
+          ...FAILED,
           error: message,
           ...(timedOut ? { timedOut: true } : {}),
           ...(aborted ? { aborted: true } : {}),
@@ -326,10 +274,6 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       }, 150);
       if (typeof graceTimer.unref === 'function') graceTimer.unref();
     };
-
-    const hardLimit = new ScriptClock(timeoutMs + 250, () => {
-      forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
-    });
 
     const onAbort = (): void => {
       forceStop(CODEMODE_INTERRUPT_ABORTED, 'codemode execution aborted', false, true);
@@ -341,25 +285,11 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     worker.onerror = (ev) => {
-      finish({
-        ok: false,
-        consoleLines: [],
-        textOutputs: [],
-        images: [],
-        storeUpdates: {},
-        error: `codemode worker error: ${ev.message || 'unknown error'}`,
-      });
+      finish({ ...FAILED, error: `codemode worker error: ${ev.message || 'unknown error'}` });
     };
 
     worker.onmessageerror = () => {
-      finish({
-        ok: false,
-        consoleLines: [],
-        textOutputs: [],
-        images: [],
-        storeUpdates: {},
-        error: 'codemode worker message deserialization error',
-      });
+      finish({ ...FAILED, error: 'codemode worker message deserialization error' });
     };
 
     let inFlightToolCalls = 0;
@@ -367,9 +297,26 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
 
     worker.onmessage = (ev: MessageEvent) => {
       const msg = fromScriptValue(ev.data) as
+        | { type: 'begun' }
+        | { type: 'printed'; text: string }
         | { type: 'done'; result: CodemodeExecutionResult }
         | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
 
+      if (msg.type === 'begun') {
+        if (settled) return;
+        hardLimit = new ScriptClock(timeoutMs + 250, () => {
+          forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
+        });
+        return;
+      }
+      if (msg.type === 'printed') {
+        if (settled) return;
+        void Promise.resolve(options.onPrinted?.(msg.text)).finally(() => {
+          Atomics.sub(interruptView, 1, msg.text.length);
+          Atomics.notify(interruptView, 1);
+        });
+        return;
+      }
       if (msg.type === 'done') {
         finish(msg.result);
         return;
@@ -396,7 +343,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
-        hardLimit.callStarted(msg.name);
+        hardLimit?.callStarted(msg.name);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
@@ -434,7 +381,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-            hardLimit.callEnded(msg.name);
+            hardLimit?.callEnded(msg.name);
           });
       }
     };
@@ -451,14 +398,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         ...(options.deterministic ? { deterministic: options.deterministic } : {}),
       });
     } catch (postErr) {
-      finish({
-        ok: false,
-        consoleLines: [],
-        textOutputs: [],
-        images: [],
-        storeUpdates: {},
-        error: `codemode worker dispatch failed: ${postErr instanceof Error ? postErr.message : String(postErr)}`,
-      });
+      finish({ ...FAILED, error: `codemode worker dispatch failed: ${postErr instanceof Error ? postErr.message : String(postErr)}` });
     }
   });
   return finalizeWithJournal(workerResult);
@@ -677,6 +617,8 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         sessionStore,
       );
 
+      const all = host.registry.longAnswer(maxChars, ctx.sessionId);
+      const shownOutput = async (): Promise<string> => (await all.finish()).replace(/\n$/, '');
       let result: CodemodeSandboxResult;
       try {
         result = await runCodemodeSandbox({
@@ -695,9 +637,10 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
             ...(ctx.taintLedger ? { taintLedger: ctx.taintLedger } : {}),
           } : {}),
           callTool,
+          onPrinted: (text) => all.add(text),
         });
       } catch (err) {
-        return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, output: await shownOutput(), error: err instanceof Error ? err.message : String(err) };
       } finally {
         ctx.signal.removeEventListener('abort', onParentAbort);
         if (!localAbort.signal.aborted) {
@@ -729,14 +672,11 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         }
       }
 
-      const sections: string[] = [];
-      if (result.consoleLines.length > 0) sections.push(result.consoleLines.join('\n'));
-      if (result.textOutputs.length > 0) sections.push(result.textOutputs.join('\n'));
       if (result.returnValue !== undefined) {
-        sections.push(typeof result.returnValue === 'string' ? result.returnValue : JSON.stringify(result.returnValue, null, 2));
+        const returned = typeof result.returnValue === 'string' ? result.returnValue : JSON.stringify(result.returnValue, null, 2);
+        void all.add(all.isEmpty ? returned : `\n${returned}`);
       }
-      const spilled = spillOverflowOutput(sections.join('\n\n'), maxChars);
-      const output = [spilled.text, ...notes].filter(Boolean).join('\n\n');
+      const output = [await shownOutput(), ...notes].filter(Boolean).join('\n\n');
       const images = [...result.images, ...brought.images];
       const given = {
         ...(images.length > 0 ? { images } : {}),
@@ -747,7 +687,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         return {
           ok: false,
           output,
-          error: spillOverflowOutput(result.error ?? 'codemode execution failed', maxChars).text,
+          error: await host.registry.answerForModel(result.error ?? 'codemode execution failed', maxChars, ctx.sessionId),
           ...given,
         };
       }
@@ -755,7 +695,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         ok: true,
         output: output || '(no output)',
         ...given,
-        summary: `codemode ok${spilled.spillPath ? ' (spilled)' : ''}`,
+        summary: 'codemode ok',
       };
     },
   };

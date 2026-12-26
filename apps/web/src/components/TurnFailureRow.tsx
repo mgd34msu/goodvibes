@@ -15,12 +15,9 @@ export function TurnFailureRow(props: {
 
   return (
     <div className="gv-turn-failure gv-turn-failure-row" role="alert">
-      <div className="gv-row-between">
-        <span className="gv-row">
-          <AlertTriangle size={15} className="gv-text-danger" />
-          <strong>{classified.title}</strong>
-        </span>
-        <span className="gv-pill gv-pill-danger">{classified.category}</span>
+      <div className="gv-row">
+        <AlertTriangle size={15} className="gv-text-danger" />
+        <strong>{classified.title}</strong>
       </div>
       <div className="gv-muted" style={{ fontSize: 12 }}>{classified.guidance}</div>
       <div className="gv-row-wrap">
@@ -36,7 +33,7 @@ export function TurnFailureRow(props: {
         )}
         {classified.canSignIn && onSignIn && (
           <button type="button" className="gv-btn" onClick={onSignIn}>
-            <KeyRound size={12} /> Sign In / Credentials
+            <KeyRound size={12} /> Sign In or Enter a Key
           </button>
         )}
         <button type="button" className="gv-btn" onClick={() => setShowDetail((v) => !v)}>

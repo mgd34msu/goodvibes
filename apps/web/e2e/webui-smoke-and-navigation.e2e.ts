@@ -87,7 +87,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
 
       // 2. Navigate across all main destinations: Work, Places, Library, Personal, back to Chat.
       await openDestination(page, 'Work');
-      await expect(page.getByRole('heading', { name: 'Work & Autonomy' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible();
       if (isPhone) {
         await expect(page.locator('aside.gv-sidebar')).toHaveCount(0);
         await assertNoHorizontalOverflow(page, 'Work (phone)');

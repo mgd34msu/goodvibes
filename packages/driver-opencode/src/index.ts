@@ -1939,7 +1939,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           // The answer is only the last message, and a reply that used a tool has more than one.
           const content = streamedFromEventBus.includes(text) ? streamedFromEventBus : text;
-          return { content, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
+          return { content, cancelled: combinedSignal.aborted, isComplete: true, ...(usage ? { usage } : {}) };
         };
         /** OpenCode is done but its answer never came: the reply is what OpenCode has written of it. */
         const endWithoutAnswer = async (): Promise<DriverTurnResult> => {

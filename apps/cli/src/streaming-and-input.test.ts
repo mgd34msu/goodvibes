@@ -23,7 +23,7 @@ import {
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
   type SshNotification,
 } from './ssh-remote.ts';
@@ -57,6 +57,7 @@ import { roleLinesToCells, SyntaxHighlighter } from './tui/syntax-highlighter.ts
 import { resolveTuiTheme } from './tui/themes.ts';
 import { getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLine } from './tui/width.ts';
 import { paintWorkTree, WorkTreeFocusController, WorkTreeFoldStore, type LaneEvent } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -207,7 +208,7 @@ describe('P0 Critical Fixes', () => {
         cwd: remoteDir,
         onNotification: (n) => notifications.push(n),
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',
@@ -359,7 +360,7 @@ describe('P1 High Fixes', () => {
     expect(kittyPngWithParams).toContain('\x1b_Ga=T,f=100');
   });
 
-  test('selection/copy preserves wrapped URLs and wrapped code lines without corrupting spaces or deleting chars, and repairs split wide glyphs', () => {
+  test('selection/copy preserves wrapped URLs and wrapped code lines without corrupting spaces or deleting chars, and repairs split wide glyphs', async () => {
     const theme = resolveTuiTheme('goodvibes-dark', {});
     const composer = new ComposerBuffer();
     const longUrl = 'https://example.com/very/long/path/segment/that/wraps/across/terminal/columns/cleanly';
@@ -390,7 +391,7 @@ describe('P1 High Fixes', () => {
     const sel = new SelectionManager();
     sel.startDrag(0, 0);
     sel.endDrag(frame.cols, frame.historyLines.length - 1);
-    const copied = sel.getSelectedText(frame.historyLines);
+    const copied = await sel.getSelectedText(frame.historyLines);
     expect(copied).toContain(longUrl);
     expect(copied).not.toContain(' /');
     expect(copied).toContain('const veryLongVariableNameInCodeBlockThatWraps = 42;');
@@ -776,13 +777,13 @@ describe('P2 & P3 Parity & Edge Cases', () => {
 
     // Rows never exceed the width, opened or not
     const lightPainted = paintWorkTree({ events, width: 40, expandedIds: new Set(['b1']), unfoldedIds: new Set(['s1']), isLight: true });
-    expect(lightPainted.lines.every((row) => row.length === 40)).toBe(true);
-    expect(lightPainted.lines.map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
+    expect(lightPainted.lines.every((row) => isLine(row) && row.length === 40)).toBe(true);
+    expect(lightPainted.lines.filter(isLine).map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
 
     // Folding a spawned lane hides its child bead & merge rows; folding a turn hides everything under it
     const foldedLane = paintWorkTree({ events, width: 60, foldedIds: new Set(['s1']) });
     expect(foldedLane.lines.length).toBeLessThan(lightPainted.lines.length);
-    expect(foldedLane.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).not.toContain('grep token');
+    expect(foldedLane.lines.filter(isLine).map((r) => r.map((c) => c.char).join('')).join('\n')).not.toContain('grep token');
 
     const foldedTurn = paintWorkTree({ events, width: 60, foldedIds: new Set(['h1']) });
     expect(foldedTurn.lines.length).toBe(1);

@@ -1,6 +1,7 @@
 /** The panels of plugins, for the page of one and for the list beside a conversation. */
 import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { loadedRowsOf, PANEL_TABLE_ROWS, panelWithRows, type PanelRowsAnswer } from '@goodvibes/contracts/panel-table';
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
@@ -59,6 +60,9 @@ function changes(event: Readonly<Record<string, unknown>>, pluginId: string): bo
   return named.length === 0 || named.includes(pluginId);
 }
 
+const withRows = (client: GoodVibesClient, panel: RenderedPluginPanel, count: number): Promise<RenderedPluginPanel | undefined> =>
+  panelWithRows(panel, count, (request) => client.call<PanelRowsAnswer>('plugins.panelRows', { ...request }));
+
 export interface PluginPanels {
   /** `undefined` until they are loaded. */
   readonly panels: readonly PluginPanelDescriptor[] | undefined;
@@ -73,6 +77,8 @@ export interface PluginPanels {
   /** What of the open panel runs now. */
   readonly runningActionId: string | null;
   readonly refresh: () => void;
+  /** Reads on in the table of the open panel. */
+  readonly loadMoreRows: () => void;
   /** Whether it was done. */
   readonly invoke: (panelKey: string, actionId: string, payload?: unknown) => Promise<boolean>;
 }
@@ -108,9 +114,10 @@ export function usePluginPanels(input: {
   const openKey = isThere || !first ? wantedKey : panelKeyOf(first);
 
   /** What is on the screen now. Every answer is held against it. */
-  const now = useRef({ client, openKey, asked: 0, listed: 0 });
+  const now = useRef({ client, openKey, made, asked: 0, listed: 0, isReadingRows: false });
   now.current.client = client;
   now.current.openKey = openKey;
+  now.current.made = made;
 
   const list = async (): Promise<void> => {
     if (!client) return;
@@ -134,13 +141,33 @@ export function usePluginPanels(input: {
     try {
       const panel = await client.call<RenderedPluginPanel>('plugins.renderPanel', { panelId: key, width, height });
       if (!isCurrent()) return;
-      setMade({ key, panel });
+      const before = now.current.made;
+      // Who has scrolled down in its table stays there
+      const filled = before?.key === key ? await withRows(client, panel, loadedRowsOf(before.panel)) : panel;
+      if (!isCurrent()) return;
+      setMade({ key, panel: filled ?? panel });
       setPanelError(undefined);
       if (isAskedFor) setRemade((count) => count + 1);
     } catch (err) {
       if (isCurrent()) setPanelError(errMsg(err));
     } finally {
       if (at === now.current.asked) setLoading(false);
+    }
+  };
+
+  const loadMoreRows = async (): Promise<void> => {
+    if (!client || made?.key !== openKey || now.current.isReadingRows) return;
+    const at = now.current.asked;
+    now.current.isReadingRows = true;
+    try {
+      const panel = await withRows(client, made.panel, loadedRowsOf(made.panel) + PANEL_TABLE_ROWS);
+      if (at !== now.current.asked) return;
+      if (panel) setMade({ key: made.key, panel });
+      else await make(made.key);
+    } catch (err) {
+      if (at === now.current.asked) setPanelError(errMsg(err));
+    } finally {
+      now.current.isReadingRows = false;
     }
   };
 
@@ -219,6 +246,7 @@ export function usePluginPanels(input: {
       void list();
       void make(openKey, true);
     },
+    loadMoreRows: () => void loadMoreRows(),
     invoke,
   };
 }

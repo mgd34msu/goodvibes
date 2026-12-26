@@ -1,5 +1,6 @@
 /** The messaging channels, as the apps show and change them. */
 import type { ProgramRpcCall } from './program-models.ts';
+import { isRefused } from './rpc-error.ts';
 
 export interface MessagingChannel {
   readonly id: string;
@@ -150,7 +151,7 @@ export async function sendMessageAgain(call: ProgramRpcCall, id: string, toNewAd
   try {
     delivery = await call('channels.dlq.replay', { id, ...(toNewAddress ? { toCurrent: true } : {}) }) as Delivery;
   } catch (err) {
-    if (!toNewAddress && err instanceof Error && /toCurrent:\s*true/i.test(err.message)) return false;
+    if (!toNewAddress && isRefused(err, 'CHANNEL_MOVED')) return false;
     throw err;
   }
   assertDelivered(delivery);

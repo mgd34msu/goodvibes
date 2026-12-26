@@ -12,7 +12,7 @@ import {
 } from './ssh-pty-keeper.ts';
 import {
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
 } from './ssh-remote.ts';
 
@@ -51,7 +51,7 @@ function createLocalPythonSshClient(workspaceDir: string, xdgRuntimeDir: string)
       cwd: workspaceDir,
       pingTimeoutMs: 10_000,
       spawnImpl: () =>
-        spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+        spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
           cwd: workspaceDir,
           env: {
             ...process.env,

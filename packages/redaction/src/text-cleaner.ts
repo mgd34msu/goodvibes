@@ -16,10 +16,16 @@ export class TextCleaner {
   private escape = '';
   /** What stands in front of both: the character given out last. */
   private before = '';
+  private hides = false;
 
   /** As it was written, the end that has not been given out yet. */
   get heldBack(): string {
     return this.held + this.escape;
+  }
+
+  /** Whether something was hidden so far. */
+  get hasHidden(): boolean {
+    return this.hides;
   }
 
   copy(): TextCleaner {
@@ -27,6 +33,7 @@ export class TextCleaner {
     copy.held = this.held;
     copy.escape = this.escape;
     copy.before = this.before;
+    copy.hides = this.hides;
     return copy;
   }
 
@@ -60,6 +67,7 @@ export class TextCleaner {
     if (end === from) return { out: '', hasHidden: false };
     // Whether the last word is hidden may be decided by what follows it.
     const spans = identity.find(text, from).filter((span) => span.end <= end);
+    if (spans.length > 0) this.hides = true;
     this.before = spans.at(-1)?.end === end ? HIDDEN : text.slice(end - (endsInHalf(text.slice(0, end - 1)) ? 2 : 1), end);
     return { out: applySpans(text.slice(0, end), spans).slice(from), hasHidden: spans.length > 0 };
   }

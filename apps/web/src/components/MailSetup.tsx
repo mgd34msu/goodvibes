@@ -1,13 +1,14 @@
 import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import {
-  awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, MAIL_PROVIDERS, mailAccountAgain,
-  mailAccountProblem, NEW_AWAITED_MAIL, waitForMail,
+  awaitedMailProblem, awaitedMailText, connectMailbox, EMPTY_MAIL_ACCOUNT, forgetAwaitedMail, howAwaitedMailStands, IMAP_SERVER_HELP, MAIL_PROVIDERS,
+  mailAccountAgain, mailAccountProblem, NEW_AWAITED_MAIL, SMTP_SERVER_HELP, waitForMail,
   type AwaitedMail, type AwaitedMailDraft, type MailAccount, type MailAccountDraft, type MailAccounts,
 } from '@goodvibes/client-runtime';
 import { countOf, type Reading } from '../lib/readings.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { TokenFields } from './TokenFields.tsx';
 
@@ -24,18 +25,20 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
   const [draft, setDraft] = useState(EMPTY_MAIL_ACCOUNT);
   const formRef = useRef<HTMLDivElement>(null);
   const problem = mailAccountProblem(draft);
-  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, hint = name) => (
-    <input
-      className="gv-input"
-      {...(part === 'password' ? { type: 'password', autoComplete: 'new-password' } : {})}
-      placeholder={hint}
-      aria-label={name}
-      value={draft[part]}
-      onChange={(e) => setDraft({ ...draft, [part]: e.target.value })}
-    />
+  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, example?: string, help?: string) => (
+    <Field label={name} help={help}>
+      <input
+        {...(part === 'label' ? {} : AS_TYPED)}
+        className="gv-input"
+        {...(part === 'password' ? { type: 'password', autoComplete: 'new-password' } : {})}
+        placeholder={example}
+        value={draft[part]}
+        onChange={(e) => setDraft({ ...draft, [part]: e.target.value })}
+      />
+    </Field>
   );
   const connect = (): Promise<boolean> => run((c) => connectMailbox(c, draft), async () => {
-    setDraft(EMPTY_MAIL_ACCOUNT);
+    setDraft((now) => (now === draft ? EMPTY_MAIL_ACCOUNT : now));
     await onChanged();
     onNotify(`Connected ${draft.label.trim()}`, 'success');
   });
@@ -43,21 +46,22 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
     <>
       <div className="gv-section-label">Connected Email Accounts{countOf(accounts.length + (configuredSender ? 1 : 0))}</div>
       <div ref={formRef} style={{ display: 'contents' }}>
-        {field('label', 'Name of the account', 'Name, such as Work')}
-        <select
-          className="gv-input"
-          aria-label="Kind of mailbox"
-          value={draft.provider}
-          onChange={(e) => setDraft({ ...draft, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? draft.provider })}
-        >
-          {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-        {field('address', 'Email address')}
+        {field('label', 'Name of the account', 'Such as Work')}
+        <Field label="Kind of mailbox">
+          <select
+            className="gv-input"
+            value={draft.provider}
+            onChange={(e) => setDraft({ ...draft, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? draft.provider })}
+          >
+            {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </Field>
+        {field('address', 'Email address', 'me@example.com')}
         {draft.provider === 'imap-smtp' ? (
           <>
-            {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
-            {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
-            {field('password', 'Password', 'Password, or the app password')}
+            {field('imapHost', 'IMAP server', 'imap.example.com', IMAP_SERVER_HELP)}
+            {field('smtpHost', 'SMTP server, to send mails', 'smtp.example.com', SMTP_SERVER_HELP)}
+            {field('password', 'Password or app password')}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}
       </div>
@@ -110,7 +114,7 @@ function MailsYouWaitFor({ awaited, run, onChanged, onNotify }: SetupProps & { r
   const fill = (part: Partial<AwaitedMailDraft>): void => setDraft((before) => ({ ...before, ...part }));
   const problem = awaitedMailProblem(draft);
   const add = (): Promise<boolean> => run((c) => waitForMail(c, draft), async () => {
-    setDraft({ ...NEW_AWAITED_MAIL, hours: draft.hours });
+    setDraft((now) => (now === draft ? { ...NEW_AWAITED_MAIL, hours: draft.hours } : now));
     await onChanged();
     onNotify('GoodVibes waits for this mail now', 'success');
   });
@@ -123,16 +127,17 @@ function MailsYouWaitFor({ awaited, run, onChanged, onNotify }: SetupProps & { r
       <input
         className="gv-input"
         aria-label="Name of the mail you wait for"
-        placeholder="Name, such as Receipt for the lamp"
+        placeholder="Name, such as Lamp receipt"
         value={draft.label}
         onChange={(e) => fill({ label: e.target.value })}
       />
       <div className="gv-row-wrap">
         <input
+          {...AS_TYPED}
           className="gv-input"
           style={{ flex: '1 1 250px', minWidth: 0 }}
           aria-label="Its sender"
-          placeholder="Sender: an address, or example.com"
+          placeholder="Sender, such as example.com"
           value={draft.sender}
           onChange={(e) => fill({ sender: e.target.value })}
         />

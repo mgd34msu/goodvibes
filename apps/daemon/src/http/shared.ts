@@ -20,7 +20,7 @@ import {
   type SessionScopeLookup,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
-import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
+import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
@@ -471,7 +471,6 @@ export function createHttpRequestHelpers(
     if (!isMutatingMethod(input.bindingMethod)) {
       return null;
     }
-    const transportLabel = effectiveIsRelayed ? 'relayed mutations' : 'remote mutations';
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
       return {
@@ -480,7 +479,7 @@ export function createHttpRequestHelpers(
         refusalCode: 'no-credentials-registered',
         nextAction: guidance.nextAction,
         next: guidance.next,
-        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+        message: PASSKEYS_ARE_OFF,
         status: 428,
       };
     }
@@ -512,7 +511,7 @@ export function createHttpRequestHelpers(
       return {
         ok: false,
         code: 'STEP_UP_REQUIRED',
-        message: 'Step-up verification failed.',
+        message: PASSKEY_NOT_CHECKED,
         status: 428,
       };
     }
@@ -551,7 +550,7 @@ export function createHttpRequestHelpers(
         code: 'STEP_UP_REQUIRED',
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+        message: PASSKEYS_ARE_OFF,
         status: 428,
       };
     }
@@ -563,7 +562,7 @@ export function createHttpRequestHelpers(
           code: 'STEP_UP_REQUIRED',
           refusalCode: 'binding-mismatch',
           ...describeStepUpRefusal('binding-mismatch'),
-          message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          message: RELAY_KEY_IS_NEW,
           status: 428,
         };
       }
@@ -604,7 +603,6 @@ export function createHttpRequestHelpers(
     if (authzDenied) {
       return { ok: false, code: 'FORBIDDEN', message: authzDenied, status: 403 };
     }
-    const transportLabel = effectiveIsRelayed ? 'relayed mutations' : 'remote mutations';
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
       return {
@@ -613,7 +611,7 @@ export function createHttpRequestHelpers(
         refusalCode: 'no-credentials-registered',
         nextAction: guidance.nextAction,
         next: guidance.next,
-        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+        message: PASSKEYS_ARE_OFF,
         status: 428,
       };
     }
@@ -651,7 +649,7 @@ export function createHttpRequestHelpers(
       return {
         ok: false,
         code: 'STEP_UP_REQUIRED',
-        message: 'Step-up verification failed.',
+        message: PASSKEY_NOT_CHECKED,
         status: 428,
       };
     }
@@ -690,7 +688,7 @@ export function createHttpRequestHelpers(
         code: 'STEP_UP_REQUIRED',
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+        message: PASSKEYS_ARE_OFF,
         status: 428,
       };
     }
@@ -702,7 +700,7 @@ export function createHttpRequestHelpers(
           code: 'STEP_UP_REQUIRED',
           refusalCode: 'binding-mismatch',
           ...describeStepUpRefusal('binding-mismatch'),
-          message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          message: RELAY_KEY_IS_NEW,
           status: 428,
         };
       }

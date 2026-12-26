@@ -1,4 +1,4 @@
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, scopeText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
@@ -34,6 +34,7 @@ import {
 import type { OpenHost } from '../host-connection.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
@@ -51,15 +52,16 @@ import {
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
-import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
+import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
+import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice, expandAtFileMentions } from '../tui-helpers.ts';
+import { attachedFilesNotice } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
-import { answerSoon, failureText } from '../waiting-note.ts';
+import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -184,7 +186,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
   ) => {
     if (parsed.sshTarget) {
-      throw new Error('Refused switching hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.');
+      throw new Error(HOST_OVER_SSH);
     }
     const switched = await hostController.switchHost(target);
     let switchedSessionId: string | undefined;
@@ -266,7 +268,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   try {
   if (parsed.sshTarget) {
     if (!embeddedDaemon) {
-      throw new Error(`Could not attach --ssh remote tool shim for "${parsed.sshTarget}": isolated daemon unavailable. Refusing to fall back to local tools.`);
+      throw new Error(`--ssh ${parsed.sshTarget} did not start, since GoodVibes has no service of its own for it. Nothing ran on this computer instead.`);
     }
     const sshTargetParsed = parseSshTarget(parsed.sshTarget);
     sshTargetDestination = sshTargetParsed.destination;
@@ -304,18 +306,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       await sshClient.close().catch(() => {});
       sshClient = undefined;
       throw new Error(
-        `Could not attach --ssh remote tool shim for "${parsed.sshTarget}": ${err instanceof Error ? err.message : String(err)}. Refusing to fall back to local tools.`,
+        `--ssh ${parsed.sshTarget} did not start: ${(err instanceof Error ? err.message : String(err)).replace(/\.$/, '')}. Nothing ran on this computer instead.`,
       );
     }
   }
 
   const lineApprovalFirstSeenAt = new Map<string, number>();
-
-  /** How many tokens the model of a chat takes. Only known of GoodVibes' own agent. */
-  const windowOf = async (sessionId: string): Promise<number | undefined> => {
-    const asked = activeClient.call<{ contextWindow?: number }>('session.contextUse', { sessionId }).catch(() => undefined);
-    return (await answerSoon(activeClient, asked))?.contextWindow;
-  };
 
   /** Whether the agents work on the computer the files of the outputs are on. */
   const canReadHere = (): boolean => !sshClient && isOnThisComputer(activeClient);
@@ -356,7 +352,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         const visibleId = hooks.getVisibleApprovalId();
         if (visibleId !== pendingApproval.id) {
           hooks.out(
-            `Approval ${sanitizeDisplayText(pendingApproval.id)} is not currently unobstructed on screen — close overlays or resize terminal to review before resolving.\n`,
+            'The question can\'t be seen at the moment. Close what lies over it or make the window larger, then answer.\n',
           );
           return;
         }
@@ -380,7 +376,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         }
       }
       if (shownAt <= 0 || now - shownAt < 600) {
-        hooks.out(`Approval ${sanitizeDisplayText(pendingApproval.id)} just appeared — review and re-enter "${trimmed}" to confirm.\n`);
+        hooks.out(`This question has only just come up. Read it, then enter "${trimmed}" once more.\n`);
         return;
       }
       const wanted = trimmed === 'y' ? 'once' : trimmed === 'a' ? 'session' : trimmed === 'w' ? 'workspace' : trimmed === 'A' ? 'always' : undefined;
@@ -390,7 +386,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       if (wanted && wanted !== 'once') {
         const targetScope = wanted;
-        const lasting = targetScope === 'always' ? 'lasting' : `persistent ${targetScope}`;
         const curLineConfirm = state.pendingLineScopeConfirm;
         const sameArmed =
           curLineConfirm !== null
@@ -404,11 +399,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             armedAt: now,
             expiresAt: now + 5_000,
           };
-          hooks.out(`Submit "${trimmed}" again within 5s to confirm ${lasting} approval for "${sanitizeDisplayText(pendingApproval.toolName)}" (submit "n" to deny).\n`);
+          hooks.out(`Enter "${trimmed}" again within 5s to approve ${sanitizeDisplayText(pendingApproval.toolName)} ${scopeText(targetScope)} (or "n" to deny it).\n`);
           return;
         }
         if (now - curLineConfirm.armedAt < 250) {
-          hooks.out(`Pause briefly and submit "${trimmed}" again to confirm ${lasting} approval.\n`);
+          hooks.out(`That was too quick. Enter "${trimmed}" once more to approve it ${scopeText(targetScope)}.\n`);
           return;
         }
       }
@@ -420,7 +415,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         scope: wanted ?? 'once',
       });
       hooks.onApprovalResolved?.(pendingApproval.id);
-      hooks.out(`Resolved approval ${pendingApproval.id} (${trimmed === 'n' ? 'denied' : approvedText(res?.scope).toLowerCase()}).\n`);
+      hooks.out(`${trimmed === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(pendingApproval.toolName)}\n`);
       return;
     }
     state.pendingLineScopeConfirm = null;
@@ -452,15 +447,15 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           rawInput: { command: rawCmd },
         });
         if (dec.action === 'deny') {
-          throw new Error(`SSH policy denied exec: ${dec.reason}`);
+          throw new Error(`Not run on ${sshTargetDestination}: ${dec.reason}`);
         }
         if (dec.action === 'ask') {
           if (curMode === 'plan') {
-            throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
+            throw new Error(`Not run on ${sshTargetDestination}: in plan mode nothing runs there`);
           }
-          const approved = await confirmDirectSshExec(`Remote exec "${firstChars(rawCmd, 80)}" on ${sshTargetDestination}`);
+          const approved = await confirmDirectSshExec(`${sshTargetDestination}: ${firstChars(rawCmd, 80)}`);
           if (!approved) {
-            throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
+            throw new Error(`Not run on ${sshTargetDestination}, as you chose`);
           }
         }
       }
@@ -481,8 +476,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         ...(isLocalOnly ? {} : {
           nextMessage: {
             outputs: shellOutputs,
-            room: () => windowOf(curSid),
-            note: parsed.quiet ? '' : '[Shell output buffered for next prompt; use !!cmd to run without attaching]',
+            room: () => contextWindowOf(activeClient, curSid),
+            note: parsed.quiet ? '' : '(This output goes along with your next message. With !! in front instead of ! it stays with you.)',
           },
         }),
       });
@@ -524,7 +519,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           ? await activeClient.call<ProgramCommands>('session.commands', { sessionId: curSid }).catch(() => undefined)
           : undefined;
         if (!own?.program) {
-          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Press Ctrl+K (or /menu) for the Command Palette, or /help.\n`);
+          hooks.out(`Unknown command "/${sanitizeDisplayText(cmdName ?? '')}". Ctrl+K searches the screens and actions, and /help lists the commands.\n`);
           return;
         }
       } else {
@@ -536,18 +531,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     // A program takes a command only as it was typed; the shell output waits for the next message.
     const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
-    if (parsed.sshTarget) {
-      if (!isProgramCommand && /(?:^|\s)@[A-Za-z0-9._/-]+/.test(trimmed)) {
-        hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
-      }
-    } else if (!isProgramCommand) {
-      const expanded = expandAtFileMentions(trimmed, folderHereOf(curSid));
-      for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
+    if (!isProgramCommand) {
+      const named = await withMentionedFiles(activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`));
       // With `onSend`, the message shown says which files it came with.
-      if (expanded.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
-        hooks.out(`${attachedFilesNotice(expanded.attachedFiles)}\n`);
+      if (named.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
+        hooks.out(`${attachedFilesNotice(named.attachedFiles)}\n`);
       }
-      contentToSend = expanded.expanded;
+      contentToSend = named.content;
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
@@ -618,7 +608,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       getEffectiveTheme: (tid, probedMode) => resolveTuiTheme(tid, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env, dataDir, probedMode),
       executeLine: async (line, io, attachments) => {
         // Lines run beside each other while a command runs, so it stays set after this one.
-        state.activeConfirmDirectSshExec = (summary) => io.confirmAction('SSH Policy Ask — Confirm Remote Command', summary);
+        state.activeConfirmDirectSshExec = (summary) => io.confirmAction('Run This on the Other Computer?', summary);
         /** For the chat of this line. The screen passes on what it has now, when that is the chat it shows. */
         const setLevel = async (autonomyLevel: AutonomyLevel, permissionMode: PermissionMode): Promise<void> => {
           if (io.getModeOverride() !== undefined) {

@@ -9,7 +9,7 @@ import { startDaemon, type RunningDaemon } from '@goodvibes/daemon';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { createLiveSshPolicyEvaluator, runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { parseSshTarget, PYTHON_SSH_TOOL_SHIM, SshToolShimClient } from './ssh-remote.ts';
+import { parseSshTarget, sshToolProgram, SshToolShimClient } from './ssh-remote.ts';
 import {
   buildContextInspectorModal,
   computeContextInspectorMaxScrollBack,
@@ -139,7 +139,7 @@ describe('ssh live policy and context', () => {
         {
           cwd: dir,
           spawnImpl: () =>
-            spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
               cwd: dir,
               sandboxPolicy: 'host',
               stdin: 'pipe',
@@ -262,7 +262,7 @@ describe('ssh live policy and context', () => {
       stderr: (chunk) => { stderrBuf += chunk; },
       standaloneDaemonOptions: { dataDir: dir, dbPath: ':memory:', writeDiscoveryFile: false },
       sshSpawnImpl: () =>
-        spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+        spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
           cwd: dir,
           sandboxPolicy: 'host',
           stdin: 'pipe',
@@ -281,26 +281,26 @@ describe('ssh live policy and context', () => {
     // 2. Mid-session `/permissions never-run add` blocks subsequent `!!cmd` immediately
     stdinStream.write('/permissions never-run add poison-r7-token\n');
     await waitForPromptCount(3);
-    expect(stripAnsi(stdoutBuf)).toContain('Added hard-deny never-run pattern "poison-r7-token"');
+    expect(stripAnsi(stdoutBuf)).toContain('Commands with "poison-r7-token" never run from now on.');
 
     const outBeforeNeverRun = stdoutBuf.length;
     const errBeforeNeverRun = stderrBuf.length;
     stdinStream.write('!!echo poison-r7-token\n');
     await waitForPromptCount(4);
     expect(stripAnsi(stdoutBuf.slice(outBeforeNeverRun))).not.toContain('poison-r7-token');
-    expect(stripAnsi(stderrBuf.slice(errBeforeNeverRun))).toContain('SSH policy denied exec');
+    expect(stripAnsi(stderrBuf.slice(errBeforeNeverRun))).toContain('Not run on ');
 
     // 3. Mid-session `/rules add deny ssh.exec` blocks all subsequent `!!cmd` immediately
     stdinStream.write('/rules add deny ssh.exec\n');
     await waitForPromptCount(5);
-    expect(stripAnsi(stdoutBuf)).toContain('Added deny rule for "ssh.exec"');
+    expect(stripAnsi(stdoutBuf)).toContain('ssh.exec is denied in this folder from now on.');
 
     const outBeforeRuleDeny = stdoutBuf.length;
     const errBeforeRuleDeny = stderrBuf.length;
     stdinStream.write('!!echo after-rule-r7\n');
     await waitForPromptCount(6);
     expect(stripAnsi(stdoutBuf.slice(outBeforeRuleDeny))).not.toContain('after-rule-r7');
-    expect(stripAnsi(stderrBuf.slice(errBeforeRuleDeny))).toContain('SSH policy denied exec');
+    expect(stripAnsi(stderrBuf.slice(errBeforeRuleDeny))).toContain('Not run on ');
 
     stdinStream.write('/exit\n');
     stdinStream.end();

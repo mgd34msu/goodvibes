@@ -1,9 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { placesOfOlderKeys, signInFor } from '@goodvibes/contracts';
 import {
   decryptSecretEntryValue,
   EncryptedSecretsStore,
@@ -41,6 +42,103 @@ describe('@goodvibes/secrets', () => {
 
       expect(reopened.delete('OPENAI_API_KEY')).toBe(true);
       expect(reopened.has('OPENAI_API_KEY')).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a token and the address it is sent to change together or not at all', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const saved = (from = new EncryptedSecretsStore(dir)) => [from.get('BITBUCKET_TOKEN'), from.get('BITBUCKET_API_BASE'), from.get('BITBUCKET_WEBHOOK_SECRET')];
+      store.setAll({ BITBUCKET_TOKEN: 'one', BITBUCKET_API_BASE: 'https://one.example.test', BITBUCKET_WEBHOOK_SECRET: undefined });
+      const first = ['one', 'https://one.example.test', undefined];
+
+      const next = { BITBUCKET_TOKEN: 'two', BITBUCKET_API_BASE: null, BITBUCKET_WEBHOOK_SECRET: 'hook' };
+      chmodSync(dir, 0o500);
+      expect(() => store.setAll(next)).toThrow();
+      chmodSync(dir, 0o700);
+      expect(saved(store)).toEqual(first);
+      expect(saved()).toEqual(first);
+
+      const putBack = store.setAll(next);
+      expect(saved()).toEqual(['two', undefined, 'hook']);
+      putBack();
+      expect(saved(store)).toEqual(first);
+      expect(saved()).toEqual(first);
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a key says which address it was saved for, and one that was saved without it gets it once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      store.set('mcp.old.headers', 'one');
+      store.setAll({ 'mcp.new.headers': 'two' }, 'https://two.example.test');
+      const before = store.list();
+      const places = { 'mcp.old.headers': 'https://one.example.test', 'mcp.new.headers': 'https://other.example.test', 'mcp.gone.headers': 'https://gone.example.test' };
+      store.noteFor(places);
+      const file = readFileSync(join(dir, 'secrets.enc'), 'utf8');
+      store.noteFor(places);
+      expect(readFileSync(join(dir, 'secrets.enc'), 'utf8')).toBe(file);
+
+      const reopened = new EncryptedSecretsStore(dir);
+      expect(Object.keys(places).map((key) => [reopened.get(key), reopened.savedFor(key)])).toEqual([
+        ['one', 'https://one.example.test'],
+        ['two', 'https://two.example.test'],
+        [undefined, undefined],
+      ]);
+      expect(reopened.list()).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a token keeps the server it was saved for when its address is changed or taken away without a new one', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      const goesTo = () => {
+        try {
+          return signInFor('GITLAB_TOKEN', {
+            env: {},
+            saved: (key) => store.get(key),
+            isSaved: (key) => store.has(key),
+            savedFor: (key) => new EncryptedSecretsStore(dir).savedFor(key),
+          }).address;
+        } catch (err) {
+          return (err as Error).message;
+        }
+      };
+      const refused = (server: string) => `The token for GitLab was saved for https://git.example.test and is not sent to ${server}: enter the one for ${server}.`;
+
+      store.setAll({ GITLAB_TOKEN: 'mine', GITLAB_API_BASE: 'https://git.example.test/api/v4' });
+      expect(goesTo()).toBe('https://git.example.test/api/v4');
+      const putBack = store.setAll({ GITLAB_API_BASE: 'https://other.example.test' });
+      expect(goesTo()).toBe(refused('https://other.example.test'));
+      putBack();
+      for (const same of ['https://GIT.example.test/', 'https://git.example.test:443']) {
+        store.set('GITLAB_API_BASE', same);
+        expect(goesTo()).toBe(same);
+      }
+      store.delete('GITLAB_API_BASE');
+      expect(goesTo()).toBe(refused('https://gitlab.com'));
+      store.set('GITLAB_TOKEN', 'for-gitlab-com');
+      expect(goesTo()).toBe('https://gitlab.com');
+
+      // What GoodVibes up to 4.4 saved went to the address in force, which was never one out of the environment.
+      const saved = new Map([['GITHUB_TOKEN', 'one'], ['LINEAR_API_URL', 'https://linear.example.test/graphql']]);
+      const env = new Map([['GITHUB_API_BASE', 'https://ghe.example.test'], ['BITBUCKET_API_BASE', 'https://bb.example.test']]);
+      expect(placesOfOlderKeys((key) => saved.get(key), (key) => env.get(key))).toMatchObject({
+        GITHUB_TOKEN: 'https://github.com',
+        LINEAR_API_KEY: 'https://linear.example.test',
+        GITLAB_TOKEN: 'https://gitlab.com',
+        BITBUCKET_TOKEN: '',
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

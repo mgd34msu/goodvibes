@@ -1,7 +1,8 @@
-import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { describeLeftAlone, nameOfProgram, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { firstChars, type CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { CHAT_OVER_SSH } from './tui/setting-switches.ts';
 
 export interface SessionTreeNodeSummary {
   readonly id?: string | undefined;
@@ -109,18 +110,14 @@ export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRe
  * Format `/undo` result summary including multi-repo checkpoint group details when present.
  */
 export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): string {
-  let workspaceNote = '';
-  if (sshActive) {
-    workspaceNote = ', local workspace untouched in --ssh mode';
-  } else if (res.workspaceRestored) {
-    const repoPart = res.restoredRepos && res.restoredRepos.length > 0
-      ? ` across ${res.restoredRepos.length} repo(s): ${res.restoredRepos.map((r) => sanitizeDisplayText(r)).join(', ')}`
-      : '';
-    const groupPart = res.restoredGroupId ? ` [group:${sanitizeDisplayText(res.restoredGroupId.slice(0, 12))}]` : '';
-    workspaceNote = `, workspace files restored${groupPart}${repoPart}`;
-  }
-  return `Undid last turn (${res.removedMessages} messages removed${workspaceNote}).`;
+  const undone = `Your last message was taken back (${messageCount(res.removedMessages)} in all).`;
+  if (sshActive) return `${undone} You started with --ssh, so files stayed as they are.`;
+  if (!res.workspaceRestored) return undone;
+  const folders = (res.restoredRepos ?? []).map((r) => sanitizeDisplayText(r)).join(', ');
+  return `${undone} The files are back as they were before it${folders ? `: ${folders}` : ''}.`;
 }
+
+export const messageCount = (count: number): string => (count === 1 ? '1 message' : `${count} messages`);
 
 /** The line that names what a restore left alone, or nothing. */
 export function formatLeftAlone(res: RestoreAnswer | undefined): string {
@@ -136,7 +133,7 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
   const nodes = normalizeCliTreeNodes(rawNodes);
   const activeLeafId = res.activeLeafId ?? fallbackActiveLeafId;
   if (nodes.length === 0) {
-    return 'Session tree has no messages yet.\n';
+    return 'This chat has no messages yet.\n';
   }
   const byId = new Map<string, NormalizedCliTreeNode>();
   const children = new Map<string, NormalizedCliTreeNode[]>();
@@ -155,7 +152,7 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
   }
 
   const lines: string[] = [
-    `Session tree (${nodes.length} node${nodes.length === 1 ? '' : 's'}${activeLeafId ? `, active leaf: ${sanitizeDisplayText(activeLeafId)}` : ''}):`,
+    `The branches of this chat (${messageCount(nodes.length)}${activeLeafId ? `, now at ${sanitizeDisplayText(activeLeafId)}` : ''}):`,
   ];
   const visited = new Set<string>();
   const walk = (node: NormalizedCliTreeNode, depth: number): void => {
@@ -192,13 +189,12 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
     const detail = await ctx.client.loadSessionDetail(targetId);
     const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === targetId);
     if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
-      const drv = targetSess?.driverId ?? 'unknown';
-      ctx.write(`Refused switching to session ${sanitizeDisplayText(targetId)} (driver "${sanitizeDisplayText(drv)}") while --ssh is active: only "native" driver sessions can run tools over SSH.\n`);
+      ctx.write(`${CHAT_OVER_SSH}\n`);
       return;
     }
     ctx.setSessionId(targetId);
     ctx.refreshStatus?.();
-    ctx.write(`Switched to branch session ${sanitizeDisplayText(targetId)}.\n`);
+    ctx.write(`You are in the chat ${sanitizeDisplayText(targetId)} now.\n`);
     return;
   }
 
@@ -206,7 +202,7 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
     const title = args.slice(1).join(' ').trim();
     await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
     ctx.refreshStatus?.();
-    ctx.write(`Labeled branch as "${sanitizeDisplayText(title)}".\n`);
+    ctx.write(`The chat is called "${sanitizeDisplayText(title)}" now.\n`);
     return;
   }
 
@@ -222,8 +218,8 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
     });
     await ctx.client.loadSessionDetail(ctx.sessionId);
     const activeLeaf = res?.activeLeafId ?? targetLeafId;
-    const branchSuffix = res?.branchId ? ` (branch ${sanitizeDisplayText(res.branchId)})` : '';
-    ctx.write(`Switched session branch to leaf ${sanitizeDisplayText(activeLeaf)}${branchSuffix}.\n`);
+    const branchSuffix = res?.branchId ? ` in the branch ${sanitizeDisplayText(res.branchId)}` : '';
+    ctx.write(`The chat goes on from the message ${sanitizeDisplayText(activeLeaf)}${branchSuffix}.\n`);
     return;
   }
 
@@ -243,9 +239,9 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
     const summaryObj = res?.summary && typeof res.summary === 'object' ? res.summary : res?.record;
     const summaryText = typeof res?.summary === 'string'
       ? res.summary
-      : (typeof summaryObj?.summary === 'string' ? summaryObj.summary : '(summary generated)');
-    const resolvedBranch = res?.branchId ?? summaryObj?.branchId ?? branchId ?? 'active';
-    ctx.write(`Branch summary (${sanitizeDisplayText(resolvedBranch)}):\n${sanitizeDisplayText(summaryText)}\n`);
+      : (typeof summaryObj?.summary === 'string' ? summaryObj.summary : 'The summary was made.');
+    const resolvedBranch = res?.branchId ?? summaryObj?.branchId ?? branchId;
+    ctx.write(`Summary of ${resolvedBranch ? `the branch ${sanitizeDisplayText(resolvedBranch)}` : 'this branch'}:\n${sanitizeDisplayText(summaryText)}\n`);
     return;
   }
 
@@ -272,10 +268,10 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
   const rootId = activeSess?.parentSessionId ?? ctx.sessionId;
   const family = sessions.filter((s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === ctx.sessionId);
   const list = family.length > 0 ? family : sessions.slice(0, 10);
-  ctx.write('Conversation Tree:\n');
+  ctx.write('This chat and those made from it:\n');
   for (const s of list) {
     const indent = s.parentSessionId ? '  └─ ' : '● ';
-    const marker = s.id === ctx.sessionId ? ' (active)' : '';
-    ctx.write(`${indent}${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.title)} [${sanitizeDisplayText(s.driverId)}]${marker}\n`);
+    const marker = s.id === ctx.sessionId ? ' (this one)' : '';
+    ctx.write(`${indent}${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.title)} [${nameOfProgram(s.driverId)}]${marker}\n`);
   }
 }

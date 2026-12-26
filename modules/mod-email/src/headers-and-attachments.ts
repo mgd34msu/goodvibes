@@ -14,6 +14,7 @@ import {
   decodeRfc2047,
   sanitizeMimeContentType,
   sanitizeMimeFilename,
+  type FileContent,
   type MimeAttachmentSpec,
   type OutgoingFile,
 } from './mime.ts';
@@ -88,6 +89,8 @@ export interface EmailTransportOptions {
   /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
   readonly onMailsChanged?: (() => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
+  /** Resolves when the start is over. The mailboxes are asked for the first time then. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -103,6 +106,8 @@ export interface EmailTransportOptions {
   readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
   /** Writes much into the database, a small piece at a time. */
   readonly writeInSteps?: WriteInSteps | undefined;
+  /** Does one large write, so that nothing else waits for the disk because of it. */
+  readonly writeLarge?: ((write: () => void) => void) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
@@ -328,14 +333,21 @@ export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
   return /exceeded \d+ byte limit/i.test(msg);
 }
 
-/** The name and kind of a file as they can stand in a mail. How large it may be is up to the mail service it goes out through. */
-export function outgoingFile({ filename, contentType, bytes }: OutgoingFile): OutgoingFile {
+/** A file with its name and kind as they can stand in a mail. How large it may be is up to the mail service it goes out through. */
+export function outgoingFile({ filename, contentType, sizeBytes, read }: OutgoingFile): OutgoingFile {
   return {
     filename: sanitizeMimeFilename(assertNoHeaderInjection(filename, 'attachment filename')),
     contentType: sanitizeMimeContentType(assertNoHeaderInjection(contentType || 'application/octet-stream', 'attachment content-type')),
-    bytes,
+    sizeBytes,
+    read,
   };
 }
+
+/** What is in a file that lies in memory. */
+export const inMemory = (bytes: Uint8Array): FileContent => ({
+  sizeBytes: bytes.length,
+  read: (from, to) => bytes.subarray(from, to),
+});
 
 const BASE64_STEP_CHARS = 1024 * 1024;
 
@@ -356,7 +368,7 @@ function* readingOf({ filename, contentType, contentBase64 }: MimeAttachmentSpec
     held = text.slice(end);
     yield;
   }
-  return outgoingFile({ filename, contentType, bytes: bytes.subarray(0, size) });
+  return outgoingFile({ filename, contentType, ...inMemory(bytes.subarray(0, size)) });
 }
 
 export function readAttachment(spec: MimeAttachmentSpec): OutgoingFile {

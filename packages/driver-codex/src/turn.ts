@@ -35,6 +35,8 @@ export class CodexTurn {
   stopping: { readonly as: 'cancelled' | Error; readonly finished: Promise<void> } | undefined;
   /** Set while Codex has ended one turn for its goal and has not begun the next. */
   isBetween = false;
+  /** Codex has said that the reply came to its end, though it was to be stopped. */
+  isComplete = false;
 
   /** What Codex has begun and not reported the end of yet, with its type. */
   private readonly open = new Map<string, string>();
@@ -112,7 +114,12 @@ export class CodexTurn {
     this.over.abort();
     this.naming.resolve();
     if (end instanceof Error) this.settling.reject(end);
-    else this.settling.resolve({ content: this.content, cancelled: end === 'cancelled', ...(this.usage ? { usage: this.usage } : {}) });
+    else {
+      this.settling.resolve({
+        content: this.content, cancelled: end === 'cancelled',
+        ...(end === 'cancelled' && this.isComplete ? { isComplete: true } : {}), ...(this.usage ? { usage: this.usage } : {}),
+      });
+    }
   }
 
   noteUsage(usage: DriverTurnUsage): void {

@@ -38,6 +38,7 @@ export const MODEL_NEVER_CAPABILITIES: ReadonlySet<string> = new Set([
   'permissions.rules.add',
   'permissions.rules.revoke',
   'secrets.set',
+  'secrets.setAll',
   'secrets.delete',
   'secrets.export',
   'drivers.setDefault',

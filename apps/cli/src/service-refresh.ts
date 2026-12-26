@@ -9,9 +9,10 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
 import { runCommand } from '@goodvibes/driver-core';
 import { homeHolder } from '@goodvibes/kernel';
-import { programOnMac } from '@goodvibes/sandbox';
+import { programOnMac, whyNoRoom } from '@goodvibes/sandbox';
 import {
   isSpawnedPidAlive,
+  keyBringer,
   readLiveDiscovery,
   resolveDetachedDaemonCommand,
   runningService,
@@ -72,7 +73,8 @@ export async function lookAt(pid: number): Promise<RunningProgram> {
 /** Otherwise it is the terminal app or a command, with the service in it. */
 export function isService({ file, args }: RunningProgram): boolean {
   return basename(file) === 'goodvibes-daemon'
-    || args.some((arg) => arg.endsWith('/apps/daemon/src/index.ts') || ['daemon', 'web'].includes(SUBCOMMAND_ALIASES[arg] ?? ''));
+    // The second one finishes an update of the checkout for a service that starts.
+    || args.some((arg) => arg.endsWith('/apps/daemon/src/index.ts') || arg.endsWith('/apps/daemon/src/finish-update.ts') || ['daemon', 'web'].includes(SUBCOMMAND_ALIASES[arg] ?? ''));
 }
 
 /** Whether this command was started by that process, or by something it runs. */
@@ -137,13 +139,22 @@ export async function noteModules(dataDir: string, service: DiscoveryFile, versi
 /** The service that runs now, once it answers. Undefined when it does not come up. */
 export async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number, say: Say): Promise<DiscoveryFile | undefined> {
   const tell = waitingLines(say);
-  while (true) {
-    const service = await readLiveDiscovery(dataDir);
-    if (service && service.pid !== oldPid) return service;
-    if (!await isComing()) return undefined;
-    const holder = homeHolder(dataDir);
-    if (holder) tell(whyWaiting(holder));
-    await pause(lookMs);
+  const isOver = new AbortController();
+  const bringKey = keyBringer(dataDir, isOver.signal);
+  try {
+    while (true) {
+      const service = await readLiveDiscovery(dataDir);
+      if (service && service.pid !== oldPid) return service;
+      if (!await isComing()) return undefined;
+      const holder = homeHolder(dataDir);
+      if (holder) {
+        if (holder.pid !== oldPid) bringKey(holder);
+        tell(whyWaiting(holder));
+      }
+      await pause(lookMs);
+    }
+  } finally {
+    isOver.abort();
   }
 }
 
@@ -217,6 +228,12 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
     return 0;
   }
   if (!await untilIdle(dataDir, pid, 'goodvibes service refresh', say)) return 0;
+  const copy = new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(dataDir, 'goodvibes.db') }).dbBackupNeeds(dataDir);
+  const noRoom = whyNoRoom(dataDir, copy || undefined);
+  if (noRoom !== undefined) {
+    say(`GoodVibes ${service.version} goes on running, as ${noRoom}. When there is room, start ${GOODVIBES_VERSION} with: goodvibes service restart`);
+    return 0;
+  }
   // It may have ended meanwhile, and then nobody knows.
   if (service.version !== undefined) await noteModules(dataDir, service, service.version).catch(() => {});
   let now: DiscoveryFile | undefined;

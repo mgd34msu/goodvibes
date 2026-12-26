@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
   parse as parseGraphQL,
   print as printGraphQL,
@@ -14,13 +15,15 @@ import {
   ContainmentUnavailableError,
   hasOsContainmentBackend,
   LEAVING_BUN_ARGS,
+  OUT_OF_MEMORY,
   OWN_BUN_ARGS,
   runContained,
   sessionFolder,
 } from '@goodvibes/sandbox';
-import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
+import { MAX_EXEC_OUTPUT_BYTES, resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { PYTHON_PRINTING } from './python-printing.ts';
 
 export * from './python-kernel.ts';
 
@@ -443,9 +446,12 @@ function buildPythonReplScript(source: string, bindings: Record<string, unknown>
   const srcJson = JSON.stringify(source);
   const bindJson = JSON.stringify(JSON.stringify(bindings));
   return [
-    'import ast, json',
+    PYTHON_PRINTING,
+    'import ast, json, sys',
+    '__gv_printed = _gv_printing()',
+    'sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__ = __gv_printed(1), __gv_printed(2)',
     `__gv_src = ${srcJson}`,
-    `__gv_ns = {}`,
+    `__gv_ns = {"__name__": "__main__"}`,
     `__gv_ns.update(json.loads(${bindJson}))`,
     '__gv_tree = ast.parse(__gv_src, "<repl>", "exec")',
     '__gv_tail = None',
@@ -887,6 +893,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
       ...(timeoutMs > 0 ? { timeoutMs } : {}),
       ...(req.signal ? { signal: req.signal } : {}),
+      longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: req.sessionFolder ? join(req.sessionFolder, 'tmp') : undefined },
     });
   } catch (err) {
     if (err instanceof ContainmentUnavailableError) {
@@ -897,13 +904,14 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
 
   const out = [res.stdout.trimEnd(), ...(res.newFileNotes ?? [])].filter(Boolean).join('\n');
   const err = res.stderr.trimEnd();
-  if (res.timedOut) {
-    return { ok: false, output: out, error: `REPL ${req.runtime} timed out after ${timeoutMs}ms` };
+  const combined = [out, err ? `[stderr]\n${err}` : ''].filter(Boolean).join('\n');
+  if (res.timedOut || res.aborted) {
+    return { ok: false, output: combined, error: `REPL ${req.runtime} ${res.timedOut ? `timed out after ${timeoutMs}ms` : 'aborted.'}` };
   }
   if (res.exitCode !== 0) {
-    return { ok: false, output: out, error: err || `REPL ${req.runtime} exited with code ${res.exitCode}` };
+    const reason = err || `REPL ${req.runtime} exited with code ${res.exitCode}`;
+    return { ok: false, output: out, error: res.outOfMemory ? `${reason}\n${OUT_OF_MEMORY}` : reason };
   }
-  const combined = [out, err ? `[stderr]\n${err}` : ''].filter(Boolean).join('\n');
   return { ok: true, output: combined || '(no output)' };
 }
 

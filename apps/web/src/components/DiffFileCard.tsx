@@ -126,11 +126,11 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
               <button
                 type="button"
                 className="gv-icon-btn"
-                title="Reveal in Folder"
-                aria-label={`Reveal ${file.path} in folder`}
+                title="Show in Folder"
+                aria-label={`Show ${file.path} in its folder`}
                 onClick={() => {
                   void revealInFileManager(file.path, workspaceRoot).then((ok) => {
-                    if (!ok) onNotify?.(`Could not reveal ${file.path} inside workspace`, 'error');
+                    if (!ok) onNotify?.(`The folder of ${file.path} could not be shown.`, 'error');
                   });
                 }}
               >
@@ -143,7 +143,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                 aria-label={`Open ${file.path}`}
                 onClick={() => {
                   void openWorkspaceFile(file.path, workspaceRoot).then((ok) => {
-                    if (!ok) onNotify?.(`Could not open ${file.path} inside workspace`, 'error');
+                    if (!ok) onNotify?.(`${file.path} could not be opened.`, 'error');
                   });
                 }}
               >
@@ -155,7 +155,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             <button
               type="button"
               className="gv-icon-btn"
-              title="Stage file"
+              title="Stage this file"
               onClick={() => onStageFile(file.path)}
             >
               +
@@ -165,7 +165,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             <button
               type="button"
               className="gv-icon-btn"
-              title="Unstage file"
+              title="Unstage this file"
               onClick={() => onUnstageFile(file.path)}
             >
               −
@@ -175,7 +175,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             <button
               type="button"
               className="gv-icon-btn"
-              title="Revert file"
+              title="Take back the changes to this file"
               onClick={() => onRevertFile(file.path)}
             >
               <RotateCcw size={11} />
@@ -190,7 +190,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
         >
           {shouldVirtualize && (
             <div className="gv-row-between gv-muted" style={{ padding: '4px 8px', fontSize: 11, borderBottom: '1px solid var(--line)' }}>
-              <span>Windowed diff ({flatRows.length} lines)</span>
+              <span>{flatRows.length.toLocaleString()} lines, drawn as you scroll</span>
               <button
                 type="button"
                 className="gv-btn"
@@ -215,7 +215,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          title="Stage this hunk"
+                          title="Stage this part"
                           onClick={() => onStageHunk(file.path, hunk)}
                         >
                           +
@@ -225,7 +225,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          title="Unstage this hunk"
+                          title="Unstage this part"
                           onClick={() => onUnstageHunk(file.path, hunk)}
                         >
                           −
@@ -235,7 +235,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          title="Add inline review comment to chat"
+                          title="Tell the agent something about this part"
                           onClick={() => {
                             setCommentingHunkId(commentingHunkId === hunk.id ? null : hunk.id);
                             setHunkCommentText('');
@@ -248,7 +248,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         <button
                           type="button"
                           className="gv-icon-btn"
-                          title="Revert this hunk"
+                          title="Take this part back"
                           onClick={() => onRevertHunk(file.path, hunk)}
                         >
                           <RotateCcw size={11} />
@@ -262,7 +262,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         autoFocus
                         className="gv-input"
                         style={{ flex: 1, fontSize: 12 }}
-                        placeholder={`Review comment for ${file.path}:${hunk.newStart}...`}
+                        aria-label={`What the agent should know about ${file.path}, line ${hunk.newStart}`}
+                        placeholder="What the agent should know about it"
                         value={hunkCommentText}
                         onChange={(e) => setHunkCommentText(e.target.value)}
                         onKeyDown={(e) => {

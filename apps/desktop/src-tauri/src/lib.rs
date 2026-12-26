@@ -3,6 +3,7 @@ mod dictation;
 pub mod discovery;
 pub mod files;
 pub mod hosts;
+pub mod installed;
 mod kept_dictations;
 pub mod media;
 pub mod preview_window;
@@ -15,10 +16,9 @@ pub mod window_state;
 mod tests;
 
 pub use daemon::{
-    collect_daemon_boot_diagnostics_in, daemon_binary_candidates, daemon_boot_log_path,
-    prepare_daemon_boot_log, read_daemon_boot_log_tail, terminate_live_local_daemon_in,
-    DaemonBootDiagnostics, DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult,
-    DaemonWaitingPayload,
+    collect_daemon_boot_diagnostics_in, daemon_boot_log_path, prepare_daemon_boot_log,
+    read_daemon_boot_log_tail, terminate_live_local_daemon_in, DaemonBootDiagnostics,
+    DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult, DaemonWaitingPayload,
 };
 pub use discovery::{
     home_holder, is_daemon_pid_alive, is_daemon_reachable, is_loopback_host, is_valid_loopback_url,
@@ -34,6 +34,7 @@ pub use hosts::{
     DesktopHostProfile, DesktopHostsStore, ShownHost, SwitchHostPayload, DEFAULT_HOST_ID,
     DEFAULT_HOST_LABEL,
 };
+pub use installed::{daemon_binary_candidates, newest_first};
 pub use media::{
     build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
     parse_screenshot_mode, read_bounded_png_file, resolve_whisper_model_candidates,
@@ -368,6 +369,8 @@ fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<Strin
         .title("GoodVibes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
+        // Files that are dropped are for the page, as in the main window (`dragDropEnabled`).
+        .disable_drag_drop_handler()
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
     let app_handle = app.clone();

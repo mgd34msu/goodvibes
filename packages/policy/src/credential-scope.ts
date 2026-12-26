@@ -105,6 +105,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
   { key: 'GH_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
+  { key: 'GITHUB_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github sends the GitHub token only to this server.' },
   { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
   { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
   { key: 'GITLAB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-gitlab creates/reads MRs.' },
@@ -134,6 +135,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
   { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
+  { key: 'homeassistant.address', match: 'exact', scope: 'daemon-needed', why: 'Address that mod-homeassistant sends its token to, saved in one write with it.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
   { key: 'HOMEASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Home Assistant long-lived access token alias.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },

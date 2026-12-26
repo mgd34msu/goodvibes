@@ -102,7 +102,7 @@ describe('mod-channels RPC coverage', () => {
         target: '#ops-new',
       });
       shouldFail = false;
-      await expect(harness.call('channels.dlq.replay', { id: item2.id })).rejects.toThrow(/toCurrent: true/);
+      await expect(harness.call('channels.dlq.replay', { id: item2.id })).rejects.toMatchObject({ code: 'CHANNEL_MOVED' });
 
       const replayToCurrent = await harness.call('channels.dlq.replay', { id: item2.id, toCurrent: true });
       expect(isRecord(replayToCurrent) && replayToCurrent.delivered).toBe(true);

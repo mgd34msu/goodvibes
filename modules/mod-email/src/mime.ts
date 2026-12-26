@@ -26,11 +26,17 @@ export interface MimeAttachmentSpec {
   readonly contentBase64: string;
 }
 
+/** What is in a file. It is read bit by bit, so that a large one need not lie in memory. */
+export interface FileContent {
+  readonly sizeBytes: number;
+  /** The bytes from one place up to another, which are never fewer than that. */
+  readonly read: (from: number, to: number) => Uint8Array;
+}
+
 /** A file that goes out with a mail. */
-export interface OutgoingFile {
+export interface OutgoingFile extends FileContent {
   readonly filename: string;
   readonly contentType: string;
-  readonly bytes: Uint8Array;
 }
 
 /** A mail as it goes out. Its files are written as text piece by piece only while it is sent, so that it takes no memory of its own. */
@@ -484,11 +490,14 @@ export const base64Of = (bytes: Uint8Array): string => Buffer.from(bytes.buffer,
 const FILE_LINE_BYTES = 57;
 const FILE_PIECE_BYTES = FILE_LINE_BYTES * 4096;
 
-function* fileAsText(bytes: Uint8Array): Generator<string> {
-  if (bytes.length === 0) yield '\r\n';
-  for (let at = 0; at < bytes.length; at += FILE_PIECE_BYTES) {
-    yield base64Of(bytes.subarray(at, at + FILE_PIECE_BYTES)).replace(/.{1,76}/g, '$&\r\n');
-  }
+/** All of a file, in pieces of `size` bytes. */
+export function* piecesOf({ sizeBytes, read }: FileContent, size: number): Generator<Uint8Array> {
+  for (let at = 0; at < sizeBytes; at += size) yield read(at, Math.min(at + size, sizeBytes));
+}
+
+function* fileAsText(file: OutgoingFile): Generator<string> {
+  if (file.sizeBytes === 0) yield '\r\n';
+  for (const piece of piecesOf(file, FILE_PIECE_BYTES)) yield base64Of(piece).replace(/.{1,76}/g, '$&\r\n');
 }
 
 /** How many characters `fileAsText` makes of so many bytes. */
@@ -562,24 +571,24 @@ export function composeRfc5322Message(input: {
   const boundary = `gv_mix_${randomBytes(12).toString('hex')}`;
   headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
   const start = `${headers.join('\r\n')}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${encodedBody}\r\n`;
-  const parts = files.map(({ filename, contentType, bytes }) => {
-    const safeName = sanitizeMimeFilename(filename);
-    const safeType = sanitizeMimeContentType(contentType || 'application/octet-stream');
+  const parts = files.map((file) => {
+    const safeName = sanitizeMimeFilename(file.filename);
+    const safeType = sanitizeMimeContentType(file.contentType || 'application/octet-stream');
     return {
       head: `--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n`,
-      bytes,
+      file,
     };
   });
   const end = `--${boundary}--`;
   return {
     messageId,
     files,
-    sizeBytes: Buffer.byteLength(start) + parts.reduce((sum, { head, bytes }) => sum + Buffer.byteLength(head) + sizeAsText(bytes.length), 0) + end.length,
+    sizeBytes: Buffer.byteLength(start) + parts.reduce((sum, { head, file }) => sum + Buffer.byteLength(head) + sizeAsText(file.sizeBytes), 0) + end.length,
     *pieces() {
       yield start;
-      for (const { head, bytes } of parts) {
+      for (const { head, file } of parts) {
         yield head;
-        yield* fileAsText(bytes);
+        yield* fileAsText(file);
       }
       yield end;
     },

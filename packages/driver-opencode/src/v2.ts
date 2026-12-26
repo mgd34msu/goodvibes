@@ -374,6 +374,8 @@ interface Turn {
   content: string;
   usage?: DriverTurnUsage;
   stopping?: Promise<void>;
+  /** OpenCode has said that the reply came to its end, though it was to be stopped. */
+  isComplete?: boolean;
   endWatch?: () => void;
 }
 
@@ -745,7 +747,12 @@ class OpenCodeV2Conversation implements DriverSession {
     }
     if (end === 'done') this.completedTurns += 1;
     if (end instanceof Error) turn.result.reject(end);
-    else turn.result.resolve({ content: turn.content, cancelled: end === 'cancelled', ...(turn.usage ? { usage: turn.usage } : {}) });
+    else {
+      turn.result.resolve({
+        content: turn.content, cancelled: end === 'cancelled',
+        ...(end === 'cancelled' && turn.isComplete ? { isComplete: true } : {}), ...(turn.usage ? { usage: turn.usage } : {}),
+      });
+    }
     if (this.backgroundWork().length > 0) this.onWorkChanged();
     if (!this.hasBackgroundWork()) this.input.stopCalls();
   }
@@ -1407,7 +1414,10 @@ class OpenCodeV2Conversation implements DriverSession {
       case 'session.execution.started':
         this.isAtWork = true;
         this.executions += 1;
-        if (turn?.sending) turn.hasBegun = true;
+        if (turn?.sending) {
+          turn.hasBegun = true;
+          turn.isComplete = false;
+        }
         this.onWorkChanged();
         return;
       case 'session.execution.succeeded':
@@ -1417,6 +1427,7 @@ class OpenCodeV2Conversation implements DriverSession {
         this.isSkipping = false;
         this.onWorkChanged();
         if (!turn?.sending) return;
+        turn.isComplete = type === 'session.execution.succeeded' && turn.queued.size === 0;
         void this.onExecutionEnd(turn, executionEnd(type, data)).catch((err: unknown) => this.endReply(turn, asError(err)));
         return;
       }

@@ -5,7 +5,7 @@ import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/sp
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { loadPart } from '../lib/lazy-part.ts';
+import { loadAhead, loadPart, whenIdle } from '../lib/lazy-part.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
@@ -28,8 +28,10 @@ interface Reading {
 /** What dictates. Once it is there, a dictation can also begin while the service is away. */
 let dictation: Promise<typeof import('../lib/voice/dictation.ts')> | undefined;
 
+const importDictation = (): NonNullable<typeof dictation> => import('../lib/voice/dictation.ts');
+
 function loadDictation(): NonNullable<typeof dictation> {
-  dictation ??= loadPart(() => import('../lib/voice/dictation.ts')).catch((err: unknown) => {
+  dictation ??= loadPart(importDictation).catch((err: unknown) => {
     dictation = undefined;
     throw err;
   });
@@ -183,6 +185,14 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   useEffect(askForVoices, []);
+  // Loaded ahead, so that a press on the microphone never waits for it
+  useEffect(() => whenIdle(() => {
+    void loadAhead(async () => {
+      const part = importDictation();
+      await part;
+      dictation = part;
+    });
+  }), []);
 
   useEffect(() => {
     const onWakeChanged = (): void => {
@@ -266,7 +276,6 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
             return;
           }
           const { done, ...task } = beginRecording('command');
-          task.onStart();
           const onEnd = (): void => {
             task.onEnd();
             onRecorded();
@@ -327,15 +336,18 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (speakingActive) void bargeInSpeech();
     const { done, ...task } = beginRecording('dictation');
     let isLoaded = false;
-    let isAway = false;
+    let hasSaid = false;
     // Nothing is recorded until then, and whoever speaks already has to know that
-    const sayAway = (): void => {
-      if (isLoaded || isAway || task.stop.aborted || client?.getState().connection === 'connected') return;
-      isAway = true;
-      task.onNotice(`${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
+    const sayWaits = (ms: number): void => {
+      const isConnected = client?.getState().connection === 'connected';
+      if (isLoaded || hasSaid || task.stop.aborted || (isConnected && ms === 0)) return;
+      hasSaid = true;
+      task.onNotice(isConnected
+        ? 'The dictation is still loading and begins as soon as it can.'
+        : `${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
     };
-    const waiting = [0, 1_000].map((ms) => setTimeout(sayAway, ms));
-    task.stop.addEventListener('abort', () => { if (isAway && !isLoaded) task.onNotice('The dictation was not begun', 'info'); }, { once: true });
+    const waiting = [0, 1_000].map((ms) => setTimeout(sayWaits, ms, ms));
+    task.stop.addEventListener('abort', () => { if (hasSaid && !isLoaded) task.onNotice('The dictation was not begun', 'info'); }, { once: true });
     void loadDictation().then(async ({ dictate }) => {
       isLoaded = true;
       if (!task.stop.aborted) await dictate({ ...task, client });

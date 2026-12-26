@@ -3,7 +3,7 @@
  * What GoodVibes doesn't know in the file stays as it was written.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
 import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
@@ -286,12 +286,25 @@ export function removeConnection(path: string, id: string): ConnectionEntry | un
   return entries[index];
 }
 
+/** Puts the file back as it is now, for when the key of a connection can't be stored. */
+export function connectionsAsNow(path: string): () => void {
+  const read = readFile(path);
+  return () => {
+    if (read) put(path, read, read.text);
+    else rmSync(path, { force: true });
+  };
+}
+
 function save(path: string, read: ReadFile | undefined, list: readonly unknown[]): void {
   const root = Array.isArray(read?.root) ? list : { ...asRecord(read?.root), providers: list };
   const indent = /^([\t ]+)\S/m.exec(read?.text ?? '')?.[1] ?? '  ';
+  put(path, read, `${JSON.stringify(root, null, indent)}\n`);
+}
+
+function put(path: string, read: ReadFile | undefined, written: string): void {
   // A file that is linked to from elsewhere stays linked.
   const target = read ? realpathSync(path) : path;
-  writeFileAtomic(target, `${JSON.stringify(root, null, indent)}\n`, {
+  writeFileAtomic(target, written, {
     mode: read ? statSync(target).mode & 0o777 : 0o600,
     ensurePrivateParent: false,
   });

@@ -63,6 +63,7 @@ import {
 } from '@goodvibes/tools-core';
 import {
   assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   createWorktree,
@@ -100,10 +101,11 @@ import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
-import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
-  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
+  attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
+  withLongTexts,
 } from './attachment-files.ts';
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
@@ -739,6 +741,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
   };
 
+  /** Everything a turn starts may need the sandbox, and it isn't known yet right after the start whether there is one. */
+  const waitForSandbox = async (turn: Parameters<typeof showWait>[0]): Promise<void> => {
+    const known = untilSandboxIsKnown();
+    if (known) await showWait(turn, 'sandbox', 'Waits for the sandbox', known);
+  };
+
   /** Runs the hooks after a tool, and after an error the ones for errors. Gives what they tell the model. */
   const runHooksAfterTool = async ({ toolName, cwd, sessionId, status, summary, error, input, effectClass, signal }: {
     readonly toolName: string;
@@ -803,6 +811,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
       onPreTurn: async (hctx) => {
+        await waitForSandbox(hctx);
+        if (hctx.signal.aborted) return { allow: true };
         const ofTurns = ['register.tool', 'register.hook', 'register.provider'] as const;
         if (pluginHost.isLoading(ofTurns)) {
           await showWait(hctx, 'plugins', 'Waits until the plugins are loaded', pluginHost.whenLoaded(ofTurns));
@@ -1052,6 +1062,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const registerCoreTools = (): void => {
+    tools.sessionFiles = {
+      contextOf: (sessionId) => {
+        const roots = daemon.execution?.getSessionWorkspaceContext(sessionId);
+        return {
+          ...(roots ? { additionalWorkspaceRoots: roots.additionalWorkspaceRoots, readOnlyWorkspaceRoots: roots.readOnlyWorkspaceRoots } : {}),
+          isSandboxOff: isSandboxOff(),
+        };
+      },
+      attached: (sessionId, idAndName) => fileOfConversation(sink, dataDir, sessionId, idAndName),
+    };
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1300,8 +1320,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             goodvibesHomes: [dataDir],
-            sandboxed: hasOsContainment() && !isSandboxOff(),
-            canIsolateNetwork: hasOsContainment(),
+            sandboxed: await hasOsContainment() && !isSandboxOff(),
+            canIsolateNetwork: await hasOsContainment(),
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
           };
@@ -1555,7 +1575,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       live.activeTurnCount += 1;
       activeTurnSignalsByTurnId.set(ctx.turnId, ctx.signal);
       activeTurnSignalsBySessionId.set(ctx.session.id, { turnId: ctx.turnId, signal: ctx.signal });
-      const turnPowerReason = `Active turn: ${ctx.session.title}`;
+      const turnPowerReason = `Works on "${ctx.session.title}"`;
       activeTurnPowerReasons.set(ctx.turnId, turnPowerReason);
       if (live.powerManager) {
         void live.powerManager.setWorkSignal({
@@ -1576,11 +1596,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       // Taken off again once a program has it, however far this turn gets.
       if (!isHeld) undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
       try {
+        await waitForSandbox({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
           throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
         }
         if (pausedFleetSessions.has(ctx.session.id)) {
-          throw new Error(`Session "${ctx.session.id}" is paused via fleet.pause; call fleet.resume to continue`);
+          throw new Error(CHAT_IS_PAUSED);
         }
         const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
         const cwd = ctx.session.worktreePath ?? project?.path;
@@ -1609,7 +1630,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (!ctx.ownTurn) {
           for (const folder of [cwd, ...(daemon.execution?.getSessionWorkspaceContext(ctx.session.id)?.additionalWorkspaceRoots ?? [])]) {
             // Other programs are always in a sandbox where there is one.
-            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : hasOsContainment());
+            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : await hasOsContainment());
           }
         }
         const written = !goesOn && driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
@@ -1919,7 +1940,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
             }
             if (pausedFleetSessions.has(ctx.session.id)) {
-              throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
+              throw new Error(CHAT_IS_PAUSED);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
             const problem = await programAccounts.problem({ driverId: driver.id, acpAgentId: liveSec.acpAgentId });
@@ -2051,7 +2072,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 throw new Error(`Daemon stopped or turn aborted during driver startup: ${ctx.session.id}`);
               }
               if (pausedFleetSessions.has(ctx.session.id)) {
-                throw new Error(`Session paused via fleet.pause during driver startup: ${ctx.session.id}`);
+                throw new Error(CHAT_IS_PAUSED);
               }
               const liveSessAfterStart = sink.getSession(ctx.session.id);
               if (!liveSessAfterStart || liveSessAfterStart.status === 'closed') {
@@ -2340,8 +2361,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
-              sandboxed: hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
-              canIsolateNetwork: driver.id === 'native' && hasOsContainment(),
+              sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
+              canIsolateNetwork: driver.id === 'native' && await hasOsContainment(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
@@ -2704,7 +2725,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (driver.id !== 'native') {
               fleet.finishNode(fleetNodeId);
             }
-            if (result.cancelled || ctx.signal.aborted) {
+            // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
+            const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
+            if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
               engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
             } else {
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
@@ -2766,7 +2789,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             id: ctx.turnId,
           }).catch(() => {});
         }
-        if (delegatedChildSessions.has(ctx.session.id) && !pausedFleetSessions.has(ctx.session.id)) {
+        // One that was paused after its reply had ended has nothing to go on with either.
+        const goesOnLater = pausedFleetSessions.has(ctx.session.id) && (sink.isClosed() || engine.isCutOffByPause(ctx.session.id));
+        if (delegatedChildSessions.has(ctx.session.id) && !goesOnLater) {
           const liveSess = !live.daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
           const hasNextTurnOrQueued = Boolean(
             liveSess
@@ -3120,8 +3145,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
-      sandboxed: hasOsContainment() && !isSandboxOff(),
-      canIsolateNetwork: hasOsContainment(),
+      sandboxed: await hasOsContainment() && !isSandboxOff(),
+      canIsolateNetwork: await hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
     };

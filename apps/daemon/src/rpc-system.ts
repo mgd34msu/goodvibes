@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -33,7 +33,7 @@ import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE, removeIfUnfinished } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -63,6 +63,7 @@ import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
+import { findFiles } from './workspace-files.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -105,6 +106,10 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
 ]);
 
 /** An empty cursor asks for the first page, like none. */
+const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';
+const CHAT_HAS_ITS_OWN = 'What is set for a chat is changed in that chat.';
+const keptByGoodVibes = (key: string): string => `GoodVibes keeps ${key} itself, so it can't be changed here.`;
+
 const OutboxPageInputSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
@@ -341,36 +346,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
     handler: async (p) => {
       const root = containment.assertContainedInRegisteredProject(p.cwd, 'workspace.files');
-      const maxFiles = p.limit ?? 120;
-      const q = (p.query ?? '').trim().toLowerCase();
-      const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
-      const out: string[] = [];
-      let visited = 0;
-      const MAX_VISITED = 5_000;
-      const walk = (dir: string, depth: number): void => {
-        if (out.length >= maxFiles || visited >= MAX_VISITED || depth > 6) return;
-        let entries: string[];
-        try { entries = readdirSync(dir); } catch { return; }
-        for (const name of entries) {
-          if (out.length >= maxFiles || visited >= MAX_VISITED) return;
-          visited += 1;
-          if (ignore.has(name)) continue;
-          const full = join(dir, name);
-          let st: ReturnType<typeof lstatSync>;
-          try { st = lstatSync(full); } catch { continue; }
-          if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) {
-            walk(full, depth + 1);
-          } else if (st.isFile() && !removeIfUnfinished(full)) {
-            const relPath = relative(root, full).replace(/\\/g, '/');
-            if (!q || relPath.toLowerCase().includes(q)) {
-              out.push(relPath);
-            }
-          }
-        }
-      };
-      walk(root, 0);
-      return { files: out };
+      return { files: await findFiles(root, p.query ?? '', p.limit ?? 120) };
     },
   });
 
@@ -604,7 +580,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'decision.calibration',
     riskClass: 'admin',
-    description: 'Inspect configured System One / Jev decision model target and local calibration status',
+    description: 'Show which decision model is set and what is known about how well it does',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await reloadCalibrationIfDiskChanged().catch(() => false);
@@ -625,7 +601,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'calibration.reload',
     riskClass: 'admin',
-    description: 'Reload System One / Jev calibration files from disk into the live PolicyGate without restarting the daemon',
+    description: 'Read the calibration files of the decision model again',
     inputSchema: z.object({}).optional(),
     handler: async () => {
       await refreshJudgmentAndCalibration();
@@ -645,7 +621,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'decision.drift',
     riskClass: 'read',
-    description: 'Summarize recent System One decision log entries and owner override rates',
+    description: 'Show how the last decisions of the decision model went and how often you decided otherwise',
     inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
     handler: async (p) => computeDecisionDrift(p?.limit ?? 100),
   });
@@ -783,8 +759,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (live.remoteAccessService) {
         void live.remoteAccessService.dispatchPush({
           deviceId: p.deviceId,
-          title: `Phone command: ${p.command}`,
-          body: `Command ${p.command} dispatched to ${p.deviceId}`,
+          title: 'The agent asks this phone for something',
+          body: 'Open GoodVibes to answer it.',
           data: {
             kind: 'phone.command',
             commandId,
@@ -1039,16 +1015,16 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({ key: z.string().min(1) }),
     handler: async (p) => {
       if (p.key === 'permissions.neverRun') {
-        throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
+        throw new Error(NEVER_RUN_HAS_ITS_OWN);
       }
       if (p.key.startsWith('session.overrides.')) {
-        throw new Error('session.overrides.* must be updated via session.setOverrides');
+        throw new Error(CHAT_HAS_ITS_OWN);
       }
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
-        throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
-        throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (p.key === 'modules.enabled') {
         let remoteAccessDisabled = false;
@@ -1335,7 +1311,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         valueToStore = canonicalMap;
       }
       if (p.key === 'permissions.neverRun') {
-        throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
+        throw new Error(NEVER_RUN_HAS_ITS_OWN);
       }
       if (p.key === 'model.default' || isProgramChoiceKey(p.key)) {
         if (p.value !== null && typeof p.value !== 'string') {
@@ -1398,13 +1374,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
-        throw new Error('session.overrides.* must be updated via session.setOverrides');
+        throw new Error(CHAT_HAS_ITS_OWN);
       }
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
-        throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (SERVICE_SETTINGS.has(p.key)) {
-        throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
+        throw new Error(keptByGoodVibes(p.key));
       }
       if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
         throw new Error('embeddings.allowInsecureHttpApiKey must be a boolean');
@@ -1462,7 +1438,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         if (p.value === true) {
           if (!live.remoteAccessService) {
-            throw new Error('Refused enabling remote.requireStepUpForMutations while mod-remote-access is disabled.');
+            throw new Error('The module “Remote Access”, which checks passkeys, is switched off. Switch it on first.');
           }
           const admission = live.remoteAccessService.stepUp.admitStepUpRequirement(true);
           if (!admission.admitted) {
@@ -1733,11 +1709,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     method: 'daemon.update.status',
     riskClass: 'read',
     description: 'Return the installed and the newest known version, how an update goes on, auto-updater state, rejected version, and update/rollback receipts',
-    inputSchema: z.object({}).optional(),
-    handler: async () => ({
+    inputSchema: z.object({
+      isShown: z.boolean().optional().describe('The user sees how an update ended. Until then it stays in the answer'),
+    }).optional(),
+    handler: async (p) => ({
       ...autoUpdater.getStatus(),
       receipts: bootRollback.getReceipts(),
-      ...await updates.overview(),
+      ...await updates.overview(p?.isShown),
     }),
   });
 

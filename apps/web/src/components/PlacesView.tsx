@@ -18,10 +18,10 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts';
-import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
 import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -39,6 +39,7 @@ import {
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
+import { MachineGroup, type OtherMachine } from './MachineGroup.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
@@ -81,31 +82,6 @@ interface CompanionTokenView {
   readonly createdAt: number;
   readonly rotatedAt?: number | undefined;
   readonly revokedAt?: number | undefined;
-}
-
-interface ClusterStatusSnapshot {
-  readonly group: {
-    readonly inGroup: boolean;
-    readonly nodeId: string;
-    readonly label: string;
-    readonly version: string;
-    readonly groupId: string | null;
-    readonly groupName: string | null;
-    readonly keyGeneration: number;
-    readonly synced: boolean;
-    readonly members: readonly {
-      readonly nodeId: string;
-      readonly label: string;
-      readonly version: string;
-      readonly revoked: boolean;
-    }[];
-  };
-  readonly mesh: {
-    readonly listening: { readonly host: string; readonly port: number; readonly url: string } | null;
-    readonly connectedPeers: readonly string[];
-    readonly waitingPeers?: readonly string[] | undefined;
-  };
-  readonly workerCount: number;
 }
 
 /**
@@ -243,6 +219,8 @@ export function PlacesView(props: {
   readonly activeRouteUrl?: string | undefined;
   readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
   readonly activeEnvironmentId?: string | undefined;
+  /** The other computers this app is connected with. */
+  readonly otherMachines?: readonly OtherMachine[] | undefined;
   readonly onConnectClusterRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
   readonly onClusterRoutesLoaded?: ((routes: readonly ClusterNodeRouteEntry[]) => void) | undefined;
   readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
@@ -259,6 +237,7 @@ export function PlacesView(props: {
     activeRouteUrl,
     poolEnvironments,
     activeEnvironmentId,
+    otherMachines,
     onConnectClusterRoute,
     onClusterRoutesLoaded,
     onSelectEnvironment,
@@ -360,32 +339,6 @@ export function PlacesView(props: {
   const [apnsPrivateKeyPem, setApnsPrivateKeyPem] = useState('');
   const [fcmServiceAccountJson, setFcmServiceAccountJson] = useState('');
 
-  // Cluster Mesh Group state (rendered in Infra & Mesh tab)
-  const [clusterStatus, setClusterStatus] = useState<ClusterStatusSnapshot | null>(null);
-  const clusterDisabled = readings['infra']?.isOff === true;
-  const [meshGroupName, setMeshGroupName] = useState('');
-  const [meshGroupJoinKey, setMeshGroupJoinKey] = useState('');
-  const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
-  const [admitNodeId, setAdmitNodeId] = useState('');
-  const [admitLabel, setAdmitLabel] = useState('');
-  const [admitVersion, setAdmitVersion] = useState(GOODVIBES_VERSION);
-  const [admitPubKeysJson, setAdmitPubKeysJson] = useState('');
-  const [admitJoinKey, setAdmitJoinKey] = useState('');
-  const [admittedBundleJson, setAdmittedBundleJson] = useState('');
-  const [joinNodeKeysJson, setJoinNodeKeysJson] = useState('');
-  const [joinBundleJson, setJoinBundleJson] = useState('');
-  const [meshListenHost, setMeshListenHost] = useState('127.0.0.1');
-  const [meshListenPort, setMeshListenPort] = useState('4890');
-  const [meshConnectPeerId, setMeshConnectPeerId] = useState('');
-  const [meshConnectPeerUrl, setMeshConnectPeerUrl] = useState('');
-  const [meshWorkerNodeId, setMeshWorkerNodeId] = useState('');
-  const [meshWorkerLabel, setMeshWorkerLabel] = useState('');
-  const [meshWorkerEndpoint, setMeshWorkerEndpoint] = useState('');
-  const [meshWorkerCaps, setMeshWorkerCaps] = useState('linux');
-  const [forgetTargetNodeId, setForgetTargetNodeId] = useState('');
-  const [forgetReason, setForgetReason] = useState('');
-  const [rotateJoinKey, setRotateJoinKey] = useState(false);
-
   const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
   const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(false);
   const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
@@ -427,6 +380,11 @@ export function PlacesView(props: {
   const hostChangedSinceEffect = prevClientRef.current !== client;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+  /** Keys leave their field at once and are put back when they weren't taken, unless the tab has been left. */
+  const whileHere = (): (() => boolean) => {
+    const reqHostGen = hostGenRef.current;
+    return () => isCurrentHost(client, reqHostGen) && activeTabRef.current === tab;
+  };
 
   const clearPairingSecret = (): void => {
     if (pairingTimerRef.current !== null) {
@@ -541,16 +499,6 @@ export function PlacesView(props: {
       setMintedCompanionToken('');
       setApnsPrivateKeyPem('');
       setFcmServiceAccountJson('');
-      setClusterStatus(null);
-      setMeshGroupJoinKey('');
-      setCreatedGroupJoinKey('');
-      setAdmitJoinKey('');
-      setAdmittedBundleJson('');
-      setJoinNodeKeysJson('');
-      setJoinBundleJson('');
-      setForgetTargetNodeId('');
-      setForgetReason('');
-      setRotateJoinKey(false);
       setClusterRoutes([]);
       setClusterRoutesAvailable(false);
       setClusterPower(undefined);
@@ -590,8 +538,6 @@ export function PlacesView(props: {
       onNotify(`Your account was added to ${now.label}`, 'success');
     }
   }, why);
-
-  const readClusterStatus = (why: WhyRead): Promise<void> => read<ClusterStatusSnapshot>('infra', 'cluster.status', {}, setClusterStatus, why);
 
   const readDevices = (why: WhyRead): Promise<void> => read<{ devices: typeof pairedDevices }>('phone', 'remote.listDevices', {}, (res) => {
     const devs = res.devices ?? [];
@@ -652,11 +598,11 @@ export function PlacesView(props: {
   const loadTab = async (expectedTab: PlacesTab = tab, why: WhyRead = { isChanged: true }): Promise<void> => {
     if (!client || activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
     switch (expectedTab) {
-      case 'schedules': return;
+      case 'schedules':
+      case 'infra': return;
       case 'mcp': return readMcpServers(why);
       case 'secrets': return read<{ secrets: typeof secretKeys }>('secrets', 'secrets.list', {}, ({ secrets }) => setSecretKeys(secrets ?? []), why);
       case 'channels': return readChannels(why);
-      case 'infra': return readClusterStatus(why);
       case 'power': return read<PowerStatusView>('power', 'power.status', {}, setPowerStatus, why);
       case 'phone': return readDevices(why);
       case 'remote':
@@ -690,16 +636,6 @@ export function PlacesView(props: {
       setMintedCompanionToken('');
       setApnsPrivateKeyPem('');
       setFcmServiceAccountJson('');
-    }
-    if (tab !== 'infra') {
-      setMeshGroupJoinKey('');
-      setCreatedGroupJoinKey('');
-      setAdmitJoinKey('');
-      setAdmittedBundleJson('');
-      setJoinNodeKeysJson('');
-      setForgetTargetNodeId('');
-      setForgetReason('');
-      setRotateJoinKey(false);
     }
     setAreSchedulesOff(false);
     if (state.connection === 'connected') void loadTab(tab, {});
@@ -754,14 +690,6 @@ export function PlacesView(props: {
     return () => clearInterval(timer);
   }, [showsMcpServers, client, mcpRefreshMs]);
 
-  // The links to the other machines come and go by themselves.
-  const showsMeshLinks = tab === 'infra' && state.connection === 'connected' && clusterStatus?.group.inGroup === true;
-  useEffect(() => {
-    if (!showsMeshLinks || !client) return undefined;
-    const timer = setInterval(() => void readClusterStatus({}), 5_000);
-    return () => clearInterval(timer);
-  }, [showsMeshLinks, client]);
-
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
@@ -813,7 +741,7 @@ export function PlacesView(props: {
             ['remote', 'Remote & Pairing', Radio],
             ['phone', 'Phone Node', Smartphone],
             ['power', 'Power Lock', Power],
-            ['infra', 'Infra & Mesh', Server],
+            ['infra', 'Machines', Server],
           ] as const).map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
@@ -887,6 +815,7 @@ export function PlacesView(props: {
                       onNotify('The header is there, but no key.', 'error');
                       return;
                     }
+                    const emptied = emptiedSince();
                     try {
                       const added = await callWithStepUp<{ id: string }>('mcp.servers.add', {
                         id: mcpId.trim(),
@@ -907,12 +836,12 @@ export function PlacesView(props: {
                             }),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMcpId('');
-                      setMcpCmd('');
-                      setMcpUrl('');
-                      setMcpKey('');
-                      setMcpKeyHeader('');
-                      setMcpVariables([]);
+                      setMcpId(emptied(mcpId));
+                      setMcpCmd(emptied(mcpCmd));
+                      setMcpUrl(emptied(mcpUrl));
+                      setMcpKey(emptied(mcpKey));
+                      setMcpKeyHeader(emptied(mcpKeyHeader));
+                      setMcpVariables((now) => (now === mcpVariables ? [] : now));
                       await loadTab();
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(`The MCP server "${added.id}" is saved and is being started.`, 'success');
@@ -1137,11 +1066,12 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       await callWithStepUp('secrets.set', { key: secKey.trim(), value: typedSecret(secVal) });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setSecKey('');
-                      setSecVal('');
+                      setSecKey(emptied(secKey));
+                      setSecVal(emptied(secVal));
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Encrypted and stored secret', 'success');
                     } catch (err) {
@@ -1293,6 +1223,7 @@ export function PlacesView(props: {
                       const reqClient = client;
                       if (!reqClient) return;
                       const reqHostGen = hostGenRef.current;
+                      const emptied = emptiedSince();
                       try {
                         await callWithStepUp('channels.upsertProfile', {
                           kind: chKind,
@@ -1302,9 +1233,9 @@ export function PlacesView(props: {
                           ...(chProjectId.trim() ? { projectId: chProjectId.trim() } : {}),
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        setChLabel('');
-                        setChTarget('');
-                        setChProjectId('');
+                        setChLabel(emptied(chLabel));
+                        setChTarget(emptied(chTarget));
+                        setChProjectId(emptied(chProjectId));
                         await loadTab();
                         if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved channel profile', 'success');
                       } catch (err) {
@@ -1793,10 +1724,11 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       await callWithStepUp('remote.registerPush', { deviceId: pushDeviceId.trim(), endpoint: pushEndpoint.trim() });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setPushEndpoint('');
+                      setPushEndpoint(emptied(pushEndpoint));
                       onNotify('Registered push notification endpoint', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -1847,7 +1779,10 @@ export function PlacesView(props: {
                                 const nextName = renameDeviceDraft.trim();
                                 if (!nextName) return;
                                 setRenamingDeviceId(null);
-                                await runStepUpAwareRemoteRpc('remote.renameDevice', { deviceId: d.id, name: nextName }, `Renamed device to ${nextName}`);
+                                const isHere = whileHere();
+                                const isRenamed = await runStepUpAwareRemoteRpc('remote.renameDevice', { deviceId: d.id, name: nextName }, `Renamed device to ${nextName}`);
+                                // The new name is still typed there
+                                if (!isRenamed && isHere()) setRenamingDeviceId((now) => now ?? d.id);
                               }}
                             >
                               Save
@@ -1973,13 +1908,14 @@ export function PlacesView(props: {
                       if (!reqClient || registeringPasskey) return;
                       const reqHostGen = hostGenRef.current;
                       setRegisteringPasskey(true);
+                      const emptied = emptiedSince();
                       try {
                         const created = await registerBrowserPasskey({
                           callRpc: (method, params) => callWithStepUp(method, params),
                           label: passkeyLabel.trim() || 'Local Passkey',
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        setPasskeyLabel('');
+                        setPasskeyLabel(emptied(passkeyLabel));
                         await readPasskeys({ isChanged: true });
                         if (isCurrentHost(reqClient, reqHostGen)) {
                           onNotify(`Registered passkey "${created.label}"`, 'success');
@@ -2203,6 +2139,7 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const emptied = emptiedSince();
                     try {
                       const res = await callWithStepUp<{ token: string; record: CompanionTokenView }>('pairing.companion.mint', {
                         surface: companionSurface.trim(),
@@ -2212,7 +2149,7 @@ export function PlacesView(props: {
                       if (activeTabRef.current === 'remote') {
                         setMintedCompanionToken(res.token);
                       }
-                      setCompanionPeerId('');
+                      setCompanionPeerId(emptied(companionPeerId));
                       await readCompanionTokens({ isChanged: true });
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Minted companion operator token', 'success');
                     } catch (err) {
@@ -2313,7 +2250,8 @@ export function PlacesView(props: {
                   onClick={async () => {
                     const pem = apnsPrivateKeyPem.trim();
                     setApnsPrivateKeyPem('');
-                    await runStepUpAwareRemoteRpc(
+                    const isHere = whileHere();
+                    const isSaved = await runStepUpAwareRemoteRpc(
                       'remote.push.configureApns',
                       {
                         teamId: apnsTeamId.trim(),
@@ -2324,6 +2262,7 @@ export function PlacesView(props: {
                       },
                       'Saved encrypted APNs push credentials',
                     );
+                    if (!isSaved && isHere()) setApnsPrivateKeyPem((now) => now || pem);
                   }}
                 >
                   Save APNs Credentials
@@ -2344,11 +2283,13 @@ export function PlacesView(props: {
                   onClick={async () => {
                     const saJson = fcmServiceAccountJson.trim();
                     setFcmServiceAccountJson('');
-                    await runStepUpAwareRemoteRpc(
+                    const isHere = whileHere();
+                    const isSaved = await runStepUpAwareRemoteRpc(
                       'remote.push.configureFcm',
                       { serviceAccountJson: saJson },
                       'Saved encrypted FCM push credentials',
                     );
+                    if (!isSaved && isHere()) setFcmServiceAccountJson((now) => now || saJson);
                   }}
                 >
                   Save FCM Credentials
@@ -2372,541 +2313,18 @@ export function PlacesView(props: {
 
           {tab === 'infra' && (
             <div className="gv-dest-stack">
-              <div className="gv-card" data-testid="cluster-mesh-group-card">
-                <div className="gv-row-between">
-                  <strong>Cluster Mesh Group &amp; Multi-Machine Pairing</strong>
-                  <div className="gv-row" style={{ gap: 6 }}>
-                    {clusterStatus && (
-                      <span className={`gv-pill ${clusterStatus.group.inGroup ? 'gv-pill-ok' : ''}`}>
-                        {clusterStatus.group.inGroup
-                          ? `Group: ${clusterStatus.group.groupName ?? clusterStatus.group.groupId} (gen ${clusterStatus.group.keyGeneration})`
-                          : 'Not in a mesh group'}
-                      </span>
-                    )}
-                    <button type="button" className="gv-btn" onClick={() => void loadTab('infra', { isByPerson: true })}>Refresh Mesh</button>
-                  </div>
-                </div>
-                {tabReading?.problem !== undefined && !clusterDisabled && (
-                  <ReadingLine reading={tabReading} what="Your machines" onLoad={() => void loadTab('infra', { isByPerson: true })} />
-                )}
-                {clusterDisabled ? (
-                  <div className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span className="gv-muted">Module <code>mod-cluster</code> is disabled. Enable it to create or join an encrypted multi-machine cluster mesh.</span>
-                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-cluster')}>
-                      Enable mod-cluster
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <div className="gv-row-wrap" style={{ fontSize: 12, gap: 8, alignItems: 'center' }}>
-                      <span>
-                        Local Mesh Node ID:{' '}
-                        <code data-testid="local-mesh-node-id">{clusterStatus?.group.nodeId ?? 'connecting…'}</code>
-                      </span>
-                      {clusterStatus?.mesh.listening && (
-                        <span className="gv-pill gv-pill-ok gv-mono">Listening: {clusterStatus.mesh.listening.url}</span>
-                      )}
-                      <span className="gv-pill">Peers connected: {clusterStatus?.mesh.connectedPeers.length ?? 0}</span>
-                      <span className="gv-pill">Members: {clusterStatus?.group.members.filter((m) => !m.revoked).length ?? 0}</span>
-                    </div>
-                    <div className="gv-muted" style={{ fontSize: 11 }}>
-                      Use the exact Local Mesh Node ID above when registering this machine as a cluster worker on peer hosts so delegated jobs match this node&apos;s mesh identity.
-                    </div>
-                    <div className="gv-dest-grid">
-                      <div className="gv-card">
-                        <strong>1. Create or Leave Cluster Group</strong>
-                        <input
-                          className="gv-input"
-                          aria-label="Cluster group name"
-                          placeholder="Group name (e.g. home-lab)"
-                          value={meshGroupName}
-                          onChange={(e) => setMeshGroupName(e.target.value)}
-                        />
-                        <input
-                          className="gv-input"
-                          type="password"
-                          aria-label="Optional cluster group join key"
-                          placeholder="Custom join key (optional; auto-generated if blank)"
-                          value={meshGroupJoinKey}
-                          onChange={(e) => setMeshGroupJoinKey(e.target.value)}
-                        />
-                        <div className="gv-row-wrap" style={{ gap: 6 }}>
-                          <button
-                            type="button"
-                            className="gv-btn gv-btn-accent"
-                            disabled={!meshGroupName.trim()}
-                            onClick={async () => {
-                              const reqClient = client;
-                              if (!reqClient) return;
-                              const reqHostGen = hostGenRef.current;
-                              const customKey = meshGroupJoinKey.trim();
-                              setMeshGroupJoinKey('');
-                              try {
-                                const res = await callWithStepUp<{ groupId: string; name: string; joinKey: string }>('cluster.group.create', {
-                                  name: meshGroupName.trim(),
-                                  ...(customKey ? { joinKey: customKey } : {}),
-                                });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                setMeshGroupName('');
-                                if (activeTabRef.current === 'infra') setCreatedGroupJoinKey(res.joinKey);
-                                await loadTab('infra');
-                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Created cluster group "${res.name}"`, 'success');
-                              } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                              }
-                            }}
-                          >
-                            Create Mesh Group
-                          </button>
-                          {clusterStatus?.group.inGroup && (
-                            <>
-                              <button
-                                type="button"
-                                className="gv-btn"
-                                onClick={async () => {
-                                  const reqClient = client;
-                                  if (!reqClient) return;
-                                  const reqHostGen = hostGenRef.current;
-                                  const shouldRotateJoin = rotateJoinKey;
-                                  try {
-                                    const res = await callWithStepUp<{ keyGeneration?: number; newJoinKey?: string }>(
-                                      'cluster.group.rotateKeys',
-                                      { rotateJoinKey: shouldRotateJoin },
-                                    );
-                                    if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                    if (res.newJoinKey && activeTabRef.current === 'infra') {
-                                      setCreatedGroupJoinKey(res.newJoinKey);
-                                    }
-                                    await loadTab('infra');
-                                    if (isCurrentHost(reqClient, reqHostGen)) {
-                                      onNotify(
-                                        `Rotated cluster group keys${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
-                                        'success',
-                                      );
-                                    }
-                                  } catch (err) {
-                                    if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                                  }
-                                }}
-                              >
-                                Rotate Keys
-                              </button>
-                              <button
-                                type="button"
-                                className="gv-btn gv-btn-danger"
-                                onClick={() => setConfirmAction({
-                                  title: 'Leave Cluster Mesh Group?',
-                                  message: `Leave cluster group "${clusterStatus.group.groupName ?? clusterStatus.group.groupId}" and clear local group keys?`,
-                                  confirmLabel: 'Leave Group',
-                                  danger: true,
-                                  run: () => runStepUpAwareRemoteRpc('cluster.group.leave', {}, 'Left cluster mesh group'),
-                                })}
-                              >
-                                Leave Group
-                              </button>
-                            </>
-                          )}
-                        </div>
-                        {clusterStatus?.group.inGroup && (
-                          <label className="gv-row" style={{ gap: 6, fontSize: 12 }}>
-                            <input
-                              type="checkbox"
-                              aria-label="Rotate join key"
-                              checked={rotateJoinKey}
-                              onChange={(e) => setRotateJoinKey(e.target.checked)}
-                            />
-                            Also rotate join key on key rotation
-                          </label>
-                        )}
-                        {createdGroupJoinKey && (
-                          <div className="gv-dest-stack">
-                            <div className="gv-row-between">
-                              <span className="gv-muted" style={{ fontSize: 11 }}>Group Join Key (save securely; clears on tab switch)</span>
-                              <button type="button" className="gv-btn" onClick={() => setCreatedGroupJoinKey('')}>Dismiss</button>
-                            </div>
-                            <pre className="gv-code" style={{ fontSize: 11, wordBreak: 'break-all' }}>{createdGroupJoinKey}</pre>
-                          </div>
-                        )}
-                        {clusterStatus?.group.inGroup && (
-                          <div className="gv-dest-stack" style={{ gap: 6 }} data-testid="cluster-group-members-panel">
-                            <div className="gv-section-label">Group Members ({clusterStatus.group.members.length})</div>
-                            {clusterStatus.group.members.map((m) => {
-                              const isLocal = m.nodeId === clusterStatus.group.nodeId;
-                              return (
-                                <div key={m.nodeId} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
-                                  <span>
-                                    <strong>{m.label}</strong> <code className="gv-mono">{m.nodeId}</code>{' '}
-                                    <span className="gv-muted">v{m.version}</span>
-                                  </span>
-                                  <div className="gv-row" style={{ gap: 4 }}>
-                                    {isLocal && <span className="gv-pill">local</span>}
-                                    {m.revoked ? (
-                                      <span className="gv-pill gv-pill-danger">revoked</span>
-                                    ) : !isLocal ? (
-                                      <button
-                                        type="button"
-                                        className="gv-btn gv-btn-danger"
-                                        aria-label={`Forget cluster member ${m.nodeId}`}
-                                        onClick={() => setConfirmAction({
-                                          title: 'Forget Cluster Member?',
-                                          message: `Evict "${m.label}" (${m.nodeId}) from the cluster group and rotate group epoch keys?`,
-                                          confirmLabel: 'Forget Member',
-                                          danger: true,
-                                          run: async () => {
-                                            const reqClient = client;
-                                            if (!reqClient) return;
-                                            const reqHostGen = hostGenRef.current;
-                                            const reason = forgetReason.trim();
-                                            try {
-                                              const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
-                                                'cluster.group.forget',
-                                                {
-                                                  targetNodeId: m.nodeId,
-                                                  ...(reason ? { reason } : {}),
-                                                },
-                                              );
-                                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                              if (res.ok === false) {
-                                                onNotify(res.reason ?? `Failed to forget member ${m.nodeId}`, 'error');
-                                                return;
-                                              }
-                                              setForgetReason('');
-                                              await loadTab('infra');
-                                              if (isCurrentHost(reqClient, reqHostGen)) {
-                                                onNotify(
-                                                  `Forgot cluster member ${m.nodeId}${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
-                                                  'info',
-                                                );
-                                              }
-                                            } catch (err) {
-                                              if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                                            }
-                                          },
-                                        })}
-                                      >
-                                        Forget Member
-                                      </button>
-                                    ) : null}
-                                  </div>
-                                </div>
-                              );
-                            })}
-                            <div className="gv-row" style={{ gap: 6 }}>
-                              <input
-                                className="gv-input gv-mono"
-                                style={{ flex: 1 }}
-                                aria-label="Target member node ID to forget"
-                                placeholder="Target nodeId to forget"
-                                value={forgetTargetNodeId}
-                                onChange={(e) => setForgetTargetNodeId(e.target.value)}
-                              />
-                              <input
-                                className="gv-input"
-                                style={{ flex: 1 }}
-                                aria-label="Reason for forgetting member"
-                                placeholder="Reason (optional)"
-                                maxLength={200}
-                                value={forgetReason}
-                                onChange={(e) => setForgetReason(e.target.value)}
-                              />
-                              <button
-                                type="button"
-                                className="gv-btn gv-btn-danger"
-                                disabled={!forgetTargetNodeId.trim()}
-                                onClick={() => {
-                                  const targetNodeId = forgetTargetNodeId.trim();
-                                  const reason = forgetReason.trim();
-                                  setConfirmAction({
-                                    title: 'Forget Cluster Member?',
-                                    message: `Evict member "${targetNodeId}" from the cluster group and rotate group epoch keys?`,
-                                    confirmLabel: 'Forget Member',
-                                    danger: true,
-                                    run: async () => {
-                                      const reqClient = client;
-                                      if (!reqClient) return;
-                                      const reqHostGen = hostGenRef.current;
-                                      try {
-                                        const res = await callWithStepUp<{ ok?: boolean; keyGeneration?: number; reason?: string }>(
-                                          'cluster.group.forget',
-                                          {
-                                            targetNodeId,
-                                            ...(reason ? { reason } : {}),
-                                          },
-                                        );
-                                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                        if (res.ok === false) {
-                                          onNotify(res.reason ?? `Failed to forget member ${targetNodeId}`, 'error');
-                                          return;
-                                        }
-                                        setForgetTargetNodeId('');
-                                        setForgetReason('');
-                                        await loadTab('infra');
-                                        if (isCurrentHost(reqClient, reqHostGen)) {
-                                          onNotify(
-                                            `Forgot cluster member ${targetNodeId}${res.keyGeneration !== undefined ? ` (gen ${res.keyGeneration})` : ''}`,
-                                            'info',
-                                          );
-                                        }
-                                      } catch (err) {
-                                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                                      }
-                                    },
-                                  });
-                                }}
-                              >
-                                Forget
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="gv-section-label">Mesh Listener &amp; Peer Connections</div>
-                        <div className="gv-row">
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Mesh listen host" placeholder="127.0.0.1 or 0.0.0.0" value={meshListenHost} onChange={(e) => setMeshListenHost(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 90 }} aria-label="Mesh listen port" placeholder="4890" value={meshListenPort} onChange={(e) => setMeshListenPort(e.target.value)} />
-                          <button
-                            type="button"
-                            className="gv-btn"
-                            onClick={() => {
-                              const parsedPort = Number.parseInt(meshListenPort.trim(), 10);
-                              void runStepUpAwareRemoteRpc(
-                                'cluster.mesh.listen',
-                                {
-                                  ...(meshListenHost.trim() ? { host: meshListenHost.trim() } : {}),
-                                  ...(Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? { port: parsedPort } : {}),
-                                },
-                                'Started cluster mesh listener',
-                              );
-                            }}
-                          >
-                            Listen
-                          </button>
-                          {clusterStatus?.mesh.listening && (
-                            <button
-                              type="button"
-                              className="gv-btn gv-btn-danger"
-                              onClick={() => void runStepUpAwareRemoteRpc('cluster.mesh.stop', {}, 'Stopped cluster mesh listener')}
-                            >
-                              Stop Mesh
-                            </button>
-                          )}
-                        </div>
-                        <div className="gv-row">
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Mesh peer ID to connect" placeholder="Peer mesh nodeId" value={meshConnectPeerId} onChange={(e) => setMeshConnectPeerId(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Mesh peer WebSocket URL" placeholder="ws://peer-host:4890" value={meshConnectPeerUrl} onChange={(e) => setMeshConnectPeerUrl(e.target.value)} />
-                          <button
-                            type="button"
-                            className="gv-btn gv-btn-accent"
-                            disabled={!meshConnectPeerId.trim() || !meshConnectPeerUrl.trim()}
-                            onClick={async () => {
-                              const peerId = meshConnectPeerId.trim();
-                              const url = meshConnectPeerUrl.trim();
-                              await runStepUpAwareRemoteRpc(
-                                'cluster.mesh.connectPeer',
-                                { peerId, url },
-                                `Connected mesh peer ${peerId}`,
-                              );
-                              setMeshConnectPeerId('');
-                              setMeshConnectPeerUrl('');
-                            }}
-                          >
-                            Connect Peer
-                          </button>
-                        </div>
-                        {clusterStatus && clusterStatus.mesh.connectedPeers.length + (clusterStatus.mesh.waitingPeers?.length ?? 0) > 0 && (
-                          <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                            {[...clusterStatus.mesh.connectedPeers, ...(clusterStatus.mesh.waitingPeers ?? [])].map((pid) => (
-                              <span key={pid} className="gv-row-wrap" style={{ gap: 4 }}>
-                                {clusterStatus.mesh.connectedPeers.includes(pid) ? (
-                                  <code className="gv-pill gv-pill-ok">{pid}</code>
-                                ) : (
-                                  <span className="gv-pill gv-pill-warn"><code>{pid}</code> can&apos;t be reached right now. Trying again.</span>
-                                )}
-                                <button
-                                  type="button"
-                                  className="gv-btn"
-                                  onClick={() => void runStepUpAwareRemoteRpc('cluster.mesh.disconnectPeer', { peerId: pid }, `Disconnected mesh peer ${pid}`)}
-                                >
-                                  Disconnect
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="gv-card">
-                        <strong>2. Admit Peer or Join Group</strong>
-                        <div className="gv-row">
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Candidate mesh node ID" placeholder="Candidate nodeId" value={admitNodeId} onChange={(e) => setAdmitNodeId(e.target.value)} />
-                          <input className="gv-input" style={{ flex: 1 }} aria-label="Candidate label" placeholder="Label (e.g. gpu-box)" value={admitLabel} onChange={(e) => setAdmitLabel(e.target.value)} />
-                          <input className="gv-input gv-mono" style={{ width: 76 }} aria-label="Candidate version" placeholder={GOODVIBES_VERSION} value={admitVersion} onChange={(e) => setAdmitVersion(e.target.value)} />
-                        </div>
-                        <textarea
-                          className="gv-input gv-mono"
-                          rows={2}
-                          aria-label="Candidate public keys JSON"
-                          placeholder='{"identityPublicPem":"...","agreementPublicPem":"..."}'
-                          value={admitPubKeysJson}
-                          onChange={(e) => setAdmitPubKeysJson(e.target.value)}
-                        />
-                        <div className="gv-row">
-                          <input
-                            className="gv-input"
-                            type="password"
-                            style={{ flex: 1 }}
-                            aria-label="Group join key for admission"
-                            placeholder="Group join key"
-                            value={admitJoinKey}
-                            onChange={(e) => setAdmitJoinKey(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="gv-btn gv-btn-accent"
-                            disabled={!admitNodeId.trim() || !admitLabel.trim() || !admitPubKeysJson.trim() || !admitJoinKey.trim()}
-                            onClick={async () => {
-                              const reqClient = client;
-                              if (!reqClient) return;
-                              const reqHostGen = hostGenRef.current;
-                              let pubKeys: unknown;
-                              try {
-                                pubKeys = JSON.parse(admitPubKeysJson.trim());
-                              } catch {
-                                onNotify('Candidate public keys must be valid JSON', 'error');
-                                return;
-                              }
-                              const jk = admitJoinKey.trim();
-                              setAdmitJoinKey('');
-                              try {
-                                const res = await callWithStepUp<{ ok: boolean; bundle?: unknown; reason?: string }>('cluster.group.admit', {
-                                  candidateNodeId: admitNodeId.trim(),
-                                  candidateLabel: admitLabel.trim(),
-                                  candidateVersion: admitVersion.trim() || GOODVIBES_VERSION,
-                                  candidatePublicKeys: pubKeys,
-                                  joinKey: jk,
-                                });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                if (!res.ok) {
-                                  onNotify(res.reason ?? 'Peer admission rejected', 'error');
-                                  return;
-                                }
-                                if (activeTabRef.current === 'infra') {
-                                  setAdmittedBundleJson(JSON.stringify(res.bundle, null, 2));
-                                }
-                                setAdmitNodeId('');
-                                setAdmitLabel('');
-                                setAdmitPubKeysJson('');
-                                await loadTab('infra');
-                                if (isCurrentHost(reqClient, reqHostGen)) onNotify('Admitted peer & generated admission bundle', 'success');
-                              } catch (err) {
-                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                              }
-                            }}
-                          >
-                            Admit Peer
-                          </button>
-                        </div>
-                        {admittedBundleJson && (
-                          <div className="gv-dest-stack">
-                            <div className="gv-row-between">
-                              <span className="gv-muted" style={{ fontSize: 11 }}>Admission Bundle JSON (paste on joining node)</span>
-                              <button type="button" className="gv-btn" onClick={() => setAdmittedBundleJson('')}>Dismiss</button>
-                            </div>
-                            <pre className="gv-code" style={{ maxHeight: 110, overflow: 'auto', fontSize: 10 }}>{admittedBundleJson}</pre>
-                          </div>
-                        )}
-
-                        <div className="gv-section-label">Join Existing Group (from Admission Bundle)</div>
-                        <textarea
-                          className="gv-input gv-mono"
-                          rows={2}
-                          aria-label="Joining node key bundle JSON"
-                          placeholder='NodeKeyBundle JSON ({"identityPublicPem":...,"identityPrivatePem":...,"agreementPublicPem":...,"agreementPrivatePem":...})'
-                          value={joinNodeKeysJson}
-                          onChange={(e) => setJoinNodeKeysJson(e.target.value)}
-                        />
-                        <textarea
-                          className="gv-input gv-mono"
-                          rows={2}
-                          aria-label="Admission bundle JSON"
-                          placeholder="Admission Bundle JSON from peer"
-                          value={joinBundleJson}
-                          onChange={(e) => setJoinBundleJson(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-accent"
-                          disabled={!joinNodeKeysJson.trim() || !joinBundleJson.trim()}
-                          onClick={async () => {
-                            let parsedKeys: unknown;
-                            let parsedBundle: unknown;
-                            try {
-                              parsedKeys = JSON.parse(joinNodeKeysJson.trim());
-                              parsedBundle = JSON.parse(joinBundleJson.trim());
-                            } catch {
-                              onNotify('Node keys and admission bundle must be valid JSON', 'error');
-                              return;
-                            }
-                            setJoinNodeKeysJson('');
-                            setJoinBundleJson('');
-                            await runStepUpAwareRemoteRpc(
-                              'cluster.group.join',
-                              { nodeKeys: parsedKeys, bundle: parsedBundle },
-                              'Joined cluster mesh group',
-                            );
-                          }}
-                        >
-                          Join Mesh Group
-                        </button>
-
-                        <div className="gv-section-label">Register Worker with Exact Mesh Node ID</div>
-                        <div className="gv-row">
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Worker mesh node ID" placeholder="Exact peer mesh nodeId" value={meshWorkerNodeId} onChange={(e) => setMeshWorkerNodeId(e.target.value)} />
-                          <input className="gv-input" style={{ flex: 1 }} aria-label="Worker label" placeholder="Worker label" value={meshWorkerLabel} onChange={(e) => setMeshWorkerLabel(e.target.value)} />
-                        </div>
-                        <div className="gv-row">
-                          <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Worker endpoint URL" placeholder="https://worker.lan:4878" value={meshWorkerEndpoint} onChange={(e) => setMeshWorkerEndpoint(e.target.value)} />
-                          <input className="gv-input" style={{ width: 130 }} aria-label="Worker capabilities" placeholder="gpu,linux" value={meshWorkerCaps} onChange={(e) => setMeshWorkerCaps(e.target.value)} />
-                          <button
-                            type="button"
-                            className="gv-btn"
-                            disabled={!meshWorkerNodeId.trim() || !meshWorkerLabel.trim() || !meshWorkerEndpoint.trim()}
-                            onClick={async () => {
-                              const caps = meshWorkerCaps.split(',').map((s) => s.trim()).filter(Boolean);
-                              await runStepUpAwareRemoteRpc(
-                                'cluster.registerNode',
-                                {
-                                  id: meshWorkerNodeId.trim(),
-                                  label: meshWorkerLabel.trim(),
-                                  endpoint: meshWorkerEndpoint.trim(),
-                                  capabilities: caps,
-                                },
-                                `Registered worker ${meshWorkerNodeId.trim()}`,
-                              );
-                              setMeshWorkerNodeId('');
-                              setMeshWorkerLabel('');
-                              setMeshWorkerEndpoint('');
-                            }}
-                          >
-                            Register Worker
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
+              <MachineGroup
+                client={client}
+                call={callWithStepUp}
+                isConnected={state.connection === 'connected'}
+                changes={state.listChanges?.['machines']}
+                others={otherMachines ?? []}
+                onNotify={onNotify}
+              />
               <InfraView
                 key={activeEnvironmentId ?? clientHostKey}
                 client={client}
                 state={state}
-                activeRouteUrl={activeRouteUrl}
-                poolEnvironments={poolEnvironments}
-                activeEnvironmentId={activeEnvironmentId}
-                onConnectClusterRoute={onConnectClusterRoute}
-                onClusterRoutesLoaded={onClusterRoutesLoaded}
-                onSelectEnvironment={onSelectEnvironment}
-                onDisconnectEnvironment={onDisconnectEnvironment}
                 onNotify={onNotify}
               />
             </div>

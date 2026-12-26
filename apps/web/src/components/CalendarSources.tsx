@@ -6,10 +6,12 @@ import {
   syncCalendar, syncedText, syncFeed, type CalendarAccount, type CalendarAccountDraft, type CalendarFeed, type Calendars, type CalendarSyncState,
   type CalendarWithoutAccount, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { countOf } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { TokenFields } from './TokenFields.tsx';
 
@@ -75,8 +77,10 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
     void run((c) => syncCalendar(c, calendar), (events) => done(syncedText(label, events)));
   };
   const importFile = (text: string): void => {
+    const emptied = emptiedSince();
     void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), (events) => {
-      setTyped({ file: '', calendarId: '' });
+      const now = typedRef.current;
+      setTyped({ file: emptied(text)(now.file), calendarId: emptied(calendarId)(now.calendarId) });
       done(syncedText('the file', events));
     });
   };
@@ -88,46 +92,52 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
     <>
       <div className="gv-section-label">Connected Calendars{countOf(accounts.length + withoutAccount.length)}</div>
       <div ref={formRef} style={{ display: 'contents' }}>
-        <input
-          className="gv-input"
-          placeholder="Name, such as Work"
-          aria-label="Name of the calendar"
-          value={account.label}
-          onChange={(e) => setAccount({ ...account, label: e.target.value })}
-        />
-        <select
-          className="gv-input"
-          aria-label="Kind of calendar"
-          value={account.provider}
-          onChange={(e) => setAccount({ ...account, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? account.provider })}
-        >
-          {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-        <input
-          className="gv-input"
-          placeholder="Your email address or user name there"
-          aria-label="Email address or user name"
-          value={account.user}
-          onChange={(e) => setAccount({ ...account, user: e.target.value })}
-        />
+        <Field label="Name of the calendar">
+          <input
+            className="gv-input"
+            placeholder="Such as Work"
+            value={account.label}
+            onChange={(e) => setAccount({ ...account, label: e.target.value })}
+          />
+        </Field>
+        <Field label="Kind of calendar">
+          <select
+            className="gv-input"
+            value={account.provider}
+            onChange={(e) => setAccount({ ...account, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? account.provider })}
+          >
+            {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </Field>
+        <Field label="Email address or user name there">
+          <input
+            {...AS_TYPED}
+            className="gv-input"
+            placeholder="me@example.com"
+            value={account.user}
+            onChange={(e) => setAccount({ ...account, user: e.target.value })}
+          />
+        </Field>
         {isCalDav ? (
           <>
-            <input
-              className="gv-input"
-              placeholder="CalDAV server (https://…)"
-              aria-label="Address of the CalDAV server"
-              value={account.url}
-              onChange={(e) => setAccount({ ...account, url: e.target.value })}
-            />
-            <input
-              className="gv-input"
-              type="password"
-              autoComplete="new-password"
-              placeholder="Password"
-              aria-label="Password"
-              value={account.password}
-              onChange={(e) => setAccount({ ...account, password: e.target.value })}
-            />
+            <Field label="Address of the CalDAV server">
+              <input
+                {...AS_TYPED}
+                className="gv-input"
+                placeholder="https://dav.example.com"
+                value={account.url}
+                onChange={(e) => setAccount({ ...account, url: e.target.value })}
+              />
+            </Field>
+            <Field label="Password">
+              <input
+                className="gv-input"
+                type="password"
+                autoComplete="new-password"
+                value={account.password}
+                onChange={(e) => setAccount({ ...account, password: e.target.value })}
+              />
+            </Field>
           </>
         ) : <TokenFields provider={account.provider} tokens={account.tokens} onChange={(tokens) => setAccount({ ...account, tokens })} />}
       </div>
@@ -137,7 +147,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         className="gv-btn"
         disabled={accountProblem !== undefined}
         onClick={() => void run((c) => connectCalendar(c, account), () => {
-          setAccount(EMPTY_CALENDAR_ACCOUNT);
+          if (typedRef.current.account === account) setAccount(EMPTY_CALENDAR_ACCOUNT);
           done(`Connected ${account.label.trim()}`);
         })}
       >
@@ -169,21 +179,23 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
       ))}
 
       <div className="gv-section-label" data-testid="calendar-subscriptions-panel">Calendar Feeds{countOf(feeds.length)}</div>
-      <input
-        className="gv-input"
-        aria-label="Name of the feed"
-        placeholder="Name, such as Team Holidays"
-        value={feed.label}
-        onChange={(e) => setFeed({ ...feed, label: e.target.value })}
-      />
-      <input
-        className="gv-input"
-        type="url"
-        aria-label="Address of the feed"
-        placeholder="Its address (https://…), stored encrypted"
-        value={feed.url}
-        onChange={(e) => setFeed({ ...feed, url: e.target.value })}
-      />
+      <Field label="Name of the feed">
+        <input
+          className="gv-input"
+          placeholder="Such as Team Holidays"
+          value={feed.label}
+          onChange={(e) => setFeed({ ...feed, label: e.target.value })}
+        />
+      </Field>
+      <Field label="Address of the feed" help="It is stored encrypted.">
+        <input
+          className="gv-input"
+          type="url"
+          placeholder="https://example.com/team.ics"
+          value={feed.url}
+          onChange={(e) => setFeed({ ...feed, url: e.target.value })}
+        />
+      </Field>
       <button
         type="button"
         className="gv-btn"
@@ -191,7 +203,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         onClick={() => {
           setIsAddingFeed(true);
           void run((c) => c.call('calendar.subscriptions.add', { label: feed.label.trim(), url: feed.url.trim() }), () => {
-            setFeed(NOTHING_TYPED.feed);
+            if (typedRef.current.feed === feed) setFeed(NOTHING_TYPED.feed);
             done(`Following ${feed.label.trim()}`);
           }).finally(() => setIsAddingFeed(false));
         }}
@@ -228,21 +240,23 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         }}
       />
       <button type="button" className="gv-btn" onClick={() => fileRef.current?.click()}>Choose File</button>
-      <textarea
-        className="gv-input gv-mono"
-        rows={3}
-        aria-label="Text of a calendar file"
-        placeholder="Or paste the text of an .ics file, which begins with BEGIN:VCALENDAR"
-        value={file}
-        onChange={(e) => setTyped({ file: e.target.value })}
-      />
-      <input
-        className="gv-input"
-        aria-label="Calendar the events go to"
-        placeholder="Calendar the events go to (optional)"
-        value={calendarId}
-        onChange={(e) => setTyped({ calendarId: e.target.value })}
-      />
+      <Field label="Or paste the text of an .ics file">
+        <textarea
+          {...AS_TYPED}
+          className="gv-input gv-mono"
+          rows={3}
+          placeholder="BEGIN:VCALENDAR…"
+          value={file}
+          onChange={(e) => setTyped({ file: e.target.value })}
+        />
+      </Field>
+      <Field label="Calendar the events go to (optional)">
+        <input
+          className="gv-input"
+          value={calendarId}
+          onChange={(e) => setTyped({ calendarId: e.target.value })}
+        />
+      </Field>
       <button type="button" className="gv-btn" disabled={!file.trim()} onClick={() => importFile(file)}>Import Text</button>
 
       <ConfirmDialog

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, StoppedError } from '@goodvibes/contracts';
+import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -17,6 +17,9 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { addressToSave, SAVED_ADDRESS, savedAddress } from './saved-address.ts';
+
+export { SAVED_ADDRESS, savedAddress } from './saved-address.ts';
 
 export interface HomeAssistantEntityState {
   readonly entity_id: string;
@@ -35,8 +38,7 @@ export interface HomeAssistantTaintLedgerPort {
 export interface HomeAssistantSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
-  set(key: string, value: string): void;
-  delete(key: string): boolean;
+  setAll(changes: SecretChanges): void;
 }
 
 export interface HomeAssistantClientOptions {
@@ -55,10 +57,19 @@ export interface HomeAssistantClientOptions {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+const httpsNeeded = (host: string): string => `${host} is on the internet, so the address of Home Assistant has to begin with https://.`;
+
+/** A saved token only goes to an address that was saved with it, never to one from the environment. */
+const NO_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
+
+const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
+
+const NOT_LOOKED_UP = 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.';
+
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {
   constructor() {
-    super('Home Assistant URL and token are not configured');
+    super('Home Assistant is not set up yet: its address and token are missing.');
     this.name = 'NotConfiguredError';
   }
 }
@@ -83,6 +94,7 @@ const IN_BETWEEN_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520,
 
 /** More than any reason why a request is refused. */
 const MAX_HA_REASON_BYTES = 64 * 1024;
+const MAX_ADDRESS_CHARS = 300;
 /** Devices the agent gets at a time. */
 const AGENT_DEVICE_ROWS = 60;
 /** Home Assistant tells which room a device is in only through a template. */
@@ -306,7 +318,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
     if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
       throw new Error(
-        `Refusing to send Home Assistant Bearer token over cleartext http:// to public host "${host}"; use https://`,
+        httpsNeeded(host),
       );
     }
   }
@@ -316,7 +328,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
 function validateHaToken(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed)) {
-    throw new Error('Invalid Home Assistant access token');
+    throw new Error(NO_TOKEN_IN_IT);
   }
   return trimmed;
 }
@@ -324,7 +336,7 @@ function validateHaToken(raw: string): string {
 function validateResolvedHaToken(raw: string): string {
   const trimmed = validateHaToken(raw);
   if (UNRESOLVED_TOKEN_REF_RE.test(trimmed)) {
-    throw new Error('Invalid Home Assistant access token: unresolved secret reference');
+    throw new Error(NOT_LOOKED_UP);
   }
   return trimmed;
 }
@@ -543,32 +555,30 @@ export class HomeAssistantClient {
     // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
     // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
     if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
-      throw new Error('Invalid Home Assistant access token: secret reference URIs are not permitted in ha.configure');
+      throw new Error('Enter the token itself, not where it is kept.');
     }
-    this.baseUrl = validUrl;
-    if (this.options?.secretStore) {
-      this.options.secretStore.set('HOME_ASSISTANT_TOKEN', validToken);
-      this.token = undefined;
-    } else {
-      this.token = validToken;
-    }
+    const secrets = this.options?.secretStore;
     const db = this.ensureConfigTable();
-    if (db) {
-      db.query(
+    const at = Date.now();
+    const save = (): void => {
+      db?.query(
         `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
          VALUES (1, ?, ?)
          ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
-      ).run(validUrl, Date.now());
-    }
+      ).run(validUrl, at);
+      secrets?.setAll({ HOME_ASSISTANT_TOKEN: validToken, [SAVED_ADDRESS]: addressToSave(validUrl, at) });
+    };
+    if (db) db.transaction(save)();
+    else save();
+    this.baseUrl = secrets ? undefined : validUrl;
+    this.token = secrets ? undefined : validToken;
   }
 
   private async resolveExternalRefAsync(raw: string | undefined, kind: 'token' | 'url'): Promise<string | undefined> {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     const unresolvedRe = kind === 'token' ? UNRESOLVED_TOKEN_REF_RE : UNRESOLVED_URL_REF_RE;
-    const errMsg = kind === 'token'
-      ? 'Invalid Home Assistant access token: unresolved secret reference'
-      : 'Invalid Home Assistant URL: unresolved secret reference';
+    const errMsg = kind === 'token' ? NOT_LOOKED_UP : 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.';
     // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) {
       throw new Error(errMsg);
@@ -623,17 +633,6 @@ export class HomeAssistantClient {
   }
 
   private async getConfigAsync(): Promise<{ baseUrl: string; token: string }> {
-    let persistedUrl: string | undefined;
-    if (!this.baseUrl) {
-      const db = this.ensureConfigTable();
-      if (db) {
-        const row = db.query<{ base_url: string }, []>(
-          'SELECT base_url FROM mod_homeassistant_config WHERE id = 1',
-        ).get();
-        const trimmed = row?.base_url?.trim();
-        if (trimmed) persistedUrl = trimmed;
-      }
-    }
     const urlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
     const tokenKeys = [
       'HOME_ASSISTANT_TOKEN',
@@ -646,7 +645,7 @@ export class HomeAssistantClient {
 
     const configuredToken = this.token !== undefined ? await this.resolveExternalRefAsync(this.token, 'token') : undefined;
     const vaultToken = configuredToken ? undefined : await this.lookupFirstVaultAsync(tokenKeys, 'token');
-    const pinnedUrl = this.baseUrl ?? persistedUrl;
+    const pinnedUrl = this.baseUrl ?? savedAddress(this.options?.db, this.options?.secretStore?.get(SAVED_ADDRESS));
     let rawUrl: string | undefined;
     let rawToken: string | undefined;
     if (pinnedUrl) {
@@ -667,9 +666,7 @@ export class HomeAssistantClient {
     } else if (configuredToken || vaultToken) {
       const vaultUrl = await this.lookupFirstVaultAsync(urlKeys, 'url');
       if (!vaultUrl) {
-        throw new Error(
-          'Refused Home Assistant request: vault token requires a pinned URL via ha.configure or vault HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send vault token to process.env URL)',
-        );
+        throw new Error(NO_ADDRESS_SAVED);
       }
       rawUrl = vaultUrl;
       rawToken = configuredToken ?? vaultToken;
@@ -696,9 +693,7 @@ export class HomeAssistantClient {
         rawToken = resolvedTokenFromAsync;
         rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url')) ?? resolvedUrlFromAsync;
         if (!rawUrl) {
-          throw new Error(
-            'Refused Home Assistant request: resolved token requires a pinned URL via ha.configure or vault/resolver HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send resolved token to process.env URL)',
-          );
+          throw new Error(NO_ADDRESS_SAVED);
         }
       } else {
         rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url'))
@@ -758,7 +753,7 @@ export class HomeAssistantClient {
         : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
       if (!isPrivateTarget) {
         throw new Error(
-          `Refusing to send Home Assistant Bearer token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          httpsNeeded(dest.url.hostname),
         );
       }
     }
@@ -775,7 +770,9 @@ export class HomeAssistantClient {
       this.assertRequestActive(signal, gen);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Home Assistant redirect rejected (HTTP ${resp.status})`);
+        const location = resp.headers.get('location');
+        const to = location ? URL.parse(location, targetUrl.href) : null;
+        throw new Error(`The address of Home Assistant leads on to ${to ? firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS) : 'another one'} (HTTP ${resp.status}). It is not followed, for the access token would go there too. Enter the address it has now.`);
       }
       return resp;
     }

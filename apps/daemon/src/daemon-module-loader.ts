@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
@@ -78,6 +78,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-addresses.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -96,6 +97,7 @@ import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
 import { keepInSession } from './safety-checkpoints.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -291,17 +293,8 @@ export function createContractWorktreeTools(deps: {
         if (safeWorktreePath === safeProjectPath) {
           return { valid: false, reason: 'Worktree path cannot be the main repository root' };
         }
-        let expectedCommonGitDir: string | undefined;
-        try {
-          const dotGit = join(safeProjectPath, '.git');
-          const dotGitSt = lstatSync(dotGit);
-          if (!dotGitSt.isSymbolicLink() && dotGitSt.isDirectory()) {
-            expectedCommonGitDir = dotGit;
-          }
-        } catch {
-          // Fall back to `listWorktrees(safeProjectPath)` verification below when projectPath is a subdirectory/linked worktree
-        }
-        if (!isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
+        // Whether it is one of this project is seen in the list below.
+        if (!isMarkedProductWorktree(safeWorktreePath)) {
           return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
         }
         const worktrees = await listWorktrees(safeProjectPath, {
@@ -551,6 +544,9 @@ export function populateOptInCatalog(deps: {
     resolveCallerSessionId: () => requestPrincipalStorage.getStore()?.sessionId,
     getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     githubForge: github,
+    findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
+    forgeAddresses: () => forgeAddresses(secrets),
+    serverOfToken: (key) => serverOfToken(secrets, key),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -558,7 +554,10 @@ export function populateOptInCatalog(deps: {
     screenUntrustedContent: channelBridge.screenUntrustedContent,
     secretPort: {
       get: (k) => secrets.get(k),
-      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      set: (k, v, isFor) => { secrets.setAll({ [k]: v }, isFor); },
+      setAll: (changes) => { secrets.setAll(changes); },
+      savedFor: (k) => secrets.savedFor(k),
+      noteFor: (places) => { noteWhatKeysAreFor(secrets, places); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },
@@ -860,7 +859,7 @@ export function populateOptInCatalog(deps: {
         readonly capabilities: readonly string[];
       }> = [{
         id: live.clusterService?.group.nodeId ?? 'local',
-        label: 'Local Daemon',
+        label: clusterStatus?.label ?? hostname(),
         url: localUrl,
         wsUrl: localWsUrl,
         kind: 'local',
@@ -1050,11 +1049,11 @@ export function populateOptInCatalog(deps: {
       onStopped: (branch) => daemonCtx.clusterBridges?.tellCiRepairStopped(branch),
     },
     onPromptTrigger: channelBridge.handlePromptTrigger,
-    onConsolidationReceipt: (receipt, formatted) => {
+    onConsolidationReceipt: (_receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
-        title: 'Memory consolidation completed',
-        body: formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`,
+        title: 'Memories put in order',
+        body: formatted,
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1080,17 +1079,15 @@ export function populateOptInCatalog(deps: {
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
-      const first = due[0]!;
-      const title = due.length === 1
-        ? `Upcoming occasion: ${first.title}`
-        : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
-      const body = due
-        .slice(0, 3)
-        .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
-        .join('; ');
+      const lines = due.map(({ title, month, day, daysUntil, cadenceStage }) => {
+        const date = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }).format(Date.UTC(2024, month - 1, day));
+        const when = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : `in ${daysUntil} days, on ${date}`;
+        const gift = cadenceStage === 'plan_gift' ? ' Time to think of a gift.' : cadenceStage === 'order_gift' ? ' Time to get the gift.' : '';
+        return `${title} is ${when}.${gift}`;
+      });
       channelBridge.dispatchScopedPush({
-        title,
-        body,
+        title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
+        body: lines.join(' '),
         data: {
           kind: 'occasion-due',
           occasionIds: due.map((o) => o.id),
@@ -1114,30 +1111,27 @@ export function populateOptInCatalog(deps: {
     onVolumeAlert: (alert) => {
       if (live.daemonStopped || sink.isClosed()) return;
       if (alert.kind === 'budget-exceeded') {
-        const detail = alert.breaches
-          .map((b) => `${b.budget} (${b.kind}) ${b.actual}/${b.maximum}`)
-          .join('; ');
         channelBridge.dispatchScopedPush({
-          title: `Judgment volume budget exceeded (${alert.breaches.length})`,
-          body: detail || 'Judgment volume budget exceeded',
+          title: 'The decision model is asked more often than you set',
+          body: alert.breaches.map((b) => `${b.budget}: ${b.actual} instead of at most ${b.maximum}`).join('; '),
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
         channelBridge.dispatchScopedPush({
-          title: 'Judgment volume window truncated',
-          body: `Decision log query hit limit (${alert.limit}); volume counts may be incomplete.`,
+          title: 'Not all decisions could be counted',
+          body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
-          title: 'Judgment volume monitor unavailable',
-          body: alert.reason,
+          title: 'The decisions could not be counted',
+          body: `The record of them can't be read (${alert.reason}).`,
           requiredAnyScopes: ['admin'],
         });
       } else {
         channelBridge.dispatchScopedPush({
-          title: 'Judgment volume monitor recovered',
-          body: 'Judgment call volume returned within configured budgets.',
+          title: 'The decision model is asked less again',
+          body: 'It is back within what you set.',
           requiredAnyScopes: ['admin'],
         });
       }
@@ -1221,10 +1215,10 @@ export async function registerCoreAndBuiltinModules(deps: {
   const coreModule = defineModule({
     manifest: {
       id: 'core',
-      name: 'GoodVibes Kernel Core',
+      name: 'Chats and Projects',
       version: '4.4.0',
       kind: 'core',
-      description: 'Projects, sessions, turns, queues, approvals, drivers, settings, and module control',
+      description: 'Your projects and chats, the programs and models that work in them, approvals and settings',
       capabilities: ['sessions', 'turns', 'queues', 'approvals', 'drivers', 'modules'],
     },
     setup(ctx) {
@@ -1278,6 +1272,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
     },
     isSandboxOff: daemonCtx.isSandboxOff,
+    forgeAddresses: () => forgeAddresses(secrets),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

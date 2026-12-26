@@ -41,6 +41,17 @@ export function contractCandidates(count: number, drivers: readonly DriverId[]):
   return Array.from({ length: count }, (_, idx) => ({ label: `Attempt ${idx + 1}`, driverId: drivers[idx] ?? 'native' }));
 }
 
+/** The criteria of a new contract: one a line, with or without a mark or a number before it. When there are none, the lines of its goal. */
+export function parseContractCriteria(goal: string, criteria = ''): string[] {
+  const linesOf = (text: string): string[] =>
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, '').trim())
+      .filter((line) => line.length > 0);
+  const own = linesOf(criteria);
+  return own.length > 0 ? own : linesOf(goal);
+}
+
 export interface CriterionDraft {
   /** Missing for one that is new. */
   readonly id?: string | undefined;

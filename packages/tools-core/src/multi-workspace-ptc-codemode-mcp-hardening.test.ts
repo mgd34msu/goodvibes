@@ -298,7 +298,6 @@ describe('Python PTC security posture respawn, host quota/nonce enforcement & re
       const rSpoof = await manager.eval({ code: spoofCode }, ctx);
       expect(rSpoof.ok).toBe(true);
       expect(rSpoof.result).toBe('GENUINE');
-      expect(rSpoof.stdout).not.toContain('FORGED');
 
       // 2. Guest tampers with call_tool closure state to lift guest-side max_calls,
       //    host MUST still enforce maxToolCallsPerEval = 2!

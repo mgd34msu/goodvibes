@@ -1,4 +1,5 @@
 import { speechLanguage } from '@goodvibes/contracts/speech-language';
+import { partIfThere } from '../lazy-part.ts';
 
 type TextLanguage = typeof import('@goodvibes/contracts/text-language');
 
@@ -15,6 +16,9 @@ interface Piece {
 export const PIECE_CHARS = 200;
 /** So much of what was spoken last tells the language of the next sentence, when that doesn't by itself. */
 const SPOKEN_BEFORE_CHARS = 2_000;
+
+/** Reading out a language takes long lists of words, which nothing else in the web app needs. */
+const loadTextLanguage = partIfThere(() => import('@goodvibes/contracts/text-language'));
 
 /** The browser gives the list a moment after it is asked for the first time. */
 export function askForVoices(): void {
@@ -58,8 +62,8 @@ export async function speakWithBrowserVoices(params: {
   readonly onNoVoice: (language: string) => void;
 }): Promise<boolean> {
   const { isCurrent, onNoVoice } = params;
-  // Reading out a language takes long lists of words, which nothing else in the web app needs. Without them the browser reads as it likes.
-  const texts = await import('@goodvibes/contracts/text-language').catch(() => undefined);
+  // Without it the browser reads as it likes
+  const texts = await loadTextLanguage().catch(() => undefined);
   const languageOf = (voice: SpeechSynthesisVoice): string | undefined => speechLanguage(voice.lang);
   for (const { text, tag, isAssumed } of piecesOfOneLanguage(texts, params.sentences, params.before, params.ofPerson)) {
     if (!isCurrent()) return true;

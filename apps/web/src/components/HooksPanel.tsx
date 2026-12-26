@@ -22,6 +22,7 @@ import {
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -124,7 +125,7 @@ function HookEnd({ hook: { name, timeout: before }, onSet }: {
   }
   const timeout = hookTimeoutOf(typed);
   const save = async (): Promise<void> => {
-    if (timeout !== undefined && await onSet(timeout)) setTyped(undefined);
+    if (timeout !== undefined && await onSet(timeout)) setTyped((now) => (now === typed ? undefined : now));
   };
   return (
     <form className="gv-row-wrap" onSubmit={(event) => { event.preventDefault(); void save(); }}>
@@ -144,14 +145,17 @@ function NewHook({ onMake }: {
   const change = (part: Partial<HookDraft>): void => setDraft((before) => ({ ...before, ...part }));
   const { input } = newHookOf(draft);
   const make = async (): Promise<void> => {
-    if (input && await onMake(input)) change({ name: '', message: '', command: '', url: '', timeout: '' });
+    if (!input || !await onMake(input)) return;
+    setDraft((now) => (now === draft ? { ...now, name: '', message: '', command: '', url: '', timeout: '' } : now));
   };
 
   return (
     <div className="gv-card">
       <strong>New Hook</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>It runs by itself before or after a tool or a reply, and can warn, refuse or ask.</div>
-      <input className="gv-input" aria-label="Name of the hook" placeholder="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
+      <Field label="Name">
+        <input className="gv-input" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
+      </Field>
       <div className="gv-row">
         <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
           {HOOK_STAGES.map((stage) => <option key={stage} value={stage}>{stage}</option>)}
@@ -163,17 +167,27 @@ function NewHook({ onMake }: {
           {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
         </select>
       </div>
-      <input className="gv-input" aria-label="For which tools" placeholder="For which tools: * for all, or a name such as exec" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+      <Field label="For which tools" help="* is every tool. A name, such as exec, is that one.">
+        <input {...AS_TYPED} className="gv-input gv-mono" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+      </Field>
       {draft.runner === 'command' && (
-        <input className="gv-input gv-mono" aria-label="Command" placeholder="Command, such as ./scripts/check-hook.sh" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
+        <Field label="Command">
+          <input {...AS_TYPED} className="gv-input gv-mono" placeholder="./scripts/check.sh" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
+        </Field>
       )}
       {draft.runner === 'http' && (
-        <input className="gv-input gv-mono" aria-label="Address" placeholder="Address, such as https://hooks.example.com/policy" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
+        <Field label="Address">
+          <input {...AS_TYPED} className="gv-input gv-mono" placeholder="https://example.com" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
+        </Field>
       )}
-      <input className="gv-input" aria-label="Message" placeholder="What it says when it warns, refuses or asks" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
+      <Field label="What it says when it warns, refuses or asks">
+        <input className="gv-input" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
+      </Field>
       {takesTime(draft) && (
         <>
-          <input className="gv-input" inputMode="decimal" aria-label="Seconds after which the hook is ended" placeholder="Seconds after which it is ended (optional)" value={draft.timeout} onChange={(e) => change({ timeout: e.target.value })} />
+          <Field label="Seconds">
+            <input className="gv-input" inputMode="decimal" value={draft.timeout} onChange={(e) => change({ timeout: e.target.value })} />
+          </Field>
           <div className={hookTimeoutOf(draft.timeout) === undefined ? 'gv-text-danger' : 'gv-muted'} style={{ fontSize: 12 }}>{HOOK_TIMEOUT_HELP}</div>
         </>
       )}
@@ -219,7 +233,7 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       />
       <div className="gv-card">
         <strong>Hooks{reading?.isShown && ` (${hooks.length})`}</strong>
-        {isConnected && <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />}
+        <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between">
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

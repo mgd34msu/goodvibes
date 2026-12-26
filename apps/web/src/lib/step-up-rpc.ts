@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath } from './desktop-bridge.ts';
+import { askOnce } from './pressed-twice.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetSessionStorage } from './safe-browser.ts';
 
@@ -50,6 +51,18 @@ export interface StepUpChallengePrompt {
   readonly stepUpChallenge?: StepUpChallengeData | undefined;
   /** The name of the machine it is for, when that isn't the open one. */
   readonly machine?: string | undefined;
+}
+
+export const PASSKEY_NOT_USED = "The passkey wasn't used. Try again.";
+
+/** Why the passkey is asked for. What the service says about it is meant for programs. */
+export function whyPasskey({ nextAction }: Pick<StepUpChallengePrompt, 'nextAction'>): string {
+  if (nextAction === 'register-locally') {
+    return 'You are using GoodVibes from elsewhere, so this needs a passkey, and you have none yet. Add one in Places, Remote Access, on the computer GoodVibes runs on, then try again.';
+  }
+  if (nextAction === 'mint-again') return 'That took too long. Use your passkey once more.';
+  if (nextAction === 're-sign') return "That passkey wasn't accepted. Use one you have added to GoodVibes.";
+  return 'You are using GoodVibes from elsewhere, so this needs your passkey.';
 }
 
 let stepUpPromptSeq = 0;
@@ -172,8 +185,9 @@ export function resolveClientAuthToken(
 
 export class StepUpCancelledError extends Error {
   readonly code = 'STEP_UP_CANCELLED';
-  constructor(message = 'Passkey step-up verification was cancelled.') {
-    super(message);
+  /** `cause` is why the call failed, when nobody could be asked any more. */
+  constructor(message = PASSKEY_NOT_USED, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'StepUpCancelledError';
   }
 }
@@ -515,7 +529,7 @@ export async function submitConnectionStepUpAssertion(
     if (!res.ok || parsed?.['ok'] === false) {
       const msg = (typeof parsed?.['message'] === 'string' && parsed['message'].trim())
         || (typeof parsed?.['error'] === 'string' && parsed['error'].trim())
-        || (rawText.trim() ? firstChars(rawText.trim(), 200) : `Step-up verification failed (${res.status})`);
+        || (rawText.trim() ? firstChars(rawText.trim(), 200) : `The passkey could not be checked (HTTP ${res.status}).`);
       const err = new Error(msg) as Error & Record<string, unknown>;
       err['status'] = res.status;
       if (parsed) {
@@ -552,7 +566,7 @@ export async function submitConnectionStepUpAssertion(
     );
   }
 
-  throw new Error('Connection-level passkey step-up cannot be submitted without a bound daemon endpoint.');
+  throw new Error("A passkey can't be used for this connection.");
 }
 
 interface CachedStepUpWsTicket {
@@ -815,7 +829,7 @@ export async function mintStepUpChallenge(
   }
   const challenge = parseStepUpChallenge(rawMint);
   if (!challenge) {
-    throw new Error('Daemon returned an invalid WebAuthn step-up challenge.');
+    throw new Error('The service sent nothing a passkey can answer.');
   }
   return challenge;
 }
@@ -1051,21 +1065,10 @@ export function createStepUpAwareClientProxy(
     }
   };
 
-  /** What presses are still waiting for. */
-  const waiting: Array<{ readonly method: string; readonly params: unknown; readonly answer: Promise<unknown> }> = [];
-  /** A button that is pressed again while it waits for its answer asks once. Both presses get that answer. */
   const callOnce = <TResult = unknown>(...args: Parameters<typeof interceptedCall>): Promise<TResult> => {
     const [method, params, options] = args;
-    const { event } = globalThis;
-    if ((event?.type !== 'click' && event?.type !== 'submit') || options !== undefined) return interceptedCall<TResult>(...args);
-    const same = waiting.find((one) => one.method === method && JSON.stringify(one.params) === JSON.stringify(params));
-    if (same) return same.answer as Promise<TResult>;
-    const answer = interceptedCall<TResult>(...args);
-    const one = { method, params, answer };
-    const forget = (): void => { waiting.splice(waiting.indexOf(one), 1); };
-    waiting.push(one);
-    answer.then(forget, forget);
-    return answer;
+    const ask = (): Promise<TResult> => interceptedCall<TResult>(...args);
+    return typeof options === 'object' && options.signal ? ask() : askOnce(underlying, method, params, ask);
   };
 
   const proxy = new Proxy(underlying, {

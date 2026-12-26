@@ -101,7 +101,7 @@ export function AppTopbar(props: AppTopbarProps) {
       <div className="gv-topbar-group">
         {!pwa.online && (
           <span className="gv-pill gv-pill-warn" role="status" aria-label="Browser offline">
-            <WifiOff size={12} /> Offline
+            <WifiOff size={12} /> <span className="gv-topbar-word">Offline</span>
           </span>
         )}
         {pwa.updateAvailable && !isTauriDesktop() && (
@@ -109,10 +109,10 @@ export function AppTopbar(props: AppTopbarProps) {
             type="button"
             className="gv-btn gv-btn-primary"
             style={{ padding: '4px 8px', fontSize: 12 }}
-            title="Reload to apply the updated GoodVibes PWA"
+            title="Load the page again with the new version of GoodVibes"
             onClick={() => applyPwaUpdate()}
           >
-            <RefreshCw size={12} /> Update
+            <RefreshCw size={12} /> <span className="gv-topbar-word">Update</span>
           </button>
         )}
         {pwa.canInstall && !pwa.installed && !isTauriDesktop() && (
@@ -120,10 +120,10 @@ export function AppTopbar(props: AppTopbarProps) {
             type="button"
             className="gv-btn gv-btn-ghost"
             style={{ padding: '4px 8px', fontSize: 12 }}
-            title="Install GoodVibes as an app (PWA)"
+            title="Install GoodVibes as an app"
             onClick={() => void promptPwaInstall()}
           >
-            <Download size={12} /> Install
+            <Download size={12} /> <span className="gv-topbar-word">Install</span>
           </button>
         )}
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>
@@ -139,8 +139,8 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title="Command Palette (Ctrl+K)"
-          aria-label="Search commands"
+          title="Search and actions (Ctrl+K)"
+          aria-label="Search and actions"
           onClick={onOpenPalette}
         >
           <Search size={15} />
@@ -148,8 +148,8 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className="gv-icon-btn gv-topbar-secondary"
-          title="Session Artifacts (Ctrl+Shift+A)"
-          aria-label="Session Artifacts"
+          title="Files of this chat (Ctrl+Shift+A)"
+          aria-label="Files of this chat"
           onClick={onOpenArtifacts}
         >
           <FileCode2 size={15} />
@@ -181,8 +181,9 @@ export function AppTopbar(props: AppTopbarProps) {
         <button
           type="button"
           className={`gv-icon-btn ${inspectorOpen ? 'active' : ''}`}
-          title="Toggle Developer Cockpit (Ctrl+J)"
-          aria-label="Toggle Developer Cockpit"
+          title="Side panel (Ctrl+J)"
+          aria-label="Side panel"
+          aria-pressed={inspectorOpen}
           onClick={onToggleInspector}
         >
           <PanelRight size={16} />

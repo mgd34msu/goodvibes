@@ -284,7 +284,7 @@ describe('salvageGoodVibesHomeDatabase', () => {
         const row = outboxRows.find((r) => r.id === id);
         expect(row?.status).toBe('unknown');
         expect(row?.owner_epoch).toBeNull();
-        expect(row?.last_error).toBe('Quarantined during offline DB salvage (outcome unknown)');
+        expect(row?.last_error).toBe('It was held back when the database was repaired, so it is not known whether it went through.');
       }
       for (const id of [13, 14]) {
         const row = outboxRows.find((r) => r.id === id);

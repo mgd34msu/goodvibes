@@ -6,10 +6,13 @@ export * from './ranking.ts';
 export * from './model-options.ts';
 export * from './board.ts';
 export * from './program-state.ts';
+export * from './state-words.ts';
 export * from './saved-rules.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './channels.ts';
+export * from './sign-in-fields.ts';
+export * from './forges.ts';
 export * from './machine-group.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
@@ -41,6 +44,7 @@ export * from './occasions.ts';
 export * from './home-assistant.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
+export * from './mentions.ts';
 export * from './waiting-calls.ts';
 export { StoppedCallError, type WaitingCall } from './answered-call.ts';
 export * from './not-reached.ts';
@@ -69,8 +73,11 @@ export {
 
 export {
   GoodVibesRpcError,
+  isRefused,
+  isUnknownMethod,
   newIdempotencyKey,
   parseStructuredRpcError,
+  refusalOf,
   type GoodVibesRpcCallOptions,
   type GoodVibesRpcErrorFields,
 } from './rpc-error.ts';

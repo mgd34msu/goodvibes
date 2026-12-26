@@ -23,7 +23,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { isMakerRunning, removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { isDiskFull, isMakerRunning, removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS } from './archive-extract.ts';
 
 /** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
@@ -45,14 +45,20 @@ const keptOf = (place: string): string => `${place}.previous`;
 export function giveSecondName(path: string, second: string): void {
   try {
     linkSync(path, second);
-  } catch {
+  } catch (err) {
+    if (isDiskFull(err)) throw err;
     // A disk without links
     const part = `${second}.part`;
-    copyFileSync(path, part, constants.COPYFILE_FICLONE);
-    chmodSync(part, statSync(path).mode);
-    const file = openSync(part, 'r+');
-    try { fsyncSync(file); } finally { closeSync(file); }
-    renameSync(part, second);
+    try {
+      copyFileSync(path, part, constants.COPYFILE_FICLONE);
+      chmodSync(part, statSync(path).mode);
+      const file = openSync(part, 'r+');
+      try { fsyncSync(file); } finally { closeSync(file); }
+      renameSync(part, second);
+    } catch (copyErr) {
+      rmSync(part, { force: true });
+      throw copyErr;
+    }
   }
 }
 
@@ -144,6 +150,8 @@ export interface Installation {
   readonly at: number;
   /** The name of the work folder. It is beside the programs, so that they only have to be renamed. */
   readonly work: string;
+  /** Written by `scripts/install.sh`, which removes the note when it is done. That of the service stays for its next start. */
+  readonly by?: 'installer' | undefined;
 }
 
 export interface FinishedInstallation extends Installation {
@@ -172,12 +180,23 @@ export function removeLeftovers(folder: string): void {
 
 function noteIn(folder: string): Installation | undefined {
   try {
-    const { from, to, at, work } = JSON.parse(readFileSync(join(folder, NOTE_FILE), 'utf8')) as Partial<Installation>;
+    const { from, to, at, work, by } = JSON.parse(readFileSync(join(folder, NOTE_FILE), 'utf8')) as Partial<Installation>;
     return typeof from === 'string' && typeof to === 'string' && typeof at === 'number' && typeof work === 'string' && WORK_FOLDER.test(work)
-      ? { from, to, at, work }
+      ? { from, to, at, work, by }
       : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** What the installer is putting in place at this moment. */
+export function installingNow(folder: string): Installation | undefined {
+  const note = noteIn(folder);
+  if (note?.by !== 'installer') return undefined;
+  try {
+    return isMakerRunning(Number(WORK_FOLDER.exec(note.work)?.[1]), join(folder, note.work)) ? note : undefined;
+  } catch {
+    return undefined; // Its folder is gone, so it is done
   }
 }
 
@@ -310,6 +329,20 @@ export function putInPlace(folder: string, service: string, installation: Instal
 /** Whether there is an installation that the next start goes on with. */
 export function isUnfinished(folder: string, work: string): boolean {
   return noteIn(folder)?.work === work;
+}
+
+/**
+ * Clears away what an installation that has failed has left, unless the next start goes on with it. What can't be put back
+ * or deleted now, as on a disk that is full, is done before the next update or by the next start.
+ */
+export function dropInstallation(folder: string, work: string): void {
+  if (isUnfinished(folder, work)) return;
+  try {
+    putKeptBack(folder, work);
+    removeTreeSync(join(folder, work));
+  } catch {
+    // It is no reason to say something else than why it has failed.
+  }
 }
 
 /**

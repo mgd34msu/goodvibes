@@ -98,6 +98,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
+import type { ServiceStart } from './service-start.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
 import type { Updates } from './updates.ts';
@@ -111,6 +112,8 @@ export interface OptInModuleEntry {
 }
 
 export interface DaemonOptions {
+  /** What the program has begun before it loaded the service. */
+  readonly start?: ServiceStart | undefined;
   readonly port?: number | undefined;
   readonly host?: string | undefined;
   readonly dataDir?: string | undefined;
@@ -589,7 +592,8 @@ export interface DaemonContext {
   readonly getBoundPort: () => number;
   readonly getBootTiming: () => DaemonBootTiming;
   readonly rpcBudgetMonitor: DaemonRpcBudgetMonitor;
-  readonly hasOsContainment: () => boolean;
+  /** A promise only while that is still being found out. */
+  readonly hasOsContainment: () => boolean | Promise<boolean>;
   /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
   readonly isSandboxOff: () => boolean;
   readonly projectPlaces: ProjectPlaces;

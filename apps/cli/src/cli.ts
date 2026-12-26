@@ -52,8 +52,8 @@ export {
   buildSshToolShimRemoteCommand,
   parseSshTarget,
   posixSingleQuote,
-  PYTHON_SSH_TOOL_SHIM,
   sanitizeRemoteEnv,
+  sshToolProgram,
   SshToolShimClient,
   validatePtyOpenOptions,
   type ParsedSshTarget,
@@ -188,5 +188,5 @@ export {
 export {
   completeAtFileCandidates,
   expandAtFileMentions,
-} from './tui-helpers.ts';
+} from './mentioned-files.ts';
 export { loadCliHistory, saveCliHistory } from './prompt-history.ts';

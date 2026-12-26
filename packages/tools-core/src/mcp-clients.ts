@@ -5,13 +5,14 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { fileSizeText, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { endWholeProgram, markedLaunch, type NotEnded } from '@goodvibes/driver-core';
+import { endWholeProgram, markForProgram, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertLeadsWhereAdded,
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   IncomingMessage,
+  letFinish,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   removeTreeSync,
@@ -21,7 +22,9 @@ import {
   SseFrameParser,
   startExpendable,
   startIn,
+  startMarked,
   temporaryPath,
+  untilSandboxIsKnown,
   wasConnectionLost,
   watchMemory,
   wrapContainedCommand,
@@ -78,6 +81,7 @@ import {
   MCP_APPS_EXTENSION,
   mcpToolCallers,
   parseMcpReadResourceResult,
+  ResourceTooLargeError,
   validateMcpResourceUri,
   type McpReadResourceOptions,
   type McpReadResourceResult,
@@ -99,6 +103,7 @@ export {
   isMcpInputSchemaDeclarable,
   MAX_MCP_RESOURCE_BYTES,
   parseMcpReadResourceResult,
+  ResourceTooLargeError,
   validateMcpResourceUri,
   type McpReadResourceOptions,
   type McpReadResourceResult,
@@ -1049,6 +1054,8 @@ export class McpStdioPluginClient extends McpClientBase {
   /** Ends the running program with everything it started, and tidies up when nothing of it is left. */
   private endProgram: () => Promise<void> = async () => {};
   private teardownPromise?: Promise<void> | undefined;
+  /** Ends the wait for the sandbox of a start that is stopped. */
+  private stopWaiting?: (() => void) | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private serverRequestChain: Promise<void> = Promise.resolve();
@@ -1083,6 +1090,12 @@ export class McpStdioPluginClient extends McpClientBase {
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
       if (this.proc) return;
     }
+    const sandbox = untilSandboxIsKnown();
+    if (sandbox) {
+      await Promise.race([sandbox, new Promise<void>((resolve) => { this.stopWaiting = resolve; })]);
+      if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      if (this.proc) return;
+    }
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
@@ -1110,33 +1123,40 @@ export class McpStdioPluginClient extends McpClientBase {
         isDetached: true,
       });
       release = wrapped.release;
-      const { sandboxedWithBwrap } = wrapped;
+      const { sandboxedWithBwrap, processesAbove } = wrapped;
       // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
       if (sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
-      const { id, env, launcher = [] } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      const { id, mark } = markForProgram();
+      const env = { ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...mark };
       const startedAt = Date.now();
       this.hasRunOut = watchMemory();
-      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...launcher, ...wrapped.cmd], {
+      // What is in a sandbox of bubblewrap ends with it, whatever it has open.
+      proc = startIn(cwd, () => startExpendable(() => startMarked(sandboxedWithBwrap ? {} : mark, (descriptors) => Bun.spawn(wrapped.cmd, {
         cwd,
         env,
-        stdin: 'pipe',
-        stdout: 'pipe',
-        stderr: 'pipe',
+        stdio: ['pipe', 'pipe', 'pipe', ...descriptors],
         detached: true,
-      })));
+      }))));
       const { pid, exited } = proc;
+      /** Only when nothing is left that uses these: what was killed does nothing any more. */
+      const tidyUp = (): void => {
+        for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+        removeTmpDir();
+      };
+      const closeInput = (): void => { try { proc.stdin.end(); } catch { /* ignore */ } };
       this.endProgram = async () => {
-        try { proc.stdin.end(); } catch { /* ignore */ }
+        // When GoodVibes itself ends, it has as long as it goes on working.
+        const told = letFinish({ proc, sandboxedWithBwrap, processesAbove, mark, onEnd: tidyUp });
+        if (told) return told.then(closeInput);
+        closeInput();
         const left = await endWholeProgram(
-          { id, pid, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          { id, pid, processesAbove, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);
-        // Only now is nothing left that uses these: what was killed does nothing any more.
-        for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-        removeTmpDir();
+        tidyUp();
       };
     } catch (err) {
       release?.();
@@ -1164,9 +1184,11 @@ export class McpStdioPluginClient extends McpClientBase {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     try {
-      while (!this.closed) {
+      for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        // Read on all the same: a program ends at once when nobody reads what it says, and this one may have something to finish.
+        if (this.closed) continue;
         // More than is said of it, so that no key at its start is cut in half and then not known as one.
         this.lastErrorOutput = (this.lastErrorOutput + decoder.decode(value, { stream: true })).slice(-4 * MAX_SAID_AT_END);
       }
@@ -1250,9 +1272,10 @@ export class McpStdioPluginClient extends McpClientBase {
     const decoder = new TextDecoder();
     const message = new IncomingMessage(this.config.roomFor);
     try {
-      while (!this.closed && this.proc === proc) {
+      for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
+        if (this.closed || this.proc !== proc) continue;
         this.heard();
         const lines = decoder.decode(value, { stream: true }).split('\n');
         const rest = lines.pop()!;
@@ -1325,6 +1348,7 @@ export class McpStdioPluginClient extends McpClientBase {
 
   async stop(): Promise<void> {
     this.closed = true;
+    this.stopWaiting?.();
     const isRunning = this.proc !== undefined;
     this.proc = undefined;
     for (const p of this.pending.values()) {

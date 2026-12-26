@@ -420,9 +420,9 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
       await act(async () => { relayTab.click(); });
 
       // Cold-pair mode is active by default: fill gvrelay1.* payload, pairing code, and device name
-      const payloadInput = findInputByAriaLabel(rootEl, 'Relay pairing payload');
-      const pairCodeInput = findInputByAriaLabel(rootEl, 'Relay pairing code');
-      const deviceNameInput = findInputByAriaLabel(rootEl, 'Relay device name');
+      const payloadInput = findInputByAriaLabel(rootEl, 'Relay code');
+      const pairCodeInput = findInputByAriaLabel(rootEl, 'Pairing code');
+      const deviceNameInput = findInputByAriaLabel(rootEl, 'Name of this device');
 
       await act(async () => {
         fireInputChange(payloadInput, encoded);
@@ -431,7 +431,6 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
       });
 
       const submitBtn = findButton(rootEl, (b) => b.getAttribute('data-testid') === 'relay-connect-submit', 'submit');
-      expect(submitBtn.textContent).toContain('Pair & Connect via Relay');
       expect(submitBtn.disabled).toBe(false);
 
       await act(async () => {
@@ -448,13 +447,13 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
       expect(relayConnections.length).toBe(1);
       expect(relayConnections[0]!.token).toBe('gvdev_minted_cold_relay_tok');
       expect(relayConnections[0]!.relay.rendezvousId).toBe(parsed.rendezvousId);
-      expect(rootEl.textContent).toContain('Paired via relay');
+      expect(rootEl.textContent).toContain('This device is paired');
     } finally {
       await act(async () => { root.unmount(); });
     }
   });
 
-  test('ConnectionGate Relay tab supports switching to Bearer Token mode and surfaces relay pairing errors cleanly', async () => {
+  test('ConnectionGate Relay tab says why a pairing failed, and connects with an access token', async () => {
     const { rootEl } = installMiniDom();
     const { encoded, parsed } = await makeValidRelayPayload();
     let redeemCount = 0;
@@ -462,7 +461,7 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
 
     const failingRedeem = async (): Promise<RelayedPairingRedeemResult> => {
       redeemCount += 1;
-      throw new Error('Relayed pairing failed (HTTP 401): Pairing code expired');
+      throw new Error('Pairing code expired');
     };
 
     const root = createRoot(toDomContainer(rootEl));
@@ -485,8 +484,8 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
       const relayTab = findButton(rootEl, (b) => b.textContent.trim() === 'Relay', 'Relay');
       await act(async () => { relayTab.click(); });
 
-      const payloadInput = findInputByAriaLabel(rootEl, 'Relay pairing payload');
-      const pairCodeInput = findInputByAriaLabel(rootEl, 'Relay pairing code');
+      const payloadInput = findInputByAriaLabel(rootEl, 'Relay code');
+      const pairCodeInput = findInputByAriaLabel(rootEl, 'Pairing code');
       expect(pairCodeInput.value).toBe('GVP-PREFILLED');
 
       await act(async () => { fireInputChange(payloadInput, encoded); });
@@ -498,18 +497,16 @@ describe('RelayPairForm & ConnectionGate cold-pair over relay UX', () => {
 
       expect(redeemCount).toBe(1);
       expect(relayConnections.length).toBe(0);
-      expect(rootEl.textContent).toContain('Relay pairing failed');
       expect(rootEl.textContent).toContain('Pairing code expired');
 
-      // Switch to Bearer Token mode -> connects directly with existing token without invoking redeemOverRelay
-      const tokenModeBtn = findButton(rootEl, (b) => b.getAttribute('data-testid') === 'relay-auth-token', 'Bearer Token');
+      // With an access token it connects directly, without invoking redeemOverRelay
+      const tokenModeBtn = findButton(rootEl, (b) => b.getAttribute('data-testid') === 'relay-auth-token', 'Access Token');
       await act(async () => { tokenModeBtn.click(); });
 
-      const tokenInput = findInputByAriaLabel(rootEl, 'Relay bearer token');
+      const tokenInput = findInputByAriaLabel(rootEl, 'Access token');
       await act(async () => { fireInputChange(tokenInput, 'gvdev_existing_token_77'); });
 
       const connectBtn = findButton(rootEl, (b) => b.getAttribute('data-testid') === 'relay-connect-submit', 'submit');
-      expect(connectBtn.textContent).toContain('Connect via Relay');
 
       await act(async () => {
         connectBtn.click();

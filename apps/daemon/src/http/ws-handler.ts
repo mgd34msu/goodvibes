@@ -6,10 +6,12 @@ import {
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   type RiskClass,
 } from '@goodvibes/contracts';
-import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
+import { isLongerThan, jsonOf } from '@goodvibes/contracts/long-json';
+import { waitingFolder, WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import { closeRunningBrowsers } from '@goodvibes/sandbox';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
-import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
+import { needsPasskey, PASSKEY_NOT_CHECKED, passkeyHolder, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import {
   authorizePrincipalSessionScope,
   getPrincipalRedactionContext,
@@ -67,6 +69,10 @@ export function createBunWebsocketHandler(
       if (!principal) {
         try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
         return;
+      }
+      // Whoever opens the app here has a browser running, or starts one now and then.
+      if (ws.data.kind !== 'preview-tunnel' && isOwnerPrincipal(principal) && !isWsDataRemoteNonLoopback(ws.data)) {
+        void closeRunningBrowsers(daemon.pty.usersTerminals());
       }
       const closeSocket = (code: number, reason: string): void => {
         try { ws.close(code, reason); } catch { /* already closed */ }
@@ -275,10 +281,12 @@ export function createBunWebsocketHandler(
         get readyState() {
           return ws.readyState;
         },
-      }, undefined, (count) => {
-        for (let i = 0; i < count; i += 1) {
-          auth.incrementWsEventsDropped();
-        }
+      }, {
+        folder: waitingFolder(daemon.dataDir),
+        onDropped: (count) => {
+          for (let i = 0; i < count; i += 1) auth.incrementWsEventsDropped();
+        },
+        onRoom: () => ws.data.handlers?.onRoom(),
       });
       ws.data.outbox = outbox;
       auth.activeWsOutboxes.add(outbox);
@@ -317,7 +325,8 @@ export function createBunWebsocketHandler(
         auth.activeDeviceWsEntries.add(deviceWsEntry);
         const remoteSignalId = `ws_${principal.deviceId}_${randomUUID().slice(0, 8)}`;
         ws.data.remotePowerSignalId = remoteSignalId;
-        const remoteReason = `Remote device session: ${principal.deviceId}`;
+        const deviceName = live.remoteAccessService?.getDevice(principal.deviceId)?.name;
+        const remoteReason = `Connected: ${deviceName ?? (peerWs ? 'a linked computer' : 'one of your devices')}`;
         activeRemotePowerIds.set(remoteSignalId, remoteReason);
         if (live.powerManager) {
           void live.powerManager.setWorkSignal({
@@ -424,8 +433,8 @@ export function createBunWebsocketHandler(
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             }];
           }
-          const payloads = outFrames.map((outFrame) => JSON.stringify(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
-          if (payloads.some(({ length }) => length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS)) return WS_FRAME_TOO_LARGE;
+          const payloads = outFrames.map((outFrame) => jsonOf(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
+          if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
           for (const payload of payloads) outbox.send(payload);
           return true;
         },
@@ -445,6 +454,7 @@ export function createBunWebsocketHandler(
               },
             }
           : {}),
+        hasRoom: () => outbox.hasRoom(),
         close: () => {
           detachAndClose(4003, 'Device revoked');
         },
@@ -532,7 +542,6 @@ export function createBunWebsocketHandler(
           if (authzDenied) {
             return { code: 'FORBIDDEN', message: authzDenied, status: 403 };
           }
-          const transportLabel = wsIsRelayed ? 'relayed mutations' : 'remote mutations';
           if (!live.remoteAccessService) {
             const guidance = describeStepUpRefusal('no-credentials-registered');
             return {
@@ -540,7 +549,7 @@ export function createBunWebsocketHandler(
               refusalCode: 'no-credentials-registered',
               nextAction: guidance.nextAction,
               next: guidance.next,
-              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+              message: PASSKEYS_ARE_OFF,
               status: 428,
             };
           }
@@ -581,7 +590,7 @@ export function createBunWebsocketHandler(
               detachAndClose(1001, 'Daemon shutting down');
               return { code: 'SERVICE_UNAVAILABLE', message: 'Daemon shutting down', status: 503 };
             }
-            return { code: 'STEP_UP_REQUIRED', message: 'Step-up verification failed.', status: 428 };
+            return { code: 'STEP_UP_REQUIRED', message: PASSKEY_NOT_CHECKED, status: 428 };
           }
           const postCheckFailure = checkWsSessionAndRelayAlive();
           if (postCheckFailure) {
@@ -619,7 +628,7 @@ export function createBunWebsocketHandler(
               code: 'STEP_UP_REQUIRED',
               refusalCode: 'no-credentials-registered',
               ...describeStepUpRefusal('no-credentials-registered'),
-              message: `Step-up is required for ${transportLabel}, but mod-remote-access is disabled.`,
+              message: PASSKEYS_ARE_OFF,
               status: 428,
             };
           }
@@ -630,7 +639,7 @@ export function createBunWebsocketHandler(
                 code: 'STEP_UP_REQUIRED',
                 refusalCode: 'binding-mismatch',
                 ...describeStepUpRefusal('binding-mismatch'),
-                message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+                message: RELAY_KEY_IS_NEW,
                 status: 428,
               };
             }

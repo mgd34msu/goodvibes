@@ -1081,7 +1081,7 @@ describe('mod-remote-access', () => {
       await expect(mintRpc.handler({
         deviceId: device.id,
         name: 'Missing Relay URL',
-      })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
+      })).rejects.toThrow(/No relay is set up yet/);
       mod.dispose?.();
     } finally {
       db.close();

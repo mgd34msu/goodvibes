@@ -126,7 +126,7 @@ describe('R425 /delegate cluster placement & /trust /untrust slash commands', ()
       { method: 'workspace.trust.set', params: { path: '/workspace/repo', trusted: false } },
       { method: 'workspace.trust.set', params: { path: '/other/dir', trusted: false } },
     ]);
-    expect(output()).toContain('Trusted workspace: /workspace/repo');
-    expect(output()).toContain('Untrusted workspace: /other/dir');
+    expect(output()).toContain('GoodVibes trusts this folder now: /workspace/repo');
+    expect(output()).toContain("GoodVibes doesn't trust this folder any more: /other/dir");
   });
 });

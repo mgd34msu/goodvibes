@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { KEEPS_NO_KEYS, type ModuleContext, type SecretChanges } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -16,7 +16,7 @@ import {
 import { notAmong, sinceThere } from './arrived.ts';
 import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
 import type { Route, Sent } from './outgoing.ts';
-import { movedText, refusalOf, serviceName } from './refusals.ts';
+import { movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
@@ -32,7 +32,7 @@ export function isExtendedChannelKind(kind: string): kind is ExtendedChannelKind
 
 export interface ExtendedChannelSecretStorePort {
   get(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  setAll(changes: SecretChanges): void;
 }
 
 export interface ExtendedChannel {
@@ -52,7 +52,8 @@ export interface ExtendedChannel {
 
 const MATRIX_ROOM_ID_RE = /^![A-Za-z0-9._~+-]+:[A-Za-z0-9.-]+(?::\d{1,5})?$/;
 const MATTERMOST_CHANNEL_ID_RE = /^[a-z0-9]{16,64}$/i;
-const IRC_CHANNEL_RE = /^[#&][A-Za-z0-9._-]{1,128}$/;
+/** Everything but a space and a comma, which end a name in the commands to the server. */
+const IRC_CHANNEL_RE = /^[#&][^\s,]{1,199}$/u;
 const IRC_NICK_RE = /^[A-Za-z_][A-Za-z0-9_[\]\\`^{}|-]{0,31}$/;
 const IRC_CONTROL_RE = /[\r\n\0\x01-\x1f\x7f]/;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
@@ -83,10 +84,14 @@ const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(tex
 
 function assertNoIrcControlChars(value: string, label: string): string {
   if (IRC_CONTROL_RE.test(value)) {
-    throw new Error(`IRC ${label} contains forbidden CRLF or control characters`);
+    throw new Error(`The IRC ${label} has a line break or a control character in it.`);
   }
   return value;
 }
+
+const withoutPassword = (what: string): string => `The address of ${what} has a name or password in it. Leave them out, and enter the password beside it.`;
+const notReachedFromHere = (host: string): string => `GoodVibes does not go to ${host || 'an address without a server'}: it is on this computer or in its own network.`;
+const notUnencrypted = (host: string): string => `${host} is on the internet, so its address has to begin with https://.`;
 
 export interface ParsedIrcTarget {
   readonly host: string;
@@ -105,27 +110,27 @@ export function parsePinnedIrcServerOrigin(rawUrl: string): ParsedPinnedIrcOrigi
   assertNoIrcControlChars(rawUrl, 'server URL');
   const trimmed = rawUrl.trim();
   if (!/^ircs:\/\//i.test(trimmed)) {
-    throw new Error('IRC pinned server URL must use TLS ircs://<host>[:port] (cleartext irc:// is refused)');
+    throw new Error('The IRC server is written as ircs:// and its name, such as ircs://irc.libera.chat. Without encryption (irc://) GoodVibes does not connect.');
   }
   let parsed: URL;
   try {
     parsed = new URL(`https://${trimmed.slice('ircs://'.length)}`);
   } catch {
-    throw new Error('Invalid IRC pinned server URL: expected ircs://<host>[:port]');
+    throw new Error('That is no address of an IRC server. Write it like ircs://irc.libera.chat.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Refused IRC server URL with embedded credentials; store IRC_PASSWORD in the encrypted vault');
+    throw new Error(withoutPassword('the IRC server'));
   }
   if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
-    throw new Error('Invalid IRC pinned server URL: specify only ircs://<host>[:port] without path, query, or fragment');
+    throw new Error('Write only the server here, such as ircs://irc.libera.chat, without a channel.');
   }
   const host = parsed.hostname.toLowerCase();
   if (!host || isRestrictedHost(host) || isCloudMetadataHost(host)) {
-    throw new Error(`Blocked restricted IRC server host: ${host || '(empty)'}`);
+    throw new Error(notReachedFromHere(host));
   }
   const port = parsed.port ? Number(parsed.port) : 6697;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid IRC TLS port: ${parsed.port}`);
+    throw new Error(`${parsed.port} is no port. Ports go from 1 to 65535.`);
   }
   return { host, port, canonicalOrigin: `ircs://${host}:${port}` };
 }
@@ -134,41 +139,42 @@ export function parseIrcTarget(rawTarget: string): ParsedIrcTarget {
   assertNoIrcControlChars(rawTarget, 'target');
   const trimmed = rawTarget.trim();
   if (!/^ircs:\/\//i.test(trimmed)) {
-    throw new Error('IRC channel target must use TLS ircs://<host>[:port]/<channel> (cleartext irc:// is refused)');
+    throw new Error('The IRC channel is written as ircs://, the server and the channel, such as ircs://irc.libera.chat/#mychannel. Without encryption (irc://) GoodVibes does not connect.');
   }
   let parsed: URL;
   try {
-    // Parse with https:// scheme surrogate so standard URL host/port/pathname/query parsing applies consistently
-    parsed = new URL(`https://${trimmed.slice('ircs://'.length)}`);
+    // Parse with https:// scheme surrogate so standard URL host/port/pathname/query parsing applies consistently.
+    // A # begins the name of a channel here and nothing else.
+    parsed = new URL(`https://${trimmed.slice('ircs://'.length).replaceAll('#', '%23')}`);
   } catch {
-    throw new Error('Invalid IRC target URL: expected ircs://<host>[:port]/<channel>');
+    throw new Error('That is no address of an IRC channel. Write it like ircs://irc.libera.chat/#mychannel.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Refused IRC URL with embedded credentials; store IRC_PASSWORD in the encrypted vault');
+    throw new Error(withoutPassword('the IRC channel'));
   }
   const host = parsed.hostname.toLowerCase();
   if (!host || isRestrictedHost(host) || isCloudMetadataHost(host)) {
-    throw new Error(`Blocked restricted IRC host: ${host || '(empty)'}`);
+    throw new Error(notReachedFromHere(host));
   }
   const port = parsed.port ? Number(parsed.port) : 6697;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid IRC TLS port: ${parsed.port}`);
+    throw new Error(`${parsed.port} is no port. Ports go from 1 to 65535.`);
   }
   let rawChannel: string;
   try {
     rawChannel = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
   } catch {
-    throw new Error('Invalid percent-encoding in IRC channel target');
+    throw new Error('The name of the IRC channel can\'t be read. A % in it is written as %25.');
   }
   assertNoIrcControlChars(rawChannel, 'channel');
   const channel = rawChannel.startsWith('#') || rawChannel.startsWith('&') ? rawChannel : `#${rawChannel}`;
   if (!IRC_CHANNEL_RE.test(channel)) {
-    throw new Error('Invalid IRC channel in target: expected #<channel> with [A-Za-z0-9._-]');
+    throw new Error('Write the IRC channel behind the server, such as ircs://irc.libera.chat/#mychannel. Its name has no spaces or commas.');
   }
   const rawNick = parsed.searchParams.get('nick') ?? 'goodvibes';
   assertNoIrcControlChars(rawNick, 'nick');
   if (!IRC_NICK_RE.test(rawNick)) {
-    throw new Error('Invalid IRC nick in target');
+    throw new Error(`"${rawNick}" can't be a name on IRC.`);
   }
   return { host, port, channel, nick: rawNick };
 }
@@ -177,23 +183,23 @@ export function parseMatrixTarget(rawTarget: string): { readonly homeserverUrl: 
   const trimmed = rawTarget.trim();
   const sepIdx = trimmed.indexOf('|');
   if (sepIdx === -1) {
-    throw new Error('Matrix channel target must be "<homeserverHttpsUrl>|<roomId>" (e.g. "https://matrix.example.org|!room:matrix.example.org")');
+    throw new Error('A Matrix channel is written as the server, a | and the ID of the room, such as https://matrix.example.org|!room:matrix.example.org.');
   }
   const rawBase = trimmed.slice(0, sepIdx).trim();
   const roomId = trimmed.slice(sepIdx + 1).trim();
   if (/[\r\n\0]/.test(rawBase) || /[\r\n\0]/.test(roomId)) {
-    throw new Error('Matrix channel target contains invalid control characters');
+    throw new Error('The Matrix channel has a line break in it.');
   }
   const safeBase = assertSafeServiceBaseUrl(rawBase, 'Matrix homeserver');
   const parsed = new URL(safeBase);
   if (parsed.protocol === 'http:') {
     const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
     if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-      throw new Error(`Refusing Matrix cleartext http:// to public host "${parsed.hostname}"; use https://`);
+      throw new Error(notUnencrypted(parsed.hostname));
     }
   }
   if (!MATRIX_ROOM_ID_RE.test(roomId)) {
-    throw new Error('Invalid Matrix roomId: expected "!roomId:server.name"');
+    throw new Error('The ID of a Matrix room looks like !room:matrix.example.org. It stands in the settings of the room.');
   }
   return { homeserverUrl: `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`, roomId };
 }
@@ -203,7 +209,7 @@ export function parseMattermostTarget(
 ): { readonly mode: 'api'; readonly baseUrl: string; readonly channelId: string } | { readonly mode: 'webhook'; readonly webhookUrl: string } {
   const trimmed = rawTarget.trim();
   if (/[\r\n\0]/.test(trimmed)) {
-    throw new Error('Mattermost channel target contains invalid control characters');
+    throw new Error('The Mattermost channel has a line break in it.');
   }
   const sepIdx = trimmed.indexOf('|');
   if (sepIdx !== -1) {
@@ -214,11 +220,11 @@ export function parseMattermostTarget(
     if (parsed.protocol === 'http:') {
       const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
       if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-        throw new Error(`Refusing Mattermost cleartext http:// to public host "${parsed.hostname}"; use https://`);
+        throw new Error(notUnencrypted(parsed.hostname));
       }
     }
     if (!MATTERMOST_CHANNEL_ID_RE.test(channelId)) {
-      throw new Error('Invalid Mattermost channelId: expected 16-64 alphanumeric characters');
+      throw new Error('The ID of a Mattermost channel has 16 to 64 letters and digits. It stands in the information about the channel.');
     }
     return { mode: 'api', baseUrl: `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`, channelId };
   }
@@ -231,7 +237,7 @@ export function validateExtendedChannelTarget(
   rawTarget: string,
 ): string {
   const trimmed = rawTarget.trim();
-  if (!trimmed) throw new Error('Channel target cannot be empty');
+  if (!trimmed) throw new Error('Say which channel it is.');
   if (kind === 'matrix') {
     const parsed = parseMatrixTarget(trimmed);
     return `${parsed.homeserverUrl}|${parsed.roomId}`;
@@ -368,10 +374,11 @@ async function resolveTieredTokenAndOrigin(
   return { token, pinnedOriginUrl, fromVault: false };
 }
 
-const serverMissing = (what: string, key: string): Error =>
-  new Error(
-    `The ${what} is only sent to its own server, and no server is saved for it. Save the server's address in the web app under Places, Channels, Extended Channels, or as the secret ${key}.`,
-  );
+/** `name` is the one it is saved under. */
+export const noTokenSaved = (service: string, name: string): Error => new Error(noneSaved(`token for ${service}`, name));
+
+const serverMissing = (what: string): Error =>
+  new Error(`The ${what} is only sent to its own server, and no server is saved for it. Enter the server where you entered the ${what}.`);
 
 const otherServer = (what: string, own: string, target: string): Error =>
   new Error(`The ${what} belongs to ${own}, so it was not sent to ${target}. Change the address of this channel or the server that is saved for it.`);
@@ -381,9 +388,8 @@ function assertServiceOriginPinned(
   configuredOriginUrl: string | undefined,
   label: string,
   what: string,
-  key: string,
 ): void {
-  if (!configuredOriginUrl) throw serverMissing(what, key);
+  if (!configuredOriginUrl) throw serverMissing(what);
   const safeConfigured = assertSafeServiceBaseUrl(configuredOriginUrl, `${label} pinned origin`);
   const configuredParsed = new URL(safeConfigured);
   const targetParsed = new URL(targetBaseUrl);
@@ -413,7 +419,7 @@ async function executePinnedServiceRequest(opts: {
       ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
       : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
     if (!isPrivateTarget) {
-      throw new Error(`Refusing ${opts.label} token over cleartext http:// to public host "${dest.url.hostname}"; use https://`);
+      throw new Error(notUnencrypted(dest.url.hostname));
     }
   }
   const fullUrl = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}${opts.path}`);
@@ -445,8 +451,8 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
       'MATRIX_HOMESERVER_URL',
     );
     ctx.addErrorSecret(accessToken);
-    if (!accessToken) throw new Error('MATRIX_ACCESS_TOKEN is missing');
-    assertServiceOriginPinned(homeserverUrl, pinnedOriginUrl, 'Matrix homeserver', 'Matrix token', 'MATRIX_HOMESERVER_URL');
+    if (!accessToken) throw noTokenSaved('Matrix', 'MATRIX_ACCESS_TOKEN');
+    assertServiceOriginPinned(homeserverUrl, pinnedOriginUrl, 'Matrix homeserver', 'Matrix token');
     const ask = (method: 'GET' | 'PUT', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
       method,
       baseUrl: homeserverUrl,
@@ -516,8 +522,8 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
         'MATTERMOST_SERVER_URL',
       );
       ctx.addErrorSecret(token);
-      if (!token) throw new Error('MATTERMOST_TOKEN is missing');
-      assertServiceOriginPinned(parsed.baseUrl, pinnedOriginUrl, 'Mattermost server', 'Mattermost token', 'MATTERMOST_SERVER_URL');
+      if (!token) throw noTokenSaved('Mattermost', 'MATTERMOST_TOKEN');
+      assertServiceOriginPinned(parsed.baseUrl, pinnedOriginUrl, 'Mattermost server', 'Mattermost token');
       const ask = (method: 'GET' | 'POST', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
         method,
         baseUrl: parsed.baseUrl,
@@ -566,7 +572,7 @@ export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
   ctx.addErrorSecret(password);
   if (password !== undefined) {
     assertNoIrcControlChars(password, 'password');
-    if (!pinnedIrcOriginUrl) throw serverMissing('IRC password', 'IRC_SERVER_URL');
+    if (!pinnedIrcOriginUrl) throw serverMissing('IRC password');
     const pinnedIrc = parsePinnedIrcServerOrigin(pinnedIrcOriginUrl);
     if (parsedIrc.host !== pinnedIrc.host || parsedIrc.port !== pinnedIrc.port) {
       throw otherServer('IRC password', pinnedIrc.canonicalOrigin, `ircs://${parsedIrc.host}:${parsedIrc.port}`);
@@ -614,6 +620,11 @@ export interface ConfigureExtendedChannelsInput {
   readonly mattermostWebhookSecret?: string | undefined;
   readonly ircPassword?: string | undefined;
   readonly ircServerUrl?: string | undefined;
+  readonly ntfyAccessToken?: string | undefined;
+  readonly ntfyServerUrl?: string | undefined;
+  readonly whatsappAccessToken?: string | undefined;
+  readonly whatsappAppSecret?: string | undefined;
+  readonly whatsappVerifyToken?: string | undefined;
 }
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string): string {
@@ -622,7 +633,7 @@ function validatePinnedServiceOrigin(rawUrl: string, label: string): string {
   if (parsed.protocol === 'http:') {
     const isIpLiteral = /^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(':');
     if (isIpLiteral && (!isRestrictedHost(parsed.hostname) || isCloudMetadataHost(parsed.hostname))) {
-      throw new Error(`Refusing ${label} cleartext http:// to public host "${parsed.hostname}"; use https://`);
+      throw new Error(notUnencrypted(parsed.hostname));
     }
   }
   return parsed.origin;
@@ -632,63 +643,36 @@ export function configureExtendedChannelCredentials(
   secretStore: ExtendedChannelSecretStorePort,
   input: ConfigureExtendedChannelsInput,
 ): { readonly updatedKeys: readonly string[] } {
-  const updatedKeys: string[] = [];
-  const checkClean = (val: string, key: string): string => {
-    if (/[\r\n\0]/.test(val)) throw new Error(`${key} contains invalid control characters`);
-    const trimmed = val.trim();
-    if (!trimmed) throw new Error(`${key} cannot be empty`);
-    return trimmed;
+  const toSave = new Map<string, string>();
+  const take = (key: string, what: string, typed: string | undefined, read: (clean: string) => string = (clean) => clean): void => {
+    if (typed === undefined) return;
+    if (/[\r\n\0]/.test(typed)) throw new Error(`The ${what} has a line break in it.`);
+    const clean = typed.trim();
+    if (!clean) throw new Error(`The ${what} is empty.`);
+    toSave.set(key, read(clean));
   };
-  if (input.matrixAccessToken !== undefined) {
-    secretStore.set('MATRIX_ACCESS_TOKEN', checkClean(input.matrixAccessToken, 'MATRIX_ACCESS_TOKEN'), 'daemon-needed');
-    updatedKeys.push('MATRIX_ACCESS_TOKEN');
-  }
-  if (input.matrixHomeserverUrl !== undefined) {
-    const safeOrigin = validatePinnedServiceOrigin(checkClean(input.matrixHomeserverUrl, 'MATRIX_HOMESERVER_URL'), 'Matrix homeserver');
-    secretStore.set('channels.target.origin:matrix', safeOrigin, 'daemon-needed');
-    updatedKeys.push('channels.target.origin:matrix');
-  }
-  if (input.teamsBotToken !== undefined) {
-    secretStore.set('TEAMS_BOT_TOKEN', checkClean(input.teamsBotToken, 'TEAMS_BOT_TOKEN'), 'daemon-needed');
-    updatedKeys.push('TEAMS_BOT_TOKEN');
-  }
-  if (input.teamsServiceUrl !== undefined) {
-    const safeOrigin = assertSafePublicHttpsUrl(checkClean(input.teamsServiceUrl, 'TEAMS_SERVICE_URL')).origin;
-    secretStore.set('channels.target.origin:teams', safeOrigin, 'daemon-needed');
-    updatedKeys.push('channels.target.origin:teams');
-  }
-  if (input.teamsWebhookSecret !== undefined) {
-    secretStore.set('TEAMS_WEBHOOK_SECRET', checkClean(input.teamsWebhookSecret, 'TEAMS_WEBHOOK_SECRET'), 'daemon-needed');
-    updatedKeys.push('TEAMS_WEBHOOK_SECRET');
-  }
-  if (input.mattermostToken !== undefined) {
-    secretStore.set('MATTERMOST_TOKEN', checkClean(input.mattermostToken, 'MATTERMOST_TOKEN'), 'daemon-needed');
-    updatedKeys.push('MATTERMOST_TOKEN');
-  }
-  if (input.mattermostServerUrl !== undefined) {
-    const safeOrigin = validatePinnedServiceOrigin(checkClean(input.mattermostServerUrl, 'MATTERMOST_SERVER_URL'), 'Mattermost server');
-    secretStore.set('channels.target.origin:mattermost', safeOrigin, 'daemon-needed');
-    updatedKeys.push('channels.target.origin:mattermost');
-  }
-  if (input.mattermostWebhookSecret !== undefined) {
-    secretStore.set('MATTERMOST_WEBHOOK_SECRET', checkClean(input.mattermostWebhookSecret, 'MATTERMOST_WEBHOOK_SECRET'), 'daemon-needed');
-    updatedKeys.push('MATTERMOST_WEBHOOK_SECRET');
-  }
-  if (input.ircPassword !== undefined) {
-    const cleanPass = assertNoIrcControlChars(checkClean(input.ircPassword, 'IRC_PASSWORD'), 'password');
-    secretStore.set('IRC_PASSWORD', cleanPass, 'daemon-needed');
-    updatedKeys.push('IRC_PASSWORD');
-  }
-  if (input.ircServerUrl !== undefined) {
-    const pinned = parsePinnedIrcServerOrigin(checkClean(input.ircServerUrl, 'IRC_SERVER_URL'));
-    secretStore.set(IRC_ORIGIN_SECRET_KEY, pinned.canonicalOrigin, 'daemon-needed');
-    updatedKeys.push(IRC_ORIGIN_SECRET_KEY);
-  }
-  return { updatedKeys };
+  take('MATRIX_ACCESS_TOKEN', 'token for Matrix', input.matrixAccessToken);
+  take(MATRIX_ORIGIN_SECRET_KEY, 'Matrix server', input.matrixHomeserverUrl, (url) => validatePinnedServiceOrigin(url, 'Matrix homeserver'));
+  take('TEAMS_BOT_TOKEN', 'token for Teams', input.teamsBotToken);
+  take(TEAMS_ORIGIN_SECRET_KEY, 'Teams server', input.teamsServiceUrl, (url) => assertSafePublicHttpsUrl(url).origin);
+  take('TEAMS_WEBHOOK_SECRET', 'secret for Teams', input.teamsWebhookSecret);
+  take('MATTERMOST_TOKEN', 'token for Mattermost', input.mattermostToken);
+  take(MATTERMOST_ORIGIN_SECRET_KEY, 'Mattermost server', input.mattermostServerUrl, (url) => validatePinnedServiceOrigin(url, 'Mattermost server'));
+  take('MATTERMOST_WEBHOOK_SECRET', 'secret for Mattermost', input.mattermostWebhookSecret);
+  take('IRC_PASSWORD', 'password for IRC', input.ircPassword, (password) => assertNoIrcControlChars(password, 'password'));
+  take(IRC_ORIGIN_SECRET_KEY, 'IRC server', input.ircServerUrl, (url) => parsePinnedIrcServerOrigin(url).canonicalOrigin);
+  take('NTFY_ACCESS_TOKEN', 'token for ntfy', input.ntfyAccessToken);
+  take('NTFY_SERVER_URL', 'ntfy server', input.ntfyServerUrl, (url) => validatePinnedServiceOrigin(url, 'ntfy server'));
+  take('WHATSAPP_ACCESS_TOKEN', 'token for WhatsApp', input.whatsappAccessToken);
+  take('WHATSAPP_APP_SECRET', 'app secret for WhatsApp', input.whatsappAppSecret);
+  take('WHATSAPP_VERIFY_TOKEN', 'verify token for WhatsApp', input.whatsappVerifyToken);
+  // All at once, so that a new token never stands beside the former server.
+  secretStore.setAll(Object.fromEntries(toSave));
+  return { updatedKeys: [...toSave.keys()] };
 }
 
 export interface RegisterExtendedChannelRpcDeps {
-  readonly assertOwnerSession: (method: string, sessionId?: string) => string | undefined;
+  readonly assertOwnerSession: (sessionId?: string) => string | undefined;
   readonly secretStore?: ExtendedChannelSecretStorePort | undefined;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
 }
@@ -700,7 +684,7 @@ export function registerExtendedChannelRpcs(
   ctx.registerRpc({
     method: 'channels.extended.configure',
     riskClass: 'admin',
-    description: 'Persist credentials and pinned server origins for Matrix, Teams, Mattermost, or IRC channels into the encrypted vault',
+    description: 'Save the sign-in and the server for Matrix, Teams, Mattermost, IRC or ntfy, or the keys for WhatsApp',
     inputSchema: z.object({
       matrixAccessToken: z.string().min(1).max(4_096).optional(),
       matrixHomeserverUrl: z.string().min(1).max(2_048).optional(),
@@ -712,12 +696,17 @@ export function registerExtendedChannelRpcs(
       mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
       ircServerUrl: z.string().min(1).max(2_048).optional(),
+      ntfyAccessToken: z.string().min(1).max(4_096).optional(),
+      ntfyServerUrl: z.string().min(1).max(2_048).optional(),
+      whatsappAccessToken: z.string().min(1).max(4_096).optional(),
+      whatsappAppSecret: z.string().min(1).max(4_096).optional(),
+      whatsappVerifyToken: z.string().min(1).max(4_096).optional(),
       sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.extended.configure', p.sessionId);
+      deps.assertOwnerSession(p.sessionId);
       if (!deps.secretStore) {
-        throw new Error('Vault secretStore is required to persist extended channel credentials');
+        throw new Error(KEEPS_NO_KEYS);
       }
       return configureExtendedChannelCredentials(deps.secretStore, p);
     },
@@ -732,7 +721,7 @@ export function registerExtendedChannelRpcs(
       authorizationHeader: z.string().min(1),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.teams.verifyWebhook');
+      deps.assertOwnerSession();
       const secret = await deps.lookupSecretAsync('TEAMS_WEBHOOK_SECRET');
       if (!secret) return { valid: false };
       return { valid: verifyTeamsWebhookSignature(secret, p.rawBody, p.authorizationHeader) };
@@ -749,7 +738,7 @@ export function registerExtendedChannelRpcs(
       token: z.string().optional(),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.mattermost.verifyWebhook');
+      deps.assertOwnerSession();
       const secret = await deps.lookupSecretAsync('MATTERMOST_WEBHOOK_SECRET');
       if (!secret) return { valid: false };
       return {

@@ -3,10 +3,11 @@ import { join } from 'node:path';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
+import { wrapJoinOf, type CopySource, type Line, type TerminalBuffer } from './cell-grid.ts';
+import { TranscriptRows } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { cutAt, firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
@@ -23,6 +24,10 @@ export interface NormalizedSelection {
   readonly start: SelectionPoint;
   readonly end: SelectionPoint;
 }
+
+/** A place in the transcript, after the rows from `from` on have got other numbers. */
+export const movedPoint = (point: SelectionPoint | null, from: number, by: number): SelectionPoint | null =>
+  (point && point.row >= from ? { ...point, row: Math.max(0, point.row + by) } : point);
 
 export class SelectionManager {
   private anchor: SelectionPoint | null = null;
@@ -80,6 +85,12 @@ export class SelectionManager {
     if (!this.anchor) this.anchor = from;
     this.focus = to;
     this.dragging = false;
+  }
+
+  /** The rows from this one on have numbers by so much higher now. */
+  moveRows(from: number, by: number): void {
+    this.anchor = movedPoint(this.anchor, from, by);
+    this.focus = movedPoint(this.focus, from, by);
   }
 
   getNormalized(): NormalizedSelection | null {
@@ -155,84 +166,130 @@ export class SelectionManager {
   }
 
   /**
-   * Extract clean selected plain text from `history`, stripping all layout `chrome` cells
-   * and rejoining soft-wrapped rows via `wrapJoin` while preserving `verbatim` code indentation.
+   * The selected text of `history` without what is only layout. Reading many rows leaves room for other work in
+   * between, and ends without a text when `signal` says so.
    */
-  getSelectedText(history: readonly Line[]): string {
+  async getSelectedText(history: readonly Line[] | TranscriptRows, signal?: AbortSignal): Promise<string> {
     const norm = this.getNormalized();
     if (!norm || history.length === 0) return '';
     const startRow = Math.max(0, Math.min(history.length - 1, norm.start.row));
     const endRow = Math.max(0, Math.min(history.length - 1, norm.end.row));
     if (startRow === endRow && norm.start.col === norm.end.col) return '';
+    const portions = history instanceof TranscriptRows ? history.between(startRow, endRow) : [history.slice(startRow, endRow + 1)];
 
-    const outLines: string[] = [];
-    let prevVerbatim = false;
-    let prevCopyAs: CopySource | undefined;
-
-    for (let r = startRow; r <= endRow; r += 1) {
-      const line = history[r];
-      if (!line || line.length === 0) continue;
-      // Skip rows made exclusively of layout chrome (code-block frames, borders)
-      if (line.every((c) => c.chrome === true)) continue;
-
-      let colStart = r === startRow ? Math.max(0, norm.start.col) : 0;
-      const colEnd = r === endRow ? Math.min(line.length, norm.end.col) : line.length;
-      // A drag over several rows takes whole table rows: their cells wrap side by side, so screen rows would mix them.
-      const copyAs = startRow === endRow ? undefined : line[0]?.copyAs;
-      if (copyAs) {
-        if (copyAs !== prevCopyAs && line.some((c, at) => at >= colStart && at < colEnd && c.chrome !== true)) {
-          outLines.push(copyAs.text);
-          prevCopyAs = copyAs;
-        }
-        prevVerbatim = false;
-        continue;
-      }
-      if (colStart > 0 && colStart < colEnd && line[colStart]?.char === '') {
-        const prev = line[colStart - 1];
-        if (prev && prev.chrome !== true && prev.char !== '' && getDisplayWidth(prev.char) > 1) {
-          colStart -= 1;
-        }
-      }
-      let raw = '';
-      for (let c = colStart; c < colEnd; c += 1) {
-        const cell = line[c]!;
-        if (cell.chrome === true || cell.char === '') continue;
-        raw += cell.char;
-      }
-
-      const head = line[0];
-      const firstContent = line.find((c) => c.chrome !== true);
-      const isVerbatim = head?.verbatim === true || firstContent?.verbatim === true;
-      const wrapJoin = head?.wrapJoin ?? firstContent?.wrapJoin;
-      const nextLine = r < endRow ? history[r + 1] : undefined;
-      const nextFirstContent = nextLine?.find((c) => c.chrome !== true);
-      const nextContinuesRaw = (nextLine?.[0]?.wrapJoin ?? nextFirstContent?.wrapJoin) === '';
-
-      if (r > startRow && wrapJoin !== undefined && outLines.length > 0) {
-        const prev = outLines[outLines.length - 1]!;
-        if (wrapJoin === '') {
-          const joined = `${prev}${raw}`;
-          outLines[outLines.length - 1] = nextContinuesRaw ? joined : joined.trimEnd();
-        } else {
-          outLines[outLines.length - 1] =
-            prevVerbatim && isVerbatim
-              ? `${prev}${wrapJoin}${raw}`
-              : `${prev.trimEnd()}${wrapJoin}${raw.trimStart()}`;
-        }
-      } else if (nextContinuesRaw) {
-        outLines.push(isVerbatim ? raw : raw.trimStart());
-      } else {
-        const cleaned = isVerbatim ? raw.trimEnd() : raw.trim();
-        outLines.push(cleaned);
-      }
-      prevVerbatim = isVerbatim;
+    const text = new SelectedText(startRow === endRow);
+    let row = startRow;
+    let line: Line | undefined;
+    const take = (next?: Line): void => {
+      if (line) text.add(line, row === startRow ? Math.max(0, norm.start.col) : 0, row === endRow ? norm.end.col : line.length, next);
+      if (line) row += 1;
+      line = next;
+    };
+    let since = performance.now();
+    for (const lines of portions) {
+      for (const next of lines) take(next);
+      if (performance.now() - since < READS_FOR_MS) continue;
+      await new Promise((resolve) => { setImmediate(resolve); });
+      if (signal?.aborted) return '';
+      since = performance.now();
     }
-
-    return outLines.join('\n').replace(/^\n+/, '').trimEnd();
+    take();
+    return text.whole();
   }
 }
 
-export type CopyOutcome = 'copied' | 'sent' | 'failed';
+/** So long the window can wait while many rows are read. */
+const READS_FOR_MS = 8;
+
+/** Puts selected rows together again as the text they show: lines that were wrapped are whole, and table rows are there once. */
+class SelectedText {
+  private readonly lines: string[] = [];
+  /** The line that is being put together. */
+  private parts: string[] | undefined;
+  private wasVerbatim = false;
+  private copiedAs: CopySource | undefined;
+
+  constructor(private readonly isOneRow: boolean) {}
+
+  add(line: Line, from: number, to: number, next: Line | undefined): void {
+    // Rows of nothing but frames and borders
+    if (line.every((c) => c.chrome === true)) return;
+    let colStart = from;
+    const colEnd = Math.min(line.length, to);
+    // A drag over several rows takes whole table rows: their cells wrap side by side, so screen rows would mix them.
+    const copyAs = this.isOneRow ? undefined : line[0]?.copyAs;
+    if (copyAs) {
+      if (copyAs !== this.copiedAs && line.some((c, at) => at >= colStart && at < colEnd && c.chrome !== true)) {
+        this.begin(copyAs.text);
+        this.copiedAs = copyAs;
+      }
+      this.wasVerbatim = false;
+      return;
+    }
+    if (colStart > 0 && colStart < colEnd && line[colStart]?.char === '') {
+      const prev = line[colStart - 1];
+      if (prev && prev.chrome !== true && prev.char !== '' && getDisplayWidth(prev.char) > 1) colStart -= 1;
+    }
+    let raw = '';
+    for (let c = colStart; c < colEnd; c += 1) {
+      const cell = line[c]!;
+      if (cell.chrome !== true) raw += cell.char;
+    }
+    const isVerbatim = line[0]?.verbatim === true || line.find((c) => c.chrome !== true)?.verbatim === true;
+    const between = wrapJoinOf(line);
+    const goesOn = wrapJoinOf(next) === '';
+    if (between !== undefined && this.parts) {
+      if (between !== '' && !(this.wasVerbatim && isVerbatim)) {
+        this.trimEnd();
+        raw = raw.trimStart();
+      }
+      this.parts.push(between, raw);
+      if (between === '' && !goesOn) this.trimEnd();
+    } else {
+      const text = isVerbatim ? raw : raw.trimStart();
+      this.begin(goesOn ? text : text.trimEnd());
+    }
+    this.wasVerbatim = isVerbatim;
+  }
+
+  private begin(text: string): void {
+    this.close();
+    this.parts = [text];
+  }
+
+  private close(): void {
+    if (this.parts) this.lines.push(this.parts.join(''));
+    this.parts = undefined;
+  }
+
+  /** Only the last parts are looked at: a line of many megabytes would take very long to go through for each of its rows. */
+  private trimEnd(): void {
+    const { parts } = this;
+    while (parts && parts.length > 0) {
+      const last = parts.pop()!.trimEnd();
+      if (last === '' && parts.length > 0) continue;
+      parts.push(last);
+      return;
+    }
+  }
+
+  whole(): string {
+    this.close();
+    return this.lines.join('\n').replace(/^\n+/, '').trimEnd();
+  }
+}
+
+/** `replaced`: something else was copied before this was on the clipboard. */
+export type CopyOutcome = 'copied' | 'sent' | 'failed' | 'replaced';
+
+/** What became of copying `what`: its name, or how many characters it has. */
+export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
+  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
+  if (outcome === 'copied') return `Copied ${named}`;
+  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
+  if (outcome === 'replaced') return `Did not copy ${named}: something else was copied after it`;
+  return `Could not copy ${named}: this computer has no program for the clipboard`;
+}
 
 export function clipboardWritePrograms(
   platform: NodeJS.Platform = process.platform,
@@ -259,21 +316,48 @@ export function encodeOsc52Copy(text: string): string {
   return `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
 }
 
+const COPY_PART_CHARS = 1024 * 1024;
+/** One that hangs takes nothing more, or doesn't end. Then the next way to copy is tried. */
+const TAKES_NOTHING_MS = 10_000;
+
+interface CopyOptions {
+  readonly writeTerminal?: ((seq: string) => void) | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly whichImpl?: ((bin: string) => string | null) | undefined;
+  readonly cwd?: string | undefined;
+}
+
+/** The copy that was begun last. */
+let latest: { readonly stopper: AbortController; readonly ended: Promise<unknown> } | undefined;
+
 /**
  * Copy text to the native OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip.exe`),
- * falling back to bare OSC 52 (including automatically on SSH sessions).
+ * falling back to bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
+ * is stopped first: a slow program for it would put the older text on the clipboard afterwards.
  */
-export async function copyToClipboard(
-  text: string,
-  options?: {
-    readonly writeTerminal?: ((seq: string) => void) | undefined;
-    readonly platform?: NodeJS.Platform | undefined;
-    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-    readonly whichImpl?: ((bin: string) => string | null) | undefined;
-    readonly cwd?: string | undefined;
-  },
-): Promise<CopyOutcome> {
+export async function copyToClipboard(text: string, options?: CopyOptions): Promise<CopyOutcome> {
   if (!text) return 'failed';
+  const before = latest;
+  before?.stopper.abort();
+  const stopper = new AbortController();
+  const outcome = Promise.resolve(before?.ended).then(() => copyUnlessStopped(text, stopper.signal, options));
+  const own = { stopper, ended: outcome.catch(() => {}) };
+  latest = own;
+  try {
+    return await outcome;
+  } finally {
+    if (latest === own) latest = undefined;
+  }
+}
+
+/** Resolves once the program that something is copied with has all of it. */
+export const copyEnded = async (): Promise<void> => {
+  await latest?.ended;
+};
+
+async function copyUnlessStopped(text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<CopyOutcome> {
+  if (signal.aborted) return 'replaced';
   const env = options?.env ?? process.env;
   const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
   const platform = options?.platform ?? process.platform;
@@ -291,27 +375,29 @@ export async function copyToClipboard(
         stdout: 'ignore',
         stderr: 'ignore',
       });
-      child.stdin?.write(text);
-      child.stdin?.end?.();
-      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const exitCode = await Promise.race([
-        child.exited,
-        new Promise<number>((resolve) => {
-          timeoutHandle = setTimeout(() => {
-            child.kill('SIGTERM');
-            resolve(124);
-          }, 3_000);
-          unrefTimer(timeoutHandle);
-        }),
-      ]).finally(() => {
-        if (timeoutHandle !== undefined) {
-          clearTimeout(timeoutHandle);
+      const end = (): void => child.kill('SIGKILL');
+      const timer = setTimeout(end, TAKES_NOTHING_MS);
+      unrefTimer(timer);
+      signal.addEventListener('abort', end);
+      try {
+        // One that has ended already takes no more, and that is thrown here.
+        for (let from = 0, to = 0; from < text.length; from = to) {
+          to = cutAt(text, from + COPY_PART_CHARS);
+          await child.stdin?.write(text.slice(from, to));
+          await child.stdin?.flush?.();
+          timer.refresh();
         }
-      });
-      if (exitCode === 0) return 'copied';
+        await child.stdin?.end?.();
+        if ((await child.exited) === 0) return 'copied';
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', end);
+        if (signal.aborted) await child.exited;
+      }
     } catch {
       // Try next backend
     }
+    if (signal.aborted) return 'replaced';
   }
 
   if (options?.writeTerminal) {

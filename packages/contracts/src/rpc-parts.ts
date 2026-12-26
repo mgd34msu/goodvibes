@@ -47,6 +47,28 @@ export const STOPPED_CODE = 'STOPPED';
 /** For a handler whose call was stopped, when something is to be said about what it had begun. The person reads this in the place of "Stopped". */
 export class StoppedError extends Error {}
 
+/** The refusals that an app answers in its own way, and doesn't only show. */
+export type RefusalCode =
+  | 'ANSWERS_WRONG'
+  | 'APPROVAL_NEEDED'
+  | 'BRANCH_NOT_THERE'
+  | 'CHANNEL_MOVED'
+  | 'FORBIDDEN'
+  | 'NO_ADDRESS'
+  | 'NO_TAILSCALE'
+  | 'NOT_ON_THIS_SERVER'
+  | 'ONLY_LASTING'
+  | 'SERVICE_REFUSED'
+  | 'SESSION_NOT_FOUND'
+  | 'SIGN_IN_NEEDED';
+
+/** For a handler. The app goes by the code, which it gets with the words: they are for people, and may change. */
+export class RefusedError extends Error {
+  constructor(readonly code: RefusalCode, message: string) {
+    super(message);
+  }
+}
+
 /**
  * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
  * the connection broke. The client gives each call an id of its own for this.

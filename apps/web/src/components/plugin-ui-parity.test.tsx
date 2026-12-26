@@ -646,7 +646,7 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected plugin view iframe navigation');
+      expect(rootEl.textContent).toContain('The page tried to go to another address, so it is closed.');
 
       await act(async () => { root.unmount(); });
     } finally {
@@ -1191,7 +1191,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
 
     const confirmTrustedBtn = win.document
       .querySelectorAll('button')
-      .find((b) => b.textContent.trim() === 'Grant Trusted Tier');
+      .find((b) => b.textContent.trim() === 'Trust It');
     expect(confirmTrustedBtn).toBeDefined();
     await act(async () => {
       clickElement(confirmTrustedBtn!);
@@ -1216,7 +1216,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     });
     const confirmRevokeBtn = win.document
       .querySelectorAll('button')
-      .find((b) => b.textContent.trim() === 'Revoke Trust');
+      .find((b) => b.textContent.trim() === 'Take It Back');
     expect(confirmRevokeBtn).toBeDefined();
     await act(async () => {
       clickElement(confirmRevokeBtn!);
@@ -1233,7 +1233,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     });
     const confirmUnloadBtn = win.document
       .querySelectorAll('button')
-      .find((b) => b.textContent.trim() === 'Unload Plugin');
+      .find((b) => b.textContent.trim() === 'Stop Plugin');
     expect(confirmUnloadBtn).toBeDefined();
     await act(async () => {
       clickElement(confirmUnloadBtn!);
@@ -1261,7 +1261,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     // 8. Browse signed catalog -> calls plugins.catalog.browse & installs via callWithStepUp('plugins.bundles.install')
     const catalogInput = rootEl
       .querySelectorAll('input')
-      .find((el) => el.getAttribute('aria-label') === 'Catalog index URL');
+      .find((el) => el.getAttribute('aria-label') === 'Address of the catalog');
     const browseBtn = rootEl.querySelector('[data-catalog-browse="true"]');
     expect(catalogInput && browseBtn).toBeTruthy();
     await act(async () => {
@@ -1343,7 +1343,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
 
     expect(handled).toBe(true);
     expect(rpcCalls).toEqual(['plugins.reload']);
-    expect(notices[0]).toContain('Reloaded plugins (2 loaded, 2 active VMs)');
+    expect(notices).toHaveLength(1);
 
     // Autocomplete includes /reload, /plugins, and merges registered plugin slash commands cleanly
     expect(BUILTIN_SLASH_SUGGESTIONS.some((s) => s.command === '/reload')).toBe(true);

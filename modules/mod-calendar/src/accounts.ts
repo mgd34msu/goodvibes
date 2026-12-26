@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { PageTrail } from '@goodvibes/contracts';
+import { PageTrail, type KeyPlaces } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -15,7 +15,7 @@ import {
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
 import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
-import { asSyncError, CalendarSyncError, refusedSync, whyRequestFailed } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, movedAway, refusedChange, refusedSync, whyRequestFailed } from './sync-errors.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
 
@@ -26,10 +26,10 @@ const FEED_COUNTED_BYTES = 4 * MAX_CALENDAR_BYTES;
 
 export type CalendarAccountProvider = 'google-oauth' | 'msgraph-oauth' | 'caldav';
 
-export interface CalendarSecretStorePort {
+export interface CalendarSecretStorePort extends KeyPlaces {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
-  set(key: string, value: string): void;
+  set(key: string, value: string, isFor?: string): void;
   delete(key: string): boolean;
 }
 
@@ -296,6 +296,14 @@ export function assertSafeCalendarPathSegment(raw: string, label: string): strin
   return raw.trim();
 }
 
+/**
+ * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
+ * service ends between the two, the new password stands there with the former server, and is not sent to that one.
+ */
+function destinationOf({ provider, caldavUrl, tokenEndpoint, tenantId }: CalendarAccountRecord): string {
+  return JSON.stringify([provider, normalizeUrlOrigin(caldavUrl), tokenEndpoint, tenantId?.trim()]);
+}
+
 function assertExactPathname(url: string, expectedPathname: string, label: string): string {
   const parsed = new URL(url);
   if (parsed.pathname !== expectedPathname) {
@@ -352,6 +360,7 @@ export class CalendarAccountRegistry {
         last_synced_at INTEGER
       );
     `);
+    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`calendar.account.${account.id}`, destinationOf(account)])));
   }
 
   registerAccount(given: {
@@ -414,6 +423,9 @@ export class CalendarAccountRegistry {
     }
 
     const now = Date.now();
+    const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
+    const formerPlace = this.secretStore?.savedFor?.(`calendar.account.${id}`);
+    let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
     try {
@@ -441,7 +453,8 @@ export class CalendarAccountRegistry {
         now,
       );
       if (input.credentials) {
-        this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+        this.storeCredentials(id, input.credentials);
+        hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
     } catch (err) {
@@ -449,6 +462,11 @@ export class CalendarAccountRegistry {
         this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } catch { /* ignore rollback cleanup error */ }
+      try {
+        // The calendar keeps its former server, so the new password must not be sent there.
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys, formerPlace);
+        else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
+      } catch { /* what went wrong first is told */ }
       throw err;
     }
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
@@ -561,9 +579,20 @@ export class CalendarAccountRegistry {
       : CalendarAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
+  private storeCredentials(id: string, credentials: CalendarAccountCredentials): void {
+    const account = this.getAccount(id);
+    this.secretStore?.set(`calendar.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
+  }
+
+  private isForAccount(id: string): boolean {
+    const savedFor = this.secretStore?.savedFor?.(`calendar.account.${id}`);
+    const account = savedFor === undefined ? undefined : this.getAccount(id);
+    return !account || savedFor === destinationOf(account);
+  }
+
   private readRawCredentials(id: string): CalendarAccountCredentials | null {
     const raw = this.secretStore?.get(`calendar.account.${id}`);
-    if (!raw) return null;
+    if (!raw || !this.isForAccount(id)) return null;
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -577,6 +606,9 @@ export class CalendarAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
+    if (!this.isForAccount(id)) {
+      throw new CalendarSyncError('refused', 'The sign-in of this calendar was saved for another server. Connect the calendar again to enter it.');
+    }
     try {
       return JSON.parse(raw) as CalendarAccountCredentials;
     } catch {
@@ -819,7 +851,8 @@ export class CalendarAccountRegistry {
       // 304 says that a feed has not changed.
       if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+        // The address of a feed can be a secret, and the new one as well.
+        throw movedAway('The server', resp, 'Look for the new one where you got this one.');
       }
       return resp;
     }
@@ -974,7 +1007,7 @@ export class CalendarAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    this.secretStore?.set(`calendar.account.${accountId}`, JSON.stringify(updated));
+    this.storeCredentials(accountId, updated);
     return updated.accessToken!;
   }
 
@@ -1009,10 +1042,8 @@ export class CalendarAccountRegistry {
     );
     const getResp = await request(eventUrl, { headers: { accept: 'application/json' } });
     this.assertNotDisposed();
-    if (!getResp.ok) {
-      await getResp.body?.cancel().catch(() => {});
-      throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
-    }
+    // Without the others that are invited, the answer would take them away.
+    if (!getResp.ok) throw await refusedChange('Google', getResp, true);
     const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
@@ -1038,9 +1069,9 @@ export class CalendarAccountRegistry {
       },
       body: JSON.stringify({ attendees: existingAttendees }),
     });
+    if (!resp.ok) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Google Calendar RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1058,10 +1089,10 @@ export class CalendarAccountRegistry {
       'Google Calendar delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Google', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Google Calendar delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 
@@ -1265,9 +1296,9 @@ export class CalendarAccountRegistry {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sendResponse: true }),
     });
+    if (!resp.ok) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
     return { ok: true };
   }
 
@@ -1283,10 +1314,10 @@ export class CalendarAccountRegistry {
       'Microsoft Graph delete URL',
     );
     const resp = await request(deleteUrl, { method: 'DELETE' });
+    const alreadyGone = resp.status === 404 || resp.status === 410;
+    if (!resp.ok && !alreadyGone) throw await refusedChange('Microsoft', resp);
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
-    const alreadyGone = resp.status === 404 || resp.status === 410;
-    if (!resp.ok && !alreadyGone) throw new Error(`Microsoft Graph delete failed: HTTP ${resp.status}`);
     return { deleted: !alreadyGone };
   }
 

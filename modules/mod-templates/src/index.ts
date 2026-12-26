@@ -433,9 +433,21 @@ export class TemplateStore {
       ...(meta.description ? { description: meta.description } : {}),
       ...(meta.argumentHint ? { argumentHint: meta.argumentHint } : {}),
       body: r.body,
-      variables: extractTemplateVariables(r.body),
+      variables: this.variablesOf(r.name, r.body, scope === 'project' ? r.project_id : undefined),
       updatedAt: r.updated_at,
     };
+  }
+
+  /** What is to be filled in, also in the templates it takes in. */
+  private variablesOf(name: string, body: string, projectId: string | undefined): string[] {
+    try {
+      return extractTemplateVariables(composeTemplateBody(body, (included) => this.load(included, projectId), 0, MAX_TEMPLATE_INCLUDE_DEPTH, new Set([name]), {
+        expansions: 0, maxExpansions: MAX_TEMPLATE_EXPANSIONS, outputChars: 0, maxOutputChars: MAX_TEMPLATE_OUTPUT_CHARS,
+      }));
+    } catch {
+      // It takes itself in or becomes too long, which is said when it is used.
+      return extractTemplateVariables(body);
+    }
   }
 
   save(input: {
@@ -512,7 +524,7 @@ export class TemplateStore {
       ...(meta.description ? { description: meta.description } : {}),
       ...(meta.argumentHint ? { argumentHint: meta.argumentHint } : {}),
       body: input.body,
-      variables: extractTemplateVariables(input.body),
+      variables: this.variablesOf(name, input.body, scope === 'project' ? projectId : undefined),
       updatedAt,
     };
   }

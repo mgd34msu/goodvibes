@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { processorTime, spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
+import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
 import { watchReceived } from './received-bytes.ts';
 
@@ -15,8 +15,10 @@ export interface CommandOptions {
   /** The home folder when absent. */
   readonly cwd?: string | undefined;
   readonly timeoutMs?: number | undefined;
-  /** Ends it when it has done nothing for this long. A command that works may take any time. */
+  /** Ends it when it has not got on for this long. A command that works may take any time. */
   readonly stuckAfterMs?: number | undefined;
+  /** Ends it when it has written nothing for this long. For one that waits for a server and says how far it is. */
+  readonly silentAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
   /** How much it has received over the network so far, on a system that tells. */
@@ -34,24 +36,14 @@ export interface CommandResult {
 
 export type CommandRunner = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
 
-/** A program that only waits wakes up now and then, too. One that reads or writes uses far more than this. */
-const WORKING_SHARE = 1 / 600;
-
-/** Calls `onStuck` when a process has used next to no processor time for so long. Returns how to end the watch. */
+/** Calls `onStuck` when a process has not got on with its work for so long. Returns how to end the watch. */
 function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () => void {
-  let usedBefore = 0;
-  let since = performance.now();
+  const progress = new Progress(stuckAfterMs);
   const timer = setInterval(() => {
-    void processorTime(pid).catch(() => undefined).then((used = usedBefore) => {
-      const now = performance.now();
-      if (used - usedBefore >= stuckAfterMs * WORKING_SHARE) {
-        usedBefore = used;
-        since = now;
-      } else if (now - since >= stuckAfterMs) {
-        onStuck();
-      }
+    void processorTime(pid).catch(() => undefined).then((used = 0) => {
+      if (progress.isStuck(used, bytesMoved(pid), () => waitsForDisk(pid))) onStuck();
     });
-  }, stuckAfterMs / 20);
+  }, progress.lookEveryMs);
   unrefTimer(timer);
   return () => clearInterval(timer);
 }
@@ -60,7 +52,10 @@ class Output {
   text = '';
   private line = '';
 
-  constructor(private readonly onLine: ((line: string) => void) | undefined) {}
+  constructor(
+    private readonly onLine: ((line: string) => void) | undefined,
+    private readonly onOutput: () => void,
+  ) {}
 
   async read(stream: ReadableStream<Uint8Array> | undefined): Promise<void> {
     if (!stream) return;
@@ -70,6 +65,7 @@ class Output {
       const { value, done } = await reader.read();
       this.add(done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true }));
       if (done) return;
+      this.onOutput();
     }
   }
 
@@ -111,8 +107,11 @@ export const runCommand: CommandRunner = async (argv, options) => {
   if (timer) unrefTimer(timer);
   const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
   const endCount = options.onReceived && watchReceived(child.pid, options.onReceived);
-  const stdout = new Output(options.onLine);
-  const stderr = new Output(options.onLine);
+  const silence = options.silentAfterMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.silentAfterMs);
+  if (silence) unrefTimer(silence);
+  const listenOn = (): void => { silence?.refresh(); };
+  const stdout = new Output(options.onLine, listenOn);
+  const stderr = new Output(options.onLine, listenOn);
   const read = Promise.all([stdout.read(child.stdout), stderr.read(child.stderr)]).catch(() => {});
   let late: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -122,6 +121,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   } finally {
     clearTimeout(late);
     clearTimeout(timer);
+    clearTimeout(silence);
     endWatch?.();
     endCount?.();
     options.signal?.removeEventListener('abort', cancel);

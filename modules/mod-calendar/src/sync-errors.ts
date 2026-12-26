@@ -1,4 +1,5 @@
-import { NoAnswerError, wasNeverSent } from '@goodvibes/sandbox';
+import { firstChars, readableErrorBody } from '@goodvibes/contracts';
+import { NoAnswerError, readBoundedTextStream, wasNeverSent } from '@goodvibes/sandbox';
 
 /** Why the events of another calendar did not come, in words for the person. */
 export class CalendarSyncError extends Error {
@@ -27,9 +28,11 @@ const CHANGING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', '
 /** What an error of a request says. A change whose answer never came can have been made all the same. */
 export function whyRequestFailed(err: unknown, method = 'GET'): string {
   const said = err instanceof Error ? err.message : String(err);
-  if (!CHANGING_METHODS.has(method) || !isUnreachable(err) || wasNeverSent(err)) return said;
-  return `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
+  return CHANGING_METHODS.has(method) && isUnreachable(err) && !wasNeverSent(err) ? withDoubt(said) : said;
 }
+
+const withDoubt = (said: string): string =>
+  `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
 
 /** What came is stored. What did not is not taken away here, for it can still be there. */
 export function partlySynced(who: string): CalendarSyncError {
@@ -40,6 +43,33 @@ export function partlySynced(who: string): CalendarSyncError {
 export function refusedSync(who: string, status: number, whatNow: string): CalendarSyncError {
   if (status === 401 || status === 403) return new CalendarSyncError('refused', `${who} does not accept the sign-in (HTTP ${status}). ${whatNow}`);
   if (status === 404 || status === 410) return new CalendarSyncError('refused', `${who} says that this calendar does not exist (HTTP ${status}). ${whatNow}`);
+  return answeredWithError(who, status);
+}
+
+function answeredWithError(who: string, status: number): CalendarSyncError {
   if (status === 429) return new CalendarSyncError('other', `${who} asks to wait because of too many requests (HTTP 429).`);
   return new CalendarSyncError('other', `${who} answered with an error (HTTP ${status}).`);
+}
+
+const MAX_ERROR_BYTES = 64 * 1024;
+const MAX_ADDRESS_CHARS = 300;
+
+/** Why one event was not changed there. `isRead`: it was only asked for, to be changed next. */
+export async function refusedChange(who: string, resp: Response, isRead = false): Promise<CalendarSyncError> {
+  const { status } = resp;
+  const { text } = await readBoundedTextStream(resp, MAX_ERROR_BYTES).catch(() => ({ text: '' }));
+  const reason = readableErrorBody(text)?.replace(/\s+/g, ' ');
+  if (status === 401) return refusedSync(who, status, 'Sign in to this calendar again.');
+  if (status === 404 || status === 410) return new CalendarSyncError('other', `${who} does not have this event any more (HTTP ${status}). Sync the calendar.`);
+  if (status === 412) return new CalendarSyncError('other', 'The event was changed there meanwhile, so nothing was done (HTTP 412). Sync the calendar and try again.');
+  if (status === 429 || (status >= 500 && isRead)) return answeredWithError(who, status);
+  if (status >= 500) return new CalendarSyncError('other', withDoubt(answeredWithError(who, status).message));
+  return new CalendarSyncError('refused', `${who} ${isRead ? 'did not give this event' : 'refused the change'} (HTTP ${status})${reason ? `: ${reason}` : '.'}`);
+}
+
+/** An answer that sends to another address is not followed: the sign-in would go there too. With `from` it says to which one. */
+export function movedAway(who: string, resp: Response, whatNow: string, from?: URL): CalendarSyncError {
+  const location = resp.headers.get('location');
+  const to = from && location && URL.canParse(location, from.href) ? new URL(location, from.href) : undefined;
+  return new CalendarSyncError('refused', `${who} sends to another address (HTTP ${resp.status})${to ? `: ${firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS)}` : ''}. ${whatNow}`);
 }

@@ -25,6 +25,15 @@ export const PERMISSION_MODES = ['ask', 'jev-decides', 'plan', 'just-vibes', 'yo
 export const PermissionModeSchema = z.enum(PERMISSION_MODES);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 
+/** What each permission mode does, in one line. */
+export const PERMISSION_MODE_MEANINGS: Readonly<Record<PermissionMode, string>> = {
+  plan: 'Reads and plans, and changes nothing',
+  ask: 'Asks you before it writes, runs commands or goes online',
+  'jev-decides': 'The decision model decides. Without one it is like just-vibes',
+  'just-vibes': 'Runs everything but purchases without asking you',
+  yolo: 'Like just-vibes, and your own refusals don\'t count either',
+};
+
 /**
  * Unified 6-step Autonomy Slider (`off` -> `low` -> `medium` -> `high` -> `max` -> `yolo`),
  * mirroring reasoning effort UX mapped cleanly onto `PermissionMode`.
@@ -51,7 +60,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Off',
     permissionMode: 'plan',
     hitlProfile: 'supervised',
-    description: 'Read-only inspection and planning only; zero writes or side-effecting exec.',
+    description: 'Reads and plans, and changes nothing.',
   },
   {
     level: 'low',
@@ -60,7 +69,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Low',
     permissionMode: 'ask',
     hitlProfile: 'supervised',
-    description: 'High HITL — asks owner before every non-read write, exec, network, or admin action.',
+    description: 'Asks you before it writes a file, runs a command, goes online or changes how GoodVibes is set up.',
   },
   {
     level: 'medium',

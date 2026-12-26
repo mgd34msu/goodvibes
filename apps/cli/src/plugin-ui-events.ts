@@ -99,19 +99,19 @@ export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEve
 
 export function formatPluginNotifyLine(ev: ParsedPluginNotifyEvent): string {
   const levelTag = ev.level && ev.level !== 'info' ? ` (${sanitizeDisplayText(ev.level)})` : '';
-  return `[plugin:${sanitizeDisplayText(ev.pluginId)}]${levelTag} ${sanitizeDisplayText(ev.message)}`;
+  return `Plugin ${sanitizeDisplayText(ev.pluginId)}${levelTag}: ${sanitizeDisplayText(ev.message)}`;
 }
 
 export function formatPluginPromptLines(ev: ParsedPluginPromptEvent): string {
-  const header = `[plugin:${sanitizeDisplayText(ev.pluginId)} ${ev.kind}] ${sanitizeDisplayText(ev.prompt)}`;
+  const header = `The plugin ${sanitizeDisplayText(ev.pluginId)} asks: ${sanitizeDisplayText(ev.prompt)}`;
   if (ev.kind === 'confirm') {
-    return `${header} (y/n, or empty to cancel)`;
+    return `${header} (y or n; an empty line cancels)`;
   }
   if (ev.kind === 'select') {
     const items = (ev.choices ?? []).map((c, i) => `  ${i + 1}. ${sanitizeDisplayText(c)}`).join('\n');
-    return `${header}${items ? `\n${items}` : ''}\n(Enter choice number/text, or empty to cancel)`;
+    return `${header}${items ? `\n${items}` : ''}\n(Enter a number or the text; an empty line cancels)`;
   }
-  return `${header}\n(Enter response, or empty to cancel)`;
+  return `${header}\n(Enter your answer; an empty line cancels)`;
 }
 
 /** An answer as it was typed. Only the line breaks go that a paste brings at its ends. */
@@ -130,7 +130,7 @@ export function parsePluginPromptAnswer(
   if (ev.kind === 'confirm') {
     if (/^(y|yes|true|1)$/i.test(trimmed)) return { cancelled: false, value: true };
     if (/^(n|no|false|0)$/i.test(trimmed)) return { cancelled: false, value: false };
-    return { cancelled: false, invalidReason: 'Expected y/yes or n/no (or empty to cancel).' };
+    return { cancelled: false, invalidReason: 'Enter y or n, or an empty line to cancel.' };
   }
   if (ev.kind === 'select') {
     const choices = ev.choices ?? [];
@@ -143,7 +143,7 @@ export function parsePluginPromptAnswer(
     if (exact !== undefined) {
       return { cancelled: false, value: exact };
     }
-    return { cancelled: false, invalidReason: `Choose 1-${choices.length} or a listed option (or empty to cancel).` };
+    return { cancelled: false, invalidReason: `Enter a number from 1 to ${choices.length} or one of the texts, or an empty line to cancel.` };
   }
   return { cancelled: false, value: typedAnswer(rawLine) };
 }

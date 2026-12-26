@@ -1,9 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { ChannelManager, createChannelsModule, type ChannelSecretStorePort } from './index.ts';
+import { ChannelManager, createChannelsModule, type ChannelSecretStorePort, type ExtendedChannelSecretStorePort } from './index.ts';
 
-function createMemorySecretStore(initial: Record<string, string> = {}): ChannelSecretStorePort & {
+function createMemorySecretStore(initial: Record<string, string> = {}): ChannelSecretStorePort & ExtendedChannelSecretStorePort & {
   readonly map: Map<string, string>;
 } {
   const map = new Map<string, string>(Object.entries(initial));
@@ -11,6 +11,7 @@ function createMemorySecretStore(initial: Record<string, string> = {}): ChannelS
     map,
     get: (k) => map.get(k),
     set: (k, v) => { map.set(k, v); },
+    setAll: (changes) => { for (const [k, v] of Object.entries(changes)) if (typeof v === 'string') map.set(k, v); },
     delete: (k) => map.delete(k),
   };
 }
@@ -85,7 +86,7 @@ describe('mod-channels workstream 3 fixes', () => {
         kind: 'slack',
         label: 'Bad Channel',
         target: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]',
-      })).toThrow(/REDACTED/);
+      })).toThrow(/secret part of this address is hidden/);
     } finally {
       mgr.dispose();
       db.close();

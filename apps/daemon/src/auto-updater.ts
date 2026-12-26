@@ -4,17 +4,21 @@ import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   freeSpaceIn,
+  freeText,
+  isDiskFull,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
-  removeTreeSync,
   resolveSafePublicDestination,
+  sizeText,
+  STUCK_AFTER_MS,
+  whyDiskFull,
+  whyNoRoom,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
-  CRASH_LOOP_WINDOW_MS,
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
@@ -23,7 +27,7 @@ import {
   type BootReceipt,
 } from './boot-rollback.ts';
 import { reasonIn } from './checkout-update.ts';
-import { endInstallation, isUnfinished, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
+import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 
@@ -130,7 +134,9 @@ export interface DaemonAutoUpdaterOptions {
   /** The free space on the disk of a folder, in bytes. */
   readonly freeSpaceIn?: ((folder: string) => number | undefined) | undefined;
   /** What the first start of the new version will take on that disk besides, in bytes. */
-  readonly firstStartNeeds?: (() => number) | undefined;
+  readonly firstStartNeeds?: ((folder: string) => number) | undefined;
+  /** Where that start writes. It can be on another disk than the programs. */
+  readonly dataDir?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly isIdle: () => boolean;
   readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -160,7 +166,6 @@ const ANSWER_WITHIN_MS = 30_000;
 /** A download may take as long as it takes, but it ends when nothing more arrives. */
 const NOTHING_ARRIVED_MS = 60_000;
 
-const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB`;
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
@@ -179,6 +184,10 @@ function extractSha256ForAsset(checksumsText: string, assetName: string): string
   }
   return null;
 }
+
+/** The files of a release come and are exchanged one after the other, so for a moment they need not belong together. */
+const BEING_PUBLISHED = 'If the release is being published right now, try again in a few minutes';
+const BEING_REPLACED = 'It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes';
 
 function assertValidSha256Hex(sha256: string, assetName: string): string {
   const normalized = sha256.trim().toLowerCase();
@@ -215,7 +224,8 @@ export class DaemonAutoUpdater {
   private readonly failureQuietWindowMs: number;
   private readonly maxMetadataBytes: number;
   private readonly freeSpaceIn: (folder: string) => number | undefined;
-  private readonly firstStartNeeds: () => number;
+  private readonly firstStartNeeds: (folder: string) => number;
+  private readonly dataDir?: string | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly isIdle: () => boolean;
   private readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -268,6 +278,7 @@ export class DaemonAutoUpdater {
     this.maxMetadataBytes = Math.max(1024, options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES);
     this.freeSpaceIn = options.freeSpaceIn ?? freeSpaceIn;
     this.firstStartNeeds = options.firstStartNeeds ?? (() => 0);
+    this.dataDir = options.dataDir;
     this.dnsLookupFn = options.dnsLookupFn;
     this.isIdle = options.isIdle;
     this.describeActiveWork = options.describeActiveWork;
@@ -502,7 +513,7 @@ export class DaemonAutoUpdater {
       }
     }
     if (!target || typeof target['browser_download_url'] !== 'string') {
-      throw new Error(`Release ${version} missing asset "${this.assetName}"`);
+      throw new Error(`${version} has no file ${this.assetName}, which this computer needs. ${BEING_PUBLISHED}`);
     }
     const safeAssetUrl = (await this.resolvePublicHttpsUrl(target['browser_download_url'])).url.toString();
     let sha256 = typeof target['sha256'] === 'string' ? target['sha256'].trim().toLowerCase() : '';
@@ -515,19 +526,19 @@ export class DaemonAutoUpdater {
         ?? assets.find((a) => a['name'] === 'SHA256SUMS')
         ?? assets.find((a) => a['name'] === 'checksums.txt');
       if (!sumsAsset || typeof sumsAsset['browser_download_url'] !== 'string') {
-        throw new Error(`Release ${version} missing SHA-256 checksum for "${matchedAssetName}"`);
+        throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
       const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], 'update.checksumsUrl', {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
       });
       if (!sumsRes.ok) {
         await sumsRes.body?.cancel().catch(() => {});
-        throw new Error(`Checksum manifest returned HTTP ${sumsRes.status}`);
+        throw new Error(`the server answered with HTTP ${sumsRes.status} for the checksums of ${version}. ${BEING_PUBLISHED}`);
       }
       const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
       const parsedDigest = extractSha256ForAsset(sumsText, matchedAssetName);
       if (!parsedDigest) {
-        throw new Error(`SHA-256 checksum not found for "${matchedAssetName}" in checksum manifest`);
+        throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
       sha256 = parsedDigest;
     }
@@ -553,7 +564,7 @@ export class DaemonAutoUpdater {
   }
 
   private feedForUser(): string {
-    if (!this.binaryPath) throw new Error('only an installed release, or the service `goodvibes` starts from its Git checkout, can be updated');
+    if (!this.binaryPath) throw new Error('GoodVibes can only update itself when it was installed from a release or runs from its Git checkout');
     return this.resolveFeedUrl() ?? this.releasesLatestUrl ?? DEFAULT_RELEASES_URL;
   }
 
@@ -599,11 +610,15 @@ export class DaemonAutoUpdater {
       this.lastAlertedError = undefined;
       this.lastAlertedAt = undefined;
       this.lastError = undefined;
-      this.emitReceipt({
-        at: ts,
-        kind: 'update-recovered',
-        message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
-      });
+      try {
+        this.emitReceipt({
+          at: ts,
+          kind: 'update-recovered',
+          message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
+        });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] That updates work again could not be written down: ${messageOf(err)}`);
+      }
     } else {
       this.lastError = undefined;
     }
@@ -618,7 +633,7 @@ export class DaemonAutoUpdater {
       const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
         env,
         signal: this.stopAbortController.signal,
-        stuckAfterMs: CRASH_LOOP_WINDOW_MS,
+        stuckAfterMs: STUCK_AFTER_MS,
       });
       const answer = stdout.trim();
       if (stopped || exitCode !== 0) {
@@ -640,10 +655,10 @@ export class DaemonAutoUpdater {
   }
 
   private expectRoom(folder: string, bytes: number, version: string): void {
-    const needed = bytes + this.firstStartNeeds();
+    const needed = bytes + this.firstStartNeeds(folder);
     const free = this.freeSpaceIn(folder);
     if (free === undefined || free >= needed) return;
-    throw new Error(`there is not enough space on the disk: ${version} needs ${megabytes(needed)} in ${folder}, and ${megabytes(free)} are free. ${this.currentVersion} stays`);
+    throw new Error(`there is not enough space on the disk: ${version} needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free. ${this.currentVersion} stays`);
   }
 
   /** The room an archive on the server needs to be unpacked. Undefined when the server doesn't give the end of a file by itself. */
@@ -677,7 +692,7 @@ export class DaemonAutoUpdater {
     waitForMore();
     try {
       const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
-      if (!response.ok) throw new Error(`Update download failed with HTTP ${response.status}`);
+      if (!response.ok) throw new Error(`the server answered with HTTP ${response.status} for the download. ${BEING_PUBLISHED}`);
       const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
       if (size !== undefined && size > 4 && this.unpacked?.sha256 !== sha256 && (format ?? detectReleaseAssetFormat(assetUrl, assetName)) !== 'raw') {
         const bytes = await this.unpackedOnServer(assetUrl, size);
@@ -696,7 +711,7 @@ export class DaemonAutoUpdater {
           waitForMore();
           const { value } = next;
           arrived += value.byteLength;
-          if (size !== undefined && arrived > size) throw new Error(`the download is bigger than the ${size} bytes it should have`);
+          if (size !== undefined && arrived > size) throw new Error(`the download is bigger than the release says. ${BEING_REPLACED}`);
           hash.update(value);
           for (let written = 0; written < value.byteLength;) written += (await file.write(value, written)).bytesWritten;
         }
@@ -705,7 +720,7 @@ export class DaemonAutoUpdater {
         await file.close();
       }
       const actual = hash.digest('hex');
-      if (actual !== sha256) throw new Error(`SHA-256 verification failed: expected ${sha256}, got ${actual}`);
+      if (actual !== sha256) throw new Error(`the download does not match its SHA-256 checksum. ${BEING_REPLACED}`);
     } catch (err) {
       // Nothing more of it is wanted.
       silence.abort(err);
@@ -779,7 +794,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) removeTreeSync(workDir);
+        if (outcome) dropInstallation(binDir, work);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -812,16 +827,25 @@ export class DaemonAutoUpdater {
       const late = await mayNotSwap();
       if (late) return late;
       this.setState('applying');
+      // What is still to be written is little, but without it the new version could not start.
+      for (const folder of [binDir, this.dataDir ?? binDir]) {
+        this.expectRoom(folder, 0, manifest.version);
+        const problem = whyNoRoom(folder);
+        if (problem !== undefined) throw new Error(`${problem}. ${this.currentVersion} stays`);
+      }
       installation = { from: this.currentVersion, to: manifest.version, at: this.now(), work };
       putInPlace(binDir, primaryBinName, installation, this.beforeTargetSwap);
       this.paused = true;
     } catch (err) {
+      // While what it has written still takes up the room it did not find.
+      const needed = (manifest.size ?? 0) + (this.unpacked?.sha256 === manifest.sha256 ? this.unpacked.bytes : 0);
+      const reason = isDiskFull(err) ? `${whyDiskFull(err, binDir, needed || undefined)}. ${this.currentVersion} stays` : messageOf(err);
       // What could not be taken back is for the next start.
-      if (!isUnfinished(binDir, work)) removeTreeSync(workDir);
+      dropInstallation(binDir, work);
       if (this.stopped) {
         return { status: 'disabled' };
       }
-      return this.handleFailure(messageOf(err), manifest.version);
+      return this.handleFailure(reason, manifest.version);
     }
 
     // Post-swap hooks are strictly best-effort: the live binary is already swapped on disk and
@@ -834,11 +858,7 @@ export class DaemonAutoUpdater {
     } catch {
       // Best-effort: never abort restart handover after live swap. The next start writes down what is missing
     }
-    try {
-      this.recordRecoveryIfNeeded();
-    } catch {
-      // Best-effort recovery receipt: never abort restart handover after live swap
-    }
+    this.recordRecoveryIfNeeded();
     this.activeWork = undefined;
 
     // Never tear down the live daemon when no restart handover mechanism is configured — leave the
@@ -915,9 +935,14 @@ export class DaemonAutoUpdater {
     if (!withinQuietWindow) {
       this.lastAlertedError = message;
       this.lastAlertedAt = ts;
-      this.emitReceipt(version === undefined
-        ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
-        : updateFailed(version, message, this.currentVersion, ts));
+      try {
+        this.emitReceipt(version === undefined
+          ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+          : updateFailed(version, message, this.currentVersion, ts));
+      } catch (err) {
+        // A full disk, say, which may be why it has failed.
+        console.warn(`[goodvibes-daemon] That the update failed could not be written down: ${messageOf(err)}`);
+      }
       return { status: 'error', error: message, alerted: true };
     }
     return { status: 'error', error: message, alerted: false };

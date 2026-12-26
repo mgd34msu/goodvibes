@@ -84,14 +84,14 @@ EOF
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
 
-  mkdir -p "$INSTALL_DIR" "$BIN_DIR"
+  written mkdir -p "$INSTALL_DIR" "$BIN_DIR"
   # The commands are links to the programs, which only work from everywhere with a full path.
   INSTALL_DIR="$(CDPATH='' cd "$INSTALL_DIR" && pwd)"
   BIN_DIR="$(CDPATH='' cd "$BIN_DIR" && pwd)"
   # Beside the programs, on their disk: from there they only have to be renamed. The name is the one the built-in
   # update uses: should a power cut leave it there, the next update removes it.
   WORK_DIR="${INSTALL_DIR}/.goodvibes-update-stage.$$.$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
-  mkdir -m 0700 "$WORK_DIR"
+  written mkdir -m 0700 "$WORK_DIR"
   trap 'rm -rf "$WORK_DIR"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
@@ -103,8 +103,8 @@ EOF
       echo "Expected ${ASSET} and SHA256SUMS.txt in ${FROM_DIR}" >&2
       exit 1
     fi
-    cp "${FROM_DIR}/${ASSET}" "$ARCHIVE"
-    cp "${FROM_DIR}/SHA256SUMS.txt" "${WORK_DIR}/SHA256SUMS.txt"
+    written cp "${FROM_DIR}/${ASSET}" "$ARCHIVE"
+    written cp "${FROM_DIR}/SHA256SUMS.txt" "${WORK_DIR}/SHA256SUMS.txt"
   else
     fetch SHA256SUMS.txt
     # Said before all of it is loaded. A server that doesn't tell the sizes leaves it to the check below.
@@ -131,9 +131,12 @@ EOF
   fi
 
   if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-    echo "SHA-256 checksum mismatch for ${ASSET}!" >&2
+    echo "${ASSET} does not match its SHA-256 checksum. Nothing was changed." >&2
     echo "  expected: ${EXPECTED_SHA}" >&2
     echo "  actual:   ${ACTUAL_SHA}" >&2
+    if [ -z "$FROM_DIR" ]; then
+      echo "It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes." >&2
+    fi
     exit 1
   fi
 
@@ -151,9 +154,9 @@ EOF
   expect_room "$(gzip -l "$ARCHIVE" | awk 'NR == 2 { printf "%d", $2 / 1024 + 1 }')"
 
   STAGE_DIR="${WORK_DIR}/stage"
-  mkdir "$STAGE_DIR"
+  written mkdir "$STAGE_DIR"
   # For root, tar would otherwise hand the files to the user of the computer that packed them.
-  tar -xzof "$ARCHIVE" -C "$STAGE_DIR"
+  written tar -xzof "$ARCHIVE" -C "$STAGE_DIR"
   rm -f "$ARCHIVE"
 
   # Post-extraction defense-in-depth: refuse any symlink inside the staged tree
@@ -180,6 +183,7 @@ EOF
   if [ -f "${INSTALL_DIR}/goodvibes" ]; then
     OLD_VERSION="$("${INSTALL_DIR}/goodvibes" --version </dev/null 2>/dev/null | version_in || true)"
   fi
+  expect_readable_data "$OLD_VERSION"
   # An installation or update that was cut off, and was not finished by a start of the service since: what it has kept is
   # the version it came from.
   NOTE="${INSTALL_DIR}/.goodvibes-update.json"
@@ -193,13 +197,33 @@ EOF
     OLD_VERSION=""
   fi
 
+  # Whatever takes room is written before anything changes, as the disk can be full: a second name for each program that
+  # stays to go back to, and which version it is.
+  written mkdir "${WORK_DIR}/kept"
+  if [ -n "$OLD_VERSION" ]; then
+    for name in goodvibes-daemon goodvibes goodvibes-agent; do
+      live="${INSTALL_DIR}/${name}"
+      if [ ! -e "$live" ]; then
+        continue
+      fi
+      if ! ln "$live" "${WORK_DIR}/kept/${name}" 2>/dev/null; then
+        written cp -p "$live" "${WORK_DIR}/kept/${name}"
+      fi
+    done
+    printf '%s\n' "$OLD_VERSION" | written tee "${WORK_DIR}/kept/goodvibes-daemon.version" "${WORK_DIR}/kept/goodvibes.version" "${WORK_DIR}/kept/goodvibes-agent.version"
+    chmod 0600 "${WORK_DIR}/kept/goodvibes-daemon.version" "${WORK_DIR}/kept/goodvibes.version" "${WORK_DIR}/kept/goodvibes-agent.version"
+  fi
+  if [ -n "$OLD_VERSION" ] && [ -z "$UNFINISHED" ]; then
+    written mkdir "${WORK_DIR}/before"
+  fi
+  printf '{"from":"%s","to":"%s","at":%s000,"work":"%s","by":"installer"}\n' "${OLD_VERSION:-$NEW_VERSION}" "$NEW_VERSION" "$(date +%s)" "${WORK_DIR##*/}" |
+    written tee "${WORK_DIR}/note"
+
   # From here on things only get other names, which takes a moment. The note says what is to be done: after a power cut the
-  # next start of the service finishes it (apps/daemon/src/program-places.ts).
+  # next start of the service finishes it, and one meanwhile waits for this script (apps/daemon/src/program-places.ts).
   trap '' HUP INT TERM
   trap 'put_kept_back; rm -rf "$WORK_DIR"' EXIT
-  printf '{"from":"%s","to":"%s","at":%s000,"work":"%s"}\n' "${OLD_VERSION:-$NEW_VERSION}" "$NEW_VERSION" "$(date +%s)" "${WORK_DIR##*/}" > "${WORK_DIR}/note"
   if [ -n "$OLD_VERSION" ] && [ -z "$UNFINISHED" ]; then
-    mkdir "${WORK_DIR}/before"
     for name in goodvibes-daemon goodvibes goodvibes-agent web-dist sdk; do
       for kept in "${name}.previous" "${name}.previous.version"; do
         if [ -e "${INSTALL_DIR}/${kept}" ] || [ -L "${INSTALL_DIR}/${kept}" ]; then
@@ -221,13 +245,9 @@ EOF
     if [ ! -e "${STAGE_DIR}/${name}" ]; then
       continue
     fi
-    if [ -n "$OLD_VERSION" ] && [ ! -e "${live}.previous" ] && [ -f "$live" ]; then
-      # A second name for the same file, so that the program is never missing.
-      ln "$live" "${live}.previous" 2>/dev/null || {
-        cp -p "$live" "${WORK_DIR}/${name}"
-        sync
-        mv "${WORK_DIR}/${name}" "${live}.previous"
-      }
+    if [ -n "$OLD_VERSION" ] && [ ! -e "${live}.previous" ] && [ -e "${WORK_DIR}/kept/${name}" ]; then
+      # Its second name goes there, so that the program itself is never missing.
+      mv "${WORK_DIR}/kept/${name}" "${live}.previous"
     elif [ -d "$live" ] || [ -L "$live" ]; then
       if [ -n "$OLD_VERSION" ] && [ ! -e "${live}.previous" ]; then
         mv "$live" "${live}.previous"
@@ -240,8 +260,7 @@ EOF
   if [ -n "$OLD_VERSION" ]; then
     for name in goodvibes-daemon goodvibes goodvibes-agent; do
       if [ -f "${INSTALL_DIR}/${name}.previous" ]; then
-        printf '%s\n' "$OLD_VERSION" > "${INSTALL_DIR}/${name}.previous.version"
-        chmod 0600 "${INSTALL_DIR}/${name}.previous.version"
+        mv -f "${WORK_DIR}/kept/${name}.version" "${INSTALL_DIR}/${name}.previous.version"
       fi
     done
   elif [ -n "$UNFINISHED" ]; then
@@ -262,8 +281,10 @@ EOF
 
   for bin_name in goodvibes goodvibes-agent goodvibes-daemon; do
     tmp_link="${BIN_DIR}/${bin_name}.link.$$"
-    ln -sf "${INSTALL_DIR}/${bin_name}" "$tmp_link"
-    mv -f "$tmp_link" "${BIN_DIR}/${bin_name}"
+    if ! ln -sf "${INSTALL_DIR}/${bin_name}" "$tmp_link" || ! mv -f "$tmp_link" "${BIN_DIR}/${bin_name}"; then
+      echo "GoodVibes ${NEW_VERSION} is installed in ${INSTALL_DIR}, but its commands could not be put into ${BIN_DIR}, for the reason above. Once that is put right, run the installer again." >&2
+      exit 1
+    fi
     if [ ! -x "${BIN_DIR}/${bin_name}" ]; then
       echo "Installed symlink ${BIN_DIR}/${bin_name} is broken or not executable." >&2
       exit 1
@@ -285,12 +306,37 @@ EOF
 
   # A service that runs still is the version before. An older release that is installed does not know this command.
   refreshed=0
-  "${INSTALL_DIR}/goodvibes" service refresh </dev/null 2>"${WORK_DIR}/refresh" || refreshed="$?"
+  { said="$("${INSTALL_DIR}/goodvibes" service refresh </dev/null 2>&1 >&3)" || refreshed="$?"; } 3>&1
   if [ "$refreshed" -eq 2 ]; then
     echo "If GoodVibes runs, restart it to use ${NEW_VERSION}."
   elif [ "$refreshed" -ne 0 ]; then
-    cat "${WORK_DIR}/refresh" >&2
+    printf '%s\n' "$said" >&2
     exit "$refreshed"
+  fi
+}
+
+# Carries out a command that writes the new version beside the programs, and ends here when it can't.
+written() {
+  if said="$(LC_ALL=C "$@" 2>&1)"; then
+    return
+  fi
+  case "$said" in
+    *"No space left on device"*) disk_is_full GoodVibes ;;
+    *)
+      printf '%s\n' "$said" >&2
+      echo "GoodVibes could not be written into ${INSTALL_DIR}, for the reason above. Nothing was changed." >&2
+      ;;
+  esac
+  exit 1
+}
+
+# Says why "$1" can't be written. A disk can show free space and take no more files all the same.
+disk_is_full() {
+  free="$(free_kb)"
+  if [ "${free:-0}" -gt 1024 ]; then
+    echo "$1 could not be written into ${INSTALL_DIR}: the disk takes no more files, although $((free / 1024)) MB are free, as its list of files is full. Deleting files makes room. Nothing was changed." >&2
+  else
+    echo "Not enough space on the disk: $1 does not fit into ${INSTALL_DIR}. Nothing was changed." >&2
   fi
 }
 
@@ -300,8 +346,9 @@ fetch() {
   curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/$1" -o "${WORK_DIR}/$1" || fetched="$?"
   # It could not write what it had received.
   if [ "$fetched" -eq 23 ]; then
-    rm -f "${WORK_DIR}/$1"
-    echo "Not enough space on the disk: $1 does not fit into the $(($(free_kb) / 1024)) MB that are free in ${INSTALL_DIR}. Nothing was changed." >&2
+    disk_is_full "$1"
+  elif [ "$fetched" -ne 0 ]; then
+    echo "$1 could not be downloaded, for the reason above. Nothing was changed. If the release is being replaced right now, it works again in a few minutes." >&2
   fi
   return "$fetched"
 }
@@ -330,7 +377,12 @@ unpacked_on_server() {
 }
 
 free_kb() {
-  df -Pk "$WORK_DIR" | awk 'NR == 2 { print $4 }'
+  # The folder itself may not be there yet.
+  at="$INSTALL_DIR"
+  while [ ! -d "$at" ]; do
+    at="$(dirname "$at")"
+  done
+  df -Pk "$at" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
 
 # Ends here when there isn't as much room as this many KB, and as much as the first start needs.
@@ -345,6 +397,75 @@ expect_room() {
     echo "Not enough space on the disk: GoodVibes needs $((needed_kb / 1024)) MB more in ${INSTALL_DIR}, and $(($(free_kb) / 1024)) MB are free. Nothing was changed." >&2
     exit 1
   fi
+}
+
+# Ends here when a newer version has used the data, which the one to be installed can't read then. "$1" is the one that is
+# installed now.
+expect_readable_data() {
+  data="${GOODVIBES_HOME:-$HOME/.goodvibes/v4}"
+  if [ ! -f "${data}/goodvibes.db" ]; then
+    return
+  fi
+  copy="${data}/goodvibes.db.rollback-backup"
+  if is_older "$NEW_VERSION" 4.5.0; then
+    # These can't say it themselves. Each minor version has changed how the data is stored.
+    used_by="$(said_in "${data}/lifecycle.json" lastStartedVersion)"
+    tried="$(said_in "${copy}.json" toVersion)"
+    if [ -n "$tried" ] && is_older "${used_by:-0.0.0}" "$tried"; then
+      used_by="$tried"
+    fi
+    if [ -z "$used_by" ] || ! is_older "$(minor_of "$NEW_VERSION")" "$(minor_of "$used_by")"; then
+      return
+    fi
+  else
+    used_by="$("${STAGE_DIR}/goodvibes" db check --json </dev/null 2>/dev/null | sed -n 's/.*"usedBy":"\([^"]*\)".*/\1/p')"
+    if [ -z "$used_by" ]; then
+      return
+    fi
+  fi
+  command="curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh"
+  case "$used_by" in
+    [0-9]*)
+      echo "Your data was last used by GoodVibes ${used_by}. ${NEW_VERSION} is older and can't read it. Nothing was changed." >&2
+      if [ "$VERSION" = "latest" ]; then
+        echo "To install ${used_by}: ${command} -s -- --version v${used_by}" >&2
+      else
+        echo "To install the newest version: ${command}" >&2
+      fi
+      ;;
+    *)
+      echo "Your data was last used by a later version of GoodVibes than ${NEW_VERSION}, which can't read it. Nothing was changed." >&2
+      if [ "$VERSION" != "latest" ]; then
+        echo "To install the newest version: ${command}" >&2
+      fi
+      ;;
+  esac
+  # Only the version that has changed the data can put it back.
+  if [ -f "$copy" ] && [ -n "$1" ] && [ "$(said_in "${copy}.json" toVersion)" = "$1" ] && ! is_older "$1" 4.5.0 &&
+    ! is_older "$NEW_VERSION" "$(said_in "${copy}.json" fromVersion)"; then
+    echo "To go back to the data from before the update to $1: goodvibes service stop, then goodvibes db restore, then this installation again." >&2
+  fi
+  exit 1
+}
+
+# What a file with JSON says for this name.
+said_in() {
+  if [ -f "$1" ]; then
+    sed -n "s/.*\"$2\" *: *\"\([0-9A-Za-z._+-]*\)\".*/\1/p" "$1"
+  fi
+}
+
+minor_of() {
+  printf '%s\n' "$1" | cut -d . -f 1,2
+}
+
+# Whether the first version is older than the second one.
+is_older() {
+  printf '%s %s\n' "$1" "$2" | awk '{
+    split($1, one, /[.+-]/); split($2, other, /[.+-]/)
+    for (i = 1; i <= 3; i++) if (one[i] + 0 != other[i] + 0) exit !(one[i] + 0 < other[i] + 0)
+    exit 1
+  }'
 }
 
 # Puts back what was kept of the version before the one that is there.

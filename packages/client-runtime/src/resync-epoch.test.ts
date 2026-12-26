@@ -30,7 +30,7 @@ function makeSnapshot(cursor: number): ShellSnapshot {
   };
 }
 
-describe('resyncEpoch monotonic tracking across gap/burst snapshot resyncs', () => {
+describe('resyncEpoch monotonic tracking across snapshot resyncs after a gap', () => {
   test('applyShellSnapshot increments resyncEpoch only when clearDetailCaches is true', () => {
     let state = createInitialClientState();
     expect(state.resyncEpoch).toBe(0);
@@ -57,7 +57,7 @@ describe('resyncEpoch monotonic tracking across gap/burst snapshot resyncs', () 
       },
     };
 
-    // Gap/burst snapshot clears cached messages and increments resyncEpoch so WebUI reloads session detail
+    // The snapshot after a gap clears cached messages and increments resyncEpoch so WebUI reloads session detail
     state = applyShellSnapshot(state, makeSnapshot(20), true);
     expect(state.messagesBySession['sess-1']).toBeUndefined();
     expect(state.resyncEpoch).toBe(1);
@@ -66,12 +66,12 @@ describe('resyncEpoch monotonic tracking across gap/burst snapshot resyncs', () 
     state = applyShellSnapshot(state, makeSnapshot(21), false);
     expect(state.resyncEpoch).toBe(1);
 
-    // Another burst/gap resync increments epoch to 2
+    // Another gap increments epoch to 2
     state = applyShellSnapshot(state, makeSnapshot(30), true);
     expect(state.resyncEpoch).toBe(2);
   });
 
-  test('GoodVibesClient increments resyncEpoch after stream-budget burst (>1,000 events) triggers snapshot resync', async () => {
+  test('GoodVibesClient increments resyncEpoch after the service has reported a gap', async () => {
     let subscribeCount = 0;
     const server = Bun.serve({
       hostname: '127.0.0.1',
@@ -90,25 +90,8 @@ describe('resyncEpoch monotonic tracking across gap/burst snapshot resyncs', () 
             subscribeCount += 1;
             ws.send(JSON.stringify({ kind: 'snapshot', snapshot: makeSnapshot(subscribeCount * 100) }));
             if (subscribeCount === 1) {
-              // Flood > 1,000 events in one second to trip the client stream budget and trigger snapshot resync
-              for (let i = 1; i <= 1020; i += 1) {
-                ws.send(
-                  JSON.stringify({
-                    kind: 'event',
-                    envelope: {
-                      seq: 100 + i,
-                      ts: Date.now(),
-                      event: {
-                        type: 'turn.delta',
-                        sessionId: 'sess-1',
-                        assistantMessageId: 'msg-burst',
-                        delta: 'a',
-                        offset: i - 1,
-                      },
-                    },
-                  }),
-                );
-              }
+              ws.send(JSON.stringify({ kind: 'gap', expectedSeq: 101, currentSeq: 1120 }));
+              ws.send(JSON.stringify({ kind: 'snapshot', snapshot: makeSnapshot(1120) }));
             }
           }
         },
@@ -132,8 +115,8 @@ describe('resyncEpoch monotonic tracking across gap/burst snapshot resyncs', () 
       await client.connect();
       await resyncedPromise;
       unsub();
-      expect(client.getState().resyncEpoch).toBeGreaterThanOrEqual(1);
-      expect(subscribeCount).toBeGreaterThanOrEqual(2);
+      expect(client.getState().resyncEpoch).toBe(1);
+      expect(client.getState().cursor).toBe(1120);
     } finally {
       client.disconnect();
       server.stop(true);

@@ -45,7 +45,7 @@ export function contextInspectorHeaderLines(warnCompact: boolean): number {
 
 const CONTEXT_INSPECTOR_HINTS: readonly KitHint[] = [
   ['↑↓', 'scroll'],
-  ['c', 'compact now'],
+  ['c', 'shorten the chat'],
   ['esc', 'close'],
 ];
 
@@ -149,7 +149,7 @@ export function buildContextInspectorModal(input: {
     frame.canvas.put(
       frame.l,
       y,
-      clipText('▲ More than 80% is used. /compact shortens the chat.', innerW),
+      clipText('▲ More than 80% is used. Press C to shorten the chat.', innerW),
       { fg: tokens.warning, bold: true },
     );
     y += 1;
@@ -208,12 +208,13 @@ export function buildCompactionModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const clamped = input.entries.length > 0 ? Math.max(0, Math.min(input.entries.length - 1, input.selectedIndex)) : 0;
+  // The row after the last one shortens the chat.
+  const clamped = Math.max(0, Math.min(input.entries.length, input.selectedIndex));
   const focused = input.entries[clamped];
   const frame = beginModal(input.cols, input.rows, {
     title: 'Shortened Before',
     sub: input.entries.length === 1 ? 'once' : `${input.entries.length} times`,
-    hints: [['↑↓', 'select'], ['⏎', 'bring back what was shortened'], ['esc', 'close']],
+    hints: [['↑↓', 'select'], ['⏎', focused ? 'bring back what was shortened' : 'shorten the chat'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -234,6 +235,7 @@ export function buildCompactionModal(input: {
           hitId: `compaction:${idx}`,
         };
       });
+  rows.push({ label: 'Shorten the chat now', selected: !focused, hitId: `compaction:${input.entries.length}` });
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
@@ -264,9 +266,9 @@ export function buildCompactionModal(input: {
     } else {
       insetLines(frame.canvas, p, p.l, p.top, [
         ...(input.problem ? [noticeLine(input.problem, tokens), { text: '' }] : []),
-        { text: 'Shortening a Chat', style: { fg: tokens.text, bold: true } },
+        { text: 'Shorten the chat now', style: { fg: tokens.text, bold: true } },
         { text: '' },
-        { text: '/compact shortens what the model reads when a chat has become long. What was shortened can be brought back here.', style: { fg: tokens.textMuted } },
+        { text: 'What the model reads becomes shorter when a chat has become long. You can bring back here what was shortened.', style: { fg: tokens.textMuted } },
       ]);
     }
   } else {
@@ -374,7 +376,7 @@ export function buildShortcutsHelpModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     ...window,
     title: 'Keys',
-    sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
+    sub: 'change them in ~/.goodvibes/v4/keybindings.json',
     hints: firstRowOfEnd > 0 ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     tokens,
     isLight: input.isLight,
@@ -406,6 +408,16 @@ export function buildShortcutsHelpModal(input: {
 // 18. Reusable Two-Column Resource Inspector Modal (`/memory`, `/skills`, `/schedules`, etc.)
 // ---------------------------------------------------------------------------
 
+/** A message that was saved to use again. */
+export interface FillableTemplate {
+  readonly id: string;
+  readonly name: string;
+  /** Missing for one of all projects. */
+  readonly projectId?: string | undefined;
+  /** What is to be filled in. */
+  readonly variables: readonly string[];
+}
+
 export interface ResourceInspectorItem {
   readonly id: string;
   /** The folder of the project a skill is for; empty for all. */
@@ -422,6 +434,7 @@ export interface ResourceInspectorItem {
   readonly isNew?: boolean | undefined;
   readonly schedule?: ScheduleList['schedules'][number] | undefined;
   readonly hook?: ListedHook | undefined;
+  readonly template?: FillableTemplate | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;
   /** Not an entry, but something to read. */
@@ -573,12 +586,12 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
+  searchRow(frame, frame.top, input.query, `Search ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.54) : frame.r;
   if (filtered.every((item) => item.isNew)) {
-    const nothing = input.query && input.items.length > 0 ? `No items matching "${input.query}".` : input.emptyMessage;
+    const nothing = input.query && input.items.length > 0 ? `Nothing matches "${input.query}".` : input.emptyMessage;
     rows.unshift(...wrapLines(nothing, Math.max(1, listX1 - frame.l - 3)).map((label) => ({ label, muted: true })));
   }
   if (twoCol) {

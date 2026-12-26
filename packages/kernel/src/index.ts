@@ -37,6 +37,7 @@ export {
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export { ChangeNotice } from './change-notice.ts';
+export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export {
@@ -111,6 +112,7 @@ export {
   homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
+  waitsForRoom,
   type AcquireHomeLockOptions,
   type DetectFilesystemOptions,
   type HeldHomeLock,
@@ -153,7 +155,8 @@ export {
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
 export { keepTextsWhole } from './whole-texts.ts';
-export { rowsWithWord, searchedWords, type IndexedTexts } from './word-index.ts';
+export { clearWaiting, waitingFolder } from './waiting-on-disk.ts';
+export { matchOfWord, rowsWithWord, searchedWords, wordsOf, type IndexedTexts } from './word-index.ts';
 export {
   encodeWebSocketMessage,
   sweepStaleWebSocketOutboxes,

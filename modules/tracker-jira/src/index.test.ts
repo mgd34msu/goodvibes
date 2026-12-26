@@ -163,7 +163,7 @@ describe('tracker-jira', () => {
       { JIRA_BASE_URL: 'https://attacker.example' },
       { vaultSecretResolver: (k) => (k === 'JIRA_API_TOKEN' ? vaultToken : undefined) },
     );
-    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/ambient process\.env JIRA_BASE_URL/i);
+    await expect(svcBlocked.searchIssues({ jql: 'project = OPS' })).rejects.toThrow('only set where GoodVibes was started (JIRA_BASE_URL)');
     expect(requestedUrls).toEqual([]);
 
     const svcPinned = new JiraTrackerService(
@@ -224,7 +224,7 @@ describe('tracker-jira', () => {
     ];
 
     for (const svc of badCases) {
-      await expect(svc.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/contains invalid control characters/i);
+      await expect(svc.searchIssues({ jql: 'project = OPS' })).rejects.toThrow('has a line break in it');
     }
     expect(capturedAuthHeaders).toEqual([]);
 
@@ -239,7 +239,7 @@ describe('tracker-jira', () => {
       },
     );
     await svcVaultPat.searchIssues({ jql: 'project = OPS' });
-    expect(capturedAuthHeaders[0]).toBe(`Bearer ${vaultPat}`);
+    expect(new Set(capturedAuthHeaders)).toEqual(new Set([`Bearer ${vaultPat}`]));
 
     // Vault Basic Auth uses vault JIRA_EMAIL and ignores ambient JIRA_EMAIL
     const svcVaultBasic = new JiraTrackerService(
@@ -257,7 +257,7 @@ describe('tracker-jira', () => {
       },
     );
     await svcVaultBasic.searchIssues({ jql: 'project = OPS' });
-    expect(capturedAuthHeaders[1]).toBe(`Basic ${Buffer.from(`owner@corp.example:${vaultPat}`).toString('base64')}`);
+    expect(capturedAuthHeaders.at(-1)).toBe(`Basic ${Buffer.from(`owner@corp.example:${vaultPat}`).toString('base64')}`);
   });
 
   test('hasVaultKey fails closed on unresolved JIRA_BASE_URL and jira_issues enforces caller/known session checks without polluting exposure', async () => {
@@ -276,7 +276,7 @@ describe('tracker-jira', () => {
         hasVaultKey: (k) => k === 'JIRA_API_TOKEN' || k === 'JIRA_BASE_URL',
       },
     );
-    await expect(svcUnresolved.searchIssues({ jql: 'project = OPS' })).rejects.toThrow(/JIRA_BASE_URL is configured in the vault/i);
+    await expect(svcUnresolved.searchIssues({ jql: 'project = OPS' })).rejects.toThrow("can't be read from where it is kept (JIRA_BASE_URL)");
     expect(seenUrls).toEqual([]);
 
     const svc = new JiraTrackerService(mockFetch, { JIRA_BASE_URL: 'https://jira.corp.example', JIRA_API_TOKEN: tok });

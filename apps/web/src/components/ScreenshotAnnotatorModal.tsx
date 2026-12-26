@@ -223,14 +223,14 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
         className="gv-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Annotate Screenshot"
+        aria-label="Draw on the Screenshot"
         data-testid="screenshot-annotator-modal"
         style={{ width: 'min(920px, 94vw)', maxHeight: '90vh', display: 'flex', flexDirection: 'column', gap: 10 }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div className="gv-row" style={{ gap: 8 }}>
-            <strong>Annotate Screenshot</strong>
+            <strong>Draw on the Screenshot</strong>
             {screenshot.width && screenshot.height && (
               <span className="gv-pill gv-mono">
                 {screenshot.width}×{screenshot.height}
@@ -245,7 +245,7 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
             <button
               type="button"
               className="gv-icon-btn"
-              aria-label="Close screenshot annotator"
+              aria-label="Close the screenshot"
               onClick={onClose}
             >
               <X size={16} />
@@ -255,39 +255,36 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
 
         <div className="gv-row-between" style={{ gap: 8, flexWrap: 'wrap' }}>
           <div className="gv-row-wrap" style={{ gap: 6 }}>
-            <div className="gv-segmented" role="group" aria-label="Annotation tool">
+            <div className="gv-segmented" role="group" aria-label="What to draw">
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'pen' ? 'active' : ''}`}
-                aria-label="Freehand draw tool"
                 onClick={() => setTool('pen')}
               >
-                <Pencil size={13} /> Draw
+                <Pencil size={13} /> Line
               </button>
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'rect' ? 'active' : ''}`}
-                aria-label="Rectangle highlight tool"
                 onClick={() => setTool('rect')}
               >
-                <Square size={13} /> Rect
+                <Square size={13} /> Box
               </button>
               <button
                 type="button"
                 className={`gv-segmented-btn ${tool === 'arrow' ? 'active' : ''}`}
-                aria-label="Arrow annotation tool"
                 onClick={() => setTool('arrow')}
               >
                 <ArrowUpRight size={13} /> Arrow
               </button>
             </div>
 
-            <div className="gv-row" role="group" aria-label="Annotation color" style={{ gap: 4 }}>
+            <div className="gv-row" role="group" aria-label="Color" style={{ gap: 4 }}>
               {ANNOTATOR_COLORS.map((swatch) => (
                 <button
                   key={swatch.value}
                   type="button"
-                  aria-label={`Color ${swatch.label}`}
+                  aria-label={swatch.label}
                   title={swatch.label}
                   onClick={() => setColor(swatch.value)}
                   style={{
@@ -303,13 +300,12 @@ export function ScreenshotAnnotatorModal(props: ScreenshotAnnotatorModalProps) {
               ))}
             </div>
 
-            <div className="gv-segmented" role="group" aria-label="Stroke width">
+            <div className="gv-segmented" role="group" aria-label="How thick the line is">
               {STROKE_WIDTHS.map((w) => (
                 <button
                   key={w}
                   type="button"
                   className={`gv-segmented-btn ${strokeWidth === w ? 'active' : ''}`}
-                  aria-label={`Stroke width ${w}px`}
                   onClick={() => setStrokeWidth(w)}
                 >
                   {w}px

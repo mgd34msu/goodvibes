@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   firstChars,
+  isAtServerOf,
   UserWorkspaceRoleSchema,
   type ModuleContext,
   type UserWorkspaceRole,
@@ -28,6 +29,7 @@ import {
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestHelpers } from './http/shared.ts';
 import { rootFrom } from './http/web-page.ts';
+import { saveWithKeys } from './save-with-keys.ts';
 
 export const OIDC_CONFIG_SETTING_KEY = 'auth.oidc.config';
 export const OIDC_REVOKED_USERS_SETTING_KEY = 'auth.oidc.revokedUsers';
@@ -40,6 +42,28 @@ export const OIDC_TX_COOKIE_NAME = 'gv_oidc_tx';
 function transactionCookie(redirectUri: string | undefined, state: string, maxAgeSec: number, isSecure: boolean): string {
   const path = redirectUri && URL.canParse(redirectUri) ? new URL(redirectUri).pathname : '/api/auth/oidc/callback';
   return `${OIDC_TX_COOKIE_NAME}=${state}; HttpOnly; SameSite=Lax; Path=${path}; Max-Age=${maxAgeSec}${isSecure ? '; Secure' : ''}`;
+}
+
+const NOT_SET_UP = 'Single sign-on is not switched on here.';
+const SECRET_ELSEWHERE = 'The client secret was saved for another address of the sign-in service. Enter it again.';
+const SECRET_NOT_KEPT = 'The client secret was for the former address, so it was removed. Enter the new one if you have one.';
+
+const escaped = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+
+const notSignedInPage = (message: string, back: string): string => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Not signed in - GoodVibes</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:36em;margin:20vh auto;padding:0 1em;overflow-wrap:anywhere}</style></head>
+<body><h1>Not signed in</h1><p>${escaped(message)}</p><p><a href="${escaped(back)}">Back to GoodVibes</a></p></body></html>`;
+
+/** Why nobody was signed in: a page in the browser of the person, and data for a program. */
+function notSignedIn(req: Request, url: URL, code: string, message: string, status: number, cookie?: string): Response {
+  const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
+  if (cookie !== undefined) headers.append('set-cookie', cookie);
+  if (!req.headers.get('accept')?.toLowerCase().includes('text/html')) {
+    return Response.json({ ok: false, code, message }, { status, headers });
+  }
+  headers.set('content-type', 'text/html; charset=utf-8');
+  return new Response(notSignedInPage(message, rootFrom(url.pathname)), { status, headers });
 }
 
 export interface StoredOidcConfig extends OidcSsoConfig {
@@ -98,6 +122,17 @@ const StoredOidcConfigSchema = z.object({
   clockSkewSeconds: z.number().int().min(0).max(300).optional(),
 });
 
+function readStoredConfig(sink: DaemonContext['sink']): StoredOidcConfig | null {
+  if (sink.isClosed()) return null;
+  const raw = sink.getSetting<unknown>(OIDC_CONFIG_SETTING_KEY, null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return StoredOidcConfigSchema.safeParse(raw).data ?? null;
+}
+
+/** Under which name the client secret is stored, and the provider it is used at. */
+export const oidcSecretPlace = (sink: DaemonContext['sink']): Record<string, string | undefined> =>
+  ({ [OIDC_CLIENT_SECRET_KEY]: readStoredConfig(sink)?.issuerUrl });
+
 function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -120,25 +155,15 @@ function computeOidcOpenAllowlistStatus(cfg: {
   if (!openToAllVerifiedAccounts) {
     return { openToAllVerifiedAccounts: false };
   }
-  const effectiveDefaultRole = cfg.defaultRole ?? 'viewer';
   return {
     openToAllVerifiedAccounts: true,
-    warning: `OIDC SSO is enabled with no allowed emails or email domains configured: any verified account at this identity provider can sign in with defaultRole "${effectiveDefaultRole}". Configure allowedEmails or allowedEmailDomains to restrict access.`,
+    warning: `Every account of the sign-in service can sign in here, with the role "${cfg.defaultRole ?? 'viewer'}". Enter email addresses or domains to let in only those.`,
   };
 }
 
 export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAuthService {
   let cachedConfigJson = '';
   let cachedService: OidcSsoService | null = null;
-
-  const readStoredConfig = (): StoredOidcConfig | null => {
-    if (daemon.sink.isClosed()) return null;
-    const raw = daemon.sink.getSetting<unknown>(OIDC_CONFIG_SETTING_KEY, null);
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const parsed = StoredOidcConfigSchema.safeParse(raw);
-    if (!parsed.success) return null;
-    return parsed.data;
-  };
 
   const readRevokedUsers = (): Record<string, RevokedUserEntry> => {
     if (daemon.sink.isClosed()) return {};
@@ -187,8 +212,16 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     };
   };
 
+  /** Whether the stored client secret was saved for this provider; `former` is the one it was used at until now. */
+  const isSecretFor = (issuerUrl: string, former = issuerUrl): boolean =>
+    isAtServerOf(issuerUrl, daemon.secrets.savedFor(OIDC_CLIENT_SECRET_KEY) ?? former);
+
+  /** The secret of another provider is not sent to this one. */
+  const secretProblem = (cfg: StoredOidcConfig): string | undefined =>
+    daemon.secrets.get(OIDC_CLIENT_SECRET_KEY) && !isSecretFor(cfg.issuerUrl) ? SECRET_ELSEWHERE : undefined;
+
   const getOidcService = async (): Promise<{ readonly service: OidcSsoService; readonly config: StoredOidcConfig } | null> => {
-    const cfg = readStoredConfig();
+    const cfg = readStoredConfig(daemon.sink);
     if (!cfg || !cfg.enabled) {
       cachedService = null;
       cachedConfigJson = '';
@@ -201,7 +234,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
     const svc = new OidcSsoServiceCtor(cfg, {
       secrets: {
-        get: (key) => daemon.secrets.get(key),
+        get: (key) => (secretProblem(cfg) ? undefined : daemon.secrets.get(key)),
         set: (key, value) => {
           if (key === OIDC_CLIENT_SECRET_KEY) {
             daemon.secrets.set('oidc.clientSecret', value, 'daemon-needed');
@@ -223,7 +256,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const trimmed = userId.trim();
     if (!trimmed) return false;
     if (opts?.authSource !== 'cloudflare-jwt') {
-      const cfg = readStoredConfig();
+      const cfg = readStoredConfig(daemon.sink);
       if (!cfg || !cfg.enabled) {
         return false;
       }
@@ -261,9 +294,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
 
   const revokeUserLocally = (userId: string, reason?: string): { readonly epoch: number } => {
     const trimmed = userId.trim();
-    if (!trimmed) {
-      throw new Error('userId cannot be empty');
-    }
+    if (!trimmed) throw new Error('Say which account.');
     const currentMap = readRevokedUsers();
     const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
     const nextEpoch = prevEpoch + 1;
@@ -286,9 +317,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
 
   const unrevokeUserLocally: DaemonOidcAuthService['unrevokeUserLocally'] = (userId) => {
     const trimmed = userId.trim();
-    if (!trimmed) {
-      throw new Error('userId cannot be empty');
-    }
+    if (!trimmed) throw new Error('Say which account.');
     const currentMap = readRevokedUsers();
     const existing = currentMap[trimmed];
     if (!existing) {
@@ -342,7 +371,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
   };
 
   const handleOidcStart: DaemonOidcAuthService['handleOidcStart'] = async (req, helpers) => {
-    const { isHttpsRequest, withCors } = helpers;
+    const { url, isHttpsRequest, withCors } = helpers;
     if (req.method !== 'GET') {
       return withCors(
         new Response('Method Not Allowed', {
@@ -354,14 +383,9 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
     const active = await getOidcService();
-    if (!active) {
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
-          { status: 404, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-        ),
-      );
-    }
+    if (!active) return withCors(notSignedIn(req, url, 'OIDC_NOT_CONFIGURED', NOT_SET_UP, 404));
+    const problem = secretProblem(active.config);
+    if (problem) return withCors(notSignedIn(req, url, 'OIDC_START_FAILED', problem, 409));
     try {
       const started = await active.service.beginAuthorization();
       const maxAgeSec = Math.max(60, Math.floor(OIDC_TRANSACTION_TTL_MS / 1000));
@@ -375,19 +399,16 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       return withCors(new Response(null, { status: 302, headers }));
     } catch (err) {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_START_FAILED', message: safeMsg },
-          { status: 502, headers: { 'cache-control': 'no-store', ...securityHeaders() } },
-        ),
-      );
+      return withCors(notSignedIn(req, url, 'OIDC_START_FAILED', safeMsg, 502));
     }
   };
 
   const handleOidcCallback: DaemonOidcAuthService['handleOidcCallback'] = async (req, helpers) => {
     const { url, isHttpsRequest, withCors } = helpers;
     const secureAttr = isHttpsRequest ? '; Secure' : '';
-    const clearTxCookie = transactionCookie(readStoredConfig()?.redirectUri, '', 0, isHttpsRequest);
+    const clearTxCookie = transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isHttpsRequest);
+    const refuse = (code: string, message: string, status: number): Response =>
+      withCors(notSignedIn(req, url, code, message, status, clearTxCookie));
 
     if (req.method !== 'GET') {
       return withCors(
@@ -400,41 +421,20 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return withCors(badRelay);
     const active = await getOidcService();
-    if (!active) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_NOT_CONFIGURED', message: 'OIDC SSO is not configured or enabled' },
-          { status: 404, headers },
-        ),
-      );
-    }
-
-    const idpError = url.searchParams.get('error')?.trim();
-    if (idpError) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_IDP_ERROR', message: `OIDC identity provider returned error: ${idpError}` },
-          { status: 401, headers },
-        ),
-      );
-    }
+    if (!active) return refuse('OIDC_NOT_CONFIGURED', NOT_SET_UP, 404);
 
     const code = url.searchParams.get('code')?.trim() ?? '';
     const state = url.searchParams.get('state')?.trim() ?? '';
     const txCookieState = daemon.auth.readCookieValue(req, OIDC_TX_COOKIE_NAME)?.trim() ?? '';
-    if (!code || !state || !txCookieState || !constantTimeEqualUtf8(state, txCookieState)) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_STATE_MISMATCH', message: 'Missing or mismatched OIDC transaction state cookie' },
-          { status: 400, headers },
-        ),
-      );
+    const isBegunHere = Boolean(state && txCookieState) && constantTimeEqualUtf8(state, txCookieState);
+    const idpError = url.searchParams.get('error')?.trim();
+    if (idpError) {
+      // Anybody can write a link with any words in it, so they are shown only for a sign-in that this browser began
+      const words = isBegunHere ? firstChars(url.searchParams.get('error_description')?.trim() || idpError, 500) : '';
+      return refuse('OIDC_IDP_ERROR', words ? `The sign-in service says: ${words}` : 'The sign-in service did not sign you in.', 401);
+    }
+    if (!code || !isBegunHere) {
+      return refuse('OIDC_STATE_MISMATCH', 'This sign-in was not begun in this browser, or too long ago. Begin it again.', 400);
     }
 
     let verified: Awaited<ReturnType<OidcSsoService['completeAuthorization']>>;
@@ -442,32 +442,14 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       verified = await active.service.completeAuthorization({ code, state });
     } catch (err) {
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), daemon.secretValuesProvider());
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'OIDC_VERIFICATION_FAILED', message: safeMsg },
-          { status: 401, headers },
-        ),
-      );
+      return refuse('OIDC_VERIFICATION_FAILED', safeMsg, 401);
     }
 
     const userId = verified.sub;
     const nowMs = daemon.clockNow();
     const revokedRecord = readRevokedUsers()[userId];
     if (revokedRecord && revokedRecord.blocked !== false) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          {
-            ok: false,
-            code: 'USER_REVOKED',
-            message: `User "${userId}" has been revoked by an administrator`,
-          },
-          { status: 403, headers },
-        ),
-      );
+      return refuse('USER_REVOKED', `The account "${userId}" is blocked here and can't sign in.`, 403);
     }
     // Re-authenticated user after explicit unrevocation receives a fresh epoch > revoked.epoch,
     // UNLESS the cluster authority document carries a permanent revocation tombstone for this user.
@@ -477,14 +459,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       try {
         const doc = cluster.group.getAuthorityDocument();
         if (doc && clusterRt.isEffectivelyRevoked(doc, 'user', userId)) {
-          const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-          headers.append('set-cookie', clearTxCookie);
-          return withCors(
-            Response.json(
-              { ok: false, code: 'USER_REVOKED', message: `User "${userId}" is revoked in cluster authority` },
-              { status: 403, headers },
-            ),
-          );
+          return refuse('USER_REVOKED', `The account "${userId}" is blocked in your group of machines and can't sign in.`, 403);
         }
       } catch {
         // ignore
@@ -523,14 +498,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         daemon.auth.revokeCookieConnections,
       )
     ) {
-      const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
-      headers.append('set-cookie', clearTxCookie);
-      return withCors(
-        Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: 'Too many active browser sessions' },
-          { status: 429, headers },
-        ),
-      );
+      return refuse('RATE_LIMITED', 'Too many browsers are signed in here already. Sign out in one of them first.', 429);
     }
 
     const sessionCookie = randomBytes(24).toString('base64url');
@@ -595,7 +563,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     const headers = new Headers({ 'cache-control': 'no-store', ...securityHeaders() });
     headers.append('set-cookie', `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`);
-    headers.append('set-cookie', transactionCookie(readStoredConfig()?.redirectUri, '', 0, isHttpsRequest));
+    headers.append('set-cookie', transactionCookie(readStoredConfig(daemon.sink)?.redirectUri, '', 0, isHttpsRequest));
     return withCors(Response.json({ ok: true }, { status: 200, headers }));
   };
 
@@ -606,7 +574,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       description: 'Return non-secret OIDC SSO configuration status',
       inputSchema: z.object({}).optional(),
       handler: async () => {
-        const cfg = readStoredConfig();
+        const cfg = readStoredConfig(daemon.sink);
         const hasClientSecret = Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim());
         const caller = requestPrincipalStorage.getStore();
         const canReadRevokedList = !caller || isAdminPrincipal(caller);
@@ -622,6 +590,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           };
         }
         const openStatus = computeOidcOpenAllowlistStatus(cfg);
+        const problem = secretProblem(cfg);
         return {
           configured: true,
           enabled: cfg.enabled,
@@ -638,7 +607,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.requireEmailVerified !== undefined ? { requireEmailVerified: cfg.requireEmailVerified } : {}),
           openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
           ...(openStatus.warning ? { warning: openStatus.warning } : {}),
-          hasClientSecret,
+          hasClientSecret: hasClientSecret && !problem,
+          ...(problem ? { secretProblem: problem } : {}),
           revokedUsersCount: revoked.total,
           ...(canReadRevokedList ? { revokedUsers: revoked.users } : {}),
         };
@@ -692,14 +662,16 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
         new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
-        if (p.clearClientSecret) {
-          daemon.secrets.delete(OIDC_CLIENT_SECRET_KEY);
-        } else if (p.clientSecret !== undefined && p.clientSecret.trim().length > 0) {
-          daemon.secrets.set('oidc.clientSecret', p.clientSecret.trim(), 'daemon-needed');
-        }
-
-        const prevCfg = readStoredConfig();
-        daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg);
+        const prevCfg = readStoredConfig(daemon.sink);
+        const stored = daemon.secrets.get(OIDC_CLIENT_SECRET_KEY);
+        const typed = p.clientSecret?.trim();
+        const isElsewhere = stored !== undefined && !isSecretFor(cfg.issuerUrl, prevCfg?.issuerUrl);
+        const secret = p.clearClientSecret ? null : typed || (isElsewhere ? null : stored);
+        saveWithKeys(
+          daemon.sink.db,
+          () => daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg),
+          () => daemon.secrets.setAll({ [OIDC_CLIENT_SECRET_KEY]: secret }, cfg.issuerUrl),
+        );
         cachedService = null;
         cachedConfigJson = '';
         const normalizeList = (items?: readonly string[]): readonly string[] | null =>
@@ -757,7 +729,8 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(cfg.allowedEmailDomains ? { allowedEmailDomains: cfg.allowedEmailDomains } : {}),
           openToAllVerifiedAccounts: openStatus.openToAllVerifiedAccounts,
           ...(openStatus.warning ? { warning: openStatus.warning } : {}),
-          hasClientSecret: Boolean(daemon.secrets.get(OIDC_CLIENT_SECRET_KEY)?.trim()),
+          hasClientSecret: Boolean(secret),
+          ...(isElsewhere && !typed && !p.clearClientSecret ? { secretProblem: SECRET_NOT_KEPT } : {}),
         };
       },
     });
@@ -823,7 +796,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
           ...(clusterRevoked
             ? {
                 clusterRevoked: true,
-                warning: `Local revocation cleared for "${p.userId}", but cluster authority still carries an active revocation tombstone; this user remains blocked while in the cluster.`,
+                warning: `"${p.userId}" is no longer blocked by this machine, but still in your group of machines, and can't sign in while this machine is in it.`,
               }
             : {}),
         };
@@ -840,7 +813,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     }
     const badRelay = daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) return helpers.withCors(badRelay);
-    const cfg = readStoredConfig();
+    const cfg = readStoredConfig(daemon.sink);
     const enabled = Boolean(cfg?.enabled);
     return helpers.withCors(Response.json(
       {

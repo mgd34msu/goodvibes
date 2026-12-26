@@ -15,6 +15,7 @@ import {
 import type { SshRun } from '@goodvibes/contracts/ssh-runs';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { saveFile } from '../lib/save-file.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { SshHostKeyNote } from './SshHostKeyNote.tsx';
 
@@ -106,8 +107,9 @@ export function SshCommands({ client, isConnected, hosts, runs, onKeyChange, onN
   const start = async (): Promise<void> => {
     if (!host || !command.trim() || isStarting) return;
     setIsStarting(true);
+    const emptied = emptiedSince();
     await ask((c) => startSshCommand(c, host.id, command), ({ id }) => {
-      setCommand('');
+      setCommand(emptied(command));
       setOpen(id);
     });
     setIsStarting(false);

@@ -17,15 +17,19 @@ import {
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
+  NewerDataError,
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
   START_AGAIN,
   startArgs,
   startDaemon,
+  startWhenThereIsRoom,
   stripInheritedSupervisorEnv,
+  untilDataMayBeReadable,
   type DaemonOptions,
   type RunningDaemon,
+  type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink, homeHolder, HomeLockBusyError, type HomeOwnerClaim } from '@goodvibes/kernel';
@@ -255,9 +259,26 @@ export function waitingLines(say: SayWaiting = (line) => { process.stderr.write(
 
 const isStarting = (pid: number | undefined): string => `GoodVibes is starting${pid ? ` (process ${pid})` : ''}…`;
 
-export function whyWaiting({ pid, service }: HomeOwnerClaim): string {
+/**
+ * Brings a service the key to the saved passwords when that waits for a keychain it can't reach, as one does that was started
+ * without the desktop. Gets told what has the data folder now, and is ended by its signal.
+ */
+export function keyBringer(dataDir: string, signal: AbortSignal): (holder: HomeOwnerClaim) => void {
+  let broughtTo: string | undefined;
+  return ({ pid, service, why }) => {
+    const wait = `${pid} ${why}`;
+    if (service !== 'waiting' || wait === broughtTo) return;
+    broughtTo = wait;
+    Promise.all([import('@goodvibes/secrets'), import('@goodvibes/sandbox')])
+      .then(([{ bringKeyWithinReach }, { createContainedKeychainRunner }]) => bringKeyWithinReach(dataDir, createContainedKeychainRunner(), signal))
+      .catch(() => {}); // The service says for what it still waits.
+  };
+}
+
+export function whyWaiting({ pid, service, why }: HomeOwnerClaim): string {
   const which = pid > 0 ? ` (process ${pid})` : '';
-  if (service === 'starting') return isStarting(pid);
+  if (service === 'waiting' && why !== undefined) return why;
+  if (service === 'starting' || service === 'waiting') return isStarting(pid);
   if (service === 'copying') return KEEPS_COPY;
   if (service === 'ending') return `GoodVibes${which} is ending. Waiting until it has stored everything…`;
   if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
@@ -279,16 +300,23 @@ function hasSaidWhereItIs(dataDir: string, pid: number): boolean {
  */
 export async function runningService(dataDir: string, say?: SayWaiting): Promise<DiscoveryFile | undefined> {
   const tell = waitingLines(say);
-  while (true) {
-    const service = await readLiveDiscovery(dataDir);
-    if (service) return service;
-    const holder = homeHolder(dataDir);
-    if (!holder) return undefined;
-    if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
-      throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
+  const isOver = new AbortController();
+  const bringKey = keyBringer(dataDir, isOver.signal);
+  try {
+    while (true) {
+      const service = await readLiveDiscovery(dataDir);
+      if (service) return service;
+      const holder = homeHolder(dataDir);
+      if (!holder) return undefined;
+      if (holder.service === 'running' && !hasSaidWhereItIs(dataDir, holder.pid)) {
+        throw new HomeLockBusyError(dataDir, holder.pid, holder.claimedAt);
+      }
+      bringKey(holder);
+      tell(whyWaiting(holder));
+      await pause(LOOK_MS);
     }
-    tell(whyWaiting(holder));
-    await pause(LOOK_MS);
+  } finally {
+    isOver.abort();
   }
 }
 
@@ -456,7 +484,7 @@ export function validatePolicyLists(
       : `${idPrefix}_${neverRunPatterns.length}`;
     const label = typeof rec['label'] === 'string' && rec['label'].trim().length > 0
       ? rec['label']
-      : `owner never-run rule "${rec['pattern']}"`;
+      : `your never-run rule "${rec['pattern']}"`;
     neverRunPatterns.push({ id, pattern: rec['pattern'], label });
   }
 
@@ -760,6 +788,8 @@ export async function handleDaemonOrWebCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
   readonly dataDir: string;
+  /** The start this program has begun already. It has the data folder then, and no other service runs. */
+  readonly start?: ServiceStart | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly out: (s: string) => void;
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
@@ -779,7 +809,7 @@ export async function handleDaemonOrWebCommand(input: {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
     }
   };
-  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck()) {
+  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck() && !input.start) {
     const existing = await runningService(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
@@ -852,10 +882,14 @@ export async function handleDaemonOrWebCommand(input: {
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
     if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
-      running = await startDaemonFn({
+      const startService = (serviceOptions: DaemonOptions): Promise<RunningDaemon> => (
+        parsed.standalone ? startDaemonFn(serviceOptions) : startWhenThereIsRoom(serviceOptions, startDaemonFn)
+      );
+      running = await startService({
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,
+        start: input.start,
         ...(parsed.standalone ? { writeDiscoveryFile: false } : { checkout: ownCheckout() }),
         checkStartOnly: isStartCheck(),
         ...(resolvedWebDistDir ? { webDistDir: resolvedWebDistDir } : {}),
@@ -863,6 +897,8 @@ export async function handleDaemonOrWebCommand(input: {
         autoUpdate: mergedAutoUpdate,
       });
     } catch (startErr) {
+      // Up to there the new version starts, and the service will wait for the key.
+      if (isStartCheck() && startErr instanceof Error && startErr.name === 'KeyOutOfReachError') return 0;
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();
@@ -870,6 +906,11 @@ export async function handleDaemonOrWebCommand(input: {
       }
       // Another one was faster. The next start waits for it.
       if (isHomeLockBusyError(startErr) && isSupervisedFn()) return START_AGAIN;
+      if (startErr instanceof NewerDataError && isSupervisedFn()) {
+        console.error(`[goodvibes-daemon] ${startErr.message}`);
+        await untilDataMayBeReadable(effectiveDataDir);
+        return START_AGAIN;
+      }
       throw startErr;
     }
     const activeRunning = running;

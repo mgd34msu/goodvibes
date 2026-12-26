@@ -64,18 +64,22 @@ const hashOf = (bytes: Buffer): string => createHash('sha256').update(bytes).dig
 
 const keeping = new Map<string, Promise<string>>();
 
+/** Makes a file, but only once at a time: the same one can be attached twice to a message. */
+function keepOnce(path: string, make: () => Promise<void>): Promise<string> {
+  const known = keeping.get(path);
+  if (known) return known;
+  const kept = make().then(() => path).finally(() => keeping.delete(path));
+  keeping.set(path, kept);
+  return kept;
+}
+
 /** The file with this content, written if it is not there. */
 function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
   const path = keptPath(dataDir, sessionId, name, hashOf(bytes));
-  // The same file can be attached twice to a message.
-  const known = keeping.get(path);
-  if (known) return known;
-  const kept = stat(path).catch(() => undefined).then(async (file) => {
+  return keepOnce(path, async () => {
+    const file = await stat(path).catch(() => undefined);
     if (file?.size !== bytes.length) await writeWhole(path, bytes);
-    return path;
-  }).finally(() => keeping.delete(path));
-  keeping.set(path, kept);
-  return kept;
+  });
 }
 
 /** A file that came in pieces, under its name; `undefined` when it is not there any more. */
@@ -83,16 +87,14 @@ async function keepStored(dataDir: string, sessionId: string, name: string, stor
   const content = heldFilePath(dataDir, sessionId, storedAs);
   if (content === undefined) return undefined;
   const path = keptPath(dataDir, sessionId, name, storedAs);
-  const isThere = (): Promise<boolean> => stat(path).then(() => true, () => false);
-  if (!await isThere()) {
+  return keepOnce(path, async () => {
+    if (await stat(path).then(() => true, () => false)) return;
     // Not every drive has links.
     await link(content, path).catch(async () => {
-      if (await isThere()) return;
       await copyFile(content, unfinishedPath(path), constants.COPYFILE_FICLONE);
       await rename(unfinishedPath(path), path);
     });
-  }
-  return path;
+  });
 }
 
 /** The file an attachment is kept in; `undefined` when its content is gone. */

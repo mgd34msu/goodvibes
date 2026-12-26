@@ -13,6 +13,7 @@ import {
 } from './backends.ts';
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
+import type { ForGit } from './git-box.ts';
 import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
@@ -174,6 +175,7 @@ export function wrapContainedCommand(
     readonly noOtherPrograms?: boolean | undefined;
     /** A folder of GoodVibes' own that is `HOME` and `XDG_CONFIG_HOME` in `env`: a program finds its settings there. */
     readonly settingsFolder?: string | undefined;
+    readonly forGit?: ForGit | undefined;
     /**
      * `argv` begins with `bun` and is a program of GoodVibes: the Bun that GoodVibes is itself runs it. Where that is a
      * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
@@ -208,6 +210,7 @@ export function wrapContainedCommand(
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
+  const { forGit } = options;
   assertIsFolder(options.cwd);
   if (wantSandbox) {
     assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
@@ -1250,14 +1253,16 @@ export function wrapContainedCommand(
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
-      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
+      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
       const settingsMounts: readonly Mount[] = [
         ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
+        ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
+        ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
       ];
       const settingsArgs = [
-        ...(settingsAreCovered
-          ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
+        ...(settingsAreCovered || forGit?.settings
+          ? ['--setenv', 'GIT_CONFIG_GLOBAL', forGit?.settings ?? (gitIdentity ? '/run/goodvibes-git/0' : '/dev/null')]
           : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
@@ -1390,9 +1395,9 @@ export function wrapContainedCommand(
         options.resourceLimits,
       );
     }
-    const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
+    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
-    const gitSettingsFile = gitIdentity ? join(gitIdentity, '0') : '/dev/null';
+    const gitSettingsFile = forGit?.settings ?? (gitIdentity ? join(gitIdentity, '0') : '/dev/null');
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
     const hasHelper = !seatbelt && Boolean(landlockHelper);
@@ -1458,6 +1463,7 @@ export function wrapContainedCommand(
         programFolders,
         ownProgram,
         settingsFolders: [gitIdentity, options.settingsFolder],
+        forGit,
         gitCommand,
         ownFolders,
         ownHome,
@@ -1520,6 +1526,7 @@ export function wrapContainedCommand(
         ownProgram,
         gitIdentity,
         settingsFolder: options.settingsFolder,
+        forGit,
         noOtherPrograms: options.noOtherPrograms,
       });
       return applyPostWrapResourceLimits(

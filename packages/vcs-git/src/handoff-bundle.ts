@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { assertSafeWorkspaceDir, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
 import { isReadable } from './checkpoint-notes.ts';
 import { hashSizeOf, type Worktree } from './exact-files.ts';
 import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
@@ -10,7 +10,6 @@ import {
   addAllFiles,
   addIgnoredFiles,
   CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
-  createTempCheckpointIndexDir,
   createWorktree,
   execHardenedGit,
   listIgnoredTrackedFiles,
@@ -251,12 +250,8 @@ async function foldersLeftBehind(
 }
 
 /** Reads and changes a list of files that is not the user's own one. */
-async function withTemporaryIndex<T>(
-  worktree: string,
-  c: VcsContainmentOptions,
-  use: (options: GitExecOptions, dir: string) => Promise<T>,
-): Promise<T> {
-  const dir = createTempCheckpointIndexDir(worktree);
+async function withTemporaryIndex<T>(c: VcsContainmentOptions, use: (options: GitExecOptions, dir: string) => Promise<T>): Promise<T> {
+  const dir = makeWorkFolder();
   try {
     return await use({
       ...c,
@@ -302,7 +297,7 @@ async function commitWorktree(
   // Staged all the same with `git add -f`: Git passes over them when it adds the files as they are now.
   const ignored = (await listIgnoredTrackedFiles(worktree, c))
     .filter((path) => !left.folders.some((folder) => path.startsWith(`${folder}/`)));
-  const files = await withTemporaryIndex(worktree, c, async (options, dir) => {
+  const files = await withTemporaryIndex(c, async (options, dir) => {
     if (headSha) await gitOutput(worktree, ['read-tree', headSha], 'read the last commit', options);
     await keepLeftOutFiles(worktree, c, options, true);
     const top = discoverRepoLayout(worktree).worktreeRoot ?? worktree;
@@ -367,7 +362,7 @@ async function withoutFiles(
 ): Promise<StoredFiles> {
   const drop = (await changedFiles(worktree, stored.sha, parent, c)).filter((file) => paths.has(file.path));
   if (drop.length === 0) return stored;
-  return withTemporaryIndex(worktree, c, async (options) => {
+  return withTemporaryIndex(c, async (options) => {
     await gitOutput(worktree, ['read-tree', stored.sha], 'read the files', options);
     await updateIndex(worktree, ['--force-remove'], drop.flatMap(({ path, before }) => (before ? [] : [path])), options);
     await addToIndex(worktree, drop.flatMap(({ path, before }) => (before ? [[path, `${before.mode} ${before.sha}`] as const] : [])), options);

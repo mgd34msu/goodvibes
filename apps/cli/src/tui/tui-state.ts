@@ -67,6 +67,7 @@ import {
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
+import type { HeldMessage, TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
@@ -579,6 +580,8 @@ export interface FullScreenTuiDeps {
       /** The line goes out as a message, and then again with the id the message got. */
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
       readonly messageHooks: MessageHooks;
+      /** Keeps a message that is taken out of the chat of this line, to be sent again, until it has arrived. */
+      readonly holdMessage: (message: TakenBackMessage) => HeldMessage;
       readonly commandView: CommandView;
       readonly getSessionId: () => string;
       readonly setSessionId: (id: string) => void;
@@ -1359,7 +1362,7 @@ function lineIn(draft: ComposerDraft, { text, pasteBlocks }: ComposerDraft): str
 function messagesIn({ draft: { pasteBlocks }, unanswered }: UnsentText): readonly UnansweredMessage[] {
   return unanswered.map(({ key, text, before }) => {
     const typed = { text, cursor: 0, pasteBlocks };
-    const message = { key, text: messageOf(draftText(typed)), before };
+    const message = { key, text: readSentPrompt(messageOf(draftText(typed))).text.trim(), before };
     typedAs.set(message, typed);
     return message;
   });
@@ -1466,6 +1469,7 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
   const isLong = isLongDraft(unsent.draft);
   const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
   const text = draftText(stored);
+  const wasOnlyShown = !isLong && s.foldStore.isUntouched(sessionId, text);
   const keepLive = s.live.keep(sessionId, unsent);
   const saveView = s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
   // It goes from the place where it was once it is at the new one, and stays there when that can't be written.
@@ -1475,7 +1479,7 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
     // Another window has left something else in this chat. That comes back first, and this after it.
     const isThere = (s.foldStore.loadView(sessionId).draft ?? '') === text;
     if (isThere) yield* s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
-    if (!isLong) yield* keepLive(isThere ? text : undefined);
+    if (!isLong) yield* keepLive(isThere || wasOnlyShown ? text : undefined);
   });
 }
 
@@ -1509,11 +1513,15 @@ export function goOnOnOtherService(s: TuiSessionState): void {
 /** Go on where the session on screen was left. */
 export function restoreSessionView(s: TuiSessionState): void {
   const { activeSessionId: sessionId } = s;
-  const own = s.drafts.get(sessionId);
+  const before = s.drafts.get(sessionId);
+  // One that was only shown here is as another window has left it meanwhile.
+  const isStill = (draft: ComposerDraft): boolean => s.foldStore.isUntouched(sessionId, draftText(draft));
+  const own = before && (isLongDraft(before) || !isStill(before)) ? before : undefined;
   const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = own ? s.foldStore.loadView(sessionId) : s.foldStore.takeView(sessionId);
   s.compositor.setScrollOffset(scroll);
   const left = own ? undefined : s.live.take(sessionId, kept);
-  s.composer.setDraft(own ?? left?.draft ?? s.draftImages.load(sessionId, kept));
+  const shown = own ?? left?.draft ?? (before && isStill(before) ? before : undefined);
+  s.composer.setDraft(shown ?? s.draftImages.load(sessionId, kept));
   noteOpenedOn(s, sessionId, left ? left.service : keptFor);
   for (const message of left ? messagesIn(left) : unanswered) rememberUnanswered(s.client, sessionId, message);
   if (!own && !left) {
@@ -1815,9 +1823,9 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
     && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
-  const read = readSentPrompt(m.content);
-  const drawn = own?.kind === 'card' && own.text === read.text ? own.drawn : undefined;
-  putBlock(s, { kind: 'card', ...read, renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
+  const { text, attachedFiles } = readSentPrompt(m.content);
+  const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
+  putBlock(s, { kind: 'card', text, attachedFiles, renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */

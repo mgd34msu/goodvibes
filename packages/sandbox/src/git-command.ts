@@ -1,9 +1,10 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
-import { askGit, GitSettingsCopy, readFileAt } from './git-settings.ts';
-import { moveEntry } from './move-entry.ts';
+import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
+import { openFolder, type HeldFolder } from './held-folder.ts';
+import { moveBetween } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting, folderOfGitFolder } from './worktree-git.ts';
@@ -99,13 +100,13 @@ const isProgram = (path: string): boolean => {
 /** A setting that a Git is told with its call. */
 type Told = readonly [key: string, value: string];
 
-/** The files that settings include by a path that starts where they are. A Git with a copy would look for them beside that. */
-function includedBeside(settings: string): readonly Told[] {
-  if (!/^[^#;\n]*\bpath\s*=/im.test(readFileSync(settings, 'latin1'))) return [];
-  const listed = askGit('config', '--file', settings, '--no-includes', '-z', '--get-regexp', '^include(if\\..*)?\\.path$') ?? '';
+/** The files that settings include by a path that starts where they are. A Git with the copy would look for them beside that. */
+function includedBeside({ copy, file }: GitSettingsCopy): readonly Told[] {
+  if (!/^[^#;\n]*\bpath\s*=/im.test(readFileSync(copy, 'latin1'))) return [];
+  const listed = askGit('config', '--file', copy, '--no-includes', '-z', '--get-regexp', '^include(if\\..*)?\\.path$') ?? '';
   return listed.split('\0').flatMap((entry) => {
     const cut = entry.indexOf('\n');
-    const [key, value, folder] = [entry.slice(0, cut), entry.slice(cut + 1), dirname(settings)];
+    const [key, value, folder] = [entry.slice(0, cut), entry.slice(cut + 1), dirname(file)];
     if (cut < 0 || /^(?:$|\/|~|%\()/.test(value)) return [];
     // The same goes for the folder in a condition.
     return [[key.replace(/^(includeif\.gitdir(?:\/i)?:)\.(?=\/)/i, (_, start: string) => start + folder), resolve(folder, value)] as const];
@@ -141,21 +142,27 @@ export class GitFolderCopy {
   begin(top: string, isAlone: boolean): boolean {
     if (!this.settings.prepare()) return false;
     writeFileSync(`${this.folder}.never`, this.never.join('\n'), { mode: 0o600 });
-    // A new worktree notes where its own folder is, so that has to be the real one from the start. A history that is only
-    // here would not be found by a Git that doesn't use this folder.
-    for (const name of ['worktrees', ...(isAlone ? ['logs'] : [])]) {
-      if (existsSync(join(this.real, name))) continue;
-      mkdirSync(join(this.real, name));
-      this.made.push(name);
+    const real = openFolder(this.real);
+    let names: readonly string[];
+    try {
+      // A new worktree notes where its own folder is, so that has to be the real one from the start. A history that is only
+      // here would not be found by a Git that doesn't use this folder.
+      for (const name of ['worktrees', ...(isAlone ? ['logs'] : [])]) {
+        if (real.has(name)) continue;
+        real.folder(name, 'make').close();
+        this.made.push(name);
+      }
+      names = real.names().filter((name) => name !== 'config' && name !== 'hooks' && !name.endsWith('.lock'));
+    } finally {
+      real.close();
     }
     if (isAlone) {
       this.files = GitFiles.make(this.places());
       this.files.linkOthers(['config', 'hooks']);
     } else {
-      const names = readdirSync(this.real).filter((name) => name !== 'config' && name !== 'hooks' && !name.endsWith('.lock'));
       for (const name of new Set([...names, ...MAY_COME])) symlinkSync(join(this.real, name), join(this.folder, name));
     }
-    this.told.push(...includedBeside(this.settings.file));
+    this.told.push(...includedBeside(this.settings));
     symlinkSync(this.writeHooks(top) ? this.hooks : join(this.real, 'hooks'), join(this.folder, 'hooks'));
     return true;
   }
@@ -296,55 +303,69 @@ exec ${quoted(hook)} "$@"
     }
     const names = readdirSync(this.folder);
     // The history is complete now, so the list of where it was cut off is gone.
-    const shallow = join(this.real, 'shallow');
-    if (!this.files && names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(shallow)?.isFile()) rmSync(shallow, { force: true });
+    const isComplete = !this.files && names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(join(this.real, 'shallow'))?.isFile() === true;
     notes.push(...this.moveMade('', '', this.isClosed));
     if (this.linked.size > 0) notes.push(...this.moveMade(LINKED, '', this.isClosed));
     for (const id of this.linked.keys()) {
       // The pointer in there is GoodVibes' own.
       notes.push(...this.moveMade(`${LINKED}/worktrees/${id}`, `worktrees/${id}`, (name) => name !== 'commondir' && CLOSED_IN_LINKED.has(name)));
     }
-    for (const name of this.made) {
-      try {
-        rmdirSync(join(this.real, name));
-      } catch {
-        // There is something in it now.
-      }
-    }
+    if (isComplete || this.made.length > 0) notes.push(...this.tidyUp(isComplete ? ['shallow'] : []));
     return notes;
+  }
+
+  /** Deletes these files in the real folder, and the folders that were made in it for nothing. */
+  private tidyUp(files: readonly string[]): readonly string[] {
+    let real: HeldFolder | undefined;
+    try {
+      real = openFolder(this.real);
+      for (const name of files) real.removeNow(name);
+    } catch (err) {
+      return files.map((name) => `${join(this.real, name)} could not be deleted (${err instanceof Error ? err.message : String(err)}). Git has no more use for it.`);
+    } finally {
+      for (const name of this.made) {
+        try {
+          real?.removeEmpty(name);
+        } catch {
+          // There is something in it now.
+        }
+      }
+      real?.close();
+    }
+    return [];
   }
 
   /** Moves what stands beside the links in a folder of this one to one in the real folder. What of it belongs to `GitFiles` is there already. */
   private moveMade(insideFrom: string, insideTo: string, isClosed: (name: string) => boolean): readonly string[] {
-    if (!this.files) return this.moveFrom(this.folder, this.real, this.real, isClosed);
-    const from = OpenedFolder.open(this.folder, insideFrom);
-    let to: OpenedFolder | undefined;
+    const shown = join(this.real, insideTo);
+    const notes: string[] = [];
+    let from: HeldFolder | undefined;
+    let to: HeldFolder | undefined;
     try {
-      to = OpenedFolder.open(this.real, insideTo);
-      return this.moveFrom(from.at, to.at, join(this.real, insideTo), isClosed);
+      from = openFolder(join(this.folder, insideFrom));
+      for (const name of from.names()) {
+        const st = lstatOrNull(join(from.path, name));
+        if (name === 'config' || name === LINKED || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
+        if (isClosed(name)) {
+          notes.push(`${join(shown, name)} is protected and was not saved.`);
+          continue;
+        }
+        try {
+          to ??= openFolder(shown);
+          if (!to.has(name)) moveBetween(from, name, to, st);
+        } catch (err) {
+          this.isSaved = false;
+          notes.push(`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`);
+        }
+      }
     } catch (err) {
       this.isSaved = false;
-      return [`${join(this.real, insideTo)} could not be opened (${err instanceof Error ? err.message : String(err)}). What a Git has made for it is kept in ${this.folder}.`];
+      notes.push(`What a Git has made for ${shown} could not be saved (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}.`);
     } finally {
-      from.close();
+      from?.close();
       to?.close();
     }
-  }
-
-  private moveFrom(from: string, to: string, shown: string, isClosed: (name: string) => boolean): readonly string[] {
-    return readdirSync(from).flatMap((name) => {
-      const st = lstatOrNull(join(from, name));
-      if (name === 'config' || name === LINKED || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) return [];
-      if (isClosed(name)) return [`${join(shown, name)} is protected and was not saved.`];
-      if (lstatOrNull(join(to, name))) return [];
-      try {
-        moveEntry(join(from, name), to, name, st);
-        return [];
-      } catch (err) {
-        this.isSaved = false;
-        return [`${join(shown, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${this.folder}, and moved at the next start of GoodVibes.`];
-      }
-    });
+    return notes;
   }
 
   /**
@@ -741,7 +762,7 @@ ${AS_CALLED}
 
 /** The person's settings as they are in this repository. Git goes by where it works for some of the conditions in there. */
 function settingsIn(real: string, gitSettings: string): string {
-  const listed = askGit('--git-dir', real, 'config', '--file', gitSettings, '--includes', '-z', '--list') ?? '';
+  const listed = askGitIn(real, 'config', '--file', gitSettings, '--includes', '-z', '--list') ?? '';
   return listed.split('\0').flatMap((entry) => {
     const [, section, name, value] = /^(user|author|committer)\.([\w-]+)\n([^]*)$/.exec(entry) ?? [];
     return section && name && value !== undefined ? [`[${section}]\n\t${name} = ${settingText(value)}\n`] : [];

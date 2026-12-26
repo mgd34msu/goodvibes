@@ -8,16 +8,16 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
-  writeSync,
+  type BigIntStats,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
+import { boxGit, hasGitBox } from './git-box.ts';
+import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
@@ -37,23 +37,34 @@ const NAMED_SETTINGS = 20;
 /** The values of each setting. Null is a setting without a value. */
 export type Settings = Map<string, readonly (string | null)[]>;
 
-export function askGit(...args: readonly string[]): string | null {
-  const res = runBackendSyncProbe(
-    ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', '/', ...args],
-    { stdout: 'pipe', stderr: 'ignore' },
-  );
+function answerOf(cmd: readonly string[], env: Readonly<Record<string, string>> = {}, open?: readonly number[]): string | null {
+  const all = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: '/', ...env };
+  const res = runBackendSyncProbe(['env', '-i', ...Object.entries(all).map(([name, value]) => `${name}=${value}`), ...cmd], { stdout: 'pipe', stderr: 'ignore', open });
   return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
 }
 
-/** Throws what the system says when a file can't be read. Git itself only says that it can't. */
-const checkCanRead = (file: string): void => closeSync(openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+/** Only for files that no command can change meanwhile. */
+export const askGit = (...args: readonly string[]): string | null => answerOf(['git', '-C', '/', ...args]);
 
+/**
+ * The same in a repository where a command may still be at work. What it changes there stays in this Git folder, wherever a
+ * link in it leads.
+ */
+export function askGitIn(gitDir: string, ...args: readonly string[]): string | null {
+  const argv = ['git', '-C', '/', '--git-dir', gitDir, '-c', 'core.hooksPath=/dev/null', ...args];
+  if (!hasGitBox()) return answerOf(argv);
+  const { cmd, env, descriptors, started } = boxGit(argv, '/', { reads: [], writes: [gitDir], seesAll: true });
+  try {
+    return answerOf(cmd, env, descriptors);
+  } finally {
+    started();
+  }
+}
+
+/** `file` is a copy in GoodVibes' own folder. */
 function settingsIn(file: string): Settings {
   const listed = askGit('config', '--file', file, '--no-includes', '-z', '--list');
-  if (listed === null) {
-    checkCanRead(file);
-    throw new Error('Git can not read them');
-  }
+  if (listed === null) throw new Error('Git can not read them');
   const settings = new Map<string, (string | null)[]>();
   for (const entry of listed.split('\0')) {
     if (!entry) continue;
@@ -213,38 +224,42 @@ interface FileNow {
   readonly stamp: string;
 }
 
+const stampFrom = (st: BigIntStats): string => `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+
 const stampOf = (path: string): string | null => {
   try {
     const st = lstatSync(path, { bigint: true });
-    return st.isFile() ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}` : null;
+    return st.isFile() ? stampFrom(st) : null;
   } catch {
     return null;
   }
 };
 
-/** The command decides what stands at the place of its copy, so nothing but a file is opened there. */
-export function readFileAt(path: string): FileNow {
-  const stamp = stampOf(path);
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+function readOpened(fd: number): FileNow {
   try {
-    const st = fstatSync(fd);
-    if (stamp === null || !st.isFile()) throw new Error('that is no settings file');
-    if (st.size > freeMemory() / MEMORY_SHARE) throw new Error(`there is not enough memory free for ${Math.ceil(st.size / 1024 ** 2).toLocaleString('en-US')} MB of settings`);
-    return { text: readStart(fd, st.size), stamp };
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) throw new Error('that is no settings file');
+    const size = Number(st.size);
+    if (size > freeMemory() / MEMORY_SHARE) throw new Error(`there is not enough memory free for ${Math.ceil(size / 1024 ** 2).toLocaleString('en-US')} MB of settings`);
+    return { text: readStart(fd, size), stamp: stampFrom(st) };
   } finally {
     closeSync(fd);
   }
 }
 
-/** Writes over the text of a file. A new file in its place would take the protection off it in every running sandbox. */
-function writeOver(path: string, text: Buffer, before: Buffer): void {
-  const fd = openSync(path, constants.O_WRONLY | constants.O_NOFOLLOW);
+/** The command decides what stands at the place of its copy, so nothing but a file is opened there. */
+export const readFileAt = (path: string): FileNow => readOpened(openSync(path, TO_READ | constants.O_NOFOLLOW));
+
+/** Writes over the text of a file. A new file in its place would take the protection off it in every running sandbox. Returns its stamp. */
+function writeOver(folder: HeldFolder, name: string, text: Buffer, before: Buffer): string {
+  const fd = folder.open(name, constants.O_WRONLY);
   const write = (what: Buffer): void => {
-    for (let at = 0; at < what.length;) at += writeSync(fd, what, at, what.length - at, at);
+    writeAllSync(fd, what, 0);
     ftruncateSync(fd, what.length);
   };
   try {
     write(text);
+    return stampFrom(fstatSync(fd, { bigint: true }));
   } catch (err) {
     write(before);
     throw err;
@@ -264,11 +279,12 @@ export class GitSettingsCopy {
   private mode: number | undefined;
   /** The same of the folders on the way to it. */
   private rights = new FolderRights();
-  /** The locks of this process that are there. */
-  private readonly locks = new Set<string>();
+  /** Those of the two files for which a lock of this process is there. */
+  private readonly locked = new Set<string>();
   /** The folder that the command sees. What it doesn't see lies beside it, under the same name with an ending. */
   readonly folder: string;
-  private readonly copy: string;
+  /** The file in there that stands for the real one. */
+  readonly copy: string;
 
   constructor(dir: string, private readonly index: number, readonly file: string) {
     this.folder = join(dir, `git-${index}`);
@@ -324,7 +340,7 @@ export class GitSettingsCopy {
 
   private write(): void {
     this.remove();
-    const real = readFileAt(this.file);
+    const real = this.readReal();
     mkdirSync(this.folder, { mode: 0o700 });
     writeFileSync(this.copy, real.text, { mode: 0o600 });
     symlinkSync(`${SHOWN_AT}/${this.index}/${FILE_NAME}`, `${this.folder}.link`);
@@ -340,7 +356,7 @@ export class GitSettingsCopy {
   look(): void {
     if (!this.isShown) return;
     try {
-      for (const lock of this.locks) this.unlock(lock);
+      for (const file of this.locked) this.unlock(file);
       this.save();
       this.refresh();
     } catch {
@@ -357,7 +373,7 @@ export class GitSettingsCopy {
       this.giveBackRights();
       openForOwner(this.folder, OWNER);
       openForOwner(this.copy, 0o600);
-      for (const lock of this.locks) this.unlock(lock);
+      for (const file of this.locked) this.unlock(file);
       this.save();
     } catch (err) {
       const isLocked = err instanceof Error && 'code' in err && err.code === 'EEXIST';
@@ -380,7 +396,7 @@ export class GitSettingsCopy {
 
   /** Throws while the command has closed them, or a folder on the way: then Git doesn't find anything there. */
   checkIsOpen(): void {
-    checkCanRead(this.file);
+    this.inRealFolder((folder) => closeSync(folder.open(basename(this.file), TO_READ)));
   }
 
   remove(): void {
@@ -391,33 +407,61 @@ export class GitSettingsCopy {
     ]) removeIfPossible(`${this.folder}${ending}`);
   }
 
+  /** The command of another session can put something else in the place of a folder on the way to it, and what is there is not read or changed. */
+  private inRealFolder<T>(use: (folder: HeldFolder) => T): T {
+    const folder = openFolder(dirname(this.file));
+    try {
+      return use(folder);
+    } finally {
+      folder.close();
+    }
+  }
+
+  private readReal(): FileNow {
+    return this.inRealFolder((folder) => readOpened(folder.open(basename(this.file), TO_READ)));
+  }
+
   /**
    * Git's own lock for a settings file: whoever makes `<file>.lock` may write. Throws while another program has it. If
    * `use` returns text, it becomes the file, and the stamp of that is returned.
    */
-  private whileLocked(file: string, use: () => Buffer | undefined): string | null {
-    const lock = `${file}.lock`;
-    if (this.locks.has(lock)) this.unlock(lock);
-    const fd = openSync(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    this.locks.add(lock);
+  private whileLocked(file: string, use: (folder: HeldFolder) => Buffer | undefined): string | null {
+    if (this.locked.has(file)) this.unlock(file);
+    const folder = openFolder(dirname(file));
     try {
-      const text = use();
-      if (!text) return null;
-      writeFileSync(fd, text);
-      const stamp = stampOf(lock);
-      renameSync(lock, file);
-      this.locks.delete(lock);
-      return stamp;
+      const lock = `${basename(file)}.lock`;
+      const fd = folder.open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+      this.locked.add(file);
+      try {
+        const text = use(folder);
+        if (!text) return null;
+        writeAllSync(fd, text);
+        const stamp = stampFrom(fstatSync(fd, { bigint: true }));
+        folder.rename(lock, basename(file));
+        this.locked.delete(file);
+        return stamp;
+      } finally {
+        closeSync(fd);
+        if (this.locked.has(file)) this.unlockIn(folder, file);
+      }
     } finally {
-      closeSync(fd);
-      if (this.locks.has(lock)) this.unlock(lock);
+      folder.close();
+    }
+  }
+
+  private unlock(file: string): void {
+    const folder = openFolder(dirname(file));
+    try {
+      this.unlockIn(folder, file);
+    } finally {
+      folder.close();
     }
   }
 
   /** The command can have closed the folder meanwhile. A lock that stays would keep everybody from changing the settings. */
-  private unlock(lock: string): void {
-    this.rights.use(dirname(lock), () => rmSync(lock, { force: true }));
-    this.locks.delete(lock);
+  private unlockIn(folder: HeldFolder, file: string): void {
+    this.rights.use(dirname(file), () => folder.removeNow(`${basename(file)}.lock`));
+    this.locked.delete(file);
   }
 
   private save(): void {
@@ -433,8 +477,8 @@ export class GitSettingsCopy {
     const known = (this.known ??= settingsIn(`${this.folder}.before`));
     const { saved, refused } = sortChanges(known, settingsIn(next), (branch) => this.hasBranch(branch));
     if (saved.size > 0) {
-      const before = this.store(saved);
-      if (before === this.realStamp) this.realStamp = stampOf(this.file);
+      const { before, now: after } = this.store(saved);
+      if (before === this.realStamp) this.realStamp = after;
       for (const [key, values] of saved) {
         if (values.length > 0) known.set(key, values);
         else known.delete(key);
@@ -452,15 +496,14 @@ export class GitSettingsCopy {
     const before = readFileSync(`${this.folder}.before`);
     if (text.equals(before)) return true;
     if (!differInRemoteBranchesOnly(before, text)) return false;
-    let isStored = false;
-    this.whileLocked(this.file, () => {
-      if (!readFileAt(this.file).text.equals(before)) return undefined;
-      writeOver(this.file, text, before);
-      isStored = true;
+    let stored: string | undefined;
+    this.whileLocked(this.file, (folder) => {
+      const name = basename(this.file);
+      if (readOpened(folder.open(name, TO_READ)).text.equals(before)) stored = writeOver(folder, name, text, before);
       return undefined;
     });
-    if (!isStored) return false;
-    this.realStamp = stampOf(this.file);
+    if (stored === undefined) return false;
+    this.realStamp = stored;
     writeFileSync(`${this.folder}.before`, text);
     this.known = undefined;
     return true;
@@ -471,7 +514,9 @@ export class GitSettingsCopy {
    * branches it was about.
    */
   change(edit: (settings: Settings) => void): readonly string[] {
-    const before = settingsIn(this.file);
+    const next = `${this.folder}.next`;
+    writeFileSync(next, this.readReal().text, { mode: 0o600 });
+    const before = settingsIn(next);
     const now = new Map(before);
     edit(now);
     const { saved } = sortChanges(before, now, (branch) => this.hasBranch(branch));
@@ -479,16 +524,18 @@ export class GitSettingsCopy {
     return [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))];
   }
 
-  /** Puts these values into the real file. Returns the stamp it had before. */
-  private store(saved: Settings): string {
+  /** Puts these values into the real file. Returns the stamps it had before and has now. */
+  private store(saved: Settings): { readonly before: string; readonly now: string } {
     const next = `${this.folder}.next`;
+    const name = basename(this.file);
     let before = '';
-    this.whileLocked(this.file, () => {
-      const real = readFileAt(this.file);
+    let now = '';
+    this.whileLocked(this.file, (folder) => {
+      const real = readOpened(folder.open(name, TO_READ));
       before = real.stamp;
       writeFileSync(next, real.text, { mode: 0o600 });
-      for (const [name, values] of saved) {
-        const key = name.replace(/pushremote$/, 'pushRemote');
+      for (const [setting, values] of saved) {
+        const key = setting.replace(/pushremote$/, 'pushRemote');
         const [first, ...others] = values;
         if (first === undefined || first === null) {
           askGit('config', '--file', next, '--unset-all', key);
@@ -498,16 +545,16 @@ export class GitSettingsCopy {
           && others.every((value) => askGit('config', '--file', next, '--add', key, value ?? '') !== null);
         if (!isDone) throw new Error(`Git can not write ${key}`);
       }
-      writeOver(this.file, readFileSync(next), real.text);
+      now = writeOver(folder, name, readFileSync(next), real.text);
       return undefined;
     });
-    return before;
+    return { before, now };
   }
 
   private refresh(): void {
     const stamp = stampOf(this.file);
     if (stamp === null || stamp === this.realStamp) return;
-    const real = readFileAt(this.file);
+    const real = this.readReal();
     const fresh = this.whileLocked(this.copy, () => (stampOf(this.copy) === this.copyStamp ? real.text : undefined));
     if (fresh === null) return;
     writeFileSync(`${this.folder}.before`, real.text);

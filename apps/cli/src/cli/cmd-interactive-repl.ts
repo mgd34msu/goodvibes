@@ -97,6 +97,7 @@ import { withMentionedFiles } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
+import type { TakenBackMessages } from '../taken-back.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
@@ -192,7 +193,7 @@ export interface InlineReplSessionInput {
   ) => Promise<Awaited<ReturnType<CliMultiHostController['switchHost']>> & { readonly switchedSessionId?: string | undefined }>;
   readonly getEffectiveTheme: (tid?: string, probedMode?: 'light' | 'dark') => TuiThemePalette;
   readonly executeSharedInteractiveLine: (line: string, hooks: ExecuteSharedInteractiveLineHooks) => Promise<void>;
-  readonly undoStack: string[];
+  readonly takenBack: TakenBackMessages;
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly persistedHistory: readonly EarlierPrompt[];
@@ -225,7 +226,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     switchInteractiveHost,
     getEffectiveTheme,
     executeSharedInteractiveLine,
-    undoStack,
+    takenBack,
     commands,
     slashMap,
     persistedHistory,
@@ -436,7 +437,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const reason = stripAllAnsi(err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
         const start = sanitizeDisplayText(text.length > 80 ? `${firstChars(text, 80)}…` : text);
         writeInlineErr(unansweredMessage(activeClient, sessionId, text)
-          ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
+          ? `\n${whyNotDone(`No answer to "${start}"`, reason)}. If it is not in the conversation, send it again.\n`
           : `${failureText(err)}\n`);
         repaintPromptFn?.();
       },
@@ -1338,8 +1339,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         inlineViewport.clearInline();
         if (!inlineAccessible) out('\x1b[2J\x1b[H');
       },
-      pushUndoPrompt: (p) => { undoStack.push(p); },
-      popUndoPrompt: () => undoStack.pop(),
+      takenBack,
       refreshStatus: printStatus,
       untilClosed,
       exit: () => {
@@ -1913,7 +1913,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (key.ctrl && key.name === 'r') {
         void openHistorySearchModal().catch((err) => {
-          writeInlineErr(`\nWhat you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine('What you wrote before could not be read', err)}`);
           safePrompt();
         });
         return;

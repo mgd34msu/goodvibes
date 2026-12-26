@@ -6,6 +6,7 @@ import {
   conversationTitle,
   lastUsedText,
   NO_CONVERSATIONS_YET,
+  whyNotDone,
   type ConversationRow,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -80,7 +81,7 @@ export function ImportConversations(props: {
       return;
     }
     if (failed.length === 0) onNotify(`Imported ${plural(imported.length)}`, 'success');
-    else if (failed.length === 1 && rows.length === 1) onNotify(`"${conversationTitle(failed[0]!.row)}" could not be imported: ${failed[0]!.reason}`, 'error');
+    else if (failed.length === 1 && rows.length === 1) onNotify(whyNotDone(`"${conversationTitle(failed[0]!.row)}" could not be imported`, failed[0]!.reason), 'error');
     else onNotify(`Imported ${imported.length} of ${rows.length}. The list says why the others failed.`, 'error');
   };
 
@@ -276,7 +277,7 @@ const ImportRow = memo(function ImportRow(props: {
           </span>
           {folders && <span className="gv-import-about gv-muted">{folders}</span>}
           {note && <span className="gv-import-about gv-muted">{note}</span>}
-          {failure && <span className="gv-import-about gv-text-danger">Not imported: {failure}</span>}
+          {failure && <span className="gv-import-about gv-text-danger">{whyNotDone('Not imported', failure)}</span>}
         </span>
         {(isImporting || row.sessionId || !row.isFolderGone) && (
           <span className="gv-import-action">{isImporting ? 'Importing…' : row.sessionId ? 'Open' : 'Import'}</span>

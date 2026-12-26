@@ -10,6 +10,7 @@ import {
   giveMessageIndexUp,
   keepMessageIndex,
   UNINDEXED_ROWS,
+  withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
@@ -261,6 +262,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** And one that reads the whole file, which takes a minute for a few GB. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
+  private readonly keepers: ((event: SessionEvent) => void)[] = [];
   private readonly fanoutQueue: EventEnvelope[] = [];
   private fanningOut = false;
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
@@ -410,7 +412,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return torn.length > 0;
     } catch (err) {
       if (!this.closed && !(err instanceof SqliteReadWorkerClosedError)) {
-        console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[goodvibes:event-sink] ${withReason('The texts that were stored wrong could not be mended', err, dirname(this.db.filename))}`);
       }
       return false;
     }
@@ -479,7 +481,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     } catch (err) {
       if (this.closed) return;
       this.disableBrokenFts5Triggers();
-      console.error(`[goodvibes:event-sink] The index for searches could not be made, so they take longer: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[goodvibes:event-sink] ${withReason('Searches take longer until the index for them can be made', err, dirname(this.db.filename))}`);
     }
   }
 
@@ -973,6 +975,22 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     }
   }
 
+  /**
+   * `keep` stores what follows from an event in one step with the event itself, so that GoodVibes never ends with only
+   * one of the two. It commits no events of its own, and nobody else has heard of this one yet.
+   */
+  keepWithEvents(keep: (event: SessionEvent) => void): void {
+    this.keepers.push(keep);
+  }
+
+  private keepWhatFollows(committed: readonly EventEnvelope[]): void {
+    for (const { event } of committed) {
+      for (const keep of this.keepers) {
+        try { keep(event); } catch { /* isolate its failure, as with a subscriber */ }
+      }
+    }
+  }
+
   subscribe(fn: EventSubscriber): () => void {
     this.subscribers.add(fn);
     return () => {
@@ -1179,6 +1197,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         committed.push({ seq, eventId, ts: now, ...(sessionId !== undefined ? { sessionId } : {}), event: entry.event });
       }
       plan.afterProjections?.();
+      this.keepWhatFollows(committed);
       if (lastSeq > 0) persistLastEventSeqInTx(this.db, lastSeq, now);
       this.eventsSincePrune += plan.events.length;
     });
@@ -1269,6 +1288,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       for (const entry of entries) record(entry);
 
       inTxAfterProjections?.();
+      this.keepWhatFollows(committed);
 
       if (effects.length > 0) {
         const insertOutbox = this.db.query(

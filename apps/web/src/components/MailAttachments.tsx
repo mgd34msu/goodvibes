@@ -1,6 +1,6 @@
 import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
-import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { MailFileOpening, readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, mailPieces } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
@@ -59,16 +59,34 @@ const isPicture = (file: MailAttachment): boolean =>
 const isForService = (file: MailAttachment): boolean =>
   /^image\/(?:hei[cf]|(?:x-)?tiff?)\b/i.test(file.contentType) || (isWithoutKind(file) && /\.(?:hei[cf]|tiff?)$/i.test(file.filename));
 
-const fromService = (file: MailAttachment): ServicePicture => ({
+const fromService = (file: MailAttachment, opening: MailFileOpening): ServicePicture => ({
   name: file.filename,
   file,
-  read: (client, page) => client.call('email.attachments.picture', { attachmentId: file.id, page }),
+  read: (client, page) => opening.ask(client, 'email.attachments.picture', { attachmentId: file.id, page }),
 });
 
-function Picture({ client, file, bytes }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly bytes: FileBytes }) {
+/** For files that are shown with one press: they stay open as long as they are on the page. */
+function useOpening(client: GoodVibesClient | null, files: readonly MailAttachment[]): MailFileOpening {
+  const ids = files.map((file) => file.id);
+  const opening = useMemo(() => new MailFileOpening(ids), [client, ids.join(' ')]);
+  useEffect(() => {
+    if (!client) return undefined;
+    opening.open();
+    return () => opening.close(unwrapStepUpRawClient(client));
+  }, [client, opening]);
+  return opening;
+}
+
+interface ReadFile {
+  readonly client: GoodVibesClient;
+  readonly file: MailAttachment;
+  readonly bytes: FileBytes;
+  readonly opening: MailFileOpening;
+}
+
+function Picture({ client, file, bytes, opening }: ReadFile) {
   const [url, setUrl] = useState<string>();
   const [isRefused, setIsRefused] = useState(false);
-  const [picture] = useState(() => fromService(file));
   const known = pictureTypeOf(bytes);
   const type = known ?? /^image\/[\w.+-]+/i.exec(file.contentType)?.[0];
   const isForBrowser = !isRefused && (known === undefined || isSafeAttachmentImageMime(known));
@@ -78,11 +96,11 @@ function Picture({ client, file, bytes }: { readonly client: GoodVibesClient; re
     setUrl(made);
     return () => URL.revokeObjectURL(made);
   }, [bytes, type, isForBrowser]);
-  if (!isForBrowser) return <PictureFromService client={client} picture={picture} maxHeight="60vh" />;
+  if (!isForBrowser) return <PictureFromService client={client} picture={fromService(file, opening)} maxHeight="60vh" />;
   return url ? <img src={url} alt={file.filename} style={{ maxHeight: '60vh', maxWidth: '100%' }} onError={() => setIsRefused(true)} /> : null;
 }
 
-function FileContent({ client, file, bytes }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly bytes: FileBytes }) {
+function FileContent({ client, file, bytes, opening }: ReadFile) {
   const kind = detectDocumentKind(file.contentType, file.filename);
   const picture = pictureTypeOf(bytes) !== undefined || /^image\//i.test(file.contentType);
   const text = useMemo(() => (kind || picture ? undefined : fileText(bytes, file.contentType)), [bytes, file.contentType, kind, picture]);
@@ -93,7 +111,7 @@ function FileContent({ client, file, bytes }: { readonly client: GoodVibesClient
       </Suspense>
     );
   }
-  if (picture) return <Picture client={client} file={file} bytes={bytes} />;
+  if (picture) return <Picture client={client} file={file} bytes={bytes} opening={opening} />;
   return text === undefined ? <div className="gv-muted">This file holds no text that can be shown.</div> : <TextOfFile text={text} />;
 }
 
@@ -101,11 +119,12 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
   readonly client: GoodVibesClient;
   readonly file: MailAttachment;
   readonly isDownloading: boolean;
-  readonly onDownload: (bytes?: FileBytes) => void;
+  readonly onDownload: (read: () => Promise<FileBytes>) => void;
   readonly onClose: () => void;
 }) {
   const [bytes, setBytes] = useState<FileBytes>();
   const [error, setError] = useState<string>();
+  const opening = useOpening(client, [file]);
   const isPdf = detectDocumentKind(file.contentType, file.filename) === 'pdf';
   // Its pages come one by one, and the whole file only for a download.
   const staysThere = isPdf || isForService(file);
@@ -115,13 +134,13 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
   useModalFocusTrap({ open: true, backdropRef, dialogRef, portalTarget, onEscape: onClose });
   useEffect(() => {
     if (staysThere) return undefined;
-    let closed = false;
-    readMailFile(client, file.id).then(
-      (read) => { if (!closed) setBytes(read); },
-      (err) => { if (!closed) setError(errMsg(err)); },
+    const closed = new AbortController();
+    readMailFile(client, file.id, opening, closed.signal).then(
+      (read) => { if (!closed.signal.aborted) setBytes(read); },
+      (err) => { if (!closed.signal.aborted) setError(errMsg(err)); },
     );
-    return () => { closed = true; };
-  }, [client, file.id, staysThere]);
+    return () => closed.abort();
+  }, [client, file.id, staysThere, opening]);
   return renderInModalPortal(
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
       <div
@@ -140,7 +159,7 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
               type="button"
               className="gv-btn gv-btn-accent"
               disabled={isDownloading || (!staysThere && !bytes)}
-              onClick={() => onDownload(bytes)}
+              onClick={() => onDownload(async () => bytes ?? await readMailFile(client, file.id, opening))}
             >
               <Download size={12} /> Download
             </button>
@@ -150,11 +169,11 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
         <div className="gv-artifacts-preview">
           {isPdf ? (
             <Suspense fallback={<div className="gv-muted">Loading…</div>}>
-              <DocumentArtifactViewer kind="pdf" title={file.filename} pdf={pdfOfMail(client, file)} />
+              <DocumentArtifactViewer kind="pdf" title={file.filename} pdf={pdfOfMail(client, file, opening)} />
             </Suspense>
-          ) : staysThere ? <PictureFromService client={client} picture={fromService(file)} maxHeight="60vh" />
+          ) : staysThere ? <PictureFromService client={client} picture={fromService(file, opening)} maxHeight="60vh" />
             : error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>
-            : bytes ? <FileContent client={client} file={file} bytes={bytes} />
+            : bytes ? <FileContent client={client} file={file} bytes={bytes} opening={opening} />
             : <div className="gv-muted">Fetching the file…</div>}
         </div>
       </div>
@@ -177,10 +196,13 @@ interface PictureOfMail {
 
 interface PicturesOfMail {
   readonly byId: Readonly<Record<string, PictureOfMail | undefined>>;
+  /** One for all of them: after a press for the first, the others come by themselves. */
+  readonly opening: MailFileOpening;
   readonly load: (files: readonly MailAttachment[], isByPerson: boolean) => void;
 }
 
-function usePicturesOfMail(client: GoodVibesClient | null): PicturesOfMail {
+function usePicturesOfMail(client: GoodVibesClient | null, attachments: readonly MailAttachment[]): PicturesOfMail {
+  const opening = useOpening(client, attachments.filter(isPicture));
   const [byId, setById] = useState<PicturesOfMail['byId']>({});
   const isOpen = useRef(false);
   useEffect(() => {
@@ -194,8 +216,8 @@ function usePicturesOfMail(client: GoodVibesClient | null): PicturesOfMail {
     const fetchIt = async (file: MailAttachment): Promise<void> => {
       if (!isOpen.current) return;
       try {
-        if (isForService(file)) await readPage(from, fromService(file), 1);
-        const bytes = isForService(file) ? undefined : await readMailFile(from, file.id);
+        if (isForService(file)) await readPage(from, fromService(file, opening), 1);
+        const bytes = isForService(file) ? undefined : await readMailFile(from, file.id, opening);
         take({ file, bytes, reading: READ });
       } catch (err) {
         take({ file, reading: readingAfter(undefined, err, false) });
@@ -206,7 +228,7 @@ function usePicturesOfMail(client: GoodVibesClient | null): PicturesOfMail {
       picturesOnTheWay = picturesOnTheWay.then(() => fetchIt(file));
     }
   };
-  return { byId, load };
+  return { byId, opening, load };
 }
 
 /** Says once why pictures of the mail are missing, with the button that helps. */
@@ -234,7 +256,7 @@ function MissingPictures({ files, pictures: { byId, load } }: {
 }
 
 /** A picture in a mail, fetched once it is scrolled to, and once more when the service is back. */
-function PictureInMail({ client, file, pictures: { byId, load } }: {
+function PictureInMail({ client, file, pictures: { byId, opening, load } }: {
   readonly client: GoodVibesClient;
   readonly file: MailAttachment;
   readonly pictures: PicturesOfMail;
@@ -257,8 +279,8 @@ function PictureInMail({ client, file, pictures: { byId, load } }: {
     <div ref={placeRef}>
       {picture && !picture.reading && <div className="gv-muted">Loading…</div>}
       {picture && isThere && (picture.bytes === undefined
-        ? <PictureFromService client={client} picture={fromService(picture.file)} maxHeight="60vh" />
-        : pictureTypeOf(picture.bytes) && <Picture client={client} file={picture.file} bytes={picture.bytes} />)}
+        ? <PictureFromService client={client} picture={fromService(picture.file, opening)} maxHeight="60vh" />
+        : pictureTypeOf(picture.bytes) && <Picture client={client} file={picture.file} bytes={picture.bytes} opening={opening} />)}
     </div>
   );
 }
@@ -296,10 +318,10 @@ export function MailAttachments({ client, attachments, pictures, onNotify }: {
   const [downloading, setDownloading] = useState<ReadonlySet<string>>(new Set());
   if (!attachments?.length || !client) return null;
 
-  const download = async (file: MailAttachment, read?: FileBytes): Promise<void> => {
+  const download = async (file: MailAttachment, read = (): Promise<FileBytes> => readMailFile(client, file.id)): Promise<void> => {
     setDownloading((ids) => new Set(ids).add(file.id));
     try {
-      const bytes = read ?? await readMailFile(client, file.id);
+      const bytes = await read();
       await saveFile(file.filename, new Blob([bytes], { type: 'application/octet-stream' }), onNotify);
     } catch (err) {
       if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -344,7 +366,7 @@ export function MailAttachments({ client, attachments, pictures, onNotify }: {
           client={client}
           file={opened}
           isDownloading={downloading.has(opened.id)}
-          onDownload={(bytes) => void download(opened, bytes)}
+          onDownload={(read) => void download(opened, read)}
           onClose={() => setOpened(undefined)}
         />
       )}
@@ -361,7 +383,7 @@ export function MailContent({ client, body, attachments = [], onNotify }: {
 }) {
   const pieces = mailPieces(body, attachments);
   const last = pieces.length - 1;
-  const pictures = usePicturesOfMail(client);
+  const pictures = usePicturesOfMail(client, attachments);
   const show = (files: readonly MailAttachment[]): ReactNode => (
     <MailAttachments client={client} attachments={files} pictures={pictures} onNotify={onNotify} />
   );

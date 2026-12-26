@@ -1,13 +1,13 @@
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { BootRollbackCoordinator } from './boot-rollback.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
+import { logProblem } from './log-problem.ts';
 import { ownCheckout } from './relaunch.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { leaveServiceEntryToVersionBefore } from './service-entry.ts';
 import { isDaemonSupervised } from './supervised.ts';
-
-const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /**
  * Finishes an update, or going back from one, that was cut off, and goes back from a version that has failed too often or
@@ -22,13 +22,13 @@ export async function goBack(dataDir: string, bootRollback: BootRollbackCoordina
     const undone = await checkout?.goBackFromFailure(dataDir, bootRollback);
     if (undone) return undone.receipt.message;
   } catch (err) {
-    console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${messageOf(err)}`);
+    logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
   try {
     const result = bootRollback.checkAndApplyRollbackOnly();
     if (result.rolledBack) return result.receipt.message;
   } catch (err) {
-    console.warn(`[goodvibes-daemon] Boot rollback check encountered a non-fatal error; continuing startup: ${messageOf(err)}`);
+    logProblem('It could not be found out whether the version before has to come back', err, dataDir);
   }
   return undefined;
 }
@@ -37,18 +37,19 @@ export async function goBack(dataDir: string, bootRollback: BootRollbackCoordina
 export async function leaveEntryToVersionBefore(): Promise<void> {
   if (!isDaemonSupervised()) return;
   await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
-    console.warn(`[goodvibes-daemon] The entry of the service could not be made as it was before: ${messageOf(err)}`);
+    logProblem('The entry of the service could not be made as it was before', err, homedir());
   });
 }
 
-/** For a program that has not loaded the service yet, as that may be what fails. */
-export async function goBackBeforeStart(dataDir: string): Promise<string | undefined> {
+/** For a program that has not loaded the service yet, as that may be what fails. `onWaiting` hears what the user has to do for it. */
+export async function goBackBeforeStart(dataDir: string, onWaiting: (why: string) => void): Promise<string | undefined> {
   const place = ownCheckout();
   const bootRollback = new BootRollbackCoordinator({
     dataDir,
     currentVersion: GOODVIBES_VERSION,
-    targets: resolveDefaultRollbackTargets({}),
+    targets: resolveDefaultRollbackTargets({}, dataDir),
     dbPath: join(dataDir, 'goodvibes.db'),
+    onWaiting,
   });
   const message = await goBack(dataDir, bootRollback, place && new CheckoutUpdate(place));
   if (message !== undefined) await leaveEntryToVersionBefore();

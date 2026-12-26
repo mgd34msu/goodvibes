@@ -112,7 +112,6 @@ export {
   homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
-  waitsForRoom,
   whyItWaits,
   type AcquireHomeLockOptions,
   type DetectFilesystemOptions,

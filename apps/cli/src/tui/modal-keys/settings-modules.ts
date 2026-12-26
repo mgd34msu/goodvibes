@@ -75,7 +75,7 @@ export function activateSettingsEntry(
   if (entry.kind === 'action') {
     const target = entry.id.slice('open:'.length) as WorkspaceModalKind;
     void actions.openWorkspaceModal(target).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -944,7 +944,7 @@ export function handleOnboardingModalKey(
         wm.topicIndex = firstFail.task.topicIdx;
         wm.selectedIndex = firstFail.task.fieldIdx;
       }
-      actions.setTransientStatus(`${failures.length === 1 ? 'One change was' : `${failures.length} changes were`} not saved: ${firstFail.error}`);
+      actions.setTransientStatus(whyNotDone(`${failures.length === 1 ? 'One change was' : `${failures.length} changes were`} not saved`, firstFail.error));
       actions.renderNow();
     }).finally(() => {
       setModalInFlight(wm, 'setup:save', false);

@@ -33,6 +33,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
+import { dayOrTime } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
@@ -45,12 +46,6 @@ export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
 export function listStep(ev: ModalKeyEvent): number {
   if (ev.name === 'home' || ev.name === 'end') return Number.POSITIVE_INFINITY;
   return ev.name === 'pageup' || ev.name === 'pagedown' ? 5 : 1;
-}
-
-function safeFormatIsoTime(ts: unknown): string {
-  const d = new Date(typeof ts === 'number' || typeof ts === 'string' ? ts : NaN);
-  if (Number.isNaN(d.getTime())) return '--:--:--';
-  return d.toISOString().slice(11, 19);
 }
 
 function projectName(tui: TuiSessionState, projectId: string | undefined): string | undefined {
@@ -87,7 +82,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
+    return { problem: whyNotDone('The MCP servers could not be loaded', whyNotLoaded(err)) };
   }
 }
 
@@ -328,7 +323,7 @@ export async function loadResourceInspector(tui: TuiSessionState, resourceKind: 
     problem = whyNotLoaded(err);
     return value;
   });
-  return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };
+  return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: whyNotDone('This list could not be loaded', problem) };
 }
 
 async function readResourceInspector(
@@ -563,22 +558,6 @@ async function readResourceInspector(
         })),
       };
     }
-    case 'cluster': {
-      const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(otherwise({ nodes: [] }));
-      const list = Array.isArray(res?.nodes) ? res.nodes : [];
-      return {
-        title: 'Cluster',
-        emptyMessage: 'No other computer works for this one yet.',
-        items: list.map((n) => ({
-          id: n.id,
-          label: n.label || n.id,
-          desc: n.id,
-          right: `load ${n.loadScore}`,
-          status: n.online ? (n.draining ? ('warn' as const) : ('ok' as const)) : ('off' as const),
-          detailLines: [n.online ? (n.draining ? 'Takes no new work' : 'Online') : 'Not heard of lately', `Load: ${n.loadScore}`, `ID: ${n.id}`],
-        })),
-      };
-    }
     case 'worktrees': {
       if (tui.deps.sshActive) {
         return {
@@ -627,7 +606,7 @@ async function readResourceInspector(
           id: cp.id,
           label: cp.label || cp.id,
           desc: cp.commitSha.slice(0, 8),
-          right: safeFormatIsoTime(cp.createdAt),
+          right: dayOrTime(cp.createdAt),
           status: 'ok' as const,
           detailLines: [`Commit: ${cp.commitSha}`, `Ref: ${cp.refName}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.'],
         })),

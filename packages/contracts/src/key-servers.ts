@@ -1,4 +1,6 @@
-import { addressNotSaved, cantBeRead, givenForOther, hasLineBreak, hasToLookLike, notEntered, serverNotKnown, SignInNeededError } from './saved-keys.ts';
+import {
+  addressNotSaved, cantBeRead, givenForOther, hasLineBreak, hasToLookLike, notEntered, serverNotKnown, SignInNeededError, type SecretChanges,
+} from './saved-keys.ts';
 import { isAtServerOf } from './server-address.ts';
 
 /** Reads what is entered under a name. */
@@ -35,6 +37,16 @@ const NOT_KNOWN = '';
 const LINE_BREAK_RE = /[\r\n\0]/;
 /** Such as `op://…`, which stands for a key that is kept elsewhere. */
 const REFERENCE_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
+
+const canBeAddress = (text: string): boolean => (/^https?:/i.test(text) ? URL.canParse(text) : REFERENCE_RE.test(text));
+
+/** For what is about to be saved: refuses what can't be the address of a server, so that the one before stays in force. */
+export function assertAddresses(changes: SecretChanges): void {
+  for (const { address } of SENT_TO.values()) {
+    const typed = changes[address]?.trim();
+    if (typed && !canBeAddress(typed)) throw new SignInNeededError(hasToLookLike(address));
+  }
+}
 
 /** `https://github.com` for `https://api.github.com/`. A reference to a password manager stays as it is. */
 function serverIn(address: string): string {
@@ -142,7 +154,7 @@ export function signInFor(tokenKey: string, entered: EnteredKeys): { readonly to
   const inForce = address.value?.trim() || usual;
   if (inForce === undefined) throw new SignInNeededError(notEntered(addressKey));
   const usable = usableKey(token.value, tokenKey);
-  if (/^https?:/i.test(inForce) ? !URL.canParse(inForce) : !REFERENCE_RE.test(inForce)) throw new SignInNeededError(hasToLookLike(addressKey));
+  if (!canBeAddress(inForce)) throw new SignInNeededError(hasToLookLike(addressKey));
   const problem = whyNotSent(tokenKey, token, address, entered);
   if (problem !== undefined) throw new SignInNeededError(problem);
   return { token: usable, isSaved: token.isSaved, address: inForce };

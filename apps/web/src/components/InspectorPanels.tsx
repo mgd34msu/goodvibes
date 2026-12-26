@@ -1039,7 +1039,7 @@ export function InspectorPanels(props: {
                     setSpawningDelegate(true);
                     const emptied = emptiedSince();
                     try {
-                      await reqClient.call('delegate.spawn', {
+                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', {
                         projectId: activeProjectId,
                         parentSessionId: activeSessionId,
                         title: delegateTitle.trim(),
@@ -1053,7 +1053,7 @@ export function InspectorPanels(props: {
                       setDelegateTargetNodeId(emptied(delegateTargetNodeId));
                       setDelegateRequiredCaps(emptied(delegateRequiredCaps));
                       setDelegateFallbackLocal((now) => now || now === delegateFallbackLocal);
-                      onNotify('Subagent spawned in Fleet', 'success');
+                      onNotify(whyHere ?? 'Subagent spawned in Fleet', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');

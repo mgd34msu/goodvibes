@@ -568,7 +568,7 @@ export function handleChangesModalKey(
           actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
         }
       } catch (err) {
-        actions.setTransientStatus(`${cur.path} could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone(`${cur.path} could not be opened`, err));
       }
     }
   } else if (ev.char === 'm') {

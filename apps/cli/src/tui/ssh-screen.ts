@@ -13,6 +13,7 @@ import {
   stopSshCommand,
   trustKeyAndRun,
   trustSshKey,
+  whyNotDone,
   whyNotLoaded,
   wholeSshOutput,
 } from '@goodvibes/client-runtime';
@@ -261,7 +262,7 @@ class SshScreen extends PagesScreen<SshPage> {
     const now = Date.now();
     return {
       title: '',
-      lines: problem !== undefined ? [{ text: `This could not be loaded: ${problem}`, isWarning: true }]
+      lines: problem !== undefined ? [{ text: whyNotDone('This could not be loaded', problem), isWarning: true }]
         : !hosts ? [{ text: 'Loading…' }]
         : hosts.length === 0 ? [{ text: 'There are no SSH hosts yet.' }] : [],
       rows: [
@@ -377,7 +378,7 @@ class SshScreen extends PagesScreen<SshPage> {
       lines: [
         { text: `${run.host}${run.sessionId === undefined ? '' : ' · started by the agent'} · ${sshRunState(run, Date.now())}`, isWarning: run.mayStillRun || hostKey !== undefined },
         ...(hostKey ? [{ text: sshHostKeyHelp(run.host, hostKey) }] : []),
-        ...(output?.problem === undefined ? [] : [{ text: `The output could not be loaded: ${output.problem}`, isWarning: true }]),
+        ...(output?.problem === undefined ? [] : [{ text: whyNotDone('The output could not be loaded', output.problem), isWarning: true }]),
         ...(missing === undefined ? [] : [{ text: missing, isWarning: true }]),
         ...(text === '' && !hostKey ? [{ text: state === 'ended' ? 'It has written nothing.' : 'It has written nothing yet.' }] : []),
         ...(output?.isWhole === false ? [{ text: 'This is the end of what it has written. All of it can be saved.' }] : []),

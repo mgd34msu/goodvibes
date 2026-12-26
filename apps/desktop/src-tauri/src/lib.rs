@@ -6,10 +6,12 @@ pub mod hosts;
 pub mod installed;
 mod kept_dictations;
 pub mod media;
+mod outside;
 pub mod preview_window;
 pub mod routes;
 mod saved_files;
 pub mod single_instance;
+mod update;
 pub mod window_state;
 
 #[cfg(test)]
@@ -57,6 +59,7 @@ pub use single_instance::{
 pub use single_instance::{
     decode_single_instance_message, encode_single_instance_message, SingleInstanceMessage,
 };
+pub use update::answer_without_window;
 pub use window_state::{
     clamp_window_state, clamp_window_state_to_monitors, load_window_state_from,
     save_window_state_to, step_zoom_level, MonitorBounds, WindowState, ZoomAction,
@@ -78,7 +81,7 @@ use daemon::{
     restart_local_daemon_and_notify, DaemonBootTracker,
 };
 use dictation::{
-    end_last_recording, end_recording, transcribe_desktop_speech_blocking,
+    end_last_recording, end_recording, is_recording, transcribe_desktop_speech_blocking,
     write_down_dictation_blocking, Turn,
 };
 use kept_dictations::{kept_dictations_blocking, Kept, KeptDictation};
@@ -86,12 +89,18 @@ use discovery::discover_daemon_blocking;
 use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
-use saved_files::{clear_unfinished, forget_files_of, note_of_files, read_note, save_piece, SavedPiece};
+use saved_files::{
+    clear_unfinished, forget_files_of, is_a_file_arriving, note_of_files, read_note, save_piece, SavedPiece,
+};
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
+use update::{
+    app_on_disk, remember_place, route_of, start_again_if_wanted, start_again_with, update_app,
+    windows_in, AppOnDisk, KeptWindow,
+};
 use window_state::{
-    apply_window_zoom, cleanup_window_zoom_state, collect_window_monitors,
-    persist_window_state_now, WindowStateDebouncer, WindowZoomState,
+    apply_window_state, apply_window_zoom, capture_window_state, cleanup_window_zoom_state,
+    persist_window_state_now, set_window_zoom, window_zoom, WindowStateDebouncer, WindowZoomState,
 };
 
 struct PendingDeepLink(Mutex<Option<String>>);
@@ -180,13 +189,13 @@ fn open_external_url(url: String) -> Result<(), String> {
     let safe = validate_external_url(&url)?;
     #[cfg(target_os = "linux")]
     let cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = outside::command("xdg-open");
         c.arg(&safe);
         c
     };
     #[cfg(target_os = "macos")]
     let cmd = {
-        let mut c = Command::new("open");
+        let mut c = outside::command("open");
         c.arg(&safe);
         c
     };
@@ -202,7 +211,7 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut cmd = Command::new("notify-send");
+        let mut cmd = outside::command("notify-send");
         cmd.args([
             "--app-name=GoodVibes",
             "--",
@@ -228,7 +237,7 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
                 &safe_title
             })
         );
-        let mut cmd = Command::new("osascript");
+        let mut cmd = outside::command("osascript");
         cmd.args(["-e", &script]);
         let _ = spawn_and_reap(cmd);
     }
@@ -554,6 +563,64 @@ async fn start_without_secrets() -> Result<(), String> {
         .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))?
 }
 
+/// The app that starts the next time, for a page that offers to start it when it is another version.
+#[tauri::command]
+async fn get_app_on_disk() -> Result<AppOnDisk, String> {
+    tauri::async_runtime::spawn_blocking(app_on_disk)
+        .await
+        .map_err(|e| format!("Could not look for another version of the app: {e}"))
+}
+
+#[tauri::command]
+async fn look_for_app_update() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| update_app(true, &mut |_| {}))
+        .await
+        .map_err(|e| format!("Could not look for a new version of the desktop app: {e}"))?
+}
+
+#[tauri::command]
+async fn install_app_update(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_app(false, &mut |state| emit_webview_app_event(&app, "goodvibes:app-update", state))
+    })
+    .await
+    .map_err(|e| format!("The desktop app can't be updated: {e}"))?
+}
+
+/// All windows as they are now, the main one first.
+fn windows_now(app: &tauri::AppHandle) -> Vec<KeptWindow> {
+    let mut windows: Vec<_> = app.webview_windows().into_iter().collect();
+    windows.retain(|(label, _)| label != PREVIEW_WINDOW_LABEL);
+    windows.sort_by_key(|(label, _)| (label != "main", label.len(), label.clone()));
+    let hosts = app.state::<WindowHosts>();
+    let shown = hosts.0.lock().map(|shown| shown.by_window.clone()).unwrap_or_default();
+    windows
+        .iter()
+        .map(|(label, win)| KeptWindow {
+            route: shown.get(label).and_then(route_of),
+            state: capture_window_state(win),
+            zoom: window_zoom(app, label),
+        })
+        .collect()
+}
+
+/// Starts the app that is in its place now, with the same windows.
+#[tauri::command]
+async fn restart_desktop_app(app: tauri::AppHandle) -> Result<(), String> {
+    if is_recording() {
+        return Err("End the dictation first, then start the app again.".to_string());
+    }
+    if is_a_file_arriving() {
+        return Err("A file is still being saved. Start the app again when that is done.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        start_again_with(windows_now(&app));
+        app.exit(0);
+    })
+    .await
+    .map_err(|e| format!("The app could not be started again: {e}"))
+}
+
 fn build_hosts_submenu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
@@ -751,10 +818,14 @@ fn show_desktop_host(app: tauri::AppHandle, window: tauri::WebviewWindow, host: 
 }
 
 pub fn run() {
+    remember_place();
+    let mut kept_windows = windows_in(std::env::args().skip(1)).into_iter();
+    let main_window = kept_windows.next().unwrap_or_default();
     let cold_deep_link = std::env::args()
         .skip(1)
         .find_map(|arg| parse_deep_link_route(&arg).ok())
-        .map(|route| route.trim_start_matches("index.html").to_string());
+        .map(|route| route.trim_start_matches("index.html").to_string())
+        .or_else(|| main_window.route.clone());
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let single_instance_listener = {
@@ -928,21 +999,11 @@ pub fn run() {
             }
 
             if let Some(win) = app.get_webview_window("main") {
-                if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
-                    let monitors = collect_window_monitors(&win);
-                    let validated = clamp_window_state_to_monitors(saved, &monitors);
-                    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-                        validated.width as f64,
-                        validated.height as f64,
-                    )));
-                    if let (Some(x), Some(y)) = (validated.x, validated.y) {
-                        let _ = win.set_position(tauri::Position::Physical(
-                            tauri::PhysicalPosition::new(x, y),
-                        ));
-                    }
-                    if validated.maximized {
-                        let _ = win.maximize();
-                    }
+                if let Some(state) = main_window.state.or_else(|| load_window_state_from(&resolve_v4_home())) {
+                    apply_window_state(&win, state);
+                }
+                if let Some(zoom) = main_window.zoom {
+                    set_window_zoom(app.handle(), &win, zoom);
                 }
                 // Reveal window only after geometry is validated and positioned (eliminates startup flash)
                 let _ = win.show();
@@ -965,6 +1026,23 @@ pub fn run() {
                     _ => {}
                 });
             }
+            if kept_windows.len() > 0 {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for KeptWindow { route, state, zoom } in kept_windows {
+                        let label = build_new_window(&handle, route.as_deref());
+                        let Some(win) = label.ok().and_then(|label| handle.get_webview_window(&label)) else {
+                            continue;
+                        };
+                        if let Some(state) = state {
+                            apply_window_state(&win, state);
+                        }
+                        if let Some(zoom) = zoom {
+                            set_window_zoom(&handle, &win, zoom);
+                        }
+                    }
+                });
+            }
             SETUP_COMPLETE.store(true, Ordering::Release);
             Ok(())
         })
@@ -980,6 +1058,10 @@ pub fn run() {
             get_daemon_boot_diagnostics,
             restart_local_daemon,
             start_without_secrets,
+            get_app_on_disk,
+            look_for_app_update,
+            install_app_update,
+            restart_desktop_app,
             list_desktop_hosts,
             save_desktop_host,
             remove_desktop_host,
@@ -1016,6 +1098,9 @@ pub fn run() {
                     handle.stop();
                 }
             }
+        }
+        if let tauri::RunEvent::Exit = &event {
+            start_again_if_wanted();
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = event {

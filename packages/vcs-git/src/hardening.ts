@@ -833,6 +833,12 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   };
 }
 
+/** The Git folder that all worktrees of the repository around a folder share: its objects, refs and settings are in there. */
+export function sharedGitFolder(folder: string): string | undefined {
+  const { gitDir, commonDir = gitDir } = discoverRepoLayout(folder);
+  return commonDir;
+}
+
 function submodulesIn(indexPath: string, hashSize: HashSize): Submodules {
   switch (inspectGitDirEntry(indexPath)) {
     case 'missing':
@@ -1288,6 +1294,8 @@ interface ConfigNeutralizationFindings {
   readonly pagerCommands: Set<string>;
   /** Folders that `core.worktree` names, where Git has set it itself. */
   readonly ownFolders: Set<string>;
+  /** The lists of ignored files that `core.excludesFile` names. */
+  readonly ignoreLists: Set<string>;
   lfsPrograms: boolean;
   diffExternal: boolean;
   gpgProgram: boolean;
@@ -1429,6 +1437,14 @@ export function readHashSize(gitDir: string, commonDir = gitDir): HashSize {
   return readOwnConfig(join(commonDir, 'config'))?.findLast(isObjectFormat)?.value.trim().toLowerCase() === 'sha256' ? 32 : 20;
 }
 
+/** These change nothing about how objects and branches are kept. */
+const USUAL_EXTENSIONS = new Set(['noop', 'noop-v1', 'objectformat', 'partialclone', 'preciousobjects', 'relativeworktrees', 'worktreeconfig']);
+
+/** Whether a repository keeps what it stores in files as they have always been, with the rights that new files get here. */
+export const keepsFilesAsUsual = (commonDir: string): boolean =>
+  readOwnConfig(join(commonDir, 'config'))?.every(({ section, subsection, key }) =>
+    subsection !== undefined || (section === 'extensions' ? USUAL_EXTENSIONS.has(key) : section !== 'core' || key !== 'sharedrepository')) === true;
+
 /** The submodules in the user's index, from the top of the repository. */
 export const listSubmodules = (gitDir: string, hashSize: HashSize): Submodules => submodulesIn(join(gitDir, 'index'), hashSize);
 
@@ -1471,6 +1487,9 @@ function inspectConfigFileRecursive(
           `Refusing repo-local "core.worktree" override in "${normalized}"`,
         );
       }
+    } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'excludesfile') {
+      const path = entry.value.replace(/^~(?=\/)/, process.env['HOME']?.trim() || homedir());
+      if (isAbsolute(path)) findings.ignoreLists.add(path);
     } else if (entry.section === 'filter' && entry.subsection !== undefined) {
       if (entry.key === 'smudge' || entry.key === 'clean' || entry.key === 'process' || entry.key === 'required') {
         findings.filters.add(assertNeutralizableSubsection(entry.subsection, 'filter', normalized));
@@ -1650,6 +1669,8 @@ export interface RepositoryFilters {
   readonly layout: DiscoveredRepoLayout;
   readonly repoFilters: readonly string[];
   readonly repoLfsPrograms: boolean;
+  /** Its settings files, and those that they name for Git to read as well. */
+  readonly files: readonly string[];
 }
 
 export interface BuildHardenedGitArgsOptions {
@@ -1672,14 +1693,20 @@ const LEAVE_WORKTREES: ReadonlySet<string | undefined> = new Set(['add', 'list']
 const CAN_LEAVE_SUBMODULES: ReadonlySet<string> = new Set(['diff', 'diff-files', 'diff-index', 'status']);
 const TELLS_TO_LEAVE_THEM = /^--(?:cached|ignore-submodules=(?:all|dirty))$/;
 
+/** What Git is asked to do, without the options for Git as a whole. */
+export function commandIn(args: readonly string[]): readonly [command: string, ...rest: string[]] {
+  let at = 0;
+  while (args[at]?.startsWith('-')) at += args[at] === '-c' || args[at] === '-C' ? 2 : 1;
+  const [command = '', ...rest] = args.slice(at);
+  return [command, ...rest];
+}
+
 /**
  * Whether Git keeps out of the submodules when it is started like this. In a repository with a thousand of them, it
  * takes longer to read all their settings than Git needs for its work.
  */
 export function leavesSubmodules(args: readonly string[]): boolean {
-  let at = 0;
-  while (args[at] === '-c' || args[at] === '--literal-pathspecs') at += args[at] === '-c' ? 2 : 1;
-  const [command = '', ...rest] = args.slice(at);
+  const [command, ...rest] = commandIn(args);
   if (LEAVE_SUBMODULES.has(command) || (command === 'worktree' && LEAVE_WORKTREES.has(rest[0]))) return true;
   const end = rest.indexOf('--');
   return CAN_LEAVE_SUBMODULES.has(command) && rest.slice(0, end < 0 ? undefined : end).some((arg) => TELLS_TO_LEAVE_THEM.test(arg));
@@ -1738,6 +1765,7 @@ export function buildHardenedGitArgs(
       httpFollowRedirects: new Set<string>(),
       pagerCommands: new Set<string>(),
       ownFolders: new Set<string>(),
+      ignoreLists: new Set<string>(),
       lfsPrograms: false,
       diffExternal: false,
       gpgProgram: false,
@@ -1877,7 +1905,9 @@ export function buildHardenedGitArgs(
     for (const cmd of [...findings.pagerCommands].sort()) {
       hardenedFlags.push('-c', `pager.${cmd}=false`);
     }
-    onRepository?.({ layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms });
+    onRepository?.({
+      layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms, files: [...visited, ...findings.ignoreLists],
+    });
   }
 
   return [...hardenedFlags, ...args];

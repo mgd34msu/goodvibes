@@ -11,6 +11,7 @@ import type {
 } from './accounts.ts';
 import type { NamedFile } from './added-files.ts';
 import { attachmentView } from './attachment-view.ts';
+import { FileOpenings, OF_AN_OPENING } from './file-openings.ts';
 import {
   EMAIL_FOLDERS,
   normalizeEmailSessionId,
@@ -52,6 +53,7 @@ export function createEmailModule(
   };
   const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
   const tellAccounts = (): void => transport?.onAccounts?.(getService().accounts.listAccounts());
+  const openings = new FileOpenings(transport?.device ?? (() => 'owner'), (id, others) => getService().filesOfSameMail(id, others));
   return defineModule({
     manifest: {
       id: 'mod-email',
@@ -62,7 +64,7 @@ export function createEmailModule(
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
-        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
+        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.attachments.close',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
@@ -83,6 +85,7 @@ export function createEmailModule(
       ]);
       disposed = false;
       tellAccounts();
+      transport?.onOpenings?.(openings);
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         if (sessionId !== undefined && sessionId.trim().length === 0) {
           throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
@@ -496,30 +499,42 @@ export function createEmailModule(
           attachmentId: z.string().min(1),
           offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
+          ...OF_AN_OPENING,
         }),
         handler: async (p, call) => {
           const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
-          return getService().getAttachment(p.attachmentId, sessionId, p.offset, call?.signal);
+          const piece = await getService().getAttachment(p.attachmentId, sessionId, p.offset, call?.signal);
+          return { ...piece, ...openings.given(p, { next: piece.nextOffset }) };
         },
       });
       ctx.registerRpc({
         method: 'email.attachments.pdf',
         riskClass: 'admin',
         description: 'Say how large the pages of a PDF attached to an email are, or draw one of them, or fetch the words on some with their places',
-        inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION }),
+        inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION, ...OF_AN_OPENING }),
         handler: async (p) => {
           assertOwnerSession('email.attachments.pdf');
-          return getService().aboutPdf(p.attachmentId, p);
+          return { ...await getService().aboutPdf(p.attachmentId, p), ...openings.given(p) };
         },
       });
       ctx.registerRpc({
         method: 'email.attachments.picture',
         riskClass: 'admin',
         description: 'Fetch one page of a picture attached to an email as PNG or JPEG, for clients that cannot show its kind',
-        inputSchema: z.object({ attachmentId: z.string().min(1), page: z.number().int().positive().optional() }),
+        inputSchema: z.object({ attachmentId: z.string().min(1), page: z.number().int().positive().optional(), ...OF_AN_OPENING }),
         handler: async (p) => {
           assertOwnerSession('email.attachments.picture');
-          return getService().pictureToShow(p.attachmentId, p.page ?? 1);
+          return { ...await getService().pictureToShow(p.attachmentId, p.page ?? 1), ...openings.given(p) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.close',
+        riskClass: 'admin',
+        description: 'End an opening of email attachments, by the name that came with its first answer: what is asked for next needs the passkey again where one is needed',
+        inputSchema: z.object({ opening: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('email.attachments.close');
+          return { closed: openings.close(p.opening) };
         },
       });
       ctx.registerRpc({
@@ -666,6 +681,7 @@ export function createEmailModule(
       disposed = true;
       service?.dispose();
       service = null;
+      openings.forget(() => true);
       transport?.onAccounts?.([]);
     },
   });

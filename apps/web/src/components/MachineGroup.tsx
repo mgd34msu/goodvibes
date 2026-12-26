@@ -32,6 +32,7 @@ import {
   stopBeingReachable,
   typedPort,
   unreachableLine,
+  whyNotDone,
   type GoodVibesClient,
   type GroupMachine,
   type MachineGroup as Group,
@@ -92,7 +93,7 @@ function useOtherGroups(others: readonly OtherMachine[]): { readonly groups: Rea
   }, [ids, tries]);
   const silent = others.map(({ id, name }) => problems.has(id) && (
     <div key={id} className="gv-row-wrap" role="alert" style={WARNING}>
-      <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>&quot;{name}&quot; could not be asked whether it is in a group: {problems.get(id)}</span>
+      <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{whyNotDone(`"${name}" could not be asked whether it is in a group`, problems.get(id))}</span>
       <button type="button" className="gv-btn" onClick={() => setTries((now) => now + 1)}>Try again</button>
     </div>
   ));
@@ -166,7 +167,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
             type="button"
             className="gv-btn gv-btn-accent"
             disabled={isOff || !joinKey}
-            onClick={() => join(() => joinGroupOf(call, (method, params) => client.call(method, params), group, joinKey))}
+            onClick={() => join(() => joinGroupOf(call, { name, call: (method, params) => client.call(method, params) }, group, joinKey))}
           >
             Join it
           </button>

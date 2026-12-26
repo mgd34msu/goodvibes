@@ -182,6 +182,7 @@ export { Pace, rest, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   hasRoom,

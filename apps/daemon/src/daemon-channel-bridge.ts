@@ -26,6 +26,7 @@ import {
   type PolicyGate,
 } from '@goodvibes/policy';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
+import { Pace } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
@@ -940,11 +941,23 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
+  /** What changed first is dealt with first. */
+  let watcherChangesDone: Promise<void> = Promise.resolve();
   const handleWatcherChanges: DaemonChannelBridge['handleWatcherChanges'] = (changes) => {
-    // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
-    if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
-    const projects = sink.listProjects();
+    watcherChangesDone = watcherChangesDone.then(() => dealWithWatcherChanges(changes)).catch(() => {});
+  };
+
+  const dealWithWatcherChanges = async (changes: readonly WatcherChange[]): Promise<void> => {
+    const pace = new Pace();
+    let projects: readonly ProjectRecord[] | undefined;
     for (const ch of changes) {
+      if (pace.isDue()) {
+        await pace.rest();
+        projects = undefined;
+      }
+      // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
+      if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
+      projects ??= sink.listProjects();
       const watcher = live.watchersRegistry?.get(ch.watcherId);
       const resolvedChangePath = watcher?.workspaceRoot
         ? resolve(watcher.workspaceRoot, ch.path)

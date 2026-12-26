@@ -106,6 +106,8 @@ function accountsNow(tui: TuiSessionState, { answer }: ProgramAccountsScreen): r
 }
 
 class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccountsScreen> {
+  readonly name = 'Accounts of Other Programs';
+
   constructor(tui: TuiSessionState, private readonly actions: Actions, screen: ProgramAccountsScreen) {
     super(tui, actions.renderNow, screen);
   }
@@ -216,7 +218,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
   turn(account: ProgramAccountSettings, isOn: boolean): void {
     if (isOn) this.change(account, { isOn }, `${account.name} is on.`);
-    else this.attempt(async () => {
+    else this.attemptHere(async () => {
       await this.read();
       if (!this.isOver()) this.open({ at: 'off', account });
     });

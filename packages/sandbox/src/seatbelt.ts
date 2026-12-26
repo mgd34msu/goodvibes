@@ -5,6 +5,7 @@ import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
+import { sandboxNameOf } from './mac-families.ts';
 import {
   assertNotForbiddenSystemCwd,
   browsersToCome,
@@ -232,6 +233,8 @@ export function buildSeatbeltRules(
     readonly isSessionTmp?: boolean | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
+    /** What the command is known by (see "mac-families.ts"). */
+    readonly id?: string | undefined;
   },
 ): SeatbeltRules {
   const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
@@ -672,6 +675,7 @@ export function buildSeatbeltRules(
           'com.apple.mDNSResponder',
         ]
       : []),
+    ...(extra?.id ? [sandboxNameOf(extra.id)] : []),
   ];
   const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
 

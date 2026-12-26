@@ -208,7 +208,7 @@ async function whenGone(processes: readonly SeenProcess[], lookAgainMs = KILLED_
 
 /** What may be left of a program that has ended with everything that is known to be its own. */
 async function untoldOf(program: RunningProgram): Promise<NotEnded | undefined> {
-  const left = await readUntold(program.startedAt).catch(() => []);
+  const left = await readUntold(program.id, program.startedAt).catch(() => []);
   if (left.length === 0) return undefined;
   const names = left.map(({ pid, variables }) => `${[...variables.trim()].slice(0, 200).join('')} (process ${pid})`).join(', ');
   const [it, runs] = left.length === 1 ? ['this program, which still runs', 'It was not ended'] : ['these programs, which still run', 'They were not ended'];

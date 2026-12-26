@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
@@ -8,6 +7,7 @@ import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
+import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -33,14 +33,61 @@ import {
   type WirePart,
 } from './wire-shared.ts';
 
-/** What a reply does without where a server doesn't know it. */
-const OPTIONAL_FIELDS = ['reasoning_effort', 'stream_options'] as const;
-/** The optional fields a model of a connection refused, with their value, so that the next request leaves them out at once. */
-const REFUSED_FIELDS = new Set<string>();
+/** The models of a connection that refused `stream_options`, so that the next request leaves them out at once. */
+const WITHOUT_STREAM_OPTIONS = new Set<string>();
 
-/** The user saved or tested a connection: its server may have been changed too. */
-export function forgetRefusedFields(): void {
-  REFUSED_FIELDS.clear();
+export function forgetStreamOptions(): void {
+  WITHOUT_STREAM_OPTIONS.clear();
+}
+
+/** GitHub Copilot wants to know who asks, and of a request with files that it has some. */
+export function setCopilotHeaders(headers: Record<string, string>, messages: readonly WireMessage[]): void {
+  if (!hasHeaderCaseInsensitive(headers, 'editor-version')) return;
+  const lastRole = messages[messages.length - 1]?.role;
+  headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';
+  if (messages.some((m) => m.parts?.some((part) => part.type !== 'text'))) headers['Copilot-Vision-Request'] = 'true';
+}
+
+/** A request with its key, or signed where the server wants it so. */
+export function requestInit(
+  endpoint: NativeProviderEndpoint,
+  url: string,
+  headers: Readonly<Record<string, string>>,
+  body: string,
+  signal: AbortSignal,
+): RequestInit {
+  if (!endpoint.awsSigV4) return { method: 'POST', redirect: 'error', headers, signal, body };
+  const lowerHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'host' || lk === 'authorization') continue;
+    lowerHeaders[lk] = v;
+  }
+  const signed = signAwsSigV4Request({
+    method: 'POST',
+    url,
+    service: endpoint.awsSigV4.service ?? 'bedrock',
+    credentials: endpoint.awsSigV4,
+    body,
+    headers: lowerHeaders,
+  });
+  return { method: 'POST', redirect: 'error', headers: { ...lowerHeaders, ...signed }, signal, body };
+}
+
+/** How OpenAI's format is asked, at either of its two addresses. */
+export interface OpenAiOptions {
+  readonly noCacheWrite?: boolean | undefined;
+  readonly sessionId?: string | undefined;
+  readonly providerId?: string | undefined;
+  readonly customProviderIds?: ReadonlySet<string> | undefined;
+  /** How long the answer can be. Without it the provider decides. */
+  readonly longestAnswer?: number | undefined;
+  /** No list knows whether the model takes the thinking level. */
+  readonly isLevelUnsure?: boolean | undefined;
+  /** The provider takes the request, with this thinking level. */
+  readonly onTaken?: ((level: AskedLevel | undefined) => void) | undefined;
+  /** Whether a refusal sends the request to the other address: then nothing is left out of it here. */
+  readonly isAskedElsewhere?: ((refusal: unknown) => boolean) | undefined;
 }
 
 export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown[] {
@@ -71,16 +118,9 @@ export async function callOpenAiCompatible(
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
   fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
+  firstLevel?: AskedLevel,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: {
-    readonly noCacheWrite?: boolean | undefined;
-    readonly sessionId?: string | undefined;
-    readonly providerId?: string | undefined;
-    readonly customProviderIds?: ReadonlySet<string> | undefined;
-    /** How long the answer can be. Without it the provider decides. */
-    readonly longestAnswer?: number | undefined;
-  },
+  cacheOpts?: OpenAiOptions,
   secretValues?: readonly string[] | undefined,
 ): Promise<ParsedLlmResponse> {
   const headers: Record<string, string> = {
@@ -133,7 +173,6 @@ export async function callOpenAiCompatible(
   flushToolVision();
 
   const strippedModel = stripProviderPrefix(model, cacheOpts?.customProviderIds);
-  const supportsReasoningEffort = /^(?:o[134](?:-|$)|gpt-5|deepseek-reasoner|qwq|.*-r1\b|.*sol\b)/i.test(strippedModel);
   const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const bodyObj: Record<string, unknown> = {
     model: strippedModel,
@@ -153,48 +192,23 @@ export async function callOpenAiCompatible(
   if (endpoint.kind === 'ollama') {
     bodyObj['keep_alive'] = -1;
   }
-  if (reasoningEffort && reasoningEffort !== 'none' && supportsReasoningEffort) {
-    bodyObj['reasoning_effort'] = reasoningEffort === 'max' ? 'high' : reasoningEffort;
-  }
 
   if (endpoint.kind === 'openrouter' && messages.some((m) => m.parts?.some((part) => part.type === 'pdf'))) {
     // The model reads the file itself. Otherwise it goes through a reader that costs money for each page.
     bodyObj['plugins'] = [{ id: 'file-parser', pdf: { engine: 'native' } }];
   }
 
-  // Copilot vision header & dynamic X-Initiator when images/agent turns are present
-  const hasVision = messages.some((m) => m.parts?.some((part) => part.type !== 'text'));
-  if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
-    const lastRole = messages[messages.length - 1]?.role;
-    headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';
-    if (hasVision) headers['Copilot-Vision-Request'] = 'true';
-  }
+  setCopilotHeaders(headers, messages);
 
   const targetUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`;
-  const asRefused = (field: typeof OPTIONAL_FIELDS[number]): string => `${targetUrl} ${strippedModel} ${field} ${JSON.stringify(bodyObj[field])}`;
-  for (const field of OPTIONAL_FIELDS) {
-    if (REFUSED_FIELDS.has(asRefused(field))) delete bodyObj[field];
-  }
-  const buildSignedInit = (payloadStr: string): (() => RequestInit) => () => {
-    if (!endpoint.awsSigV4) {
-      return { method: 'POST', redirect: 'error', headers, signal, body: payloadStr };
-    }
-    const lowerHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(headers)) {
-      const lk = k.toLowerCase();
-      if (lk === 'host' || lk === 'authorization') continue;
-      lowerHeaders[lk] = v;
-    }
-    const signed = signAwsSigV4Request({
-      method: 'POST',
-      url: targetUrl,
-      service: endpoint.awsSigV4.service ?? 'bedrock',
-      credentials: endpoint.awsSigV4,
-      body: payloadStr,
-      headers: lowerHeaders,
-    });
-    return { method: 'POST', redirect: 'error', headers: { ...lowerHeaders, ...signed }, signal, body: payloadStr };
+  const asked = `${targetUrl} ${strippedModel}`;
+  if (WITHOUT_STREAM_OPTIONS.has(asked)) delete bodyObj['stream_options'];
+  const level = new LevelOfRequest(`${asked}${tools.length > 0 ? ' with tools' : ''}`, firstLevel, cacheOpts?.isLevelUnsure === true);
+  const putLevel = (): void => {
+    if (endpoint.kind === 'openrouter') bodyObj['reasoning'] = level.current && { effort: level.current };
+    else bodyObj['reasoning_effort'] = level.current;
   };
+  putLevel();
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
   let deliveredAnyDelta = false;
   const emitDelta = (delta: string): void => {
@@ -216,7 +230,7 @@ export async function callOpenAiCompatible(
           return await fetchProviderOnce(
             fetchImpl,
             targetUrl,
-            buildSignedInit(JSON.stringify(bodyObj)),
+            requestInit(endpoint, targetUrl, headers, JSON.stringify(bodyObj), signal),
             {
               label: providerName(endpoint),
               secretValues: allSecrets,
@@ -225,16 +239,20 @@ export async function callOpenAiCompatible(
           );
         } catch (err) {
           const { statusCode, body } = err instanceof ProviderHttpError ? err : { statusCode: 0, body: '' };
-          const refused = statusCode === 400 || statusCode === 422
-            ? OPTIONAL_FIELDS.find((field) => bodyObj[field] !== undefined && body.toLowerCase().includes(field))
-            : undefined;
-          if (refused === undefined) throw err;
-          if (endpoint.isConnection) REFUSED_FIELDS.add(asRefused(refused));
-          delete bodyObj[refused];
+          if ((statusCode !== 400 && statusCode !== 422) || cacheOpts?.isAskedElsewhere?.(err)) throw err;
+          if (bodyObj['stream_options'] !== undefined && body.toLowerCase().includes('stream_options')) {
+            if (endpoint.isConnection) WITHOUT_STREAM_OPTIONS.add(asked);
+            delete bodyObj['stream_options'];
+          } else if (level.isRefused(body)) {
+            putLevel();
+          } else {
+            throw err;
+          }
           return request();
         }
       };
       const resp = await request();
+      cacheOpts?.onTaken?.(level.taken());
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
@@ -312,12 +330,14 @@ export async function callOpenAiCompatible(
         const outputTokens = nonNegativeFiniteNumber(usageRec?.['completion_tokens']) ?? 0;
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
+        const cacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']);
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
         const usage = usageRec
           ? {
               inputTokens: promptTokens,
               outputTokens,
               cacheReadTokens,
+              ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
               ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
             }
           : undefined;
@@ -338,6 +358,7 @@ export async function callOpenAiCompatible(
       let lastPromptTokens = 0;
       let lastOutputTokens = 0;
       let lastCacheReadTokens = 0;
+      let lastCacheWriteTokens = 0;
       let lastThinkingTokens: number | undefined;
       let finishReason: string | undefined;
       // Most say it only after the end.
@@ -381,11 +402,13 @@ export async function callOpenAiCompatible(
           if (promptTokens !== undefined) lastPromptTokens = promptTokens;
           if (outputTokens !== undefined) lastOutputTokens = outputTokens;
           if (cacheReadTokens !== undefined) lastCacheReadTokens = cacheReadTokens;
+          lastCacheWriteTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cache_write_tokens']) ?? lastCacheWriteTokens;
           lastThinkingTokens = nonNegativeFiniteNumber(asRecord(chunkUsageRec['completion_tokens_details'])?.['reasoning_tokens']) ?? lastThinkingTokens;
           usage = {
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
             cacheReadTokens: lastCacheReadTokens,
+            ...(lastCacheWriteTokens ? { cacheWriteTokens: lastCacheWriteTokens } : {}),
             ...(lastThinkingTokens !== undefined ? { thinkingTokens: lastThinkingTokens } : {}),
           };
         }

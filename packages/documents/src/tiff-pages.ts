@@ -1,7 +1,7 @@
 /** Reads the pages of a TIFF. Libraries undo the compression; what the numbers mean is worked out here. */
 import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { isPhoto } from './picture-types.ts';
-import { checkSize, ofUnknownKind, pixelsIn, UnreadablePicture, type Pixels } from './pixels.ts';
+import { checkSize, KeptPixels, ofUnknownKind, pixelsIn, UnreadablePicture, type Pixels } from './pixels.ts';
 import {
   BLACK_IS_ZERO,
   BY_PALETTE,
@@ -212,38 +212,56 @@ function undoDifferencesOfBytes(data: Uint8Array, lineSize: number, perPixel: nu
   }
 }
 
-/** Where a part of a page goes. What stands beside the page is left out. */
-interface Place {
-  readonly rgba: Uint8Array;
+/** So many lines of a page are made at a time: a strip can be the whole page. */
+const LINES_AT_ONCE = 64;
+
+/** Lines of a page while they are made. */
+interface Lines {
+  /** Which ones, counted in the row of parts they are in. */
+  readonly from: number;
+  readonly to: number;
   readonly width: number;
+  readonly rgba: Uint8Array;
+  /** How much of each pixel is seen, when the page says so. */
+  readonly seen: Uint8Array | undefined;
+}
+
+/** A part of a page whose compression is undone. What stands beside the page is left out. */
+interface OpenPart {
   readonly x: number;
-  readonly y: number;
   readonly columns: number;
-  readonly lines: number;
+  /** The place of its first number among those of a pixel. */
+  readonly plane: number;
+  readonly perLine: number;
+  readonly perPixel: number;
+  readonly depths: readonly number[];
+  /** How many pixels beside and below one another share a number, when it is a colour of its own. */
+  readonly across: number;
+  readonly down: number;
+  /** The numbers of some of its lines. Each line can be asked for once. */
+  numbers(from: number, to: number): Numbers;
+}
+
+/** The same for a page whose pixels share the parts of the colours, and have all of them side by side. */
+interface SharedPart {
+  readonly x: number;
+  readonly columns: number;
+  readonly units: Uint8Array;
+  readonly unitsInLine: number;
 }
 
 /** Puts the parts of the colours where red, green and blue go, for a picture whose pixels share some of them. */
-function fillShared({ rgba, width, x, y, columns, lines }: Place, data: Uint8Array, unitsInLine: number, across: number, down: number): void {
+function fillShared({ from, to, width, rgba }: Lines, { x, columns, units, unitsInLine }: SharedPart, across: number, down: number): void {
   const inUnit = across * down;
-  for (let line = 0; line < lines; line += 1) {
+  for (let line = from; line < to; line += 1) {
     for (let column = 0; column < columns; column += 1) {
       const unit = (Math.floor(line / down) * unitsInLine + Math.floor(column / across)) * (inUnit + 2);
-      const to = ((y + line) * width + x + column) * 4;
-      rgba[to] = data[unit + (line % down) * across + (column % across)]!;
-      rgba[to + 1] = data[unit + inUnit]!;
-      rgba[to + 2] = data[unit + inUnit + 1]!;
+      const at = ((line - from) * width + x + column) * 4;
+      rgba[at] = units[unit + (line % down) * across + (column % across)]!;
+      rgba[at + 1] = units[unit + inUnit]!;
+      rgba[at + 2] = units[unit + inUnit + 1]!;
     }
   }
-}
-
-/** Gives each pixel of a part the number it shares with its neighbours, for a colour that stands apart. */
-function sharedOut(numbers: Numbers, perLine: number, { columns, lines }: Place, across: number, down: number): Uint32Array {
-  const all = new Uint32Array(columns * lines);
-  for (let line = 0; line < lines; line += 1) {
-    const from = Math.floor(line / down) * perLine;
-    for (let column = 0; column < columns; column += 1) all[line * columns + column] = numbers[from + Math.floor(column / across)]!;
-  }
-  return all;
 }
 
 function isNumberKnown(bits: number, format: number): boolean {
@@ -280,8 +298,8 @@ function meaningOf(page: Page): Meaning {
     bits: tag(page, BITS) ?? [1],
     predictor: PREDICTABLE.has(compression) ? first(page, PREDICTOR, 1) : 1,
     isApart: samples > 1 && first(page, PLANES, 1) === 2,
-    across,
-    down,
+    across: Math.max(1, across),
+    down: Math.max(1, down),
   };
 }
 
@@ -307,8 +325,8 @@ function whyUnknown(page: Page, { compression, colours, samples, format, bits, p
   return undefined;
 }
 
-async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Promise<Pixels> {
-  checkSize(first(page, WIDTH, 0), first(page, HEIGHT, 0));
+async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page, maxSide: number): Promise<Pixels> {
+  checkSize(first(page, WIDTH, 0), first(page, HEIGHT, 0), 0);
   const meaning = meaningOf(page);
   const { compression, colours, samples, format, bits: said, predictor, isApart, across, down } = meaning;
   const why = whyUnknown(page, meaning);
@@ -330,9 +348,12 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): 
   const partWidth = isTiled && !whole ? first(page, TILE_WIDTH, 0) : width;
   const partHeight = isOnePart ? height : isTiled ? first(page, TILE_HEIGHT, 0) : Math.min(first(page, ROWS_PER_STRIP, height), height) || height;
   const besideOneAnother = Math.ceil(width / partWidth);
-  const inPlane = besideOneAnother * Math.ceil(height / partHeight);
+  const rows = Math.ceil(height / partHeight);
+  const inPlane = besideOneAnother * rows;
   if (!whole && known.length < inPlane * planes) throw damaged();
-  checkSize(besideOneAnother * partWidth, Math.ceil(height / partHeight) * partHeight);
+  /** What a row of parts takes when it is unpacked. While that is done, it can be there twice. */
+  const rowBytes = whole ? 0 : besideOneAnother * partWidth * partHeight * samples * Math.max(...said) / 8;
+  const kept = new KeptPixels(width, height, { maxSide, otherBytes: rowBytes * 2 });
 
   const isReversed = first(page, FILL_ORDER, 1) === 2 && !isPicture && !FAX.has(compression);
   /** Undoes the compression of a part. `needed` is how many bytes of it the page can't do without. */
@@ -342,13 +363,16 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): 
     if (compression === PLAIN ? start + neededSize > file.length : isCut) throw damaged();
     if (isReversed) for (let at = start; at < start + taken; at += 1) file[at] = REVERSED[file[at]!]!;
     if (compression === ZSTANDARD || DEFLATE.has(compression)) {
-      const data = new Uint8Array(Math.ceil(bitsInLine / 8) * lines);
+      const length = Math.ceil(bitsInLine / 8) * lines;
       const packed = file.subarray(start, start + taken);
       // A part can hold more than belongs to the page.
-      const options = { maxOutputLength: data.length * 2 };
+      const options = { maxOutputLength: length * 2 };
       const all = compression === ZSTANDARD ? zstdDecompressSync(packed, options) : inflateRawSync(packed.subarray(2), options);
       if (all.length < neededSize) throw damaged();
-      data.set(all.subarray(0, data.length));
+      // Numbers of several bytes are read where they stand, so they have to begin at a round place.
+      if (all.length >= length && all.byteOffset % 8 === 0) return new Uint8Array(all.buffer, all.byteOffset, length);
+      const data = new Uint8Array(length);
+      data.set(all.subarray(0, length));
       return data;
     }
     const options = tag(page, FAX_OPTIONS);
@@ -396,8 +420,8 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): 
       : olderPart(file, older, bytes, columns, lines), colours);
   };
 
-  /** What the numbers of a pixel are, which a JPEG knows better than the entries of the page. */
-  let meant = colours;
+  /** What the numbers of a pixel are, which a JPEG knows better than the entries of the page: brightness is no longer apart in it. */
+  let meant = isPicture && !isApart && colours === YCBCR ? RGB : colours;
   /** Which number says how much one sees through. What stands beside the colours is only sometimes that: 1 when the colours are darker by it, 2 when not. */
   const extra = isShared ? -1 : (tag(page, EXTRA_SAMPLES) ?? []).findIndex((kind) => kind === 1 || kind === 2);
   const alpha = extra === -1 || needed + extra >= samples ? -1 : needed + extra;
@@ -419,55 +443,52 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): 
     return maker;
   };
 
-  const rgba = new Uint8Array(width * height * 4);
-  const seen = alpha === -1 ? undefined : new Uint8Array(width * height);
-  /** Puts the numbers of a part in their places. `plane` says which of a pixel's these are when each has a part of its own. */
-  const show = (at: Place, numbers: Numbers, perLine: number, perPixel: number, depths: readonly number[], plane: number): void => {
+  /** Puts numbers of a part in their places. */
+  const show = ({ from, to, rgba, seen }: Lines, part: OpenPart): void => {
+    const { x, columns, plane, perLine, perPixel, depths } = part;
+    const firstLine = Math.floor(from / part.down);
+    const numbers = part.numbers(firstLine, Math.ceil(to / part.down));
     const count = numbersOfColour(meant, samples) ?? 0;
-    for (let from = 0; from < perPixel; from += 1) {
-      const sample = plane + from;
+    for (let nth = 0; nth < perPixel; nth += 1) {
+      const sample = plane + nth;
       const [into, step] = seen && sample === alpha ? [seen, 1] : [rgba, 4];
       for (const place of into === seen ? [0] : sample >= count ? [] : count === 1 ? [0, 1, 2] : [sample]) {
-        const toByte = makerOf(depths[from % depths.length]!, place, into === seen);
-        for (let line = 0; line < at.lines; line += 1) {
-          let to = ((at.y + line) * width + at.x) * step + place;
-          for (let i = line * perLine + from, end = i + at.columns * perPixel; i < end; i += perPixel, to += step) into[to] = toByte(numbers[i]!);
+        const toByte = makerOf(depths[nth % depths.length]!, place, into === seen);
+        for (let line = from; line < to; line += 1) {
+          let at = ((line - from) * width + x) * step + place;
+          const start = (Math.floor(line / part.down) - firstLine) * perLine + nth;
+          if (part.across > 1) {
+            for (let column = 0; column < columns; column += 1, at += step) into[at] = toByte(numbers[start + Math.floor(column / part.across)]!);
+          } else {
+            for (let i = start, end = start + columns * perPixel; i < end; i += perPixel, at += step) into[at] = toByte(numbers[i]!);
+          }
         }
       }
     }
   };
 
-  for (let index = 0; index < inPlane * planes; index += 1) {
-    const plane = Math.floor(index / inPlane);
-    const x = (index % besideOneAnother) * partWidth;
-    const y = Math.floor((index % inPlane) / besideOneAnother) * partHeight;
-    const at: Place = { rgba, width, x, y, columns: Math.min(partWidth, width - x), lines: Math.min(partHeight, height - y) };
-    const lines = isTiled ? partHeight : at.lines;
-    const part = known[index] ?? { start: 0, size: 0, isCut: false };
-    // Some programs leave out what is empty.
-    if (!whole && part.start === 0 && part.size === 0) continue;
+  /** Undoes the compression of a part. `shownLines` is how many of its lines are on the page. */
+  const opened = async (part: Part, plane: number, x: number, shownLines: number): Promise<OpenPart | SharedPart> => {
+    const columns = Math.min(partWidth, width - x);
+    const lines = isTiled ? partHeight : shownLines;
     // Apart from the others, the numbers for the colour make a smaller picture. Some programs write a full one all the same.
     const canBeSmaller = isApart && across * down > 1 && (plane === 1 || plane === 2);
     const smallWidth = canBeSmaller ? Math.ceil(partWidth / across) : partWidth;
     const smallLines = canBeSmaller ? Math.ceil(lines / down) : lines;
     if (isPicture) {
       const picture = whole ?? await pictureOf(part, smallWidth, smallLines);
-      const perLine = picture.width * picture.perPixel;
-      if (canBeSmaller && (picture.width < partWidth || picture.height < lines)) {
-        if (picture.width < Math.ceil(at.columns / across) || picture.height < Math.ceil(at.lines / down) || picture.perPixel !== 1) throw damaged();
-        show(at, sharedOut(picture.numbers, perLine, at, across, down), at.columns, 1, [picture.bits], plane);
-        continue;
-      }
-      if (picture.width < at.columns || picture.height < at.lines) throw damaged();
+      const isSmaller = canBeSmaller && (picture.width < partWidth || picture.height < lines);
+      const share = isSmaller ? { across, down } : { across: 1, down: 1 };
+      if (picture.width < Math.ceil(columns / share.across) || picture.height < Math.ceil(shownLines / share.down) || (isSmaller && picture.perPixel !== 1)) throw damaged();
       if (!isApart) meant = picture.isRgb ? RGB : picture.perPixel >= needed ? colours : BLACK_IS_ZERO;
-      show(at, picture.numbers, perLine, picture.perPixel, [picture.bits], plane);
-      continue;
+      const { perPixel, bits, numbers } = picture;
+      const perLine = picture.width * perPixel;
+      return { x, columns, plane, perLine, perPixel, depths: [bits], ...share, numbers: (from, to) => numbers.subarray(from * perLine, to * perLine) };
     }
     if (isShared) {
       const unitsInLine = Math.ceil(partWidth / across);
       const size = unitsInLine * Math.ceil(lines / down) * (across * down + 2);
-      fillShared(at, unpacked(part, size * 8, 1, size), unitsInLine, across, down);
-      continue;
+      return { x, columns, units: unpacked(part, size * 8, 1, size), unitsInLine };
     }
     const perPixel = isApart ? 1 : samples;
     const depths = isEven ? [said[0]!] : isApart ? [said[plane] ?? said[0]!] : Array.from({ length: samples }, (_, i) => said[i] ?? said[0]!);
@@ -481,28 +502,58 @@ async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): 
       ? unpacked(part, bitsIn(smallWidth), smallLines, smallSize)
       : unpacked(part, bitsIn(partWidth), partHeight, compression !== PLAIN && canBeSmaller ? smallSize : fullLine * lines);
     const isSmaller = canBeSmaller && !whatThereIs.subarray(smallSize).some((byte) => byte !== 0);
-    const [inLine, lineSize, lineCount] = isSmaller ? [smallWidth, smallLine, smallLines] : [partWidth, fullLine, lines];
-    const data = whatThereIs.subarray(0, lineSize * lineCount);
-    const perLine = inLine * perPixel;
-    if (predictor === DIFFERENCES_OF_BYTES) undoDifferencesOfBytes(data, lineSize, perPixel, bits / 8);
-    const numbers = numbersOf(data, perLine, lineCount, depths, file[0] === 0x49 || predictor === DIFFERENCES_OF_BYTES);
-    if (predictor === DIFFERENCES) undoDifferences(numbers, perLine, perPixel, bits);
-    if (isSmaller) show(at, sharedOut(numbers, perLine, at, across, down), at.columns, 1, depths, plane);
-    else show(at, format === FLOAT ? floatsOf(numbers, bits) : numbers, perLine, perPixel, depths, plane);
-  }
-  toRgb(rgba, meant);
+    const lineSize = isSmaller ? smallLine : fullLine;
+    const perLine = (isSmaller ? smallWidth : partWidth) * perPixel;
+    return {
+      x, columns, plane, perLine, perPixel, depths, across: isSmaller ? across : 1, down: isSmaller ? down : 1,
+      numbers: (from, to) => {
+        const data = whatThereIs.subarray(from * lineSize, to * lineSize);
+        if (predictor === DIFFERENCES_OF_BYTES) undoDifferencesOfBytes(data, lineSize, perPixel, bits / 8);
+        const numbers = numbersOf(data, perLine, to - from, depths, file[0] === 0x49 || predictor === DIFFERENCES_OF_BYTES);
+        if (predictor === DIFFERENCES) undoDifferences(numbers, perLine, perPixel, bits);
+        return format === FLOAT ? floatsOf(numbers, bits) : numbers;
+      },
+    };
+  };
 
   const isDarkened = tag(page, EXTRA_SAMPLES)?.[extra] === 1;
-  for (let i = 0; i < rgba.length; i += 4) {
-    const share = seen ? seen[i >> 2]! : 255;
-    rgba[i + 3] = share;
-    if (isDarkened && share > 0 && share < 255) for (let part = i; part < i + 3; part += 1) rgba[part] = Math.min(255, Math.round((rgba[part]! * 255) / share));
+  const finish = (rgba: Uint8Array, seen: Uint8Array | undefined): void => {
+    toRgb(rgba, meant);
+    for (let i = 0; i < rgba.length; i += 4) {
+      const share = seen ? seen[i >> 2]! : 255;
+      rgba[i + 3] = share;
+      if (isDarkened && share > 0 && share < 255) for (let part = i; part < i + 3; part += 1) rgba[part] = Math.min(255, Math.round((rgba[part]! * 255) / share));
+    }
+  };
+
+  // Pixels that share a colour are made together.
+  const atOnce = Math.ceil(LINES_AT_ONCE / down) * down;
+  for (let row = 0; row < rows; row += 1) {
+    const lines = Math.min(partHeight, height - row * partHeight);
+    const parts: (OpenPart | SharedPart)[] = [];
+    for (let plane = 0; plane < planes; plane += 1) {
+      for (let column = 0; column < besideOneAnother; column += 1) {
+        const part = known[plane * inPlane + row * besideOneAnother + column] ?? { start: 0, size: 0, isCut: false };
+        // Some programs leave out what is empty.
+        if (whole || part.start !== 0 || part.size !== 0) parts.push(await opened(part, plane, column * partWidth, lines));
+      }
+    }
+    for (let from = 0; from < lines; from += atOnce) {
+      const to = Math.min(from + atOnce, lines);
+      const made: Lines = { from, to, width, rgba: kept.next(to - from), seen: alpha === -1 ? undefined : new Uint8Array((to - from) * width) };
+      for (const part of parts) {
+        if ('units' in part) fillShared(made, part, across, down);
+        else show(made, part);
+      }
+      finish(made.rgba, made.seen);
+      kept.add(made.rgba);
+    }
   }
-  return { width, height, rgba };
+  return kept.pixels;
 }
 
 /** The pages. Each is read only when it is asked for, since one can be large, and fails without the others when it can't be read. */
-export function tiffPages(utif: Utif, bytes: Uint8Array): ReadonlyArray<() => Promise<TiffPage>> {
+export function tiffPages(utif: Utif, bytes: Uint8Array, maxSide: number): ReadonlyArray<() => Promise<TiffPage>> {
   const file = new Uint8Array(bytes);
   const pictures = pagesIn(new DataView(file.buffer)).filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
   // The file can hold small copies of its pages, and masks for them.
@@ -511,7 +562,7 @@ export function tiffPages(utif: Utif, bytes: Uint8Array): ReadonlyArray<() => Pr
     const compression = first(page, COMPRESSION, PLAIN);
     const [part] = compression === WEBP ? partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length) : [];
     return {
-      pixels: await pixelsOf(utif, file, page),
+      pixels: await pixelsOf(utif, file, page, maxSide),
       isPhoto: part ? isPhoto('image/webp', file.subarray(part.start, part.start + part.size)) : PICTURES.has(compression),
       orientation: first(page, ORIENTATION, 1),
     };

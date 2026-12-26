@@ -72,6 +72,8 @@ export interface Edited {
   readonly isUntouched?: boolean | undefined;
   /** It is on its way into a branch. */
   readonly isBusy?: boolean | undefined;
+  /** What it was sent with, until it is changed again. With it the service sends the same once. */
+  readonly key?: string | undefined;
 }
 
 /** What was written in a session and isn't in the conversation yet. */

@@ -6,6 +6,7 @@ import {
   branchFor,
   FORGE_VERDICTS,
   FORGES,
+  loadsByItself,
   refusalOf,
   whyNotDone,
   whyNotLoaded,
@@ -24,8 +25,8 @@ import { withModule } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { copyText, headed } from './page-parts.ts';
 import { READ_AHEAD } from './paged-rows.ts';
-import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { sessionFolder, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 type Page =
   | { readonly at: 'start' }
@@ -163,10 +164,15 @@ class ForgeScreen extends PagesScreen<Page> {
     this.actions.closeModal(null);
   }
 
+  /** Those of the open chat's project. */
+  private readRemotes(): Promise<ProjectRemotes> {
+    return this.client.call<ProjectRemotes>('git.remotes', { cwd: sessionFolder(this.tui) });
+  }
+
   private async load(): Promise<void> {
     this.problem = undefined;
     try {
-      const remotes = await this.client.call<ProjectRemotes>('git.remotes', { cwd: this.tui.cwd });
+      const remotes = await this.readRemotes();
       this.keepingRows(() => { this.remotes = remotes; });
     } catch (err) {
       this.keepingRows(() => {
@@ -210,17 +216,29 @@ class ForgeScreen extends PagesScreen<Page> {
   }
 
   private read(shown: Repository): void {
+    shown.lists = shown.forge.lists.map((list) => this.readList(shown, list));
+    this.readChecks(shown);
+    this.renderNow();
+  }
+
+  private readChecks(shown: Repository): void {
     const { forge, name, branch } = shown;
-    shown.lists = forge.lists.map((list) => this.readList(shown, list));
     shown.checks = undefined;
     shown.checksFailure = undefined;
-    if (forge.readChecks) {
-      forge.readChecks(this.callFor(forge), name, branch).then(
-        (checks) => this.keepingRows(() => { shown.checks = [...checks].sort((a, b) => rank(a) - rank(b)); }),
-        (err: unknown) => this.keepingRows(() => { shown.checksFailure = failureOf(err); }),
-      );
+    forge.readChecks?.(this.callFor(forge), name, branch).then(
+      (checks) => this.keepingRows(() => { shown.checks = [...checks].sort((a, b) => rank(a) - rank(b)); }),
+      (err: unknown) => this.keepingRows(() => { shown.checksFailure = failureOf(err); }),
+    );
+  }
+
+  /** Once the service is back, what could not be loaded without it is loaded. */
+  override onChanges(kind?: ChangeKind): void {
+    if (kind !== undefined) return;
+    if (loadsByItself(this.problem ?? '')) void this.load();
+    for (const shown of new Set(this.screen.path.flatMap(({ page }) => (page.at === 'start' ? [] : [page.shown])))) {
+      for (const list of shown.lists) if (loadsByItself(list.failure?.problem ?? '')) list.goOn();
+      if (loadsByItself(shown.checksFailure?.problem ?? '')) this.readChecks(shown);
     }
-    this.renderNow();
   }
 
   protected override selected(page: Page, index: number): void {
@@ -501,7 +519,7 @@ class ForgeScreen extends PagesScreen<Page> {
       await forge.saveSignIn(this.callFor(forge), signIn);
       if (shown.signIn === signIn) shown.signIn = {};
       // Which server is set up may be another one now.
-      this.remotes = await this.client.call<ProjectRemotes>('git.remotes', { cwd: this.tui.cwd }).catch(() => this.remotes);
+      this.remotes = await this.readRemotes().catch(() => this.remotes);
       if (!this.isOver() && this.page.at === 'signIn' && this.page.shown === shown) {
         const isSetUp = this.own.every((one) => one.forge !== forge || one.name !== name || one.at.isSetUp);
         if (isSetUp && !shown.isElsewhere) {

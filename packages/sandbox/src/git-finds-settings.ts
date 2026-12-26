@@ -44,6 +44,17 @@ fi
 export const putFirst = (folder: string): string => `case $PATH in ${inShell(folder)}:*) ;; *) PATH=${inShell(folder)}:$PATH ;; esac\n`;
 
 /**
+ * For the hooks of a Git that works with a copy of the index (`git-closed-files.ts`). Git tells the hooks of a commit itself which index
+ * they are for, and they know that it is not the one of other repositories. For any other hook, the `git` that is put first here
+ * gives the copy to the Gits of that repository alone.
+ */
+export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ] && [ "\${GIT_INDEX_FILE-}" = "$GV_INDEX" ]; then
+  unset GIT_INDEX_FILE
+  PATH=$GV_FIRST:$PATH
+fi
+`;
+
+/**
  * Stands before Git LFS in the folder `own`, beside such a `git`, and puts that one first again: Git LFS calls Git without its
  * variables now and then. Nothing where there is no Git LFS.
  */
@@ -207,7 +218,7 @@ export function hooksFindGit(own: string, settings: string, repositories: readon
           const hook = inShell(folder.startsWith('/') ? join(folder, name) : `./${join(folder, name)}`);
           return [`${scripts}/${name}`, `#!/bin/sh
 export GIT_CONFIG_GLOBAL=${inShell(settings)}
-${TAKE_BACK}${putFirst(own)}[ -x ${hook} ] || exit 0
+${TAKE_BACK}${putFirst(own)}${FORGET_COPY}[ -x ${hook} ] || exit 0
 exec ${hook} "$@"
 `, 0o700] as const;
         }),

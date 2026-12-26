@@ -16,7 +16,13 @@ export function isSomethingElse({ kind, id }: { readonly kind: string; readonly 
   return `Its goodvibes-bundle.json now says that it is the ${kind} "${id}". Install it again.`;
 }
 
+/** For a new version that waits until the one before it has ended. */
+export const OLDER_SAVES = 'It begins when the version before it has saved what it wants to keep.';
 export const oldOneRuns = (why: string): string => `The new version did not start, so the one before it goes on running: ${why}`;
+export const noneRuns = (why: string, whyNotOlder: string): string =>
+  `The new version did not start: ${asSentence(why)} The one before it did not start again: ${asSentence(whyNotOlder)}`;
+
+const asSentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 /** For one that may not run at all with the trust it has. */
 export function notTrusted({ unappliedTier }: Pick<ResolvedPluginTrust, 'unappliedTier'>): string {

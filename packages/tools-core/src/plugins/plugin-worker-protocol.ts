@@ -1,15 +1,19 @@
 import type { RiskClass } from '@goodvibes/contracts';
 import type { JsonSchemaObject } from '../json-schema.ts';
-import type { LeftOutAddress } from './style-sheets.ts';
 import type { CapturedPluginDirectorySnapshot, PluginCapability, PluginTrustTier } from './trust.ts';
 import type {
   BridgedPluginHookAction,
   BridgedPluginHookType,
+  PluginBundle,
   PluginHostExecOptions,
   PluginHostFetchInit,
   PluginPanelRenderedOutput,
   PluginPanelSlot,
+  StoredPluginValue,
 } from './validators.ts';
+
+/** Bytes that are sent change over to the other thread instead of being copied. See `bytesOfText` for how they have to be made. */
+export const bytesToHandOver = (value: unknown): ArrayBuffer[] => (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer ? [value.buffer] : []);
 
 export const PLUGIN_WORKER_INTERRUPT_RUNNING = 0;
 export const PLUGIN_WORKER_INTERRUPT_TIMEOUT = 1;
@@ -43,6 +47,8 @@ export interface SerializedWorkerInitOptions {
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
   readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
+  readonly bundle?: PluginBundle | undefined;
+  readonly hasBeforeStart: boolean;
   readonly hasHostFsRead: boolean;
   readonly hasHostFsWrite: boolean;
   readonly hasHostFsListDir: boolean;
@@ -166,6 +172,7 @@ export interface SyncBridgeResponse {
 }
 
 export type AsyncHostCallPayload =
+  | { readonly op: 'beforeStart' }
   | { readonly op: 'hostFsRead'; readonly pluginId: string; readonly relPath: string }
   | { readonly op: 'hostFsWrite'; readonly pluginId: string; readonly relPath: string; readonly content: string }
   | { readonly op: 'hostFsListDir'; readonly pluginId: string; readonly relPath?: string | undefined }
@@ -173,7 +180,7 @@ export type AsyncHostCallPayload =
   | { readonly op: 'hostFetch'; readonly pluginId: string; readonly url: string; readonly init?: PluginHostFetchInit | undefined }
   | { readonly op: 'hostExec'; readonly pluginId: string; readonly command: string; readonly args?: readonly string[] | undefined; readonly opts?: PluginHostExecOptions | undefined }
   | { readonly op: 'hostStorageGet'; readonly pluginId: string; readonly key: string }
-  | { readonly op: 'hostStorageSet'; readonly pluginId: string; readonly key: string; readonly value: unknown }
+  | { readonly op: 'hostStorageSet'; readonly pluginId: string; readonly key: string; readonly value: StoredPluginValue }
   | { readonly op: 'hostStorageDelete'; readonly pluginId: string; readonly key: string }
   | { readonly op: 'hostStorageList'; readonly pluginId: string; readonly prefix?: string | undefined }
   | { readonly op: 'uiSelect'; readonly prompt: string; readonly choices: readonly string[] }
@@ -245,8 +252,7 @@ export type WorkerToMainMessage =
       readonly type: 'init-res';
       readonly ok: boolean;
       readonly grantedCapabilities?: readonly PluginCapability[] | undefined;
-      readonly css?: string | undefined;
-      readonly leftOut?: readonly LeftOutAddress[] | undefined;
+      readonly bundle?: PluginBundle | undefined;
       readonly hasDeactivate?: boolean | undefined;
       readonly error?: string | undefined;
       readonly refusal?: SerializedTierRefusal | undefined;

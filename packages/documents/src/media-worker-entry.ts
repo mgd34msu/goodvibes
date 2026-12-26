@@ -9,7 +9,7 @@ import type { Picture, PicturePage } from './pictures.ts';
 
 /** What it can do: what it is given for it, and what comes of it. */
 export interface MediaTasks {
-  readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array }; readonly result: readonly PicturePage[] };
+  readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array; readonly maxSide: number }; readonly result: readonly PicturePage[] };
   readonly pdfPages: { readonly given: { readonly bytes: Uint8Array }; readonly result: readonly PdfPage[] };
   readonly pdfPictures: { readonly given: PagePictures & { readonly bytes: Uint8Array }; readonly result: ReadonlyMap<number, Picture> };
   readonly pdfCut: { readonly given: { readonly bytes: Uint8Array; readonly first: number; readonly last: number }; readonly result: Uint8Array };
@@ -33,7 +33,7 @@ declare const self: {
 async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['result']> {
   const fileAt = (path: string): Promise<Uint8Array> => Bun.file(path).bytes();
   switch (request.task) {
-    case 'pictures': return decodePictures(request.given.mimeType, request.given.bytes);
+    case 'pictures': return decodePictures(request.given.mimeType, request.given.bytes, request.given.maxSide);
     case 'pdfPages': return pagesOfPdf(request.given.bytes);
     case 'pdfPictures': return picturesOfPdf(request.given.bytes, request.given);
     case 'pdfCut': return partOfPdf(request.given.bytes, request.given.first, request.given.last);

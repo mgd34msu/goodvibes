@@ -699,6 +699,8 @@ export function populateOptInCatalog(deps: {
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     onWorkflowRunRead: turnPipeline.noteRunRead,
+    isReplyInterrupted: (sessionId) => engine.isTurnInterrupted(sessionId),
+    whileOthersWork: (sessionId, wait) => engine.whileOthersWork(sessionId, wait),
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;

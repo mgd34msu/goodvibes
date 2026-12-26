@@ -1238,6 +1238,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       expect((await eng.waitForRun(fourth))?.status).toBe('cancelled');
       holding.get(first)!();
       expect((await eng.waitForRun(first))?.status).toBe('completed');
+      while (holding.size < 3) await Promise.resolve();
       expect([...holding.keys()]).toEqual([first, second, third]);
       expect(waiting(eng)).toEqual([last]);
 
@@ -1251,6 +1252,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       for (const runId of [second, third]) holding.get(runId)!();
       await again.waitForRun(second);
       await again.waitForRun(third);
+      while (!holding.has(last)) await Promise.resolve();
       holding.get(last)!();
       expect((await resumed).map(({ status }) => status)).toEqual(['completed', 'completed', 'completed']);
 
@@ -1511,13 +1513,16 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       });
 
       // Trigger parent via workflows_run from an exposed owner session
-      const topToolRes = await tools.get('workflows_run')!(
+      const topCall = tools.get('workflows_run')!(
         { workflowId: 'wf_parent' },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_exposed_owner' },
-      );
-      expect(topToolRes.isError).toBeFalsy();
-      const parentRunId = topToolRes.detail!;
-      const parentRun = engineRef!.getRunDetail(parentRunId)!;
+      ).catch((err: unknown) => String(err));
+      while (engineRef!.listRuns('wf_parent', 1)[0]?.waitsOn === undefined) await Promise.resolve();
+      // The question in the grandchild keeps everything above it waiting.
+      const parentRun = engineRef!.listRuns('wf_parent', 1)[0]!;
+      const parentRunId = parentRun.runId;
+      expect(parentRun.status).toBe('running');
+      expect(parentRun.waitsOn).toBe('Waits for your answer in the workflow "Grandchild"');
       expect(parentRun.callerSessionId).toBe('sess_exposed_owner');
 
       // Parent tool step saw callerSessionId='sess_exposed_owner'
@@ -1539,6 +1544,8 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       expect(gcRun.callerSessionId).toBe('sess_child_step');
       expect(gcRun.parentRunId).toBe(childRunId);
 
+      mod.dispose?.();
+      expect(await topCall).toContain('The workflows were switched off');
       const restarted = new WorkflowEngine(db);
       const resumedObserved: Array<{
         callerSessionId?: string | undefined;
@@ -1567,7 +1574,19 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         },
       ]);
 
-      mod.dispose?.();
+      // The runs above it go on and get what came of it, without starting another one.
+      const callAgain = async (workflowId: string, callerSessionId: string): Promise<string> =>
+        (await restarted.call(workflowId, resumedRunner, { callerSessionId })).run.status;
+      const resumedRunner = async (): Promise<string> => callAgain('wf_grandchild', 'sess_child_step');
+      const resumed = await restarted.resumeInterruptedRuns(resumedRunner, {
+        toolRunner: async () => callAgain('wf_child', 'sess_parent_tool_step'),
+      });
+      expect(resumed.map((run) => [run.workflowId, run.results[0]?.output]).sort()).toEqual([['wf_child', 'completed'], ['wf_parent', 'completed']]);
+      expect(['wf_child', 'wf_grandchild'].map((id) => restarted.countRuns(id))).toEqual([1, 1]);
+      // What is called after that is a run of its own.
+      void restarted.call('wf_grandchild', resumedRunner, { callerSessionId: 'sess_child_step' }).catch(() => {});
+      expect(restarted.countRuns('wf_grandchild')).toBe(2);
+      restarted.dispose();
     } finally {
       db.close();
     }

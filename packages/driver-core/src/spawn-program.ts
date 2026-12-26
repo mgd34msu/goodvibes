@@ -107,6 +107,7 @@ export function spawnExternalProgram(
     const isHomeOpen = folder !== undefined && !roots?.primaryReadOnly;
     handle = spawnContained(argv, {
       ...common,
+      id: program.id,
       sandboxPolicy: 'contain',
       boundary: 'required',
       ...(folder ? { sessionFolder: folder } : {}),

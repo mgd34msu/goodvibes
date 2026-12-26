@@ -395,7 +395,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       if (!this.isToBeChecked) this.checkWorker?.close();
       return torn.length > 0;
     } catch (err) {
-      if (!this.closed) {
+      if (!this.closed && !(err instanceof SqliteReadWorkerClosedError)) {
         console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
       }
       return false;

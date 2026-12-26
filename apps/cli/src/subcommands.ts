@@ -2,11 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
+  pastedSecret,
   scheduleTimeText,
+  typedSecret,
   type DeletedKey,
   type DriverId,
   type FleetNodeRecord,
@@ -20,10 +23,15 @@ import { lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemo
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
+import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
+import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
+import { deleteLastCodePoint } from './tui/width.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -251,14 +259,20 @@ export async function readHiddenSecretFromTty(
     return new Promise<string | null>((resolveSecret) => {
       let buf = '';
       let done = false;
+      const utf8 = new StringDecoder('utf8');
+      const keys = new TerminalInputDecoder();
+      const unmarkedPastes = new UnmarkedPastes();
+      let waiting: ReturnType<typeof setTimeout> | undefined;
       const cleanup = (val: string | null): void => {
         if (done) return;
         done = true;
+        clearTimeout(waiting);
         inputStream.off('data', onData);
         inputStream.off('end', onTerminate);
         inputStream.off('close', onTerminate);
         inputStream.off('error', onTerminate);
         signal?.removeEventListener('abort', onTerminate);
+        out(TERM_PASTE_DISABLE);
         try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
         try { inputStream.pause?.(); } catch { /* ignore */ }
         out('\n');
@@ -267,24 +281,36 @@ export async function readHiddenSecretFromTty(
       const onTerminate = (): void => {
         cleanup(null);
       };
-      const onData = (chunk: Buffer | string): void => {
-        const s = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-        for (const ch of s) {
-          if (ch === '\x03' || ch === '\x04') {
-            cleanup(null);
-            return;
-          }
-          if (ch === '\r' || ch === '\n') {
-            cleanup(isExact ? buf : buf.trim());
-            return;
-          }
-          if (ch === '\x7f' || ch === '\x08') {
-            buf = buf.slice(0, -1);
-            continue;
-          }
-          if (ch >= ' ') buf += ch;
+      /** A pasted private key goes in whole; Enter alone ends the answer. */
+      const takePaste = (text: string): void => {
+        const pasted = stripAllAnsi(pastedSecret(text));
+        buf += pasted;
+        const lines = pasted.trimEnd().split('\n').length;
+        if (lines > 1) out(`(${lines} lines pasted, press Enter) `);
+      };
+      const take = (events: readonly TerminalEvent[]): void => {
+        for (const event of events) {
+          if (done) return;
+          if (event.kind === 'paste') takePaste(event.text);
+          if (event.kind !== 'key') continue;
+          const { name, char, ctrl, alt } = event;
+          if (ctrl && (name === 'c' || name === 'd')) cleanup(null);
+          else if (name === 'return' || (ctrl && name === 'j')) cleanup(isExact ? buf : typedSecret(buf));
+          else if (name === 'backspace') buf = deleteLastCodePoint(buf);
+          else if (char && !ctrl && !alt) buf += char;
         }
       };
+      const onData = (chunk: Buffer | string): void => {
+        const typed = typeof chunk === 'string' ? chunk : utf8.write(chunk);
+        if (!keys.isInPaste() && !keys.hasPendingEscape() && unmarkedPastes.isPaste(typed)) takePaste(typed);
+        else take(keys.feed(typed));
+        clearTimeout(waiting);
+        if (done) return;
+        const pause = keys.isInPaste() ? PASTE_INACTIVITY_TIMEOUT_MS : keys.getPendingFlushDelayMs();
+        // Nothing follows: it was the Esc key, or the end of the paste got lost.
+        if (pause !== null) waiting = setTimeout(() => take(keys.isInPaste() ? keys.flushStalePaste() : keys.flushEscape()), pause);
+      };
+      out(TERM_PASTE_ENABLE);
       try { inputStream.setRawMode?.(true); } catch { /* ignore */ }
       inputStream.resume?.();
       inputStream.on('data', onData);
@@ -716,7 +742,7 @@ export async function handleExtendedSubcommand(input: {
       const positionalVal = subArgs.slice(2).join(' ').trim();
       let val = '';
       if (readStdin) {
-        val = (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+        val = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes auth set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;

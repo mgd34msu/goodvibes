@@ -1,6 +1,6 @@
 import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
-import { type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
-import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { pastedSecret, type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
 import {
   appendTextToTranscript,
@@ -201,7 +201,7 @@ export function handleTuiSecretPromptInput(
   }
 
   if (ev.kind === 'paste') {
-    const cleanPaste = ev.text.replace(/[\r\n\x00-\x1f\x7f]/g, '');
+    const cleanPaste = stripAllAnsi(pastedSecret(ev.text));
     if (cleanPaste.length > 0) {
       current.draft += cleanPaste;
       actions.renderNow();

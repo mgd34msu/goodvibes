@@ -190,14 +190,21 @@ export async function connectOrFail(client: GoodVibesClient, hostId: string): Pr
   }
 }
 
+/** What a relay says about a host, in plain words. */
+function whyNotOverRelay(said: Error): Error {
+  if (/daemon-(?:offline|disconnected|stopped|closed)/.test(said.message)) return new Error("it isn't connected to its relay right now", { cause: said });
+  if (/Relay WebSocket failed/.test(said.message)) return new Error('there is no connection to its relay', { cause: said });
+  return said;
+}
+
 /** A connection that isn't made gives no reason. This asks for it: the key may have been refused. */
 export async function whyNoConnection(err: unknown, host: NamedHost, { routes, token }: Pick<HostAccess, 'routes' | 'token'>): Promise<Error> {
   const refused = (): HostNotPairedError => (token ? noLongerPaired(host) : neverPaired(host));
   const said = err instanceof Error ? err : new Error(String(err));
   if (said instanceof HostNotPairedError || said instanceof NoAnswerError) return said;
-  if (routes.length === 0 || /\b401\b|unauthorized/i.test(said.message)) return refused();
+  if (routes.length === 0 || /\b401\b|unauthorized|relay-code-revoked/i.test(said.message)) return refused();
   const address = routes.find(({ kind }) => kind !== 'relay')?.httpBaseUrl;
-  if (address === undefined) return said;
+  if (address === undefined) return whyNotOverRelay(said);
   try {
     const { status } = await fetch(`${address}/api/rpc`, {
       method: 'POST',

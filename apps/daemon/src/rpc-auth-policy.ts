@@ -795,9 +795,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'workflows.runs': SCOPED_READ_FORBIDDEN,
   'workflows.start': SCOPED_EXEC_FORBIDDEN,
   'workspace.files': SCOPED_READ_FORBIDDEN,
-  'workspace.trust.list': SCOPED_READ_FORBIDDEN,
+  // This and the state of one folder tell which folders this computer has.
+  'workspace.trust.list': ADMIN_FORBIDDEN,
   'workspace.trust.set': ADMIN_FORBIDDEN,
-  // It tells which folders this computer has.
   'workspace.trust.status': ADMIN_FORBIDDEN,
   // Multi-Repo Workspaces, Durable Signals, Non-Linear Trees, ACP Registry, MCP Apps & Secret Prompts
   'session.workspace.attach': SCOPED_WRITE_FORBIDDEN,

@@ -103,10 +103,15 @@ function answeredQuestions(
   });
 }
 
-/** What a call does, with the full path of what it deletes where the words leave it out. */
-function withDeletedPaths(words: string, paths: readonly string[] | undefined): string {
-  const missing = (paths ?? []).filter((path) => !words.includes(path));
-  return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
+/** More paths than this are not all named in one sentence. */
+const MAX_PATHS_NAMED = 50;
+
+/** What a call does, with the full path of what it deletes where the words leave it out. Of very many it names the number and the first ones. */
+function withDeletedPaths(words: string, paths: readonly string[] = []): string {
+  const missing = paths.filter((path) => !words.includes(path));
+  if (missing.length === 0) return words;
+  if (missing.length <= MAX_PATHS_NAMED) return `${words} (deletes ${missing.join(', ')})`;
+  return `${words} (deletes ${paths.length} paths: ${paths.slice(0, MAX_PATHS_NAMED).join(', ')} and ${paths.length - MAX_PATHS_NAMED} more)`;
 }
 
 interface NewSession {
@@ -2087,6 +2092,7 @@ export class SessionEngine {
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
       ...(decision.detectedDestinations?.length ? { detectedDestinations: [...decision.detectedDestinations] } : {}),
+      ...(decision.deletes && decision.deletes.length > MAX_PATHS_NAMED ? { deletes: [...decision.deletes] } : {}),
       covers: keep.covers,
       scopes: [...APPROVAL_SCOPES],
       status: 'pending',

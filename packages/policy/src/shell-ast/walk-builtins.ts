@@ -15,7 +15,6 @@ import {
   isFindOneArgPredicate,
   markDynamicVarMutation,
   markOpaqueControlFlow,
-  MAX_PARALLEL_JOBS_TOTAL,
   mergeConservativeBranchFlags,
   mergeFilesystemWrites,
   stripArraySubscript,
@@ -2348,17 +2347,19 @@ export function handleBusyboxAndRunners(
       const expanded = expandParallelInputGroups(
         rest.slice(sepIdx),
         (w) => (w.value === ':::' || w.value === ':::+' ? w.value : undefined),
+        ctx.limits.parallelCombinations,
       );
       if (!expanded) {
         noteUnread('parallel input groups exceed expansion cap or are malformed');
+        ctx.isCutShort = true;
         return true;
       }
       if (cmdTemplate.length === 0) {
         for (const combo of expanded.combinations) {
           ctx.totalParallelJobs += 1;
-          if (ctx.totalParallelJobs > MAX_PARALLEL_JOBS_TOTAL) {
+          if (ctx.totalParallelJobs > ctx.limits.parallelJobs) {
             ctx.budgetExhausted = true;
-            ctx.noteTooDeep(`Total parallel job expansion budget (${MAX_PARALLEL_JOBS_TOTAL}) exceeded`);
+            ctx.noteTooDeep(`Total parallel job expansion budget (${ctx.limits.parallelJobs}) exceeded`);
             break;
           }
           const jobState = cloneChildProcessState(childState);
@@ -2369,9 +2370,9 @@ export function handleBusyboxAndRunners(
         const anyBracePlaceholderRe = /\{[^}]*\}/;
         for (const combo of expanded.combinations) {
           ctx.totalParallelJobs += 1;
-          if (ctx.totalParallelJobs > MAX_PARALLEL_JOBS_TOTAL) {
+          if (ctx.totalParallelJobs > ctx.limits.parallelJobs) {
             ctx.budgetExhausted = true;
-            ctx.noteTooDeep(`Total parallel job expansion budget (${MAX_PARALLEL_JOBS_TOTAL}) exceeded`);
+            ctx.noteTooDeep(`Total parallel job expansion budget (${ctx.limits.parallelJobs}) exceeded`);
             break;
           }
           const joined = combo.map((w) => w.value).join(' ');

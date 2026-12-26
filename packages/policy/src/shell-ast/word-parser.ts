@@ -911,6 +911,8 @@ interface ShellTokens {
   readonly tokens: readonly ShellToken[];
   readonly truncated: boolean;
   readonly readable: number;
+  /** A shell can read it. It only has brackets in brackets to a depth at which the search for their ends was given up. */
+  readonly isTooDeep: boolean;
   readonly text: string;
 }
 
@@ -1350,7 +1352,9 @@ function readTokens(rawInput: string, maxTokens: number): ShellTokens {
     }
   }
 
-  return { tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, text: input };
+  return {
+    tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, isTooDeep: memoHasBudgetExceeded(memo), text: input,
+  };
   } finally {
     unpinParenMemo(memo);
   }

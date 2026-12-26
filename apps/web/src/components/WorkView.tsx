@@ -30,6 +30,7 @@ import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
+import { DeletedPaths } from './DeletedPaths.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
 import { Tab } from './Tab.tsx';
@@ -755,6 +756,7 @@ export function WorkView(props: {
                     </div>
                   </div>
                   {!app.questions && <div>{app.summary}</div>}
+                  <DeletedPaths deletes={app.deletes} />
                   {app.detail && app.detailKind && (
                     <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                   )}

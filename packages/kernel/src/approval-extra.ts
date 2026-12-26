@@ -5,6 +5,7 @@ const EXTRA_FIELDS = [
   'networkIsolated',
   'networkIsolationUnavailable',
   'detectedDestinations',
+  'deletes',
   'covers',
   'askedBy',
   'reason',

@@ -128,6 +128,7 @@ import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
+import { DeletedPaths } from './DeletedPaths.tsx';
 import type { ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
@@ -1804,6 +1805,7 @@ export function ChatView(props: {
                   </span>
                 </div>
                 {!app.questions && <div>{app.summary}</div>}
+                <DeletedPaths deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                 )}

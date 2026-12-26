@@ -112,6 +112,7 @@ import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
   renderApprovalCard,
+  renderApprovalDetails,
   renderMarkdownAnsi,
   renderQueuedTray,
   renderStatusBar,
@@ -1260,6 +1261,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     const runLine = async (line: string): Promise<void> => {
+      const waiting = line.trim() === 'd' && activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
+      if (waiting && !waiting.questions?.length) {
+        writeInline(renderApprovalDetails(waiting, getEffectiveTheme()));
+        return;
+      }
       const messageHooks = messageHooksFor(line);
       await executeSharedInteractiveLine(line, {
         out: writeInline,
@@ -1459,7 +1465,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:mcp') { await openInlineWorkspaceSummary('mcp'); return null; }
         if (picked.id === '__modal:setup') { await openInlineWorkspaceSummary('setup'); return null; }
         if (picked.id === '__modal:shortcuts') {
-          writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked\n');
+          writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked · d shows all of the question\n');
           return null;
         }
         if (picked.id === '__modal:autonomy') {
@@ -1828,7 +1834,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           safePrompt();
         });
     };
-    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
+    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, d for all it says, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
       if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
       inlineKeypressSeq += 1;
@@ -1847,7 +1853,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (asked && rl.line === '') asked.wasWriting = false;
       /** Several of them can have come at once from a key that is held down. */
       const isOnlyThisLetter = (): boolean => rl.line === exactCh.repeat(rl.line.length);
-      const isLetterAlone = /^[yawAn]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
+      const isLetterAlone = /^[yawAnd]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
         && (rl.line.length < 2 || onePress.isSpent(exactCh)) && isOnlyThisLetter();
       /** Whether the letter answers the approval that waits. */
       const answer = (isLater = false): boolean => {
@@ -1864,7 +1870,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           || (exactCh === 'A' && !approvalChoices(pendingApproval).includes('always'))
         ) return false;
         // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
-        // `y`/`a`/`w`/`A`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
+        // `y`/`a`/`w`/`A`/`n`/`d` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
         const candidateApproval = pendingApproval;
         queueMicrotask(() => {
           if (
@@ -1876,6 +1882,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             || resolvingApprovalIds.has(candidateApproval.id)
             || activeClient.getState().approvals.every((a) => a.id !== candidateApproval.id || a.sessionId !== state.activeSessionId)
           ) {
+            return;
+          }
+          if (exactCh === 'd') {
+            pendingInlineScopeConfirm = null;
+            onePress.spend();
+            rl.write(null, { ctrl: true, name: 'u' });
+            writeInline(renderApprovalDetails(candidateApproval, getEffectiveTheme()));
+            safePrompt();
             return;
           }
           const wanted = exactCh === 'y' ? 'once' : exactCh === 'a' ? 'session' : exactCh === 'w' ? 'workspace' : exactCh === 'A' ? 'always' : undefined;

@@ -340,7 +340,7 @@ for await (const chunk of Bun.stdin.stream()) {
       const artifactsTool = reg.get('artifacts')!;
       const grepTool = reg.get('grep')!;
 
-      // #9a: writeTool refuses existing directory and >10 MiB existing file
+      // #9a: writeTool refuses an existing directory, and replaces a file of any size
       mkdirSync(join(root, 'adir'), { recursive: true });
       const wDir = await writeTool.execute({ path: 'adir', content: 'nope' }, ctx);
       expect(wDir.ok).toBe(false);
@@ -350,8 +350,8 @@ for await (const chunk of Bun.stdin.stream()) {
       writeFileSync(join(root, 'giant.txt'), 'x', 'utf8');
       truncateSync(join(root, 'giant.txt'), 11 * 1024 * 1024);
       const wBig = await writeTool.execute({ path: 'giant.txt', content: 'small' }, ctx);
-      expect(wBig.ok).toBe(false);
-      expect(wBig.error).toMatch(/exceeds/i);
+      expect(wBig.ok).toBe(true);
+      expect(readFileSync(join(root, 'giant.txt'), 'utf8')).toBe('small');
 
       // #9a: artifactsTool refuses symlinks, directories, and oversized artifacts
       mkdirSync(join(root, '.goodvibes-artifacts', 'subdir'), { recursive: true });

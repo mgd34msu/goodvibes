@@ -262,16 +262,17 @@ export function diffText(before: string, after: string, firstLine = 1, mask?: (t
     atB += from - at;
     const fromA = atA;
     const fromB = atB;
-    const body: string[] = [];
+    // How long it is, is known when its lines are through.
+    const headAt = out.push('') - 1;
     for (at = from; at < to; at += 1) {
       const step = all[at]!;
       if (step === 'added') {
-        body.push(`+${shownB[atB]!}`);
+        out.push(`+${shownB[atB]!}`);
         atB += 1;
       } else {
         // The rest of a text can give away what a line is on one side only.
         const isMaskedInB = step === 'same' && shownA[atA] === a[atA];
-        body.push(`${step === 'removed' ? '-' : ' '}${isMaskedInB ? shownB[atB]! : shownA[atA]!}`);
+        out.push(`${step === 'removed' ? '-' : ' '}${isMaskedInB ? shownB[atB]! : shownA[atA]!}`);
         atA += 1;
         if (step === 'same') atB += 1;
       }
@@ -280,7 +281,7 @@ export function diffText(before: string, after: string, firstLine = 1, mask?: (t
     const lenB = atB - fromB;
     // A side with no lines names the line before it.
     const at1 = (from0: number, len: number): number => (firstLine === 0 ? 0 : from0 + firstLine - (len > 0 ? 0 : 1));
-    out.push(`@@ -${at1(fromA, lenA)},${lenA} +${at1(fromB, lenB)},${lenB} @@`, ...body);
+    out[headAt] = `@@ -${at1(fromA, lenA)},${lenA} +${at1(fromB, lenB)},${lenB} @@`;
   }
   return out.join('\n');
 }

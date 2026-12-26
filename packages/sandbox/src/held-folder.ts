@@ -1,10 +1,11 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, writeSync,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fsync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, write, writeSync,
   type Dirent,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
@@ -39,6 +40,8 @@ export interface HeldFolder {
   removeAll(name: string): Promise<void>;
   /** So that what was renamed is still so after the power has gone. */
   sync(): void;
+  /** The same without anything else waiting for it. */
+  synced(): Promise<void>;
   close(): void;
 }
 
@@ -47,6 +50,8 @@ const FOLDER = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 /** Without the last one, opening a pipe would wait for who writes to it. */
 export const TO_READ = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
+
+const [writeSome, syncFile] = [promisify(write), promisify(fsync)];
 
 /** Another program may well put something else in the place of a folder just then. */
 const ATTEMPTS = 10;
@@ -65,6 +70,7 @@ abstract class Held implements HeldFolder {
   abstract rename(from: string, to: string): void;
   abstract remove(name: string): void;
   abstract sync(): void;
+  abstract synced(): Promise<void>;
   abstract close(): void;
   protected abstract enter(name: string): Held;
   protected abstract make(name: string, mode: number): void;
@@ -227,6 +233,15 @@ export class FolderByPath extends Held {
     const fd = openSync(this.at, FOLDER);
     try {
       fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  async synced(): Promise<void> {
+    const fd = openSync(this.at, FOLDER);
+    try {
+      await syncFile(fd);
     } finally {
       closeSync(fd);
     }
@@ -399,6 +414,10 @@ export class FolderByNumber extends Held {
     fsyncSync(this.fd);
   }
 
+  synced(): Promise<void> {
+    return syncFile(this.fd);
+  }
+
   close(): void {
     closeSync(this.fd);
   }
@@ -508,6 +527,22 @@ export function writeAllSync(fd: number, buf: Uint8Array, at?: number): void {
   }
 }
 
+function setMode(fd: number, mode: number): void {
+  try {
+    fchmodSync(fd, mode);
+  } catch {
+    // Ignore on filesystems without POSIX fchmod
+  }
+}
+
+function removeUnfinished(folder: HeldFolder, unfinished: string): void {
+  try {
+    folder.remove(unfinished);
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 /** Writes a file so that it is there whole or not at all, also after the power has gone. */
 export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number): void {
   for (const hear of folderListeners) hear(folder.path);
@@ -516,22 +551,14 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
   try {
     try {
       writeAllSync(fd, bytes);
-      try {
-        fchmodSync(fd, mode);
-      } catch {
-        // Ignore on filesystems without POSIX fchmod
-      }
+      setMode(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     folder.rename(unfinished, name);
   } catch (err) {
-    try {
-      folder.remove(unfinished);
-    } catch {
-      // Ignore cleanup errors
-    }
+    removeUnfinished(folder, unfinished);
     throw err;
   }
   try {
@@ -539,5 +566,38 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
   } catch {
     // Unsupported on some platforms/filesystems
   }
+}
+
+const WRITTEN_AT_ONCE = 16 * 1024 * 1024;
+
+/**
+ * The same while everything else goes on, however long the drive takes. `check` runs at the very last moment, and when it
+ * throws, the file that is there stays.
+ */
+export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number, check: () => void): Promise<void> {
+  for (const hear of folderListeners) hear(folder.path);
+  const unfinished = unfinishedName(name);
+  const fd = folder.open(unfinished, NEW_FILE);
+  try {
+    try {
+      for (let at = 0; at < bytes.byteLength;) {
+        const { bytesWritten } = await writeSome(fd, bytes, at, Math.min(WRITTEN_AT_ONCE, bytes.byteLength - at), null);
+        if (bytesWritten <= 0) throw new Error(`Only ${at} of ${bytes.byteLength} bytes could be written.`);
+        at += bytesWritten;
+      }
+      setMode(fd, mode);
+      await syncFile(fd);
+    } finally {
+      closeSync(fd);
+    }
+    check();
+    folder.rename(unfinished, name);
+  } catch (err) {
+    removeUnfinished(folder, unfinished);
+    throw err;
+  }
+  await folder.synced().catch(() => {
+    // Unsupported on some platforms/filesystems
+  });
 }
 

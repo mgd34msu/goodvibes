@@ -12,16 +12,20 @@ import {
   ATTACHMENT_PATH,
   MAX_EXEC_OUTPUT_BYTES,
   remoteExecInput,
-  resolveEditText,
   type CoreToolDefinition,
+  type EditInput,
+  type MultiEditInput,
   type ToolActivityContext,
   type ToolExecutionContext,
   type ToolRegistry,
   type ToolRunOutput,
+  type WriteInput,
 } from '@goodvibes/tools-core';
 import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
-import { createRemoteReader, placeThere, PYTHON_SSH_FILES, throughLinks, type JudgedCall, type PlaceThere } from './ssh-files.ts';
+import { createRemoteChanger, PYTHON_SSH_CHANGES, readyChange, type ChangeMethod } from './ssh-changes.ts';
+import { createRemoteReader, keepFile, placeThere, PYTHON_SSH_FILES, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
+  LostLineError,
   PYTHON_SSH_COMMANDS,
   readRemoteCommand,
   RemoteCommandError,
@@ -332,40 +336,7 @@ def mcp_stream_loop(mcp_id, proc):
     code = proc.poll()
     send({"jsonrpc": "2.0", "method": "mcp/exit", "params": {"mcpId": mcp_id, "exitCode": code}})
 
-def write_regular_file(full, content, create=False):
-  real_parent = os.path.realpath(os.path.dirname(full))
-  if not is_within_root(real_parent) or is_prot_gv(real_parent):
-    raise PermissionError("Refused write outside remote workspace root")
-  real_full = os.path.realpath(full)
-  if not is_within_root(real_full) or is_prot_gv(real_full):
-    raise PermissionError("Refused symlink write outside remote workspace root")
-  try:
-    lst = os.lstat(full)
-    if stat.S_ISLNK(lst.st_mode):
-      raise PermissionError("Refused symlink write")
-    if not stat.S_ISREG(lst.st_mode):
-      raise PermissionError("Refused non-regular file write")
-  except FileNotFoundError:
-    if not create:
-      raise
-  flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-  if create:
-    flags |= os.O_CREAT
-  fd_w = os.open(full, flags, 0o600)
-  try:
-    st_w = os.fstat(fd_w)
-    if not stat.S_ISREG(st_w.st_mode):
-      raise PermissionError("Refused non-regular file write")
-    os.ftruncate(fd_w, 0)
-    with os.fdopen(fd_w, "w", encoding="utf-8") as f:
-      fd_w = -1
-      f.write(content)
-  finally:
-    if fd_w >= 0:
-      try:
-        os.close(fd_w)
-      except Exception:
-        pass
+${PYTHON_SSH_CHANGES}
 
 ${PYTHON_SSH_COMMANDS}
 
@@ -400,105 +371,12 @@ def handle(req):
         READS.pop(rid, None)
       send({"jsonrpc": "2.0", "id": rid, "result": result})
       return
-    if method == "write":
-      full = place_of(params)
+    if method in CHANGERS:
       try:
-        lst = os.lstat(full)
-        if stat.S_ISLNK(lst.st_mode):
-          raise PermissionError("Refused symlink write")
-        if not stat.S_ISREG(lst.st_mode):
-          raise PermissionError("Refused non-regular file write")
-      except FileNotFoundError:
-        pass
-      os.makedirs(os.path.dirname(full), exist_ok=True)
-      check_gv_path(params["path"])
-      write_regular_file(full, params.get("content", ""), create=True)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
-      return
-    if method == "edit":
-      full = place_of(params)
-      if os.path.islink(full):
-        raise PermissionError("Refused symlink edit")
-      old_str = params.get("oldString", "")
-      new_str = params.get("newString", "")
-      replace_all = bool(params.get("replaceAll", False))
-      if not old_str:
-        raise ValueError("edit requires non-empty oldString")
-      max_edit_bytes = 2 * 1024 * 1024
-      fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-      try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-          raise PermissionError("Refused non-regular file edit")
-        if st.st_size > max_edit_bytes:
-          raise ValueError(f"Target file exceeds {max_edit_bytes} byte edit limit")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-          fd = -1
-          orig = f.read(max_edit_bytes + 1)
-      finally:
-        if fd >= 0:
-          try:
-            os.close(fd)
-          except Exception:
-            pass
-      if len(orig.encode("utf-8")) > max_edit_bytes:
-        raise ValueError(f"Target file exceeds {max_edit_bytes} byte edit limit")
-      count = orig.count(old_str)
-      if count == 0:
-        raise ValueError("oldString not found in target file")
-      if count > 1 and not replace_all:
-        raise ValueError(f"oldString matched {count} times; pass replaceAll=True to replace all")
-      updated = orig.replace(old_str, new_str) if replace_all else orig.replace(old_str, new_str, 1)
-      write_regular_file(full, updated, create=False)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "replacements": count if replace_all else 1}})
-      return
-    if method == "multi_edit":
-      full = place_of(params)
-      if os.path.islink(full):
-        raise PermissionError("Refused symlink multi_edit")
-      edits = params.get("edits")
-      if not isinstance(edits, list) or len(edits) == 0:
-        raise ValueError("multi_edit requires a non-empty edits list")
-      max_edit_bytes = 2 * 1024 * 1024
-      fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-      try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-          raise PermissionError("Refused non-regular file multi_edit")
-        if st.st_size > max_edit_bytes:
-          raise ValueError(f"Target file exceeds {max_edit_bytes} byte edit limit")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-          fd = -1
-          orig = f.read(max_edit_bytes + 1)
-      finally:
-        if fd >= 0:
-          try:
-            os.close(fd)
-          except Exception:
-            pass
-      if len(orig.encode("utf-8")) > max_edit_bytes:
-        raise ValueError(f"Target file exceeds {max_edit_bytes} byte edit limit")
-      working = orig
-      total_replacements = 0
-      for idx, raw_e in enumerate(edits):
-        if not isinstance(raw_e, dict):
-          raise ValueError(f"Edit #{idx + 1} must be an object; no edits applied")
-        old_str = raw_e.get("oldString", "")
-        new_str = raw_e.get("newString", "")
-        replace_all = bool(raw_e.get("replaceAll", False))
-        if not isinstance(old_str, str) or not old_str:
-          raise ValueError(f"Edit #{idx + 1} requires non-empty target; no edits applied")
-        if not isinstance(new_str, str):
-          raise ValueError(f"Edit #{idx + 1} replacement must be a string; no edits applied")
-        count = working.count(old_str)
-        if count == 0:
-          raise ValueError(f"Edit #{idx + 1} target not found; no edits applied")
-        if count > 1 and not replace_all:
-          raise ValueError(f"Edit #{idx + 1} matched {count} times; pass replaceAll=True; no edits applied")
-        working = working.replace(old_str, new_str) if replace_all else working.replace(old_str, new_str, 1)
-        total_replacements += count if replace_all else 1
-      write_regular_file(full, working, create=False)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "replacements": total_replacements}})
+        result = CHANGERS[method](params)
+      except OSError as err:
+        raise NotRead(why_not_read(params, err))
+      send({"jsonrpc": "2.0", "id": rid, "result": result})
       return
 ${PYTHON_SSH_PTY_KEEPER_DISPATCH}
     if method == "pty_open":
@@ -811,6 +689,7 @@ def cleanup_all_children():
       close_pty_entry_fds(entry)
     except Exception:
       pass
+  end_changes()
   ending_commands.join()
 
 def _on_shutdown_signal(signum, frame):
@@ -962,12 +841,10 @@ interface PendingCall {
   taken: number;
 }
 
-class LostLineError extends Error {}
-
 /**
  * Local-policy-gated SSH JSON-RPC 2.0 remote tool transport.
  * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin. Only `placeOf` comes
- * earlier: it says what the call is about.
+ * earlier: it says what the call is about. `goOnChanging` belongs to a call that has passed.
  */
 export class SshToolShimClient {
   private line?: Line | undefined;
@@ -1322,7 +1199,8 @@ export class SshToolShimClient {
     const safeParams =
       (tool === 'exec' || tool === 'pty_open' || tool === 'mcp_spawn') && params['env'] && typeof params['env'] === 'object'
         ? { ...params, env: sanitizeRemoteEnv(params['env'] as Record<string, string | undefined>) }
-        : tool === 'find' || tool === 'grep' ? readySearch(tool, params) : params;
+        : tool === 'find' || tool === 'grep' ? readySearch(tool, params)
+          : tool === 'write' || tool === 'edit' || tool === 'multi_edit' ? readyChange(params) : params;
     await this.connect();
     if (signal?.aborted) {
       throw new Error(`Remote SSH tool "${tool}" aborted`);
@@ -1340,6 +1218,12 @@ export class SshToolShimClient {
   /** Where a path leads there. It is asked before a call is judged, and nothing is read or changed by it. */
   async placeOf(path: string, signal?: AbortSignal): Promise<PlaceThere | undefined> {
     return placeThere(path, await this.callRaw('place', { path }, undefined, signal));
+  }
+
+  /** Goes on with a change of a file that `invokeTool` has begun. The program there knows it by its number, and only over the same connection. */
+  async goOnChanging(method: ChangeMethod, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    if (!this.line) throw new LostLineError(`The connection to ${this.target.destination} was lost.`);
+    return await this.callRaw(method, params, undefined, signal);
   }
 
   async close(): Promise<void> {
@@ -1408,9 +1292,9 @@ export function installSshToolOverrides(
   isAskedAbout: (toolName: string, path: string) => Promise<boolean> = async () => false,
 ): readonly string[] {
   const overridden: string[] = [];
-  const wrapTool = (
+  const wrapTool = <Input = Record<string, unknown>>(
     name: string,
-    handler: (input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
+    handler: (input: Input, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
     differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description' | 'beforeJudging' | 'describeActivity'>> = {},
   ): void => {
     const existing = registry.get(name);
@@ -1420,7 +1304,7 @@ export function installSshToolOverrides(
       ...differs,
       description: `${differs.description ?? existing.description} [SSH remote: ${sshClient.target.destination}]`,
       execute: async (rawInput, ctx) => {
-        const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
+        const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Input;
         try {
           return await handler(input, ctx.signal, ctx);
         } catch (err) {
@@ -1437,10 +1321,10 @@ export function installSshToolOverrides(
   const places = new Map<string, PlaceThere | undefined>();
   const namedPath = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
   /** A tool for a file or a folder. The user is asked about the one that is really read or changed, as on this computer. */
-  const wrapFileTool = (
+  const wrapFileTool = <Input = Record<string, unknown>>(
     name: string,
-    handler: (input: Record<string, unknown>, judged: JudgedCall, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
-    pathOf = namedPath,
+    handler: (input: Input, judged: JudgedCall, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
+    { pathOf = namedPath, ...differs }: { readonly pathOf?: (input: unknown) => string; readonly description?: string } = {},
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
@@ -1448,7 +1332,7 @@ export function installSshToolOverrides(
       const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
       return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), there.place], placesThere: there.placesThere } : said;
     };
-    wrapTool(name, async (input, _signal, ctx) => {
+    wrapTool<Input>(name, async (input, _signal, ctx) => {
       const path = pathOf(input);
       const judgedPaths = new Set(ctx.judged?.targetPaths);
       const known = places.get(path);
@@ -1466,6 +1350,7 @@ export function installSshToolOverrides(
       if (done.ok && !places.has(path)) places.set(path, undefined);
       return done;
     }, {
+      ...differs,
       beforeJudging: async (input, signal) => {
         const path = pathOf(input);
         // Nobody is asked about most readings, and those don't wait for this.
@@ -1483,7 +1368,8 @@ export function installSshToolOverrides(
   const overSsh = (shown: ToolRunOutput, name = ''): ToolRunOutput => (shown.ok ? { ...shown, summary: `${shown.summary ?? name} over SSH` } : shown);
 
   const readHere = registry.get('read');
-  const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
+  const kept = keepFile();
+  const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination, kept);
   wrapFileTool('read', async (input, judged, ctx) => {
     const path = namedPath(input);
     // What is attached to the conversation is on this computer, and so are the long answers that GoodVibes has kept.
@@ -1509,7 +1395,7 @@ export function installSshToolOverrides(
     dir: folderOf(input) || undefined,
     maxResults: numberIn(input, 'maxResults', 'limit'),
     offset: numberIn(input, 'offset'),
-  }, ctx, judged)), folderOf);
+  }, ctx, judged)), { pathOf: folderOf });
   wrapFileTool('grep', async (input, judged, ctx) => overSsh(await searchThere.grep({
     query: String(input['query'] ?? input['pattern'] ?? ''),
     dir: folderOf(input) || undefined,
@@ -1517,68 +1403,19 @@ export function installSshToolOverrides(
     glob: typeof input['glob'] === 'string' ? input['glob'] : undefined,
     maxMatches: numberIn(input, 'maxMatches', 'limit'),
     offset: numberIn(input, 'offset'),
-  }, ctx, judged)), folderOf);
+  }, ctx, judged)), { pathOf: folderOf });
 
-  wrapFileTool('write', async (input, judged, { signal }) => {
-    const path = namedPath(input);
-    const content = String(input['content'] ?? '');
-    await throughLinks((params) => sshClient.invokeTool('write', params, signal), { path, content }, judged);
-    return { ok: true, output: `Wrote ${content.length} bytes to ${path} on ${sshClient.target.destination}`, summary: `Wrote ${path} over SSH` };
+  const changeThere = createRemoteChanger({
+    begin: (tool, params, signal) => sshClient.invokeTool(tool, params, signal),
+    goOn: (method, params, signal) => sshClient.goOnChanging(method, params, signal),
+    destination: sshClient.target.destination,
+    kept,
   });
-
-  wrapFileTool('edit', async (input, judged, { signal }) => {
-    const path = namedPath(input);
-    const rawTarget = typeof input['target'] === 'string'
-      ? input['target']
-      : typeof input['oldString'] === 'string'
-        ? input['oldString']
-        : typeof input['old_string'] === 'string'
-          ? input['old_string']
-          : undefined;
-    const rawReplacement = typeof input['replacement'] === 'string'
-      ? input['replacement']
-      : typeof input['newString'] === 'string'
-        ? input['newString']
-        : typeof input['new_string'] === 'string'
-          ? input['new_string']
-          : undefined;
-    const resolved = resolveEditText({
-      find: rawTarget,
-      find_base64: typeof input['find_base64'] === 'string' ? input['find_base64'] : undefined,
-      replace: rawReplacement,
-      replace_base64: typeof input['replace_base64'] === 'string' ? input['replace_base64'] : undefined,
-    });
-    if (!resolved.ok) {
-      return { ok: false, output: resolved.error, error: resolved.error };
-    }
-    const replaceAll = Boolean(input['replaceAll'] ?? input['replace_all'] ?? (input['occurrence'] === 'all'));
-    const { answer } = await throughLinks((params) => sshClient.invokeTool('edit', params, signal), {
-      path,
-      oldString: resolved.find,
-      newString: resolved.replace,
-      replaceAll,
-    }, judged);
-    const res = answer as { replacements?: number };
-    const count = typeof res?.replacements === 'number' ? res.replacements : 1;
-    return { ok: true, output: `Edited ${path} (${count} replacement${count === 1 ? '' : 's'}) on ${sshClient.target.destination}`, summary: `Edited ${path} over SSH` };
+  wrapFileTool<WriteInput>('write', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'write', input }, ctx, judged)), {
+    description: 'Create or overwrite a file inside the workspace.',
   });
-
-  wrapFileTool('multi_edit', async (input, judged, { signal }) => {
-    const path = namedPath(input);
-    const rawEdits = Array.isArray(input['edits']) ? input['edits'] : [];
-    const edits = rawEdits.map((rawEdit) => {
-      const e = (rawEdit && typeof rawEdit === 'object' ? rawEdit : {}) as Record<string, unknown>;
-      return {
-        oldString: String(e['target'] ?? e['oldString'] ?? e['old_string'] ?? ''),
-        newString: String(e['replacement'] ?? e['newString'] ?? e['new_string'] ?? ''),
-        replaceAll: Boolean(e['replaceAll'] ?? e['replace_all'] ?? false),
-      };
-    });
-    const { answer } = await throughLinks((params) => sshClient.invokeTool('multi_edit', params, signal), { path, edits }, judged);
-    const res = answer as { replacements?: number };
-    const total = typeof res?.replacements === 'number' ? res.replacements : edits.length;
-    return { ok: true, output: `Applied ${edits.length} edits (${total} replacements) to ${path} on ${sshClient.target.destination}`, summary: `Multi-edited ${path} over SSH` };
-  });
+  wrapFileTool<EditInput>('edit', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'edit', input }, ctx, judged)));
+  wrapFileTool<MultiEditInput>('multi_edit', async (input, judged, ctx) => overSsh(await changeThere({ tool: 'multi_edit', input }, ctx, judged)));
 
   wrapTool('exec', async (input, signal) => {
     const cwd = typeof input['cwd'] === 'string' && input['cwd'].trim() ? input['cwd'] : '.';

@@ -322,6 +322,8 @@ export type ToolExposure = 'direct' | 'codemode';
 export interface CoreToolDefinition<TInput = unknown> {
   readonly name: string;
   readonly riskClass: RiskClass;
+  /** A call that a restart cut off can simply be made again. Every tool of the class `read` counts as one. */
+  readonly isRepeatable?: boolean | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   /** Optional explicit JSON Schema (e.g. from MCP servers) overriding Zod conversion. */
@@ -1122,6 +1124,7 @@ export function createBuiltinCoreTools(options?: {
   const fetchTool: CoreToolDefinition<{ url: string; offset?: number | undefined; raw?: boolean | undefined; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
+    isRepeatable: true,
     description: 'Fetch the text of a page or another text from a public HTTP/HTTPS URL. Long ones come in pieces (SSRF-protected, marks session exposed).',
     inputSchema: z.object({
       url: z.string().url().describe('Public HTTP or HTTPS URL'),
@@ -1169,6 +1172,7 @@ export function createBuiltinCoreTools(options?: {
   const webSearchTool: CoreToolDefinition<{ query: string; maxResults?: number | undefined }> = {
     name: 'web_search',
     riskClass: 'network',
+    isRepeatable: true,
     description: 'Search the web using configured Brave, Tavily, Exa, Firecrawl, Perplexity, SearXNG, or DuckDuckGo search (cached 5m, marks session exposed).',
     inputSchema: z.object({
       query: z.string().trim().min(1).describe('Search query'),
@@ -1721,6 +1725,7 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
+      ...(reg.isRepeatable ? { isRepeatable: true } : {}),
       ...(reg.writesPath ? { writesPath: true } : {}),
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       describeActivity: (input, { sessionId, workspaceRoot } = {}) => {

@@ -432,6 +432,7 @@ export function createLinearTrackerModule(
       });
       ctx.registerTool?.({
         name: 'linear_teams',
+        isRepeatable: true,
         description: 'List the teams at Linear, each with its key.',
         riskClass: 'network',
         inputSchema: z.object({}),
@@ -447,6 +448,7 @@ export function createLinearTrackerModule(
       });
       ctx.registerTool?.({
         name: 'linear_issues',
+        isRepeatable: true,
         description: 'List or search Linear issues, limit (default 25) at a time. teamKey is the key or the name of a team.',
         riskClass: 'network',
         inputSchema: z.object({

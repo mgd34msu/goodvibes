@@ -42,6 +42,9 @@ export type WorkflowRunView = z.infer<typeof WorkflowRunViewSchema>;
 /** What everything that waits for a run says while the run has a question for the user. */
 export const waitsForAnswer = (workflowName: string): string => `Waits for your answer in the workflow "${workflowName}"`;
 
+/** Of a step that a restart cut off while its tool may have been at work. Another machine that did the step says it with the same words. */
+export const MAY_HAVE_BEEN_DONE = 'It is not known whether this was done.';
+
 /** A run that starts, waits, goes on or ends says so with a node of the fleet that has this before its id. */
 export const WORKFLOW_NODE_PREFIX = 'svc_workflow_';
 /** The same for the checks of a commit or pull request that are watched. */

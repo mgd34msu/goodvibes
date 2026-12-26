@@ -28,7 +28,7 @@ import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
   executePlacedWorkflowStep,
-  isRemoteStepLostError,
+  isStepLostError,
   WorkflowStepPlacementSchema,
   type WorkflowRemoteNodeAssignment,
   type WorkflowRemoteStepExecutor,
@@ -303,7 +303,7 @@ export interface WorkflowStepRunContext {
   readonly timeoutMs?: number | undefined;
   /** Tell which session the step's work happens in, before it starts. */
   readonly onSession?: ((sessionId: string) => void) | undefined;
-  /** The session a restart interrupted this step in: go on there, what is done stays done. */
+  /** The session a restart interrupted this step in: an agent goes on there, and a tool that may have done its work is not called again. */
   readonly continueIn?: string | undefined;
   /** The step only waits, for the user or for something else (the notice to show), or no longer does. */
   readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
@@ -529,7 +529,7 @@ export class WorkflowEngine {
   /** What a run waits for while none of its steps is at work. */
   private readonly rests = new Map<string, string>();
   /** The runs that somebody waits for here, with the step if it is one. */
-  private readonly calls = new Map<string, CallingStep | undefined>();
+  private readonly calls = new Map<string, { readonly step: CallingStep | undefined; readonly sessionId: string | undefined }>();
   /** The runs that are being worked on. */
   private readonly working = new Map<string, WorkingRun>();
   /** Settles when a run is over, or with nothing when the engine stops. */
@@ -1255,7 +1255,9 @@ export class WorkflowEngine {
       this.ends.delete(record.runId);
     }
     this.tellStatus(record, waits?.values().next().value);
-    if (!this.onRunChanged || !record.callerSessionId) return;
+    // A tool that a restart cut off calls it again from another session.
+    const callerSessionId = this.calls.get(record.runId)?.sessionId ?? record.callerSessionId;
+    if (!this.onRunChanged || !callerSessionId) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
     if (!def) return;
     const results = new Map(record.results.map((r) => [r.stepId, r]));
@@ -1290,7 +1292,7 @@ export class WorkflowEngine {
       }),
     };
     try {
-      this.onRunChanged(record.callerSessionId, run);
+      this.onRunChanged(callerSessionId, run);
     } catch {
       // The run goes on whether or not anyone could be told.
     }
@@ -1707,12 +1709,12 @@ export class WorkflowEngine {
     if (this.rests.get(runId) === waitsOn) return;
     if (waitsOn === undefined) this.rests.delete(runId);
     else this.rests.set(runId, waitsOn);
-    this.lookAtCaller(this.calls.get(runId));
+    this.lookAtCaller(this.calls.get(runId)?.step);
   }
 
   private lookAtCaller(caller: CallingStep | undefined): void {
     if (!caller) return;
-    const waits = [...this.calls].flatMap(([runId, by]) => (by?.runId === caller.runId && by.stepId === caller.stepId ? [this.rests.get(runId)] : []));
+    const waits = [...this.calls].flatMap(([runId, { step }]) => (step?.runId === caller.runId && step.stepId === caller.stepId ? [this.rests.get(runId)] : []));
     if (this.noteStepWait(caller.runId, caller.stepId, waits.includes(undefined) ? undefined : waits[0])) this.working.get(caller.runId)?.lookAgain();
   }
 
@@ -1917,7 +1919,7 @@ export class WorkflowEngine {
               ...(inputs ? { inputs } : {}),
               signal: controller.signal,
               ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
-              ...(attempt === 1 && sessionId !== undefined && kind === 'prompt' ? { continueIn: sessionId } : {}),
+              ...(attempt === 1 && sessionId !== undefined ? { continueIn: sessionId } : {}),
               onSession: (id) => {
                 const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
                 this.stepSessions.set(runId, sessions.set(step.id, id));
@@ -1965,7 +1967,7 @@ export class WorkflowEngine {
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (controller.signal.aborted) { skipCancelled(); return; }
-            if (isRemoteStepLostError(err)) break;
+            if (isStepLostError(err)) break;
             if (attempt < maxAttempts) {
               const delay = Math.min(maxBackoff, Math.round(baseBackoff * Math.pow(mult, attempt - 1)));
               try {
@@ -2289,7 +2291,7 @@ export class WorkflowEngine {
     const { runId } = earlier ?? this.start(workflowId, runner, opts);
     this.setAwaited(runId, true);
     const caller = this.callingStep(this.lookupRunLineageNode(runId)?.parentRunId, opts.callerSessionId);
-    this.calls.set(runId, caller);
+    this.calls.set(runId, { step: caller, sessionId: opts.callerSessionId });
     this.lookAtCaller(caller);
     const wasOver = earlier !== undefined && isTerminalWorkflowRunStatus(earlier.status);
     if (earlier && !wasOver) this.report(earlier);
@@ -3109,7 +3111,7 @@ export function createWorkflowsModule(
             workflowId: p.workflowId ?? p.runId,
             ...(p.projectId ? { projectId: p.projectId } : {}),
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
-            ...(p.continueIn && stepDef.kind === 'prompt' ? { continueIn: p.continueIn } : {}),
+            ...(p.continueIn ? { continueIn: p.continueIn } : {}),
             priorOutputs,
             ...(p.startedFrom ? { startedFrom: p.startedFrom } : {}),
             onReadOutside: () => { exposed = true; },
@@ -3132,6 +3134,7 @@ export function createWorkflowsModule(
         name: 'workflows_run',
         description: 'Run a registered multi-step parallel DAG workflow by ID and wait until it is over, also while one of its steps waits for the user.',
         riskClass: 'exec',
+        isRepeatable: true,
         inputSchema: z.object({
           workflowId: z.string().min(1),
           projectId: z.string().min(1).optional(),

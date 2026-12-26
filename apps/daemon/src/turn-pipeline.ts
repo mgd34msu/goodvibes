@@ -19,6 +19,7 @@ import {
   type RiskClass,
   type ToolActivitySummary,
   type TurnUsage,
+  MAY_HAVE_BEEN_DONE,
   nameProgramWork,
   sameValues,
   unrefTimer,
@@ -3058,6 +3059,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
+  /** Whether the tool of a step can have been at work when a restart cut it off in this session. Not while its card was open. */
+  const mayHaveCalled = (sessionId: string): boolean => {
+    if (!sink.getSession(sessionId)) return true;
+    return sink.listMessages(sessionId).some(({ tools: calls }) => calls?.length) && !sink.isLastApprovalDenied(sessionId);
+  };
+
   const callToolOfStep: WorkflowToolRunner = async (step, context) => {
     const callerSignal = context.signal ?? stepCallStorage.getStore()?.signal;
     const combinedSignal = callerSignal
@@ -3082,6 +3089,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const project = resolveTargetProject(context.projectId, `run workflow tool step "${step.name}"`);
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
+    }
+    if (context.continueIn !== undefined && tool.riskClass !== 'read' && !tool.isRepeatable && mayHaveCalled(context.continueIn)) {
+      throw new Error(MAY_HAVE_BEEN_DONE);
     }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort, signal: combinedSignal });

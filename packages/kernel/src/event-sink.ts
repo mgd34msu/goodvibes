@@ -2100,6 +2100,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     })();
   }
 
+  /** Whether the last card of a session was refused, or still open when GoodVibes ended. */
+  isLastApprovalDenied(sessionId: string): boolean {
+    return this.db.query<{ status: string }, [string]>(
+      'SELECT status FROM approvals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+    ).get(sessionId)?.status === 'denied';
+  }
+
   getApproval(approvalId: string): ApprovalRecord | undefined {
     const r = this.db.query<
       {

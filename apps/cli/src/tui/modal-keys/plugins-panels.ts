@@ -42,6 +42,7 @@ import {
   type TuiSessionActions,
   type TuiSessionState,
 } from '../tui-state.ts';
+import { pressedInLine, typedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { SAID_ELSEWHERE_MS, sayBelowChat } from '../below-chat.ts';
 import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
@@ -711,7 +712,7 @@ function changeText(actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsMod
 }
 
 export const typeInPanel = (actions: Pick<TuiSessionActions, 'renderNow'>, wm: PanelsModal, text: string): boolean =>
-  changeText(actions, wm, (before) => before + text);
+  changeText(actions, wm, typedInLine(wm, text));
 
 /** The pages whose plugin is still doing what was pressed last. */
 const running = new WeakMap<TuiSessionState, Set<string>>();
@@ -779,8 +780,8 @@ export function handlePanelsModalKey(
       actions.renderNow();
       return;
     }
-    if (ev.name === 'backspace') changeText(actions, wm, deleteLastCodePoint);
-    else if (ev.char && !ev.ctrl && !ev.alt) typeInPanel(actions, wm, ev.char);
+    const press = pressedInLine(wm, ev);
+    if (press) changeText(actions, wm, press);
     return;
   }
 
@@ -847,7 +848,7 @@ export function handlePanelsModalKey(
     return;
   }
 
-  if (ev.name === 'backspace' && changeText(actions, wm, deleteLastCodePoint)) return;
+  if (ev.name === 'backspace' && changeText(actions, wm, (text) => pressedInLine(wm, ev)?.(text) ?? text)) return;
   if (ev.char && !ev.ctrl && !ev.alt && ev.name !== 'return' && ev.name !== 'enter' && typeInPanel(actions, wm, ev.char)) return;
   if (ev.name === 'space' && focusedTarget?.kind === 'form-field' && focusedTarget.fieldIndex !== undefined) {
     const field = formFields[focusedTarget.fieldIndex];

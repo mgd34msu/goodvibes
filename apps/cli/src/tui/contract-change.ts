@@ -29,7 +29,7 @@ import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './mod
 import type { PageRow } from './modals/pages.ts';
 import { isNoticeNew, rowOfHit, scrollOnPage, type PagesOnScreen, type Scrolled } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { deleteLastCodePoint } from './width.ts';
+import { cursorIn, pressedInLine, typedInLine } from './typed-line.ts';
 
 export interface ContractChangeScreen {
   readonly kind: 'contract-change';
@@ -136,6 +136,7 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScr
       help: 'What has to be true when the work is done.',
       isHidden: false,
       text: editor.text,
+      cursorInLine: cursorIn(editor, editor.text),
     },
     notice: screen.statusNotice,
   };
@@ -421,7 +422,7 @@ export function leaveContractChange(tui: TuiSessionState, actions: Actions, scre
 
 export function typeInContractChange(actions: Actions, screen: ContractChangeScreen, text: string): void {
   if (!screen.editor) return;
-  screen.editor.text += text;
+  screen.editor.text = typedInLine(screen.editor, text)(screen.editor.text);
   screen.isLeaving = false;
   screen.statusNotice = undefined;
   actions.renderNow();
@@ -450,15 +451,10 @@ export function handleContractChangeKey(
       keepTyped(screen, editor.at, editor.text);
       screen.editor = undefined;
       showFreshCriteria(screen);
-    } else if (ev.name === 'backspace') {
-      editor.text = deleteLastCodePoint(editor.text);
-    } else if (ev.ctrl && ev.name === 'u') {
-      editor.text = '';
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      typeInContractChange(actions, screen, ev.char);
-      return;
     } else {
-      return;
+      const press = pressedInLine(editor, ev);
+      if (!press) return;
+      editor.text = press(editor.text);
     }
     screen.isLeaving = false;
     screen.statusNotice = undefined;

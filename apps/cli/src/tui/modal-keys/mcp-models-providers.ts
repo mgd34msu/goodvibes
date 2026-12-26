@@ -33,7 +33,6 @@ import { openConnection } from '../connections.ts';
 import {
   canRemoveMcpField,
   changeMcpField,
-  eraseInMcpField,
   mcpFormAccess,
   mcpFormFields,
   mcpFormOf,
@@ -46,6 +45,7 @@ import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { MCP_OVER_SSH, PROGRAM_OVER_SSH } from '../setting-switches.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import {
@@ -320,13 +320,10 @@ export function handleMcpModalKey(
         tellOutcome(tui, actions, wm, failedNotice, 'It needs a name and a command or an address');
       }
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.form = eraseInMcpField(wm.form, field);
-      if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      const { char } = ev;
-      wm.form = changeMcpField(wm.form, field, (typed) => typed + char);
+    } else {
+      const press = pressedInLine(wm, ev);
+      if (!press) return;
+      wm.form = changeMcpField(wm.form, field, press);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     }
@@ -679,18 +676,9 @@ export function handleProvidersModalKey(
       }
       return;
     }
-    if (ev.name === 'backspace') {
-      wm.keyDraft = deleteLastCodePoint(wm.keyDraft);
-      actions.renderNow();
-      return;
-    }
-    if (ev.ctrl && ev.name === 'u') {
-      wm.keyDraft = '';
-      actions.renderNow();
-      return;
-    }
-    if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.keyDraft += ev.char;
+    const press = pressedInLine(wm, ev);
+    if (press) {
+      wm.keyDraft = press(wm.keyDraft);
       actions.renderNow();
     }
     return;
@@ -792,18 +780,9 @@ export function handleProvidersModalKey(
           });
         return;
       }
-      if (ev.name === 'backspace') {
-        wm.codeDraft = deleteLastCodePoint(wm.codeDraft);
-        actions.renderNow();
-        return;
-      }
-      if (ev.ctrl && ev.name === 'u') {
-        wm.codeDraft = '';
-        actions.renderNow();
-        return;
-      }
-      if (ev.char && !ev.ctrl && !ev.alt) {
-        wm.codeDraft += ev.char;
+      const press = pressedInLine(wm, ev);
+      if (press) {
+        wm.codeDraft = press(wm.codeDraft);
         actions.renderNow();
       }
     }
@@ -1121,18 +1100,9 @@ export function handlePermissionsModalKey(
       }
       return;
     }
-    if (ev.name === 'backspace') {
-      wm.neverRunDraft = deleteLastCodePoint(wm.neverRunDraft);
-      actions.renderNow();
-      return;
-    }
-    if (ev.ctrl && ev.name === 'u') {
-      wm.neverRunDraft = '';
-      actions.renderNow();
-      return;
-    }
-    if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.neverRunDraft += ev.char;
+    const press = pressedInLine(wm, ev);
+    if (press) {
+      wm.neverRunDraft = press(wm.neverRunDraft);
       actions.renderNow();
     }
     return;

@@ -11,6 +11,7 @@ import { doneNotice, failure, saysAway } from './modals/notice.ts';
 import { pageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
+import { cursorIn, keyInText, onOneLine, pressedInLine, typedInLine } from './typed-line.ts';
 import { deleteLastCodePoint } from './width.ts';
 
 export interface PageEditor<Visit> {
@@ -92,6 +93,7 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
       enter: editor.enter,
       text: editor.text,
       cursor: editor.buffer?.getCursor(),
+      cursorInLine: cursorIn(editor, editor.text),
       problem: editor.problemOf?.(editor.text),
     },
     notice: statusNotice,
@@ -250,7 +252,7 @@ export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string
     editor.buffer.insert(text);
     wrote(editor, editor.buffer);
   } else if (editor) {
-    editor.text += onOneLine(text);
+    editor.text = typedInLine(editor, onOneLine(text))(editor.text);
     editor.isLeaving = false;
   } else if (isSearchable) {
     screen.search += onOneLine(text);
@@ -293,26 +295,22 @@ export function scrollOnPage(screen: Scrolled, page: PagesOnScreen, tui: TuiSess
   return true;
 }
 
-const onOneLine = (text: string): string => text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' ');
-
 function wrote<Visit>(editor: PageEditor<Visit>, buffer: ComposerBuffer): void {
   editor.text = buffer.getDisplayText();
   editor.isLeaving = false;
 }
 
 /** The keys that go through a text of several lines or change it, the same as in the message box; `false` for the others. */
-function pressInText(buffer: ComposerBuffer, { name, ctrl, alt, shift }: ModalKeyEvent): boolean {
+function pressInText(buffer: ComposerBuffer, ev: ModalKeyEvent): boolean {
+  const { name, ctrl, alt, shift } = ev;
   if ((name === 'return' && (shift || alt)) || (name === 'j' && ctrl)) buffer.insertNewline();
-  else if (name === 'u' && ctrl) buffer.setValue('');
-  else if (name === 'left') (ctrl || alt) ? buffer.moveWordLeft() : buffer.moveLeft();
-  else if (name === 'right') (ctrl || alt) ? buffer.moveWordRight() : buffer.moveRight();
   else if (name === 'up') buffer.moveUpOrHistory();
   else if (name === 'down') buffer.moveDownOrHistory();
-  else if (name === 'home') buffer.moveLineStart();
-  else if (name === 'end') buffer.moveLineEnd();
-  else if (name === 'backspace') buffer.backspace();
-  else if (name === 'delete') buffer.deleteForward();
-  else return false;
+  else {
+    const press = keyInText(ev);
+    press?.(buffer);
+    return press !== undefined;
+  }
   return true;
 }
 
@@ -334,12 +332,10 @@ export function pressOnPage<Page, Visit>(
       if (editor.problemOf?.(editor.text)) return false;
       if (editor.text === editor.before && editor.before) screen.editor = undefined;
       else visit.doOnce(() => editor.save(visit, editor.text));
-    } else if (ev.name === 'backspace') {
-      editor.text = deleteLastCodePoint(editor.text);
-    } else if (ev.ctrl && ev.name === 'u') {
-      editor.text = '';
     } else if (ev.char && !ev.ctrl && !ev.alt) {
       return typeOnPage(screen, ev.char, false);
+    } else {
+      editor.text = pressedInLine(editor, ev)?.(editor.text) ?? editor.text;
     }
     return true;
   }
@@ -388,7 +384,8 @@ const CHANGES = {
   triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   workflowRuns: ({ listChanges }: ClientRuntimeState) => listChanges?.['workflowRuns'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
-  proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,};
+  proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+};
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];
 

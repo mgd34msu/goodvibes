@@ -118,6 +118,7 @@ export {
   type SettingsLiveContext,
   filterSettingsEntries,
   isSettingsSidebarVisible,
+  isTypedField,
   buildSettingsModal,
   buildAutonomyModal,
   buildThemePickerModal,

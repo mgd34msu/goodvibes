@@ -18,7 +18,7 @@ import {
 } from './modals/usage.ts';
 import { openChat } from './open-chat.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { deleteLastCodePoint } from './width.ts';
+import { pressedInLine } from './typed-line.ts';
 
 type UsageModal = Extract<ActiveWorkspaceModal, { kind: 'usage' }>;
 
@@ -328,7 +328,7 @@ function handlePriceKey(
     const rate = field.id.slice('rate:'.length) as keyof UsagePriceDraft['rates'];
     changePrice(actions, screen, { draft: { ...draft, rates: { ...draft.rates, [rate]: text(draft.rates[rate]) } } });
   };
-  if ((nav === 'move-left' || nav === 'move-right') && known && known.models.length > 0) {
+  if ((nav === 'move-left' || nav === 'move-right') && !ev.ctrl && !ev.alt && !field.id.startsWith('rate:') && known && known.models.length > 0) {
     const step = nav === 'move-left' ? -1 : 1;
     if (field.kind === 'choice') {
       const next = model === '' ? known.models.at(step > 0 ? 0 : -1)! : nextOf(known.models, model, step);
@@ -342,9 +342,8 @@ function handlePriceKey(
   const isSpace = ev.name === 'space' || ev.char === ' ';
   if (nav === 'choose' || (isSpace && field.kind !== 'text')) return usePriceField(tui, actions, screen, form, field);
   if (field.kind !== 'text') return;
-  if (ev.name === 'backspace') write(deleteLastCodePoint);
-  else if (ev.ctrl && ev.name === 'u') write(() => '');
-  else if (ev.char && !ev.ctrl && !ev.alt) write((before) => before + ev.char);
+  const press = pressedInLine(screen, ev);
+  if (press) write(press);
 }
 
 function usePriceField(tui: TuiSessionState, actions: TuiSessionActions, screen: UsageModal, form: UsagePriceForm, field: UsagePriceField): void {

@@ -17,6 +17,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   searchRow,
+  typedText,
   type InsetLine,
   type KitHint,
   type KitRow,
@@ -474,6 +475,9 @@ function fittingWidths(needs: readonly number[], room: number): readonly number[
   return widths;
 }
 
+/** Where the cursor stands in the text that is being typed. */
+type CursorOf = (text: string) => number;
+
 function buildRenderedPanelContentLines(input: {
   readonly rendered: RenderedPluginPanelData | null;
   readonly loading?: boolean | undefined;
@@ -483,9 +487,11 @@ function buildRenderedPanelContentLines(input: {
   readonly activeTabId?: string | undefined;
   readonly formEditing: boolean;
   readonly formValues: Readonly<Record<string, string | boolean>>;
+  readonly cursorOf?: CursorOf | undefined;
   readonly tokens: TuiThemeTokens;
 }): PanelLine[] {
   const { rendered, loading, error, maxWidth, selectedActionIndex, activeTabId, formEditing, formValues, tokens } = input;
+  const { cursorOf = (text) => text.length } = input;
   const w = Math.max(6, maxWidth);
   const lines: PanelLine[] = [];
 
@@ -675,13 +681,11 @@ function buildRenderedPanelContentLines(input: {
         const chosen = typeof rawVal === 'string' && rawVal ? rawVal : (field.options?.[0] ?? '');
         valDisplay = `‹ ${sanitizeDisplayText(chosen)} ›`;
       } else {
-        const textVal = typeof rawVal === 'string' ? sanitizeDisplayText(rawVal) : '';
+        const typed = typeof rawVal === 'string' ? rawVal : '';
         const placeholder = field.placeholder ? sanitizeDisplayText(field.placeholder) : 'enter text';
-        valDisplay = textVal
-          ? `${textVal}${isFocused && formEditing ? '▏' : ''}`
-          : isFocused && formEditing
-            ? '▏'
-            : `(${placeholder})`;
+        valDisplay = isFocused && formEditing
+          ? typedText(typed, Math.max(8, w - getDisplayWidth(label) - 4), cursorOf(typed), '▏')
+          : sanitizeDisplayText(typed) || `(${placeholder})`;
       }
       lines.push({
         text: clipText(`${prefix}${label}: ${valDisplay}`, w),
@@ -754,6 +758,7 @@ export function buildPanelsModal(input: {
   readonly activeTabId?: string | undefined;
   readonly formEditing?: boolean | undefined;
   readonly formValues?: Readonly<Record<string, string | boolean>> | undefined;
+  readonly cursorOf?: CursorOf | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -832,6 +837,7 @@ export function buildPanelsModal(input: {
         activeTabId: input.activeTabId,
         formEditing,
         formValues: input.formValues ?? {},
+        cursorOf: input.cursorOf,
         tokens,
       }),
     ];
@@ -863,6 +869,7 @@ export function buildPanelsModal(input: {
           activeTabId: input.activeTabId,
           formEditing,
           formValues: input.formValues ?? {},
+          cursorOf: input.cursorOf,
           tokens,
         });
     const { shown, countText, reach } = shownPart(allLines, Math.max(1, frame.bottom - curTop + 1), input.scrollOffset);

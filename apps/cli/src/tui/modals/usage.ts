@@ -13,6 +13,7 @@ import {
   type KitHint, type KitInset, type KitRow, type ModalFrame, type SurfaceCanvas,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { cursorIn } from '../typed-line.ts';
 import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
 
@@ -533,13 +534,14 @@ function buildTables(screen: UsageScreen, { cols, rows, isLight, tokens: given }
   return finishModal(frame);
 }
 
-function buildPriceForm({ machines }: UsageScreen, form: UsagePriceForm, { cols, rows, isLight, tokens: given }: Paint): SurfaceLayer {
+function buildPriceForm(screen: UsageScreen, form: UsagePriceForm, { cols, rows, isLight, tokens: given }: Paint): SurfaceLayer {
+  const { machines } = screen;
   const t = resolveKitTokens(given, isLight);
   const { model, known, draft, field, saving } = form;
   const fields = usagePriceFields(form, machines);
   const frame = beginModal(cols, rows, {
     title: 'Price of a model',
-    hints: [['↑↓', 'field'], ['←→', 'model'], ['⏎', 'choose'], ['ctrl+s', 'save'], ['esc', 'back']],
+    hints: [['↑↓', 'field'], ...(field === 'model' || field === 'sameAs' ? [['←→', 'model']] satisfies KitHint[] : []), ['⏎', 'choose'], ['ctrl+s', 'save'], ['esc', 'back']],
     height: fitModalPresetHeight(rows, 'workspace'),
     center: true,
     tokens: t,
@@ -565,10 +567,11 @@ function buildPriceForm({ machines }: UsageScreen, form: UsagePriceForm, { cols,
     top, bottom: below > 3 ? bottom - below - 1 : bottom, x0: l, x1,
     rows: fields.map(({ id, kind, name, value }): KitRow => {
       const isSelected = id === field;
-      const shown = kind === 'text' && isSelected ? `${id === 'sameAs' ? draft.sameAs : draft.rates[id.slice(5) as keyof UsagePriceDraft['rates']]}▏`
-        : kind === 'choice' ? `◀ ${value} ▶` : value;
+      const typed = kind === 'text' && isSelected ? id === 'sameAs' ? draft.sameAs : draft.rates[id.slice(5) as keyof UsagePriceDraft['rates']] : undefined;
+      const shown = kind === 'choice' ? `◀ ${value} ▶` : value;
       return {
         label: sanitizeModalInput(name), right: shown === undefined ? undefined : sanitizeModalInput(shown), rightFg: t.text,
+        ...(typed === undefined ? {} : { typed: { text: typed, cursor: cursorIn(screen, typed) } }),
         selected: isSelected, bold: kind === 'save', hitId: `usage-field:${id}`,
       };
     }),

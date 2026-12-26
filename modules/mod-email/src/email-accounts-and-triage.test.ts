@@ -1798,19 +1798,19 @@ describe('mod-email', () => {
       // 1. Multi-page nextPageToken fetches page 1 + page 2 and advances to top-level '300'
       scenario = 'multipage';
       const rMulti = await svc.accounts.syncGmailDelta('gm-r16', '100', 20);
-      expect(rMulti.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:mp1', 'gmail:gm-r16:mp2']);
+      expect(rMulti.messages.map((m) => m.remoteId)).toEqual(['mp1', 'mp2']);
       expect(rMulti.nextHistoryId).toBe('300');
 
       // 2. Limit cut (limit=2 out of 3 history records) advances watermark to '102' (no livelock, keeps '103' for next run)
       scenario = 'limitCut';
       const rCut = await svc.accounts.syncGmailDelta('gm-r16', '100', 2);
-      expect(rCut.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:lc1', 'gmail:gm-r16:lc2']);
+      expect(rCut.messages.map((m) => m.remoteId)).toEqual(['lc1', 'lc2']);
       expect(rCut.nextHistoryId).toBe('102');
 
       // 3. Failure on middle record ('202') advances only to '201' (never skips failed '202'!)
       scenario = 'midFailure';
       const rMid = await svc.accounts.syncGmailDelta('gm-r16', '200', 20);
-      expect(rMid.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:mf1', 'gmail:gm-r16:mf3']);
+      expect(rMid.messages.map((m) => m.remoteId)).toEqual(['mf1', 'mf3']);
       expect(rMid.nextHistoryId).toBe('201');
     } finally {
       svc.dispose();

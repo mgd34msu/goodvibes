@@ -101,6 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
@@ -451,7 +452,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       decisionLog,
       live,
       secretValuesProvider,
-      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
@@ -1835,6 +1836,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           formerKeys.removeOthers();
         } catch (err) {
           console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        try {
+          new DecisionModel(sink, secrets).dropFormerKeys();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
         }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;

@@ -84,14 +84,14 @@ function openedHints({ mail, shownFile }: OpenedMail): readonly KitHint[] {
   return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...files, ['esc', 'back']];
 }
 
-function dayOrTime(at: number): string {
+export function dayOrTime(at: number): string {
   const date = new Date(at);
   const now = new Date();
   if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return date.toLocaleDateString([], { day: 'numeric', month: 'short', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
 }
 
-const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
 const noticeRows = ({ notice }: MailScreen, width: number): readonly string[] => (notice ? wrapAnsiLine(oneLine(notice.text), width).slice(0, 5) : []);
 

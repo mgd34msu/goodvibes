@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type DeletedKey, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
@@ -2743,10 +2743,10 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
         riskClass: 'admin',
         description: 'Delete a stored secret',
         inputSchema: z.object({ key: z.string().trim().min(1).max(128) }),
-        handler: async (p) => {
+        handler: async (p): Promise<DeletedKey> => {
           const deleted = store.delete(p.key);
           if (deleted) options?.onChange?.(p.key);
-          return { deleted };
+          return { deleted, ...(process.env[p.key]?.trim() ? { inEnvironment: true } : {}) };
         },
       });
     },

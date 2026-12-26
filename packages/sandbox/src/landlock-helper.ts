@@ -40,7 +40,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $scope, $has_right) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $scope, $has_right) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -54,6 +54,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
   elsif ($kind eq 'taken') { $taken = $value }
+  elsif ($kind eq 'databases') { $databases = $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') {
@@ -1212,7 +1213,8 @@ sub socket_at {
   return $! + 0 if $open < 0;
   push @opened, $open;
   $path = "/proc/self/fd/$open";
-  return 13 unless $has_right ? (() = place_of_open($open, 1)) : may_use(readlink($path) // '');
+  my $real = readlink($path) // '';
+  return 13 unless defined $databases && $real =~ /\A$databases\z/ || ($has_right ? (() = place_of_open($open, 1)) : may_use($real));
   return (0, pack 'S Z*', 1, $path);
 }
 # Whether a socket of the session still has this name, and not one of another program by now.
@@ -1298,10 +1300,11 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
  * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
- * folder in `/tmp` to be made, for the sockets of tmux.
+ * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
+ * that can be connected to all the same, also when they come later.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 

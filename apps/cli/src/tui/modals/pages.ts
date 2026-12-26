@@ -1,8 +1,9 @@
-/** Drawing a screen that is made of pages: a few sentences, a line to type in, and the rows to choose from. */
+/** Drawing a screen that is made of pages: a few sentences, a line to type in, the rows to choose from, and a longer text under them. */
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
+  computeModalFrameLayout,
   drawList,
   finishModal,
   fitModalPresetHeight,
@@ -13,10 +14,12 @@ import {
   tailText,
   wrapLines,
   type InsetLine,
+  type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
+import { textRows } from './layout.ts';
 import { noticeLine } from './notice.ts';
 
 export interface PageLine {
@@ -38,6 +41,8 @@ export interface PageView {
   readonly title: string;
   readonly lines: readonly PageLine[];
   readonly rows: readonly PageRow[];
+  /** What was written by someone, whole and with its lines. It scrolls when it is longer than the page. */
+  readonly written?: { readonly text: string } | undefined;
   /** What typing looks for; missing where there is nothing to search. */
   readonly search?: string | undefined;
   readonly keys?: ReadonlyArray<readonly [string, string]> | undefined;
@@ -57,36 +62,47 @@ const LEAST_ROWS_SHOWN = 4;
 /** An inset has an empty row above and below its text. */
 const INSET_ROWS = 2;
 const INSET_COLUMNS = 4;
+const LEAST_WRITTEN_ROWS = 3;
 
-export function buildPagesModal(input: {
-  /** Of the whole screen. */
-  readonly name: string;
+export interface PageToMeasure {
   readonly view: PageView;
-  readonly machine?: string | undefined;
-  readonly selectedIndex: number;
   readonly editor: PageEditorView | undefined;
   readonly notice: string | undefined;
   readonly cols: number;
   readonly rows: number;
+}
+
+interface PageToDraw extends PageToMeasure {
+  /** Of the whole screen. */
+  readonly name: string;
+  readonly machine?: string | undefined;
+  readonly selectedIndex: number;
+  /** The rows of the longer text that are above the first one shown. */
+  readonly scroll?: number | undefined;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
-}): SurfaceLayer {
-  const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const { view, editor, notice } = input;
-  const frame = beginModal(input.cols, input.rows, {
-    title: input.name,
-    ...(view.title ? { crumbs: [sanitizeDisplayText(view.title)] } : input.machine ? { sub: `on ${sanitizeDisplayText(input.machine)}` } : {}),
-    hints: editor
-      ? [['⏎', editor.enter ?? 'save'],['ctrl+u', 'empty'], ['esc', 'back']]
-      : [...(view.rows.length > 0 ? [['↑↓', 'move'], ['⏎', 'choose']] as const : []), ...(view.keys ?? []), ['esc', view.title ? 'back' : 'close']],
-    height: fitModalPresetHeight(input.rows, 'standard'),
-    center: true,
-    tokens,
-    isLight: input.isLight,
-  });
+}
+
+const text = (value: string): string => sanitizeDisplayText(value);
+
+function hintsOf({ view, editor }: PageToMeasure): KitHint[] {
+  if (editor) return [['⏎', editor.enter ?? 'save'], ['ctrl+u', 'empty'], ['esc', 'back']];
+  return [
+    ...(view.rows.length > 0 ? [['↑↓', 'move'], ['⏎', 'choose']] as const : []),
+    ...(view.written ? [['PgUp/PgDn', 'scroll']] as const : []),
+    ...(view.keys ?? []),
+    ['esc', view.title ? 'back' : 'close'],
+  ];
+}
+
+/** What stands above the rows, and where everything of a page goes. */
+function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
+  const { view, editor, notice } = page;
+  const hints = hintsOf(page);
+  const height = fitModalPresetHeight(page.rows, 'standard');
+  const frame = computeModalFrameLayout(page.cols, page.rows, { hints, height, center: true });
   const width = Math.max(1, frame.r - frame.l + 1);
   const textWidth = Math.max(1, width - INSET_COLUMNS);
-  const text = (value: string): string => sanitizeDisplayText(value);
   const typed = (value: string, isHidden: boolean): string => (isHidden ? '•'.repeat(value.length) : text(value));
   // A folder that is longer than a line is shown to its end.
   const whole = (value: string, style: InsetLine['style']): InsetLine[] => wrapAnsiLine(text(value), textWidth).map((part) => ({ text: part, style }));
@@ -108,13 +124,37 @@ export function buildPagesModal(input: {
   const room = Math.max(1, frame.bottom - frame.top + 1);
   const wrapped = lines.reduce((sum, line) => sum + wrapLines(line.text, textWidth).length, 0);
   const listRows = Math.min(view.rows.length, LEAST_ROWS_SHOWN);
-  const noteRows = lines.length === 0 ? 0 : Math.min(wrapped + INSET_ROWS, Math.max(INSET_ROWS + 1, room - (editor ? 0 : listRows + 1)));
+  const below = view.written ? LEAST_WRITTEN_ROWS + 1 : 0;
+  const noteRows = lines.length === 0 ? 0 : Math.min(wrapped + INSET_ROWS, Math.max(INSET_ROWS + 1, room - below - (editor ? 0 : listRows + 1)));
+  const top = frame.top + (noteRows > 0 ? noteRows + 1 : 0);
+  const listBottom = view.written ? Math.min(top + view.rows.length - 1, frame.bottom - below) : frame.bottom;
+  const writtenTop = view.rows.length > 0 ? listBottom + 2 : top;
+  const written = view.written ? textRows(view.written, view.written.text, width) : [];
+  const writtenRoom = Math.max(1, frame.bottom - writtenTop + 1);
+  return { hints, height, width, lines, noteRows, top, listBottom, written, writtenTop, writtenRoom, longestScroll: Math.max(0, written.length - writtenRoom) };
+}
+
+/** How far the longer text of a page can be scrolled. */
+export const longestPageScroll = (page: PageToMeasure): number => layOut(page, resolveKitTokens()).longestScroll;
+
+export function buildPagesModal(input: PageToDraw): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const { view, editor } = input;
+  const { hints, height, width, lines, noteRows, top, listBottom, written, writtenTop, writtenRoom, longestScroll } = layOut(input, tokens);
+  const frame = beginModal(input.cols, input.rows, {
+    title: input.name,
+    ...(view.title ? { crumbs: [text(view.title)] } : input.machine ? { sub: `on ${text(input.machine)}` } : {}),
+    hints,
+    height,
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
   if (noteRows > 0) {
     const p = inset(frame.canvas, frame.l, frame.top, width, noteRows);
     insetLines(frame.canvas, p, p.l, p.top, lines);
   }
-  const top = frame.top + (noteRows > 0 ? noteRows + 1 : 0);
-  if (top <= frame.bottom && view.rows.length > 0) {
+  if (top <= listBottom && view.rows.length > 0) {
     const selected = Math.min(view.rows.length - 1, input.selectedIndex);
     const rows: KitRow[] = view.rows.map((row, idx) => ({
       label: text(row.label),
@@ -125,8 +165,13 @@ export function buildPagesModal(input: {
       selected: !editor && idx === selected,
       hitId: `page:${idx}`,
     }));
-    const shown = drawList(frame.canvas, { rows, top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const shown = drawList(frame.canvas, { rows, top, bottom: listBottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(shown.above, shown.below);
+  }
+  if (view.written) {
+    const from = Math.min(input.scroll ?? 0, longestScroll);
+    written.slice(from, from + writtenRoom).forEach((line, index) => frame.canvas.put(frame.l, writtenTop + index, line, { fg: tokens.text }));
+    frame.hintRight = scrollCountText(from, longestScroll - from);
   }
   return finishModal(frame);
 }

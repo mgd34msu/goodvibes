@@ -26,6 +26,7 @@ import {
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import type { DaemonLiveServices, DecisionDriftSummary } from './daemon-context.ts';
+import { DecisionModel, storedFallbacks, type KeyPlace } from './decision-model.ts';
 
 export interface DaemonJudgmentDeps {
   readonly dataDir: string;
@@ -36,8 +37,8 @@ export interface DaemonJudgmentDeps {
   readonly secretValuesProvider: () => readonly string[];
   readonly getCalibrationRecords?: (() => readonly GateCalibrationRecord[]) | undefined;
   readonly onCalibrationApplied?: ((records: readonly GateCalibrationRecord[], endpoint: string | undefined) => void) | undefined;
-  /** Whether a reply is running, so that the decision model may be needed soon. */
-  readonly isNeeded: () => boolean;
+  /** When the longest running reply began, by `performance.now()`; undefined while none runs. */
+  readonly runningSince: () => number | undefined;
   /** Told when the decision model stops answering and when it answers again. */
   readonly onAnswering: (answers: boolean) => void;
 }
@@ -100,8 +101,12 @@ export function isAllowedEmbeddingsSecretKey(rawKey: string): boolean {
   return isAllowedDecisionSecretKey(trimmed);
 }
 
+/** Where a name leads to: a variable counts before what is stored. */
+const placeOf = (name: string): KeyPlace => ({ name, isVariable: Boolean(process.env[name]?.trim()) });
+
 export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgmentTools {
   const { dataDir, sink, secrets, decisionLog, live, secretValuesProvider } = deps;
+  const decisionModel = new DecisionModel(sink, secrets);
   let reloadGeneration = 0;
   let reloadChain: Promise<void> = Promise.resolve();
   let lastBuiltEvaluator: ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
@@ -124,74 +129,70 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
     deps.onCalibrationApplied?.(records, endpoint);
   };
 
-  const buildJevEvaluatorWithSecrets = (
-    primaryApiKey: string,
-    fallbackKeyMap: ReadonlyMap<string, string>,
+  /** The key for each address that is asked; those of the fallbacks also by the name their entry gives. */
+  const keyPlaces = (): readonly KeyPlace[] => {
+    const { main, usual, fallbacks, lowStakes } = decisionModel.settings();
+    return [{ ...main, address: main.address || usual.address }, ...fallbacks, ...(lowStakes ? [lowStakes] : [])]
+      .flatMap(({ address, keyName }) => {
+        if (keyName !== undefined) return isAllowedDecisionSecretKey(keyName) ? [placeOf(keyName)] : [];
+        return decisionModel.keyFor(address) ?? [];
+      });
+  };
+
+  const buildJevEvaluatorWithKeys = (
+    resolve: (place: KeyPlace) => string | undefined,
   ): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
     const activeCalibrationRecords = deps.getCalibrationRecords
       ? deps.getCalibrationRecords()
       : loadAllActiveCalibrationRecords(dataDir);
-    const savedDecisionUrl = sink.getSetting<unknown>('decision.baseUrl', null);
-    const envBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim();
-    const rawBaseUrl = (typeof savedDecisionUrl === 'string' && savedDecisionUrl.trim())
-      ? savedDecisionUrl.trim()
-      : (envBaseUrl || '');
-    const apiKey = primaryApiKey.trim();
-    const effectiveBaseUrl = rawBaseUrl || (apiKey ? HOSTED_BASE_URL : '');
-    if (!effectiveBaseUrl || sink.getSetting<string>('decision.policy', 'hybrid') === 'no-decision-model') {
+    const keyFor = (address: string): string => {
+      const place = decisionModel.keyFor(address);
+      return (place && resolve(place)?.trim()) ?? '';
+    };
+    const { main, usual } = decisionModel.settings();
+    if (sink.getSetting<string>('decision.policy', 'hybrid') === 'no-decision-model') {
       commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
       return undefined;
     }
 
     try {
-      const safeBaseUrl = assertSafeServiceBaseUrl(effectiveBaseUrl, 'decision.baseUrl');
+      const safeBaseUrl = assertSafeServiceBaseUrl(main.address || usual.address, 'decision.baseUrl');
       const kind = endpointKind(safeBaseUrl);
+      const apiKey = keyFor(safeBaseUrl);
       // Hosted default endpoint requires an API key; self-hosted/local endpoints may run keyless (`authentication: 'none'`)
       if (!apiKey && safeBaseUrl === HOSTED_BASE_URL) {
-        commitJudgmentState(undefined, undefined, activeCalibrationRecords, safeBaseUrl);
+        commitJudgmentState(undefined, undefined, activeCalibrationRecords, main.address ? safeBaseUrl : undefined);
         return undefined;
       }
-      const savedModel = sink.getSetting<unknown>('decision.model', null);
-      const model = (typeof savedModel === 'string' && savedModel.trim())
-        ? savedModel.trim()
-        : (process.env['TYPESAFE_DEFAULT_MODEL']?.trim() || DEFAULT_MODEL);
+      const model = main.model || usual.model;
       const adapter = parseAdapterKind(sink.getSetting<unknown>('decision.adapter', null));
 
-      const rawFallbacks = sink.getSetting<unknown>('decision.fallbacks', []);
       const fallbacks: JudgmentFallback[] = [];
-      if (Array.isArray(rawFallbacks)) {
-        for (const item of rawFallbacks) {
-          if (!item || typeof item !== 'object') continue;
-          const rec = item as Record<string, unknown>;
-          const fbUrlRaw = typeof rec['baseUrl'] === 'string' ? rec['baseUrl'].trim() : '';
-          const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : DEFAULT_MODEL;
-          const fbAdapter = parseAdapterKind(rec['adapter']);
-          if (!fbUrlRaw) continue;
-          try {
-            const fbUrl = assertSafeServiceBaseUrl(fbUrlRaw, 'decision.fallbacks[].baseUrl');
-            const fbKeyName = typeof rec['secretKey'] === 'string' && rec['secretKey'].trim() ? rec['secretKey'].trim() : undefined;
-            if (fbKeyName !== undefined && !isAllowedDecisionSecretKey(fbKeyName)) {
-              // Fail closed: never resolve non-allowlisted vault secrets or env vars for judgment fallbacks
-              continue;
-            }
-            const fbApiKey = fbKeyName
-              ? (fallbackKeyMap.get(fbKeyName) ?? secrets.resolveRef(fbKeyName) ?? '')
-              : (fbUrl === HOSTED_BASE_URL ? apiKey : '');
-            const fbAuth: 'bearer' | 'none' = rec['authentication'] === 'none' || !fbApiKey ? 'none' : 'bearer';
-            if (fbUrl === HOSTED_BASE_URL && !fbApiKey) continue;
-            fallbacks.push({
-              endpoint: {
-                kind: endpointKind(fbUrl),
-                baseURL: fbUrl,
-                apiKey: fbApiKey,
-                authentication: fbAuth,
-                ...(fbAdapter !== undefined ? { adapter: fbAdapter } : {}),
-              },
-              model: fbModel,
-            });
-          } catch {
-            // Skip invalid fallback entry without poisoning primary target
+      for (const rec of storedFallbacks(sink)) {
+        const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : DEFAULT_MODEL;
+        const fbAdapter = parseAdapterKind(rec['adapter']);
+        try {
+          const fbUrl = assertSafeServiceBaseUrl(String(rec['baseUrl']), 'decision.fallbacks[].baseUrl');
+          const fbKeyName = typeof rec['secretKey'] === 'string' && rec['secretKey'].trim() ? rec['secretKey'].trim() : undefined;
+          if (fbKeyName !== undefined && !isAllowedDecisionSecretKey(fbKeyName)) {
+            // Fail closed: never resolve non-allowlisted vault secrets or env vars for judgment fallbacks
+            continue;
           }
+          const fbApiKey = fbKeyName === undefined ? keyFor(fbUrl) : resolve(placeOf(fbKeyName))?.trim() ?? '';
+          const fbAuth: 'bearer' | 'none' = rec['authentication'] === 'none' || !fbApiKey ? 'none' : 'bearer';
+          if (fbUrl === HOSTED_BASE_URL && !fbApiKey) continue;
+          fallbacks.push({
+            endpoint: {
+              kind: endpointKind(fbUrl),
+              baseURL: fbUrl,
+              apiKey: fbApiKey,
+              authentication: fbAuth,
+              ...(fbAdapter !== undefined ? { adapter: fbAdapter } : {}),
+            },
+            model: fbModel,
+          });
+        } catch {
+          // Skip invalid fallback entry without poisoning primary target
         }
       }
 
@@ -211,7 +212,7 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
-        isNeeded: deps.isNeeded,
+        runningSince: deps.runningSince,
         onAnswering: deps.onAnswering,
         watches,
       };
@@ -232,8 +233,9 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       if (typeof lowUrlRaw === 'string' && lowUrlRaw.trim()) {
         try {
           const safeLowUrl = assertSafeServiceBaseUrl(lowUrlRaw.trim(), 'decision.lowStakesBaseUrl');
+          const lowKey = keyFor(safeLowUrl);
           // Match `decision.baseUrl` and `decision.fallbacks`: never wire an unauthenticated hosted low-stakes port
-          if (safeLowUrl !== HOSTED_BASE_URL || Boolean(apiKey)) {
+          if (safeLowUrl !== HOSTED_BASE_URL || Boolean(lowKey)) {
             const lowModelRaw = sink.getSetting<unknown>('decision.lowStakesModel', null);
             const lowModel = typeof lowModelRaw === 'string' && lowModelRaw.trim() ? lowModelRaw.trim() : model;
             const lowAdapter = parseAdapterKind(sink.getSetting<unknown>('decision.lowStakesAdapter', null));
@@ -242,14 +244,14 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
                 endpoint: {
                   kind: endpointKind(safeLowUrl),
                   baseURL: safeLowUrl,
-                  apiKey: safeLowUrl === HOSTED_BASE_URL ? apiKey : '',
-                  authentication: safeLowUrl === HOSTED_BASE_URL && apiKey ? 'bearer' : 'none',
+                  apiKey: lowKey,
+                  authentication: lowKey ? 'bearer' : 'none',
                   ...(lowAdapter !== undefined ? { adapter: lowAdapter } : {}),
                 },
                 model: lowModel,
                 timeoutMs,
                 retry: {},
-                isNeeded: deps.isNeeded,
+                runningSince: deps.runningSince,
                 watches: lowStakesWatches,
               }),
               decisionLog,
@@ -296,12 +298,8 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
   // ordered fallbacks, SQLite decision logging, and live secret/setting reload).
   const buildJevEvaluator = (): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
     reloadGeneration += 1;
-    const apiKey = (
-      secrets.resolveRef('GOODVIBES_DECISION_API_KEY')?.trim()
-      || secrets.resolveRef('TYPESAFE_API_KEY')?.trim()
-      || ''
-    );
-    const built = buildJevEvaluatorWithSecrets(apiKey, new Map());
+    decisionModel.adoptKeys();
+    const built = buildJevEvaluatorWithKeys(({ name, isVariable }) => secrets.resolveRef(name, isVariable ? process.env : {}));
     lastBuiltEvaluator = built;
     return built;
   };
@@ -309,28 +307,17 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
   const buildJevEvaluatorAsync = (): Promise<ReturnType<typeof createJudgmentPolicyEvaluator> | undefined> => {
     const run = reloadChain.then(async () => {
       const gen = ++reloadGeneration;
-      const primaryKey = (
-        (await secrets.resolveRefAsync('GOODVIBES_DECISION_API_KEY').catch(() => undefined))?.trim()
-        || (await secrets.resolveRefAsync('TYPESAFE_API_KEY').catch(() => undefined))?.trim()
-        || ''
-      );
-      const fallbackKeyMap = new Map<string, string>();
-      const rawFallbacks = sink.getSetting<unknown>('decision.fallbacks', []);
-      if (Array.isArray(rawFallbacks)) {
-        for (const item of rawFallbacks) {
-          if (!item || typeof item !== 'object') continue;
-          const fbKeyName = typeof (item as Record<string, unknown>)['secretKey'] === 'string'
-            ? ((item as Record<string, unknown>)['secretKey'] as string).trim()
-            : '';
-          if (!fbKeyName || !isAllowedDecisionSecretKey(fbKeyName) || fallbackKeyMap.has(fbKeyName)) continue;
-          const resolved = await secrets.resolveRefAsync(fbKeyName).catch(() => undefined);
-          if (resolved) fallbackKeyMap.set(fbKeyName, resolved.trim());
-        }
+      decisionModel.adoptKeys();
+      const keys = new Map<string, string | undefined>();
+      const idOf = ({ name, isVariable }: KeyPlace): string => `${isVariable ? 'variable' : 'stored'} ${name}`;
+      for (const place of keyPlaces()) {
+        if (keys.has(idOf(place))) continue;
+        keys.set(idOf(place), await secrets.resolveRefAsync(place.name, place.isVariable ? process.env : {}).catch(() => undefined));
       }
       if (gen !== reloadGeneration) {
         return lastBuiltEvaluator;
       }
-      const built = buildJevEvaluatorWithSecrets(primaryKey, fallbackKeyMap);
+      const built = buildJevEvaluatorWithKeys((place) => keys.get(idOf(place)) ?? secrets.resolveRef(place.name, place.isVariable ? process.env : {}));
       lastBuiltEvaluator = built;
       return built;
     });

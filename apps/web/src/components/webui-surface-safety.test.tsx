@@ -529,7 +529,7 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
     expect(personalSrc).toContain("if (tab !== 'home') {\n      setHaToken('');");
     expect(settingsSrc).toContain("if (section !== 'providers')");
-    expect(settingsSrc).toContain("if (section !== 'permissions')");
+    expect(readWebFile('components/DecisionModel.tsx')).toContain('if (!isShown) setTyped(withoutKeys);');
   });
 
   test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {

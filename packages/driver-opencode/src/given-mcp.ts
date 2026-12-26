@@ -10,13 +10,14 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { doneOrAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { writeFileAtomic } from '@goodvibes/sandbox';
-import { attachableName, AttachedServers } from './attached-servers.ts';
+import { attachableName } from './attached-servers.ts';
+import { BroughtServers } from './brought-servers.ts';
+import { removeTerminal, type TerminalRecord } from './far-gateway.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
 import {
   discardBody,
   encodeOpenCodeDirectoryHeader,
   encodeSafePathSegment,
-  pause,
   refusalOf,
   requestOpenCode,
   type OpenCodeGeneration,
@@ -24,13 +25,13 @@ import {
   type OpenCodePolicy,
   type OpenCodeServer,
 } from './session-controls.ts';
-import { giveSessionServers, listServers, placeOf, removeServer, withinConnectLimit, type ServerList } from './session-servers.ts';
+import { giveServers, listServers, placeOf, removeServer, type ServerList } from './session-servers.ts';
 import { openCodeV2Rules, type OpenCodeV2Rule } from './v2.ts';
 
 /** A conversation with a server on another computer has a place of five digits, always the same. */
 const FAR_PLACES = [10_000, 99_999] as const;
 const FAR_DIGITS = 5;
-const CONNECTING_CHECK_MS = 100;
+const ANY_FAR_PLACE = '?'.repeat(FAR_DIGITS);
 
 const toolsOf = (place: number | string): string => `gv${place}_*`;
 
@@ -60,25 +61,35 @@ async function runsOnThisComputer(address: string): Promise<boolean> {
 interface Entry {
   readonly base: string;
   readonly directory: string;
+  /** Of the server, or the id of a terminal. */
   readonly name: string;
+  readonly isTerminal?: true;
 }
 
 const keyOf = ({ base, directory, name }: Entry): string => JSON.stringify([base, directory, name]);
+
+const terminalOf = ({ server, directory }: ServerList, name: string): Entry => ({ base: server.baseClean, directory, name, isTerminal: true });
 
 function readEntries(path: string): readonly Entry[] {
   try {
     const kept: unknown = JSON.parse(readFileSync(path, 'utf8'));
     return (Array.isArray(kept) ? kept : []).flatMap((entry: Partial<Entry> | null) => {
-      const { base, directory, name } = entry ?? {};
-      return typeof base === 'string' && typeof directory === 'string' && typeof name === 'string' ? [{ base, directory, name }] : [];
+      const { base, directory, name, isTerminal } = entry ?? {};
+      return typeof base === 'string' && typeof directory === 'string' && typeof name === 'string'
+        ? [{ base, directory, name, ...(isTerminal === true ? { isTerminal } : {}) }]
+        : [];
     });
   } catch {
     return [];
   }
 }
 
-/** Every server that was put there and not taken away yet, on disk for the case that GoodVibes ends without doing so. */
+/** All that was put there and not taken away yet, on disk for the case that GoodVibes ends without doing so. */
 class PutThere {
+  readonly terminals: TerminalRecord = {
+    note: (list, id) => { this.add([terminalOf(list, id)]); },
+    remove: (list, id) => this.remove(list, terminalOf(list, id)),
+  };
   private readonly entries: Map<string, Entry>;
   private readonly inUse = new Set<string>();
   private clearing: Promise<void> | undefined;
@@ -97,7 +108,7 @@ class PutThere {
 
   async remove(list: ServerList, entry: Entry): Promise<void> {
     try {
-      await removeServer(list, entry.name);
+      await (entry.isTerminal ? removeTerminal : removeServer)(list, entry.name);
       this.entries.delete(keyOf(entry));
       this.write();
     } finally {
@@ -182,14 +193,19 @@ export interface GivenServerConversation {
   readonly open: (sessionId: () => string, signal?: AbortSignal) => Promise<readonly string[]>;
   /** Before each message: OpenCode has forgotten the servers if the user has started it again. */
   readonly ensure: () => Promise<void>;
+  /** Why it has none of the servers, when they could not be brought to where OpenCode runs. */
+  readonly problem: string | undefined;
   /** Takes the servers away. */
   readonly leave: () => Promise<void>;
 }
 
-/** Nothing for an OpenCode 1 on another computer, which has no way to the servers. */
-export async function joinGivenServer(input: JoinInput): Promise<GivenServerConversation | undefined> {
-  if (await runsOnThisComputer(input.list.server.baseClean)) return NearConversation.join(input);
-  return input.list.generation === 'v2' ? new FarConversation(input) : undefined;
+export const missingServersNote = (address: string, problem: string): string =>
+  `OpenCode works without your MCP servers here. It cannot reach this computer from ${address}, and GoodVibes could not bring them there: ${problem}. `
+  + 'If there is a proxy in front of that OpenCode, let it pass WebSockets on. When the address in the settings of OpenCode is empty, '
+  + 'GoodVibes starts OpenCode on this computer, where it has them.';
+
+export async function joinGivenServer(input: JoinInput): Promise<GivenServerConversation> {
+  return await runsOnThisComputer(input.list.server.baseClean) ? NearConversation.join(input) : FarConversation.join(input);
 }
 
 const deny = (tools: string): OpenCodeV2Rule => ({ action: tools, resource: '*', effect: 'deny' });
@@ -199,7 +215,7 @@ const conversations = new Map<string, Set<NearConversation>>();
 
 const folderKey = ({ server, directory }: ServerList): string => JSON.stringify([server.baseClean, directory]);
 
-const keepOutOf = (places: Iterable<number>): readonly OpenCodePermissionRule[] =>
+const keepOutOf = (places: Iterable<number | string>): readonly OpenCodePermissionRule[] =>
   [...places].map((place) => ({ permission: toolsOf(place), pattern: '*', action: 'deny' }));
 
 /**
@@ -222,7 +238,7 @@ class NearConversation implements GivenServerConversation {
   private adding: Promise<unknown> = Promise.resolve();
   private taken: readonly string[] = [];
   /** For an OpenCode that answers here and yet does not reach this computer, such as one in a container. */
-  private readonly attached: AttachedServers;
+  private readonly brought: BroughtServers;
   private leaving: Promise<void> | undefined;
 
   private constructor(
@@ -234,7 +250,7 @@ class NearConversation implements GivenServerConversation {
     hidden: ReadonlySet<number>,
   ) {
     this.hidden = new Set(hidden);
-    this.attached = new AttachedServers(list);
+    this.brought = new BroughtServers(list, record.terminals);
   }
 
   static async join({ list, policy, stateDir, servers, rulesBefore, signal }: JoinInput): Promise<NearConversation> {
@@ -268,12 +284,16 @@ class NearConversation implements GivenServerConversation {
 
   v1Rules(): readonly OpenCodePermissionRule[] {
     for (const place of this.hidden) this.told.add(place);
-    return [...this.policy.permission, ...keepOutOf(this.hidden)];
+    return [...this.policy.permission, ...keepOutOf([...this.hidden, ANY_FAR_PLACE])];
+  }
+
+  get problem(): string | undefined {
+    return this.brought.problem;
   }
 
   v2Rules(): readonly OpenCodeV2Rule[] {
     for (const place of this.hidden) this.told.add(place);
-    return [...openCodeV2Rules(this.policy), ...[...this.hidden, '?'.repeat(FAR_DIGITS)].map((place) => deny(toolsOf(place)))];
+    return [...openCodeV2Rules(this.policy), ...[...this.hidden, ANY_FAR_PLACE].map((place) => deny(toolsOf(place)))];
   }
 
   async open(sessionId: () => string, signal?: AbortSignal): Promise<readonly string[]> {
@@ -292,30 +312,31 @@ class NearConversation implements GivenServerConversation {
   }
 
   async ensure(): Promise<void> {
-    if (this.taken.length === 0 || this.leaving) return;
+    if (this.leaving) return;
     try {
-      await this.attached.ensure(this.taken);
-      const listed = this.servers.filter(({ id }) => this.taken.includes(id) && !this.attached.has(id));
+      await this.brought.ensure();
+      const listed = this.servers.filter(({ id }) => this.taken.includes(id) && !this.brought.has(id));
       if (listed.length === 0) return;
       const states = await listServers(this.list);
       const gone = listed.filter(({ id }) => (states.get(id) ?? 'failed') === 'failed');
-      if (gone.length === 0) return;
+      if (gone.length === 0 || this.leaving) return;
       this.adding = this.give(gone);
       await this.adding;
     } catch (err) {
-      console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.leaving) console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   leave(): Promise<void> {
     this.leaving ??= (async () => {
       const { list, place } = this;
+      await this.brought.stop();
       await this.adding.catch(() => {});
-      this.attached.close();
       if (this.sessionId && place !== undefined) {
         await Promise.all(this.servers.map(({ id: name }) =>
           this.record.remove(list, { base: list.server.baseClean, directory: list.directory, name }).catch(() => {})));
       }
+      await this.brought.close();
       const there = conversations.get(folderKey(list));
       there?.delete(this);
       if (there?.size === 0) conversations.delete(folderKey(list));
@@ -324,20 +345,9 @@ class NearConversation implements GivenServerConversation {
   }
 
   private async give(servers: readonly DriverMcpServerSpec[]): Promise<readonly string[]> {
-    const { list } = this;
-    const taken = await giveSessionServers(list, servers);
-    if (list.generation === 'v1' || taken.length === 0) return taken;
-    // OpenCode 2 takes one before it has tried to reach it.
-    let states = await listServers(list);
-    for (const limit = withinConnectLimit(); taken.some((id) => states.get(id) === 'pending') && !limit.aborted;) {
-      await pause(CONNECTING_CHECK_MS);
-      states = await listServers(list);
-    }
-    const unreached = servers.filter(({ id }) => states.get(id) === 'failed');
-    if (unreached.length === 0) return taken;
-    await Promise.all(unreached.map(({ id }) => removeServer(list, id).catch(() => {})));
-    const attached = await this.attached.open(unreached);
-    return taken.filter((id) => !unreached.some((spec) => spec.id === id) || attached.includes(id));
+    const { taken, unreached } = await giveServers(this.list, servers);
+    // Where it reached one, another has a fault of its own.
+    return taken.length > 0 || unreached.length === 0 ? taken : this.brought.open(unreached);
   }
 
   private async keepOut(place: number): Promise<void> {
@@ -364,42 +374,84 @@ class NearConversation implements GivenServerConversation {
   }
 }
 
-/** With an OpenCode 2 on another computer. Nobody can say who else has a conversation there. */
+/** With an OpenCode on another computer. Nobody can say who else has a conversation there. */
 class FarConversation implements GivenServerConversation {
+  /** Who has the names of a place. A conversation that is opened again has the same, and can come before the end of the last. */
+  private static readonly holders = new Map<string, FarConversation>();
   private readonly place: number;
-  private readonly attached: AttachedServers;
-  private taken: readonly string[] = [];
+  private readonly key: string;
+  private readonly brought: BroughtServers;
+  /** The names in OpenCode's list. */
+  private listed: readonly string[] = [];
+  private leaving: Promise<void> | undefined;
 
-  constructor(private readonly input: JoinInput) {
+  private constructor(private readonly input: JoinInput, private readonly record: PutThere) {
+    const { list, conversationId } = input;
     const [first, last] = FAR_PLACES;
-    this.place = first + (createHash('sha256').update(input.conversationId).digest().readUInt32BE() % (last - first + 1));
-    this.attached = new AttachedServers(input.list);
+    this.place = first + (createHash('sha256').update(conversationId).digest().readUInt32BE() % (last - first + 1));
+    this.key = JSON.stringify([folderKey(list), this.place]);
+    this.brought = new BroughtServers(list, record.terminals, (names) => {
+      this.listed = [...this.listed, ...names];
+      record.add(names.map((name) => this.entry(name)));
+    });
+  }
+
+  static async join(input: JoinInput): Promise<FarConversation> {
+    const record = recordIn(input.stateDir);
+    await record.clear(input.list.server, input.list.generation);
+    return new FarConversation(input, record);
+  }
+
+  get problem(): string | undefined {
+    return this.brought.problem;
   }
 
   v1Rules(): readonly OpenCodePermissionRule[] {
-    return this.input.policy.permission;
+    return [...this.input.policy.permission, ...keepOutOf(this.otherPlaces())];
   }
 
-  /** Every place but its own: those with fewer digits, and those that have another digit somewhere. */
   v2Rules(): readonly OpenCodeV2Rule[] {
-    const others = [...String(this.place)].flatMap((own, at) => [
-      ...(at > 0 ? ['?'.repeat(at)] : []),
-      ...[...'0123456789'].filter((digit) => digit !== own).map((digit) => `${'?'.repeat(at)}${digit}${'?'.repeat(FAR_DIGITS - 1 - at)}`),
-    ]);
-    return [...openCodeV2Rules(this.input.policy), ...others.map((place) => deny(toolsOf(place)))];
+    return [...openCodeV2Rules(this.input.policy), ...this.otherPlaces().map((place) => deny(toolsOf(place)))];
   }
 
   async open(_sessionId: () => string, signal?: AbortSignal): Promise<readonly string[]> {
-    this.taken = await this.attached.open(inPlace(this.input.servers, this.place), signal);
-    signal?.throwIfAborted();
-    return this.taken;
+    const { holders } = FarConversation;
+    const before = holders.get(this.key);
+    holders.set(this.key, this);
+    await before?.leaving;
+    return this.brought.open(inPlace(this.input.servers, this.place), signal);
   }
 
-  ensure(): Promise<void> {
-    return this.attached.ensure(this.taken);
+  async ensure(): Promise<void> {
+    if (this.leaving) return;
+    await this.brought.ensure().catch((err: unknown) => {
+      if (!this.leaving) console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
-  async leave(): Promise<void> {
-    this.attached.close();
+  leave(): Promise<void> {
+    this.leaving ??= (async () => {
+      const { holders } = FarConversation;
+      await this.brought.stop();
+      if (holders.get(this.key) === this) {
+        await Promise.all(this.listed.map((name) => this.record.remove(this.input.list, this.entry(name)).catch(() => {})));
+      }
+      await this.brought.close();
+      if (holders.get(this.key) === this) holders.delete(this.key);
+    })();
+    return this.leaving;
+  }
+
+  private entry(name: string): Entry {
+    const { server, directory } = this.input.list;
+    return { base: server.baseClean, directory, name };
+  }
+
+  /** Every place but its own: those with fewer digits, and those that have another digit somewhere. */
+  private otherPlaces(): readonly string[] {
+    return [...String(this.place)].flatMap((own, at) => [
+      ...(at > 0 ? ['?'.repeat(at)] : []),
+      ...[...'0123456789'].filter((digit) => digit !== own).map((digit) => `${'?'.repeat(at)}${digit}${'?'.repeat(FAR_DIGITS - 1 - at)}`),
+    ]);
   }
 }

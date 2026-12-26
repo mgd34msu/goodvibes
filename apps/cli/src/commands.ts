@@ -64,6 +64,7 @@ import {
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
 runPluginsSlashCommand,
   summarizePluginsReloadResponse,
@@ -1505,8 +1506,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('modules');
           return;
         }
-        const res = await ctx.client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
-        const lines = res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`);
+        const res = await ctx.client.call<{ modules: ListedModule[] }>('modules.list', {});
+        const lines = res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
       },
     }),

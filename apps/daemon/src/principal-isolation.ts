@@ -653,8 +653,8 @@ export function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): ReturnType<EventSink['getShellSnapshot']> {
-  const { secretPrompts, ...rest } = snap;
-  let out: typeof snap = secretPrompts && isOwnerPrincipal(principal) ? snap : rest;
+  const { secretPrompts: _secretPrompts, failedModules, ...rest } = snap;
+  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules } : {}) };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 
@@ -852,6 +852,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'settings.updated':
     case 'settings.program_servers':
     case 'settings.program_accounts':
+    case 'settings.failed_modules':
       return null;
     case 'fleet.upserted': {
       const node = sanitizedEvent.node;

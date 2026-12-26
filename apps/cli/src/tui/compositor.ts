@@ -1032,8 +1032,8 @@ export interface CompositorRenderState {
   readonly fleetPaneOpen: boolean;
   readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
-  /** Why no message can be sent now, and what to do. */
-  readonly trouble?: string | undefined;
+  /** What stays wrong until somebody does something, and what to do: why no message can be sent now, for example. */
+  readonly troubles?: readonly string[] | undefined;
   /** What GoodVibes works on for long, apart from replies. */
   readonly waiting?: { readonly text: string; readonly key?: RunningKey | undefined } | undefined;
   readonly modal?: CompositorModalState | null | undefined;
@@ -1516,7 +1516,7 @@ export function buildScreenFrame(
   }
 
   const pluginWidgetRowsCount = state.pluginWidgets ? Math.min(2, state.pluginWidgets.length) : 0;
-  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.trouble ? 1 : 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
+  const reservedNonFleetFooterPre = approvalBarRows.length + (state.queued.length > 0 ? 1 : 0) + (hasLiveThrobber ? 1 : 0) + (state.secretPrompt ? 1 : 0) + (state.troubles?.length ?? 0) + (state.waiting ? 1 : 0) + pluginWidgetRowsCount;
   const footerPreRows: string[] = [];
 
   if (state.fleetPaneOpen) {
@@ -1593,8 +1593,8 @@ export function buildScreenFrame(
     }
   }
 
-  if (state.trouble) {
-    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(state.trouble)), Math.max(12, cols - 6))}${rst}`, cols));
+  for (const trouble of state.troubles ?? []) {
+    footerPreRows.push(fitDisplayWidth(`   ${fg(tokens.warning)}${truncateDisplay(singleLine(sanitizeDisplayText(trouble)), Math.max(12, cols - 6))}${rst}`, cols));
   }
 
   const pushRunningRow = (glyph: string, phrase: string, elapsed: string, keyShown: RunningKey | undefined): void => {

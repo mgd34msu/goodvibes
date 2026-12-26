@@ -1053,7 +1053,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const hadSetting = sink.hasSetting('modules.enabled');
         try {
           for (const modId of optInMap.keys()) {
-            if (!registry.has(modId)) continue;
+            if (!registry.has(modId)) {
+              failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1192,7 +1195,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         try {
           for (const [modId, entry] of optInMap.entries()) {
             const wantEnabled = desiredSet.has(modId);
-            if (wantEnabled === registry.has(modId)) continue;
+            if (wantEnabled === registry.has(modId)) {
+              if (!wantEnabled) failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1216,7 +1222,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           loopErr = err;
         }
         if (!live.daemonStopped && !sink.isClosed()) {
-          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId));
+          // One that did not start before and still doesn't was not switched off by that.
+          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId) || (desiredSet.has(modId) && failedBootModules.has(modId)));
           sink.setSetting('modules.enabled', effectiveEnabled);
           notifySettingChanged('modules.enabled', effectiveEnabled);
           syncClusterSetting('modules.enabled', effectiveEnabled);

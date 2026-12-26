@@ -475,7 +475,7 @@ async function refusalOf(resp: Response, token: string | undefined): Promise<Ref
   if (hasToken) return new GitHubForbiddenError(refused.message);
   return new GitHubForbiddenError(status === 404
     ? `GitHub finds nothing there, or shows it only with a token, as for a private repository (HTTP ${status}).`
-    : `GitHub shows this only with a token (HTTP ${status}).`);
+    : `GitHub does this only with a token (HTTP ${status}).`);
 }
 
 function assertPositiveInt(value: number, label: string): number {

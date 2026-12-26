@@ -293,14 +293,14 @@ export function ArtifactsPanel(props: {
                         <button
                           type="button"
                           className="gv-btn"
-                          title="Reveal in Folder"
+                          title="Show in Folder"
                           onClick={() => {
                             void revealInFileManager(active.filePath!, activeCwd).then((ok) => {
                               if (!ok) onNotify(`${active.filePath} could not be shown. It may not be in the folder of this chat.`, 'error');
                             });
                           }}
                         >
-                          <FolderOpen size={12} /> Reveal in Folder
+                          <FolderOpen size={12} /> Show in Folder
                         </button>
                         <button
                           type="button"

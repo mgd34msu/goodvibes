@@ -182,6 +182,8 @@ import {
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
+import { openDatesScreen } from './dates-screen.ts';
+import { openHomeScreen } from './home-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -1041,6 +1043,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'work',
     'mail',
     'calendar',
+    'dates',
+    'home',
     'purchases',
     'import',
   ]);
@@ -1243,6 +1247,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
+    if (kind === 'dates') { openDatesScreen(tui, actions); return; }
+    if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -1534,6 +1540,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: 'Calendar',
           description: 'See your events by days, add and change them, answer invitations, and connect other calendars.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:dates',
+          category: 'Workspace',
+          label: 'Dates, Plans & Gifts',
+          description: 'Birthdays and other dates GoodVibes reminds you of, the gifts there were for them, and your plans.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:home',
+          category: 'Workspace',
+          label: 'Home Assistant',
+          description: 'See the devices in your home by their rooms, and switch them on and off.',
           kind: 'action',
           value: 'Open',
         },
@@ -2459,6 +2481,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
       { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read, answer and write mail, and open or save the files that came with it' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
+      { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Modal', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:home', label: 'Home Assistant', category: 'Modal', detail: 'The devices in your home by their rooms, with switches' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
@@ -2501,6 +2525,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
+    if (picked.id === '__modal:dates') { await openWorkspaceModal('dates'); return; }
+    if (picked.id === '__modal:home') { await openWorkspaceModal('home'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }

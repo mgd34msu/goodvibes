@@ -177,6 +177,8 @@ export type WorkspaceModalKind =
   | 'hosts'
   | 'mail'
   | 'calendar'
+  | 'dates'
+  | 'home'
   | 'purchases'
   | 'usage'
   | 'help'

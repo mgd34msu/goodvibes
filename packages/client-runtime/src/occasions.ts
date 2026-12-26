@@ -1,0 +1,180 @@
+/** Dates to remember, the gifts there were for them, and plans: how the apps show, load and save them. */
+import type { GoodVibesClient } from './client.ts';
+
+type Caller = Pick<GoodVibesClient, 'call'>;
+
+export type OccasionKind = 'birthday' | 'anniversary' | 'holiday' | 'other';
+export type OccasionReminders = 'gift-giving' | 'remember-only' | 'neither';
+
+export interface Occasion {
+  readonly id: string;
+  readonly title: string;
+  readonly kind: OccasionKind;
+  readonly month: number;
+  readonly day: number;
+  readonly year?: number | undefined;
+  readonly notes?: string | undefined;
+  readonly actionKind: OccasionReminders;
+}
+
+export interface OccasionGift {
+  readonly id: string;
+  readonly year: number;
+  readonly item: string;
+  readonly priceUsd?: number | undefined;
+  readonly notes?: string | undefined;
+}
+
+export interface OccasionPlan {
+  readonly id: string;
+  readonly title: string;
+  readonly startIso: string;
+  readonly endIso?: string | undefined;
+  readonly destination?: string | undefined;
+  readonly notes?: string | undefined;
+}
+
+export interface Occasions {
+  readonly occasions: readonly Occasion[];
+  readonly plans: readonly OccasionPlan[];
+}
+
+export const OCCASION_KINDS: Readonly<Record<OccasionKind, string>> = {
+  birthday: 'Birthday',
+  anniversary: 'Anniversary',
+  holiday: 'Holiday',
+  other: 'Something else',
+};
+
+/** When GoodVibes brings a date up. */
+export const OCCASION_REMINDERS: Readonly<Record<OccasionReminders, string>> = {
+  'gift-giving': 'From two weeks before, for a gift',
+  'remember-only': 'From three days before',
+  neither: 'Never',
+};
+/** For a new date nobody has chosen that for. */
+export const REMINDERS_BY_ITSELF = 'GoodVibes chooses by the kind and the name';
+
+const DAY = new Intl.DateTimeFormat(undefined, { month: 'long', day: 'numeric', timeZone: 'UTC' });
+const WHOLE_DAY = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeZone: 'UTC' });
+
+/** The day of a date, with its year where that is known. */
+export const occasionDay = ({ month, day, year }: Pick<Occasion, 'month' | 'day' | 'year'>): string =>
+  (year === undefined ? DAY : WHOLE_DAY).format(Date.UTC(year ?? 2024, month - 1, day));
+
+/** The days of a plan, from the first to the last. */
+export function planDays({ startIso, endIso }: Pick<OccasionPlan, 'startIso' | 'endIso'>): string {
+  const first = WHOLE_DAY.format(Date.parse(startIso));
+  const last = endIso ? WHOLE_DAY.format(Date.parse(endIso)) : first;
+  return last === first ? first : `${first} to ${last}`;
+}
+
+/** The dates in the order they come next, from today on. */
+export function comingOccasions(occasions: readonly Occasion[], today: Date): readonly Occasion[] {
+  const now = (today.getMonth() + 1) * 100 + today.getDate();
+  const place = ({ month, day }: Occasion): number => month * 100 + day + (month * 100 + day < now ? 1200 : 0);
+  return [...occasions].sort((a, b) => place(a) - place(b));
+}
+
+export const giftText = ({ item, priceUsd, notes }: Pick<OccasionGift, 'item' | 'priceUsd' | 'notes'>): string =>
+  [item, priceUsd === undefined ? '' : `$${priceUsd.toFixed(2)}`, notes].filter(Boolean).join(', ');
+
+export async function loadOccasions(client: Caller): Promise<Occasions> {
+  const [{ occasions = [] }, { plans = [] }] = await Promise.all([
+    client.call<Partial<Pick<Occasions, 'occasions'>>>('occasions.list', {}),
+    client.call<Partial<Pick<Occasions, 'plans'>>>('occasions.plans.list', {}),
+  ]);
+  return { occasions, plans };
+}
+
+export const loadGifts = async (client: Caller, occasionId: string): Promise<readonly OccasionGift[]> =>
+  (await client.call<{ gifts?: readonly OccasionGift[] }>('occasions.gifts.list', { occasionId })).gifts ?? [];
+
+/** What a person fills in about a date. */
+export interface OccasionDraft {
+  readonly title: string;
+  readonly kind: OccasionKind;
+  readonly month: string;
+  readonly day: string;
+  /** Missing until somebody chose it. */
+  readonly actionKind?: OccasionReminders | undefined;
+  readonly notes: string;
+}
+
+export const NEW_OCCASION: OccasionDraft = { title: '', kind: 'birthday', month: '', day: '', notes: '' };
+
+export const occasionDraft = ({ title, kind, month, day, actionKind, notes = '' }: Occasion): OccasionDraft =>
+  ({ title, kind, month: String(month), day: String(day), actionKind, notes });
+
+export function occasionProblem({ title, month, day }: OccasionDraft): string | undefined {
+  if (!title.trim()) return 'Enter what it is';
+  if (!month.trim() || !day.trim()) return 'Enter the month and the day';
+  // A leap year has every day there is.
+  const at = new Date(Date.UTC(2024, Number(month) - 1, Number(day)));
+  return at.getUTCMonth() + 1 === Number(month) && at.getUTCDate() === Number(day) ? undefined : 'There is no such day';
+}
+
+/** Saves a new date, or with an id what is different about that one now. */
+export async function saveOccasion(client: Caller, { title, kind, month, day, actionKind, notes }: OccasionDraft, id?: string): Promise<void> {
+  await client.call(id === undefined ? 'occasions.save' : 'occasions.edit', {
+    ...(id === undefined ? {} : { id }),
+    title: title.trim(),
+    kind,
+    month: Number(month),
+    day: Number(day),
+    ...(actionKind ? { actionKind } : {}),
+    ...(id !== undefined || notes.trim() ? { notes: notes.trim() } : {}),
+  });
+}
+
+export interface GiftDraft {
+  readonly year: string;
+  readonly item: string;
+  readonly price: string;
+  readonly notes: string;
+}
+
+export const newGift = (): GiftDraft => ({ year: String(new Date().getFullYear()), item: '', price: '', notes: '' });
+
+export function giftProblem({ year, item, price }: GiftDraft): string | undefined {
+  if (!item.trim()) return 'Enter what the gift is';
+  if (!/^2[01]\d\d$/.test(year.trim())) return 'Enter the year with four digits';
+  return price.trim() === '' || Number(price) >= 0 ? undefined : 'The price is a number';
+}
+
+export async function addGift(client: Caller, occasionId: string, { year, item, price, notes }: GiftDraft): Promise<void> {
+  await client.call('occasions.gifts.add', {
+    occasionId,
+    year: Number(year),
+    item: item.trim(),
+    ...(price.trim() ? { priceUsd: Number(price) } : {}),
+    ...(notes.trim() ? { notes: notes.trim() } : {}),
+  });
+}
+
+export interface PlanDraft {
+  readonly title: string;
+  /** Such as `2027-03-08`. */
+  readonly first: string;
+  readonly last: string;
+  readonly destination: string;
+  readonly notes: string;
+}
+
+export const NEW_PLAN: PlanDraft = { title: '', first: '', last: '', destination: '', notes: '' };
+
+export function planProblem({ title, first, last }: PlanDraft): string | undefined {
+  if (!title.trim()) return 'Enter what it is';
+  if (!first) return 'Enter the first day';
+  return last && last < first ? 'The last day is before the first' : undefined;
+}
+
+export async function savePlan(client: Caller, { title, first, last, destination, notes }: PlanDraft): Promise<void> {
+  await client.call('occasions.plans.save', {
+    title: title.trim(),
+    startIso: first,
+    ...(last ? { endIso: last } : {}),
+    ...(destination.trim() ? { destination: destination.trim() } : {}),
+    ...(notes.trim() ? { notes: notes.trim() } : {}),
+  });
+}

@@ -16,15 +16,16 @@ import {
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isPasskeyMissing, isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { CardBudget } from './CardBudget.tsx';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
+import { DatesPage, type TypedDates } from './DatesPage.tsx';
 import { EventForm } from './EventForm.tsx';
-import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
+import { HomePage } from './HomePage.tsx';
 import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -43,6 +44,9 @@ const PARTS: Readonly<Record<PersonalTab, { readonly moduleId: string; readonly 
   profile: { moduleId: 'mod-owner-profile', what: 'Your details', whenOff: 'Your profile is switched off.' },
 };
 
+/** These read what they show themselves. */
+const OWN_PAGES: ReadonlySet<PersonalTab> = new Set(['mail', 'occasions', 'home']);
+
 const NO_CALENDARS: Calendars = { accounts: [], withoutAccount: [], feeds: [] };
 
 export function PersonalView(props: {
@@ -54,59 +58,15 @@ export function PersonalView(props: {
 }) {
   const { client, state, hostId = 'default', onNotify } = props;
   const [tab, setTab] = useState<PersonalTab>('calendar');
-  /** The mail page reads its mails itself, and says when that part of GoodVibes is switched off. */
-  const [isMailOff, setIsMailOff] = useState(false);
+  const isOwnPage = OWN_PAGES.has(tab);
+  /** The one of those pages that found its part of GoodVibes switched off. */
+  const [pageOff, setPageOff] = useState<PersonalTab>();
 
   /** Raised whenever the events of the calendar may have changed here. */
   const [calendarChanges, setCalendarChanges] = useState(0);
   const [calendars, setCalendars] = useState(NO_CALENDARS);
   const unsavedSourceRef = useRef<TypedCalendarSource | undefined>(undefined);
-  const [occasions, setOccasions] = useState<Array<{
-    readonly id: string;
-    readonly title: string;
-    readonly kind?: 'birthday' | 'anniversary' | 'holiday' | 'other' | undefined;
-    readonly month: number;
-    readonly day: number;
-    readonly year?: number | undefined;
-    readonly notes?: string | undefined;
-    readonly actionKind?: 'gift-giving' | 'remember-only' | 'neither' | undefined;
-    readonly recipientName?: string | undefined;
-  }>>([]);
-  const [editingOccId, setEditingOccId] = useState<string | null>(null);
-  const [editOccTitle, setEditOccTitle] = useState('');
-  const [editOccKind, setEditOccKind] = useState<'birthday' | 'anniversary' | 'holiday' | 'other'>('other');
-  const [editOccMonth, setEditOccMonth] = useState('1');
-  const [editOccDay, setEditOccDay] = useState('1');
-  const [editOccActionKind, setEditOccActionKind] = useState<'gift-giving' | 'remember-only' | 'neither'>('remember-only');
-  const [editOccNotes, setEditOccNotes] = useState('');
-  const [giftsOccId, setGiftsOccId] = useState<string | null>(null);
-  const [occasionGifts, setOccasionGifts] = useState<Array<{
-    readonly id: string;
-    readonly occasionId: string;
-    readonly year: number;
-    readonly item: string;
-    readonly priceUsd?: number | undefined;
-    readonly notes?: string | undefined;
-    readonly createdAt: number;
-  }>>([]);
-  const [giftYear, setGiftYear] = useState(() => String(new Date().getFullYear()));
-  const [giftItem, setGiftItem] = useState('');
-  const [giftPrice, setGiftPrice] = useState('');
-  const [giftNotes, setGiftNotes] = useState('');
-  const [occasionPlans, setOccasionPlans] = useState<Array<{
-    readonly id: string;
-    readonly title: string;
-    readonly startIso: string;
-    readonly endIso?: string | undefined;
-    readonly destination?: string | undefined;
-    readonly notes?: string | undefined;
-    readonly createdAt: number;
-  }>>([]);
-  const [planTitle, setPlanTitle] = useState('');
-  const [planStartIso, setPlanStartIso] = useState('');
-  const [planEndIso, setPlanEndIso] = useState('');
-  const [planDestination, setPlanDestination] = useState('');
-  const [planNotes, setPlanNotes] = useState('');
+  const unsavedDatesRef = useRef<TypedDates | undefined>(undefined);
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasSecurityCode: boolean }>>([]);
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
@@ -148,13 +108,9 @@ export function PersonalView(props: {
   const [ruleMerchant, setRuleMerchant] = useState('');
   const [ruleMaxAmt, setRuleMaxAmt] = useState('50');
   const [ruleProfileId, setRuleProfileId] = useState('');
-  const [haStates, setHaStates] = useState<HaEntity[]>([]);
 
   // Quick-add form states
   const unsavedEventRef = useRef<EventDraft | undefined>(undefined);
-  const [occTitle, setOccTitle] = useState('');
-  const [occMonth, setOccMonth] = useState('1');
-  const [occDay, setOccDay] = useState('1');
   const [ciNote, setCiNote] = useState('');
   const [ciMood, setCiMood] = useState('focused');
   const [ownerName, setOwnerName] = useState('');
@@ -181,12 +137,6 @@ export function PersonalView(props: {
   const [payLimit, setPayLimit] = useState('250');
   const [payCheckAmt, setPayCheckAmt] = useState('25');
   const [payCheckResult, setPayCheckResult] = useState('');
-  const [haUrl, setHaUrl] = useState('');
-  const [haToken, setHaToken] = useState('');
-  const [haDomain, setHaDomain] = useState('light');
-  const [haService, setHaService] = useState('toggle');
-  const [haEntityId, setHaEntityId] = useState('');
-  const [callingHaService, setCallingHaService] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
     readonly message: string;
@@ -195,9 +145,7 @@ export function PersonalView(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const payCheckGenRef = useRef(0);
-  const giftsGenRef = useRef(0);
   const notesGenRef = useRef(0);
-  const callingHaServiceRef = useRef(false);
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -217,8 +165,6 @@ export function PersonalView(props: {
       mountedRef.current = false;
       hostGenRef.current += 1;
       payCheckGenRef.current += 1;
-      giftsGenRef.current += 1;
-      callingHaServiceRef.current = false;
     };
   }, []);
 
@@ -243,28 +189,11 @@ export function PersonalView(props: {
       prevClientRef.current = client;
       hostGenRef.current += 1;
       payCheckGenRef.current += 1;
-      giftsGenRef.current += 1;
-      callingHaServiceRef.current = false;
-      setCallingHaService(false);
-      setIsMailOff(false);
+      setPageOff(undefined);
       setConfirmAction(null);
       setCalendars(NO_CALENDARS);
       unsavedSourceRef.current = undefined;
-      setOccasions([]);
-      setOccasionPlans([]);
-      setPlanTitle('');
-      setPlanStartIso('');
-      setPlanEndIso('');
-      setPlanDestination('');
-      setPlanNotes('');
-      setEditingOccId(null);
-      setEditOccTitle('');
-      setEditOccNotes('');
-      setGiftsOccId(null);
-      setOccasionGifts([]);
-      setGiftItem('');
-      setGiftPrice('');
-      setGiftNotes('');
+      unsavedDatesRef.current = undefined;
       setCheckins([]);
       setCards([]);
       setCardVaultProfileId('');
@@ -280,10 +209,6 @@ export function PersonalView(props: {
       setTypedPurchaseWait(null);
       setBudgetView(null);
       setRuleProfileId('');
-      setHaStates([]);
-      setHaUrl('');
-      setHaToken('');
-      setHaEntityId('');
       setOwnerName('');
       setOwnerEmail('');
       setOwnerTz('');
@@ -294,27 +219,12 @@ export function PersonalView(props: {
     }
   }, [client]);
 
-  const readGifts = async (from: Asker, occasionId: string): Promise<typeof occasionGifts> =>
-    (await from.call<{ gifts?: typeof occasionGifts }>('occasions.gifts.list', { occasionId })).gifts ?? [];
   /** Reads what a tab shows, and gives back what puts it there. */
   const readTab = async (from: Asker, targetTab: PersonalTab): Promise<() => void> => {
     if (targetTab === 'calendar') {
       // The events load beside this, a month at a time
       const loaded = await loadCalendars(from);
       return () => setCalendars(loaded);
-    }
-    if (targetTab === 'occasions') {
-      const giftsGen = giftsGenRef.current;
-      const [res, plansRes, gifts] = await Promise.all([
-        from.call<{ occasions: typeof occasions }>('occasions.list', {}),
-        from.call<{ plans?: typeof occasionPlans }>('occasions.plans.list', {}),
-        giftsOccId ? readGifts(from, giftsOccId) : undefined,
-      ]);
-      return () => {
-        setOccasions(res.occasions ?? []);
-        setOccasionPlans(plansRes.plans ?? []);
-        if (gifts && giftsGen === giftsGenRef.current) setOccasionGifts(gifts);
-      };
     }
     if (targetTab === 'checkins') {
       const res = await from.call<{ checkins: typeof checkins }>('checkins.list', {});
@@ -353,16 +263,6 @@ export function PersonalView(props: {
         if (notesGen === notesGenRef.current) setOwnerNotes(notesRes.notes ?? []);
       };
     }
-    if (targetTab === 'home') {
-      try {
-        const res = await from.call<{ states: typeof haStates }>('ha.states', {});
-        return () => setHaStates(res.states ?? []);
-      } catch (err) {
-        if (isRpcNotFound(err) || isPasskeyMissing(err)) throw err;
-        // Home Assistant not configured yet (module IS enabled)
-        return () => setHaStates([]);
-      }
-    }
     return () => {};
   };
   const { readings, load } = useReadings(client);
@@ -387,25 +287,16 @@ export function PersonalView(props: {
 
   useEffect(() => {
     setConfirmAction(null);
-    if (tab !== 'home') {
-      setHaToken('');
-    }
     if (tab !== 'payments') {
       setCardVaultNumber('');
       setCardVaultCvv('');
     }
     if (tab !== 'calendar') unsavedSourceRef.current = withoutSecrets(unsavedSourceRef.current);
-    if (tab !== 'occasions') {
-      setEditingOccId(null);
-      setGiftsOccId(null);
-      setOccasionGifts([]);
-      giftsGenRef.current += 1;
-    }
     payCheckGenRef.current += 1;
   }, [tab]);
 
   /** Another number whenever the agent, another app or a calendar that was read again changed what this tab shows. */
-  const news = tab === 'calendar' ? state.calendarChanges : tab === 'occasions' ? state.occasionChanges : undefined;
+  const news = tab === 'calendar' ? state.calendarChanges : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(tab, why), tab);
 
   // The agent opened a purchase or went on with one, or it was decided somewhere else.
@@ -429,51 +320,23 @@ export function PersonalView(props: {
     if (reqGen === notesGenRef.current && isCurrentHost(reqClient, reqHostGen)) setOwnerNotes(res.notes ?? []);
   };
 
-  const parsedOccMonth = occMonth.trim() ? Number(occMonth) : NaN;
-  const parsedOccDay = occDay.trim() ? Number(occDay) : NaN;
-  const occDateValid =
-    Number.isInteger(parsedOccMonth) && parsedOccMonth >= 1 && parsedOccMonth <= 12
-    && Number.isInteger(parsedOccDay) && parsedOccDay >= 1 && parsedOccDay <= 31;
-  const parsedEditOccMonth = editOccMonth.trim() ? Number(editOccMonth) : NaN;
-  const parsedEditOccDay = editOccDay.trim() ? Number(editOccDay) : NaN;
-  const editOccDateValid =
-    Number.isInteger(parsedEditOccMonth) && parsedEditOccMonth >= 1 && parsedEditOccMonth <= 12
-    && Number.isInteger(parsedEditOccDay) && parsedEditOccDay >= 1 && parsedEditOccDay <= 31;
-  const parsedGiftYear = giftYear.trim() ? Number(giftYear) : NaN;
-  const giftYearValid = Number.isInteger(parsedGiftYear) && parsedGiftYear >= 2000 && parsedGiftYear <= 2200;
-  const parsedGiftPrice = giftPrice.trim() ? Number(giftPrice) : undefined;
-  const giftPriceValid = parsedGiftPrice === undefined || (Number.isFinite(parsedGiftPrice) && parsedGiftPrice >= 0);
   const parsedPayLimit = payLimit.trim() ? Number(payLimit) : NaN;
   const payLimitValid = Number.isFinite(parsedPayLimit) && parsedPayLimit > 0;
   const parsedPayCheckAmt = payCheckAmt.trim() ? Number(payCheckAmt) : NaN;
   const payCheckAmtValid = Number.isFinite(parsedPayCheckAmt) && parsedPayCheckAmt > 0;
 
-  const loadOccasionGifts = async (occasionId: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    const reqGen = ++giftsGenRef.current;
-    try {
-      const gifts = await readGifts(reqClient, occasionId);
-      if (reqGen !== giftsGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'occasions') return;
-      setOccasionGifts(gifts);
-    } catch (err) {
-      if (reqGen === giftsGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    }
-  };
-
   return (
     <div className="gv-dest-root">
       <div className="gv-dest-header">
         <div>
-          <h2><User size={18} /> Personal Operations</h2>
-          <div className="gv-muted">Mail, calendar, occasions, check-ins, cards and purchases, smart home, and owner profile.</div>
+          <h2><User size={18} /> Personal</h2>
+          <div className="gv-muted">Your calendar, mail, dates, check-ins, cards and purchases, the devices in your home, and what GoodVibes knows about you.</div>
         </div>
         <div className="gv-row-wrap">
           {([
             ['calendar', 'Calendar', Calendar],
             ['mail', 'Mail', Mail],
-            ['occasions', 'Occasions', Gift],
+            ['occasions', 'Dates', Gift],
             ['checkins', 'Check-ins', Heart],
             ['payments', 'Payments', CreditCard],
             ['home', 'Home Assistant', Home],
@@ -486,20 +349,20 @@ export function PersonalView(props: {
         </div>
       </div>
 
-      {client && (tab === 'mail' ? isMailOff : readings[tab]?.isOff) ? (
+      {client && (isOwnPage ? pageOff === tab : readings[tab]?.isOff) ? (
         <SwitchedOff
           key={tab}
           client={client}
           call={(method, params) => client.call(method, params)}
           moduleId={PARTS[tab].moduleId}
-          onOn={() => (tab === 'mail' ? setIsMailOff(false) : void loadTab())}
+          onOn={() => (isOwnPage ? setPageOff(undefined) : void loadTab())}
           onError={notifyRpcErr}
         >
           {PARTS[tab].whenOff}
         </SwitchedOff>
       ) : (
         <>
-          {tab !== 'mail' && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
+          {!isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
           {tab === 'calendar' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -526,405 +389,19 @@ export function PersonalView(props: {
               isConnected={state.connection === 'connected'}
               changes={state.mailChanges}
               onNotify={onNotify}
-              onModuleOff={() => setIsMailOff(true)}
+              onModuleOff={() => setPageOff('mail')}
             />
           )}
 
           {tab === 'occasions' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Add Date / Occasion</strong>
-                <input className="gv-input" placeholder="Birthday / Anniversary..." value={occTitle} onChange={(e) => setOccTitle(e.target.value)} />
-                <div className="gv-row">
-                  <input className="gv-input" type="number" min={1} max={12} value={occMonth} onChange={(e) => setOccMonth(e.target.value)} placeholder="Month" />
-                  <input className="gv-input" type="number" min={1} max={31} value={occDay} onChange={(e) => setOccDay(e.target.value)} placeholder="Day" />
-                </div>
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!occTitle.trim() || !occDateValid}
-                  onClick={() => {
-                    if (!occDateValid) {
-                      onNotify('Enter a valid month (1-12) and day (1-31)', 'error');
-                      return;
-                    }
-                    void runGuardedMutation(
-                      (c) => c.call('occasions.save', { title: occTitle.trim(), month: parsedOccMonth, day: parsedOccDay }),
-                      async () => {
-                        setOccTitle('');
-                        await loadTab();
-                        onNotify('Saved occasion', 'success');
-                      },
-                    );
-                  }}
-                >
-                  Save Occasion
-                </button>
-
-                <div className="gv-section-label" data-testid="occasion-plans-panel">Plans / Travel ({occasionPlans.length})</div>
-                <input
-                  className="gv-input"
-                  aria-label="Plan title"
-                  placeholder="Trip / plan title (e.g. Kyoto Autumn Trip)"
-                  value={planTitle}
-                  onChange={(e) => setPlanTitle(e.target.value)}
-                />
-                <div className="gv-row">
-                  <input
-                    className="gv-input"
-                    type="date"
-                    aria-label="Plan start date"
-                    value={planStartIso}
-                    onChange={(e) => setPlanStartIso(e.target.value)}
-                  />
-                  <input
-                    className="gv-input"
-                    type="date"
-                    aria-label="Plan end date"
-                    value={planEndIso}
-                    onChange={(e) => setPlanEndIso(e.target.value)}
-                  />
-                </div>
-                <input
-                  className="gv-input"
-                  aria-label="Plan destination"
-                  placeholder="Destination (optional)"
-                  value={planDestination}
-                  onChange={(e) => setPlanDestination(e.target.value)}
-                />
-                <input
-                  className="gv-input"
-                  aria-label="Plan notes"
-                  placeholder="Travel notes (optional)"
-                  value={planNotes}
-                  onChange={(e) => setPlanNotes(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={!planTitle.trim() || !planStartIso.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('occasions.plans.save', {
-                      title: planTitle.trim(),
-                      startIso: planStartIso.trim(),
-                      ...(planEndIso.trim() ? { endIso: planEndIso.trim() } : {}),
-                      ...(planDestination.trim() ? { destination: planDestination.trim() } : {}),
-                      ...(planNotes.trim() ? { notes: planNotes.trim() } : {}),
-                    }),
-                    async () => {
-                      setPlanTitle('');
-                      setPlanStartIso('');
-                      setPlanEndIso('');
-                      setPlanDestination('');
-                      setPlanNotes('');
-                      await loadTab('occasions');
-                      onNotify('Saved travel plan', 'success');
-                    },
-                  )}
-                >
-                  Save Plan
-                </button>
-                {occasionPlans.map((pl) => (
-                  <div key={pl.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
-                    <div style={{ minWidth: 0 }}>
-                      <strong>{pl.title}</strong>
-                      <div className="gv-muted" style={{ fontSize: 11 }}>
-                        {pl.startIso.slice(0, 10)}{pl.endIso ? ` → ${pl.endIso.slice(0, 10)}` : ''}
-                        {pl.destination ? ` · ${pl.destination}` : ''}
-                        {pl.notes ? ` · ${pl.notes}` : ''}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Delete plan ${pl.title}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Delete Plan?',
-                        message: `Delete saved travel/event plan "${pl.title}"?`,
-                        confirmLabel: 'Delete Plan',
-                        danger: true,
-                        run: () => runGuardedMutation(
-                          (c) => c.call('occasions.plans.delete', { id: pl.id }),
-                          async () => {
-                            await loadTab('occasions');
-                            onNotify(`Deleted plan "${pl.title}"`, 'info');
-                          },
-                        ),
-                      })}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="gv-card">
-                <strong>Dates ({occasions.length})</strong>
-                {occasions.map((o) => {
-                  const isEditing = editingOccId === o.id;
-                  const isGiftsOpen = giftsOccId === o.id;
-                  return (
-                    <div key={o.id} className="gv-card" style={{ padding: 8, gap: 6 }}>
-                      <div className="gv-row-between">
-                        <div>
-                          <strong>{o.title}</strong>
-                          <div className="gv-muted" style={{ fontSize: 11 }}>
-                            {o.kind ?? 'other'}{o.actionKind ? ` · ${o.actionKind}` : ''}{o.notes ? ` · ${o.notes}` : ''}
-                          </div>
-                        </div>
-                        <div className="gv-row" style={{ gap: 4 }}>
-                          <span className="gv-pill">{o.month}/{o.day}</span>
-                          <button
-                            type="button"
-                            className={`gv-btn ${isEditing ? 'gv-btn-accent' : ''}`}
-                            aria-label={`Edit occasion ${o.title}`}
-                            onClick={() => {
-                              if (isEditing) {
-                                setEditingOccId(null);
-                              } else {
-                                setEditingOccId(o.id);
-                                setEditOccTitle(o.title);
-                                setEditOccKind(o.kind ?? 'other');
-                                setEditOccMonth(String(o.month));
-                                setEditOccDay(String(o.day));
-                                setEditOccActionKind(o.actionKind ?? 'remember-only');
-                                setEditOccNotes(o.notes ?? '');
-                              }
-                            }}
-                          >
-                            {isEditing ? 'Cancel Edit' : 'Edit'}
-                          </button>
-                          <button
-                            type="button"
-                            className={`gv-btn ${isGiftsOpen ? 'gv-btn-accent' : ''}`}
-                            aria-label={`Gifts for occasion ${o.title}`}
-                            onClick={() => {
-                              if (isGiftsOpen) {
-                                giftsGenRef.current += 1;
-                                setGiftsOccId(null);
-                                setOccasionGifts([]);
-                              } else {
-                                setGiftsOccId(o.id);
-                                setOccasionGifts([]);
-                                void loadOccasionGifts(o.id);
-                              }
-                            }}
-                          >
-                            Gifts
-                          </button>
-                          <button
-                            type="button"
-                            className="gv-icon-btn"
-                            aria-label={`Delete occasion ${o.title}`}
-                            onClick={() => setConfirmAction({
-                              title: 'Delete Occasion?',
-                              message: `Delete saved occasion "${o.title}" (${o.month}/${o.day})?`,
-                              confirmLabel: 'Delete',
-                              danger: true,
-                              run: () => runGuardedMutation(
-                                (c) => c.call('occasions.delete', { id: o.id }),
-                                async () => {
-                                  if (editingOccId === o.id) setEditingOccId(null);
-                                  if (giftsOccId === o.id) {
-                                    giftsGenRef.current += 1;
-                                    setGiftsOccId(null);
-                                    setOccasionGifts([]);
-                                  }
-                                  await loadTab('occasions');
-                                },
-                              ),
-                            })}
-                          >
-                            <Trash2 size={12} />
-                          </button>
-                        </div>
-                      </div>
-                      {isEditing && (
-                        <div className="gv-dest-stack" style={{ gap: 6, marginTop: 4 }} data-testid={`occasion-edit-form-${o.id}`}>
-                          <input
-                            className="gv-input"
-                            aria-label="Edit occasion title"
-                            placeholder="Title"
-                            value={editOccTitle}
-                            onChange={(e) => setEditOccTitle(e.target.value)}
-                          />
-                          <div className="gv-row" style={{ gap: 6 }}>
-                            <select
-                              className="gv-select"
-                              aria-label="Edit occasion kind"
-                              value={editOccKind}
-                              onChange={(e) => setEditOccKind(e.target.value as 'birthday' | 'anniversary' | 'holiday' | 'other')}
-                            >
-                              <option value="birthday">Birthday</option>
-                              <option value="anniversary">Anniversary</option>
-                              <option value="holiday">Holiday</option>
-                              <option value="other">Other</option>
-                            </select>
-                            <select
-                              className="gv-select"
-                              aria-label="Edit occasion action kind"
-                              value={editOccActionKind}
-                              onChange={(e) => setEditOccActionKind(e.target.value as 'gift-giving' | 'remember-only' | 'neither')}
-                            >
-                              <option value="gift-giving">Gift-giving</option>
-                              <option value="remember-only">Remember-only</option>
-                              <option value="neither">Neither</option>
-                            </select>
-                          </div>
-                          <div className="gv-row" style={{ gap: 6 }}>
-                            <input
-                              className="gv-input"
-                              type="number"
-                              min={1}
-                              max={12}
-                              aria-label="Edit occasion month"
-                              value={editOccMonth}
-                              onChange={(e) => setEditOccMonth(e.target.value)}
-                            />
-                            <input
-                              className="gv-input"
-                              type="number"
-                              min={1}
-                              max={31}
-                              aria-label="Edit occasion day"
-                              value={editOccDay}
-                              onChange={(e) => setEditOccDay(e.target.value)}
-                            />
-                          </div>
-                          <input
-                            className="gv-input"
-                            aria-label="Edit occasion notes"
-                            placeholder="Notes (optional)"
-                            value={editOccNotes}
-                            onChange={(e) => setEditOccNotes(e.target.value)}
-                          />
-                          <div className="gv-row" style={{ gap: 6 }}>
-                            <button
-                              type="button"
-                              className="gv-btn gv-btn-accent"
-                              disabled={!editOccTitle.trim() || !editOccDateValid}
-                              onClick={() => {
-                                if (!editOccDateValid) {
-                                  onNotify('Enter a valid month (1-12) and day (1-31)', 'error');
-                                  return;
-                                }
-                                void runGuardedMutation(
-                                  (c) => c.call('occasions.edit', {
-                                    id: o.id,
-                                    title: editOccTitle.trim(),
-                                    kind: editOccKind,
-                                    month: parsedEditOccMonth,
-                                    day: parsedEditOccDay,
-                                    actionKind: editOccActionKind,
-                                    notes: editOccNotes.trim(),
-                                  }),
-                                  async () => {
-                                    setEditingOccId(null);
-                                    await loadTab('occasions');
-                                    onNotify(`Updated occasion "${editOccTitle.trim()}"`, 'success');
-                                  },
-                                );
-                              }}
-                            >
-                              Save Changes
-                            </button>
-                            <button type="button" className="gv-btn" onClick={() => setEditingOccId(null)}>Cancel</button>
-                          </div>
-                        </div>
-                      )}
-                      {isGiftsOpen && (
-                        <div className="gv-dest-stack" style={{ gap: 6, marginTop: 4 }} data-testid={`occasion-gifts-panel-${o.id}`}>
-                          <div className="gv-section-label">Gift History ({occasionGifts.length})</div>
-                          {occasionGifts.length === 0 ? (
-                            <div className="gv-muted" style={{ fontSize: 12 }}>No gifts recorded for this occasion yet.</div>
-                          ) : (
-                            occasionGifts.map((g) => (
-                              <div key={g.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                                <span>
-                                  <span className="gv-pill">{g.year}</span> <strong>{g.item}</strong>
-                                  {g.notes ? <span className="gv-muted"> · {g.notes}</span> : null}
-                                </span>
-                                {g.priceUsd !== undefined && <span className="gv-muted">${g.priceUsd.toFixed(2)}</span>}
-                              </div>
-                            ))
-                          )}
-                          <div className="gv-row-wrap" style={{ gap: 6 }}>
-                            <input
-                              className="gv-input"
-                              type="number"
-                              min={2000}
-                              max={2200}
-                              style={{ width: 88 }}
-                              aria-label="Gift year"
-                              placeholder="Year"
-                              value={giftYear}
-                              onChange={(e) => setGiftYear(e.target.value)}
-                            />
-                            <input
-                              className="gv-input"
-                              style={{ flex: 1 }}
-                              aria-label="Gift item"
-                              placeholder="Gift item (e.g. Espresso grinder)"
-                              value={giftItem}
-                              onChange={(e) => setGiftItem(e.target.value)}
-                            />
-                            <input
-                              className="gv-input"
-                              type="number"
-                              min={0}
-                              step="0.01"
-                              style={{ width: 96 }}
-                              aria-label="Gift price USD"
-                              placeholder="Price $"
-                              value={giftPrice}
-                              onChange={(e) => setGiftPrice(e.target.value)}
-                            />
-                          </div>
-                          <div className="gv-row" style={{ gap: 6 }}>
-                            <input
-                              className="gv-input"
-                              style={{ flex: 1 }}
-                              aria-label="Gift notes"
-                              placeholder="Gift notes (optional)"
-                              value={giftNotes}
-                              onChange={(e) => setGiftNotes(e.target.value)}
-                            />
-                            <button
-                              type="button"
-                              className="gv-btn gv-btn-accent"
-                              disabled={!giftItem.trim() || !giftYearValid || !giftPriceValid}
-                              onClick={() => {
-                                if (!giftYearValid || !giftPriceValid) {
-                                  onNotify('Enter a valid gift year (2000-2200) and non-negative price', 'error');
-                                  return;
-                                }
-                                void runGuardedMutation(
-                                  (c) => c.call('occasions.gifts.add', {
-                                    occasionId: o.id,
-                                    year: parsedGiftYear,
-                                    item: giftItem.trim(),
-                                    ...(parsedGiftPrice !== undefined ? { priceUsd: parsedGiftPrice } : {}),
-                                    ...(giftNotes.trim() ? { notes: giftNotes.trim() } : {}),
-                                  }),
-                                  async () => {
-                                    setGiftItem('');
-                                    setGiftPrice('');
-                                    setGiftNotes('');
-                                    await loadOccasionGifts(o.id);
-                                    onNotify('Recorded gift', 'success');
-                                  },
-                                );
-                              }}
-                            >
-                              Add Gift
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            <DatesPage
+              client={client}
+              isConnected={state.connection === 'connected'}
+              changes={state.occasionChanges}
+              unsaved={unsavedDatesRef}
+              onNotify={onNotify}
+              onModuleOff={() => setPageOff('occasions')}
+            />
           )}
 
           {tab === 'checkins' && (
@@ -1379,66 +856,12 @@ export function PersonalView(props: {
           )}
 
           {tab === 'home' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Configure Home Assistant</strong>
-                <input className="gv-input" placeholder="http://homeassistant.local:8123" value={haUrl} onChange={(e) => setHaUrl(e.target.value)} />
-                <input className="gv-input" type="password" placeholder="Long-lived access token" value={haToken} onChange={(e) => setHaToken(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!haUrl.trim() || !haToken.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('ha.configure', { baseUrl: haUrl.trim(), token: haToken.trim() }),
-                    async () => {
-                      setHaToken('');
-                      await loadTab();
-                      onNotify('Configured Home Assistant', 'success');
-                    },
-                  )}
-                >
-                  Save &amp; Connect
-                </button>
-                <div className="gv-section-label">Call Service</div>
-                <div className="gv-row">
-                  <input className="gv-input" placeholder="domain (light)" value={haDomain} onChange={(e) => setHaDomain(e.target.value)} />
-                  <input className="gv-input" placeholder="service (toggle)" value={haService} onChange={(e) => setHaService(e.target.value)} />
-                </div>
-                <input className="gv-input" placeholder="entity_id (light.office)" value={haEntityId} onChange={(e) => setHaEntityId(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={callingHaService || !haDomain.trim() || !haService.trim()}
-                  onClick={async () => {
-                    const reqClient = client;
-                    if (!reqClient || callingHaServiceRef.current) return;
-                    const reqHostGen = hostGenRef.current;
-                    callingHaServiceRef.current = true;
-                    setCallingHaService(true);
-                    try {
-                      await reqClient.call('ha.callService', {
-                        domain: haDomain.trim(),
-                        service: haService.trim(),
-                        data: haEntityId.trim() ? { entity_id: haEntityId.trim() } : {},
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      await loadTab();
-                      if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Called ${haDomain}.${haService}`, 'success');
-                    } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        callingHaServiceRef.current = false;
-                        setCallingHaService(false);
-                      }
-                    }
-                  }}
-                >
-                  {callingHaService ? 'Calling…' : 'Call Service'}
-                </button>
-              </div>
-              <HaEntityList entities={haStates} />
-            </div>
+            <HomePage
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onNotify={onNotify}
+              onModuleOff={() => setPageOff('home')}
+            />
           )}
 
           {tab === 'profile' && (

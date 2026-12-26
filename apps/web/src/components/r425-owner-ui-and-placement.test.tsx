@@ -701,21 +701,23 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       });
       expect(client.calls.some((c) => c.method === 'owner.undo')).toBe(true);
 
-      // 2. Occasions tab: occasions.plans.{list,save,delete}
+      // 2. Dates tab: occasions.plans.{list,save,delete}
       await act(async () => {
-        findButtonByText(rootEl, 'Occasions').click();
+        findButtonByText(rootEl, 'Dates').click();
         await flushMicrotasks();
       });
       expect(client.calls.some((c) => c.method === 'occasions.plans.list')).toBe(true);
       expect(rootEl.textContent).toContain('Tokyo Summit');
 
-      await act(async () => {
-        fireChange(findByAriaLabel(rootEl, 'Plan title'), 'Kyoto Trip');
-        fireChange(findByAriaLabel(rootEl, 'Plan start date'), '2026-11-10');
-        fireChange(findByAriaLabel(rootEl, 'Plan destination'), 'Kyoto');
+      for (const [field, value] of [
+        ['Name of the plan', 'Kyoto Trip'],
+        ['First day of the plan', '2026-11-10'],
+        ['Where the plan goes to', 'Kyoto'],
+      ] as const) await act(async () => {
+        fireChange(findByAriaLabel(rootEl, field), value);
       });
       await act(async () => {
-        findButtonByText(rootEl, 'Save Plan').click();
+        findButtonByText(rootEl, 'Add Plan').click();
         await flushMicrotasks();
       });
       const savePlanCall = client.calls.find((c) => c.method === 'occasions.plans.save');
@@ -726,7 +728,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       });
 
       await act(async () => {
-        findByAriaLabel(rootEl, 'Delete plan Tokyo Summit').click();
+        findByAriaLabel(rootEl, 'Delete Tokyo Summit').click();
         await flushMicrotasks();
       });
       await act(async () => {

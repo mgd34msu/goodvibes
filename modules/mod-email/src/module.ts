@@ -47,7 +47,7 @@ export function createEmailModule(
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting',
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send',
-        'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
+        'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
         'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
@@ -63,6 +63,7 @@ export function createEmailModule(
         'mod_email_former_accounts',
         'mod_email_cursors',
         'mod_email_walks',
+        'mod_email_gone_drafts',
         'mod_email_expectations',
       ]);
       disposed = false;
@@ -179,7 +180,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.send',
         riskClass: 'admin',
-        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder',
+        description: 'Send an outbound email via SMTP/Gmail/relay (supports threading & attachments) and store in Sent folder. With stillIn the draft it was sent from is still being deleted there; email.drafts.gone waits for it',
         inputSchema: z.object({
           to: z.string().trim().min(1),
           subject: z.string().trim().min(1),
@@ -393,11 +394,21 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.drafts.delete',
         riskClass: 'admin',
-        description: 'Delete an email draft, in Gmail as well when it came from there (stillIn says when that failed)',
+        description: 'Delete an email draft, in Gmail as well when it came from there (stillIn says when that failed; it is tried again with the next syncs)',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('email.drafts.delete');
           return getService().discardDraft(p.id);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.gone',
+        riskClass: 'admin',
+        description: 'Wait until Gmail was asked to delete a draft that was sent or deleted here; stillIn says when it still has it',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          assertOwnerSession('email.drafts.gone');
+          return getService().leftOfDraft(p.id);
         },
       });
       ctx.registerRpc({
@@ -477,6 +488,7 @@ export function createEmailModule(
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
           });
           tellAccounts();
+          getService().mailboxConnected(account.id);
           getService().mailsChanged();
           return account;
         },
@@ -484,12 +496,20 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.accounts.list',
         riskClass: 'admin',
-        description: 'List configured email accounts (metadata only; never returns credentials)',
+        description: 'List the connected mailboxes, without their credentials. `problem` says why the last sync of one failed; `configuredSender` is the mailbox set up in the settings',
         inputSchema: z.object({}).optional(),
         handler: async () => {
           assertOwnerSession('email.accounts.list');
-          const configuredSender = await getService().configuredSender();
-          return { accounts: getService().accounts.listAccounts(), ...(configuredSender ? { configuredSender } : {}) };
+          const service = getService();
+          const withProblem = <T extends object>(mailbox: T, id: string): T & { readonly problem?: string } => {
+            const problem = service.problemOf(id);
+            return problem === undefined ? mailbox : { ...mailbox, problem };
+          };
+          const configuredSender = await service.configuredSender();
+          return {
+            accounts: service.accounts.listAccounts().map((account) => withProblem(account, account.id)),
+            ...(configuredSender ? { configuredSender: withProblem(configuredSender, 'default') } : {}),
+          };
         },
       });
       ctx.registerRpc({

@@ -19,7 +19,6 @@ import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-
 import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
 import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
-import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
@@ -132,22 +131,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   'session.handoff.commit': z.object({
     transferId: z.string().min(1),
     sha256: z.string().min(1),
-  }).strict(),
-  'kanban.cards.list': z.object({
-    projectId: z.string().min(1).optional(),
-  }).strict(),
-  'kanban.cards.claim': z.object({
-    cardId: z.string().min(1),
-    workerId: z.string().min(1),
-    expectedVersion: z.number().int().min(1),
-    leaseToken: z.string().min(1).optional(),
-  }).strict(),
-  'kanban.cards.release': z.object({
-    cardId: z.string().min(1),
-    leaseToken: z.string().min(1).optional(),
-    force: z.boolean().optional(),
-    expectedVersion: z.number().int().min(1),
-    nextStatus: z.string().min(1).optional(),
   }).strict(),
 };
 
@@ -1125,7 +1108,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     expect(decodeBase64Bytes(hugeBase64)).toBeNull();
   });
 
-  test('Host-switch guards drop stale Host A responses, clear secrets on submit, OidcSsoLoginButton requires enabled=true, and EcosystemOpsPanel uses hasActiveLease', async () => {
+  test('Host-switch guards drop stale Host A responses, clear secrets on submit, and OidcSsoLoginButton requires enabled=true', async () => {
     const { rootEl } = installMiniDom();
     let resolveHostA!: (v: unknown) => void;
     const hostAPromise = new Promise((r) => { resolveHostA = r; });
@@ -1139,11 +1122,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       'auth.oidc.configure': () => ({ ok: true }),
       'cloudflare.token.create': () => ({ ok: true }),
       'cloudflare.access.jwt.verify': () => ({ ok: true }),
-      'kanban.cards.list': () => ({
-        cards: [{ id: 'card_1', projectId: 'default', title: 'Fix Auth', status: 'ready', version: 1, hasActiveLease: true }],
-      }),
-      'kanban.cards.claim': () => ({ ok: true, leaseToken: 'lt_once_1' }),
-      'kanban.cards.release': () => ({ ok: true }),
     });
 
     const root = createRoot(toDomContainer(rootEl));
@@ -1216,26 +1194,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       await flushMicrotasks();
     });
     expect(bootIn.value).toBe('');
-
-    // 4. EcosystemOpsPanel displays hasActiveLease and cycles leaseToken cleanly on claim -> release
-    await act(async () => {
-      root.render(<EcosystemOpsPanel client={clientB} initialSection="kanban" onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Load Board');
-      await flushMicrotasks();
-    });
-    expect(rootEl.textContent).toContain('lease:active');
-    await act(async () => {
-      clickBtnByText(rootEl, 'Claim');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Release');
-      await flushMicrotasks();
-    });
-    expect(clientB.calls.some((c) => c.method === 'kanban.cards.release' && c.params?.['leaseToken'] === 'lt_once_1')).toBe(true);
 
     await act(async () => { root.unmount(); });
   });

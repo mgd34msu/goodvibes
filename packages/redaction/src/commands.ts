@@ -69,7 +69,7 @@ const STANDS_FOR_VALUE_RE = /^(?:string|strings|str|text|value|word|name|path|fi
 const BLANK_RE = /(?:[ \t]|\\\r?\n|\\\\\\n)*/y;
 const PLAIN_RE = /[^\s"'\\]+/y;
 const COMMAND_END_RE = /[|;]|&(?=[&\s]|$)/y;
-const LIST_STEP_RE =/[ \t\r\n]*,[ \t\r\n]*/y;
+const LIST_STEP_RE = /[ \t\r\n]*,[ \t\r\n]*/y;
 
 function matchEnd(re: RegExp, text: string, at: number): number {
   re.lastIndex = at;

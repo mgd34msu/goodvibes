@@ -6,6 +6,7 @@ import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -109,7 +110,16 @@ export interface MicrosoftGraphListing {
   readonly completeOtherwise: boolean;
 }
 
-export const NEW_TOKEN = 'Connect this calendar again with a new access token.';
+const SIGN_IN_AT = { 'google-oauth': 'Google', 'msgraph-oauth': 'Microsoft' } as const;
+/** What keeps a calendar of Google or Microsoft signed in. */
+export const CONNECT_WITH_TOKENS = 'Sign in again with a refresh token and its client ID: they keep it signed in.';
+
+/** Sends a request in the name of an account. */
+export type SignedRequest = (url: string, init: {
+  readonly method?: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}) => Promise<Response>;
 
 /** The answer to the question what has changed in a calendar since it was read. `mark` is for the next time. */
 export interface SyncNews {
@@ -232,7 +242,7 @@ function ifFeedChanged(version: string | undefined): Record<string, string> {
   return known.includes(' ') ? { 'if-modified-since': time } : {};
 }
 
-const SAFE_CALENDAR_TENANT_ID_RE =/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_CALENDAR_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /**
  * H-17: Validate Microsoft OAuth tenantId path segments before constructing URLs.
@@ -717,11 +727,6 @@ export class CalendarAccountRegistry {
     }
   }
 
-  private combineSignal(timeoutMs: number): AbortSignal {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    return this.disposeSignal ? AbortSignal.any([timeout, this.disposeSignal]) : timeout;
-  }
-
   async resolveFreshAccessToken(
     accountId: string,
     nowMs = Date.now(),
@@ -731,9 +736,22 @@ export class CalendarAccountRegistry {
     if (expectedProvider) {
       this.assertAccountProvider(accountId, expectedProvider);
     }
-    const existing = this.inflightRefresh.get(accountId);
-    if (existing) return existing;
-    const task = this.resolveFreshAccessTokenInner(accountId, nowMs).finally(() => {
+    const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
+    if (unresolvedFields.includes('accessToken')) {
+      throw new Error(`Refused OAuth token use for calendar account "${accountId}": unresolved secret reference for accessToken.`);
+    }
+    const { accessToken, expiresAt } = creds;
+    const canRenew = Boolean(creds.refreshToken && creds.clientId);
+    // Without a known end the token can have run out already. What can't be renewed is tried in any case.
+    if (accessToken && (!canRenew || (expiresAt !== undefined && expiresAt - nowMs > 60_000))) return accessToken;
+    return this.renewAccessToken(accountId, accessToken, nowMs);
+  }
+
+  /** A new access token in place of `spent`. All that need one at the same time share it. */
+  private renewAccessToken(accountId: string, spent: string | undefined, nowMs = Date.now()): Promise<string> {
+    const underWay = this.inflightRefresh.get(accountId);
+    if (underWay) return underWay;
+    const task = this.renewOnce(accountId, spent, nowMs).finally(() => {
       if (this.inflightRefresh.get(accountId) === task) {
         this.inflightRefresh.delete(accountId);
       }
@@ -742,7 +760,38 @@ export class CalendarAccountRegistry {
     return task;
   }
 
-  async publicRequest(
+  /**
+   * Sends requests to Google or Microsoft in the name of an account. An answer of 401 says that the token is not good any
+   * more and that nothing was done: the token is renewed once, and the same is asked again.
+   */
+  async signedIn(accountId: string, provider: 'google-oauth' | 'msgraph-oauth'): Promise<SignedRequest> {
+    let token = await this.resolveFreshAccessToken(accountId, Date.now(), provider);
+    this.assertNotDisposed();
+    return async (url, init) => {
+      const askWith = async (accessToken: string): Promise<Response | null> => {
+        const resp = await this.askUntilSilent(SIGN_IN_AT[provider], url, {
+          ...init, headers: { ...init.headers, authorization: `Bearer ${accessToken}` },
+        });
+        if (resp.status !== 401) return resp;
+        await resp.body?.cancel().catch(() => {});
+        return null;
+      };
+      const used = token;
+      const first = await askWith(used);
+      if (first) return first;
+      token = await this.renewAccessToken(accountId, used);
+      const second = await askWith(token);
+      if (second) return second;
+      throw new CalendarSyncError('refused', `${SIGN_IN_AT[provider]} does not accept the sign-in of this calendar, not even with a new access token. Sign in again.`);
+    };
+  }
+
+  /** Asks Google or Microsoft, for as long as something of the answer still comes. */
+  askUntilSilent(who: string, url: string, init: Parameters<SignedRequest>[1]): Promise<Response> {
+    return requestUntilSilent(who, (signal) => this.publicRequest(url, { ...init, requireHttps: true, signal }), this.disposeSignal);
+  }
+
+  private async publicRequest(
     rawUrl: string,
     init: {
       readonly method?: string | undefined;
@@ -782,25 +831,33 @@ export class CalendarAccountRegistry {
     });
   }
 
-  private async resolveFreshAccessTokenInner(accountId: string, nowMs: number): Promise<string> {
+  private async readOAuthCredentials(accountId: string): Promise<{
+    readonly provider: 'google-oauth' | 'msgraph-oauth';
+    readonly acc: CalendarAccountRecord;
+    readonly creds: CalendarAccountCredentials;
+    readonly unresolvedFields: readonly string[];
+  }> {
     const gen = this.accountGen.get(accountId) ?? 0;
     const acc = this.getAccount(accountId);
     if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
-    if (acc.provider !== 'google-oauth' && acc.provider !== 'msgraph-oauth') {
-      throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${acc.provider}")`);
+    const { provider } = acc;
+    if (provider !== 'google-oauth' && provider !== 'msgraph-oauth') {
+      throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${provider}")`);
     }
     const { credentials: creds, unresolvedFields } = await this.readCredentialsStrictAsync(accountId);
     this.assertNotDisposed();
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
     }
-    if (!creds) throw new CalendarSyncError('refused', 'No access token is stored for this calendar. Connect it again with one.');
-    if (unresolvedFields.includes('accessToken')) {
-      throw new Error(`Refused OAuth token use for calendar account "${accountId}": unresolved secret reference for accessToken.`);
-    }
-    if (creds.accessToken && (creds.expiresAt === undefined || creds.expiresAt - nowMs > 60_000)) {
-      return creds.accessToken;
-    }
+    if (!creds) throw new CalendarSyncError('refused', `No sign-in is stored for this calendar. ${CONNECT_WITH_TOKENS}`);
+    return { provider, acc, creds, unresolvedFields };
+  }
+
+  private async renewOnce(accountId: string, spent: string | undefined, nowMs: number): Promise<string> {
+    const gen = this.accountGen.get(accountId) ?? 0;
+    const { provider, acc, creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
+    // Renewed meanwhile by another request.
+    if (creds.accessToken && creds.accessToken !== spent) return creds.accessToken;
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
@@ -810,8 +867,7 @@ export class CalendarAccountRegistry {
       );
     }
     if (!creds.refreshToken || !creds.clientId) {
-      if (creds.accessToken) return creds.accessToken;
-      throw new CalendarSyncError('refused', 'The access token of this calendar has expired. Connect it again with a new one.');
+      throw new CalendarSyncError('refused', `The access token of ${SIGN_IN_AT[provider]} for this calendar has run out. ${CONNECT_WITH_TOKENS}`);
     }
     let tokenUrl: string;
     if (acc.tokenEndpoint) {
@@ -834,22 +890,18 @@ export class CalendarAccountRegistry {
       client_id: creds.clientId,
     });
     if (creds.clientSecret) form.set('client_secret', creds.clientSecret);
-    const resp = await this.publicRequest(tokenUrl, {
+    const resp = await this.askUntilSilent(SIGN_IN_AT[provider], tokenUrl, {
       method: 'POST',
-      requireHttps: true,
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: this.combineSignal(15_000),
     });
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      const provider = acc.provider === 'google-oauth' ? 'Google' : 'Microsoft';
-      if (resp.status === 400) {
-        // That is how both say that a sign-in was taken back or has run out.
-        throw new CalendarSyncError('refused', `${provider} does not accept the sign-in of this calendar any more. Connect it again.`);
+      if (resp.status === 400 || resp.status === 401) {
+        throw new CalendarSyncError('refused', `${SIGN_IN_AT[provider]} does not accept the refresh token of this calendar, or its client (HTTP ${resp.status}). Sign in again with a new one.`);
       }
-      throw refusedSync(provider, resp.status, 'Connect this calendar again.');
+      throw refusedSync(SIGN_IN_AT[provider], resp.status, CONNECT_WITH_TOKENS);
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'calendar OAuth refresh');
     this.assertNotDisposed();
@@ -937,8 +989,7 @@ export class CalendarAccountRegistry {
   ): Promise<{ readonly ok: boolean }> {
     this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
-    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'google-oauth');
     const mapStatus: Readonly<Record<RsvpStatus, string>> = {
       ACCEPTED: 'accepted',
       DECLINED: 'declined',
@@ -955,11 +1006,7 @@ export class CalendarAccountRegistry {
       `/calendar/v3/calendars/${cal}/events/${encEventId}`,
       'Google Calendar event URL',
     );
-    const getResp = await this.publicRequest(eventUrl, {
-      requireHttps: true,
-      headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
-      signal: this.combineSignal(15_000),
-    });
+    const getResp = await request(eventUrl, { headers: { accept: 'application/json' } });
     this.assertNotDisposed();
     if (!getResp.ok) {
       await getResp.body?.cancel().catch(() => {});
@@ -982,16 +1029,13 @@ export class CalendarAccountRegistry {
     } else {
       existingAttendees.push({ email: safeEmail, responseStatus: mapStatus[status] });
     }
-    const resp = await this.publicRequest(eventUrl, {
+    const resp = await request(eventUrl, {
       method: 'PATCH',
-      requireHttps: true,
       headers: {
-        authorization: `Bearer ${token}`,
         'content-type': 'application/json',
         ...(safeEtag ? { 'If-Match': safeEtag } : {}),
       },
       body: JSON.stringify({ attendees: existingAttendees }),
-      signal: this.combineSignal(15_000),
     });
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
@@ -1001,8 +1045,7 @@ export class CalendarAccountRegistry {
 
   async deleteGoogleEvent(accountId: string, eventId: string, calendarId = 'primary'): Promise<{ readonly deleted: boolean }> {
     this.assertNotDisposed();
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth');
-    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'google-oauth');
     const calRaw = calendarId.trim() || 'primary';
     const safeCal = assertSafeCalendarPathSegment(calRaw, 'Google Calendar calendarId');
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Google Calendar eventId');
@@ -1013,12 +1056,7 @@ export class CalendarAccountRegistry {
       `/calendar/v3/calendars/${cal}/events/${encEventId}`,
       'Google Calendar delete URL',
     );
-    const resp = await this.publicRequest(deleteUrl, {
-      method: 'DELETE',
-      requireHttps: true,
-      headers: { authorization: `Bearer ${token}` },
-      signal: this.combineSignal(15_000),
-    });
+    const resp = await request(deleteUrl, { method: 'DELETE' });
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
     const alreadyGone = resp.status === 404 || resp.status === 410;
@@ -1028,15 +1066,15 @@ export class CalendarAccountRegistry {
 
   /** One Microsoft Graph list, page after page, up to `maxPages`. `complete` when Microsoft had no more to give. */
   private async listGraphPages(
-    token: string,
+    request: SignedRequest,
     firstUrl: string,
     maxPages: number,
   ): Promise<{ readonly items: readonly GraphEventPayload[]; readonly complete: boolean }> {
     const items: GraphEventPayload[] = [];
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
-      const data = await this.readGraphPage(token, url, 'outlook.timezone="UTC"');
-      if (!data) throw refusedSync('Microsoft', 410, NEW_TOKEN);
+      const data = await this.readGraphPage(request, url, 'outlook.timezone="UTC"');
+      if (!data) throw refusedSync('Microsoft', 410, CONNECT_WITH_TOKENS);
       if (!Array.isArray(data.value)) return { items, complete: false };
       items.push(...data.value);
       const next = data['@odata.nextLink'];
@@ -1047,17 +1085,13 @@ export class CalendarAccountRegistry {
   }
 
   /** `null` when Microsoft does not know any more what this address asks for. */
-  private async readGraphPage(token: string, url: string, prefer: string): Promise<GraphPage | null> {
-    const resp = await this.publicRequest(url, {
-      requireHttps: true,
-      headers: { authorization: `Bearer ${token}`, accept: 'application/json', prefer },
-      signal: this.combineSignal(15_000),
-    });
+  private async readGraphPage(request: SignedRequest, url: string, prefer: string): Promise<GraphPage | null> {
+    const resp = await request(url, { headers: { accept: 'application/json', prefer } });
     this.assertNotDisposed();
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       if (resp.status === 410) return null;
-      throw refusedSync('Microsoft', resp.status, NEW_TOKEN);
+      throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
     }
     const page = (await readBoundedJsonStrict(resp, MAX_GRAPH_PAGE_BYTES, 'Microsoft Graph calendar')) as GraphPage;
     this.assertNotDisposed();
@@ -1070,7 +1104,7 @@ export class CalendarAccountRegistry {
    */
   async microsoftGraphNews(accountId: string, mark: string | null, now = Date.now()): Promise<SyncNews> {
     this.assertNotDisposed();
-    const token = await this.resolveFreshAccessToken(accountId, now, 'msgraph-oauth');
+    const request = await this.signedIn(accountId, 'msgraph-oauth');
     const known = readGraphMark(mark);
     const isAsked = known !== undefined && now < known.until;
     const until = isAsked ? known.until : now + GRAPH_CHANGES_MS;
@@ -1080,7 +1114,7 @@ export class CalendarAccountRegistry {
       : `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${isoAt(now - 30 * 86_400_000)}&endDateTime=${isoAt(until + 400 * 86_400_000)}`;
     let isNew = !isAsked;
     for (let count = 0; count < MAX_GRAPH_CHANGES_PAGES; count += 1) {
-      const page = await this.readGraphPage(token, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
+      const page = await this.readGraphPage(request, url, `odata.maxpagesize=${GRAPH_CHANGES_PAGE_SIZE}`);
       if (page === null && isAsked) return this.microsoftGraphNews(accountId, null, now);
       const next = page?.['@odata.nextLink'];
       const last = page?.['@odata.deltaLink'];
@@ -1098,8 +1132,7 @@ export class CalendarAccountRegistry {
    */
   async fetchMicrosoftGraphEvents(accountId: string, limit?: number): Promise<MicrosoftGraphListing> {
     this.assertNotDisposed();
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
-    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'msgraph-oauth');
     const fromMs = Date.now() - 30 * 86_400_000;
     const toMs = Date.now() + 400 * 86_400_000;
     const fields = '$select=id,type,seriesMasterId,subject,start,end,isAllDay,isCancelled,location,bodyPreview,organizer,attendees';
@@ -1107,10 +1140,10 @@ export class CalendarAccountRegistry {
     const viewUrl = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
     const [view, rest] = limit === undefined
       ? await Promise.all([
-          this.listGraphPages(token, viewUrl, MAX_GRAPH_VIEW_PAGES),
-          this.listGraphPages(token, eventsUrl, MAX_GRAPH_EVENTS_PAGES),
+          this.listGraphPages(request, viewUrl, MAX_GRAPH_VIEW_PAGES),
+          this.listGraphPages(request, eventsUrl, MAX_GRAPH_EVENTS_PAGES),
         ])
-      : [{ items: [], complete: false }, await this.listGraphPages(token, eventsUrl, 1)];
+      : [{ items: [], complete: false }, await this.listGraphPages(request, eventsUrl, 1)];
     const mapMsStatus = (s?: string): RsvpStatus => {
       const low = (s ?? '').toLowerCase();
       if (low === 'accepted' || low === 'organizer') return 'ACCEPTED';
@@ -1214,24 +1247,18 @@ export class CalendarAccountRegistry {
     }
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
     const encEventId = encodeURIComponent(safeEventId);
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
-    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'msgraph-oauth');
     const action = status === 'ACCEPTED' ? 'accept' : status === 'DECLINED' ? 'decline' : 'tentativelyAccept';
     const rsvpUrl = assertExactPathname(
       `https://graph.microsoft.com/v1.0/me/events/${encEventId}/${action}`,
       `/v1.0/me/events/${encEventId}/${action}`,
       'Microsoft Graph RSVP URL',
     );
-    const resp = await this.publicRequest(
-      rsvpUrl,
-      {
-        method: 'POST',
-        requireHttps: true,
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ sendResponse: true }),
-        signal: this.combineSignal(15_000),
-      },
-    );
+    const resp = await request(rsvpUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sendResponse: true }),
+    });
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
     if (!resp.ok) throw new Error(`Microsoft Graph RSVP failed: HTTP ${resp.status}`);
@@ -1243,22 +1270,13 @@ export class CalendarAccountRegistry {
     this.assertNotDisposed();
     const safeEventId = assertSafeCalendarPathSegment(eventId, 'Microsoft Graph eventId');
     const encEventId = encodeURIComponent(safeEventId);
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth');
-    this.assertNotDisposed();
+    const request = await this.signedIn(accountId, 'msgraph-oauth');
     const deleteUrl = assertExactPathname(
       `https://graph.microsoft.com/v1.0/me/events/${encEventId}`,
       `/v1.0/me/events/${encEventId}`,
       'Microsoft Graph delete URL',
     );
-    const resp = await this.publicRequest(
-      deleteUrl,
-      {
-        method: 'DELETE',
-        requireHttps: true,
-        headers: { authorization: `Bearer ${token}` },
-        signal: this.combineSignal(15_000),
-      },
-    );
+    const resp = await request(deleteUrl, { method: 'DELETE' });
     await resp.body?.cancel().catch(() => {});
     this.assertNotDisposed();
     const alreadyGone = resp.status === 404 || resp.status === 410;

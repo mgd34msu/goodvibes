@@ -2,11 +2,9 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
-  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readSync,
   realpathSync,
@@ -28,6 +26,7 @@ import {
   compileSafeRegex,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  openInPlace,
   resolvePathThroughSymlinks,
   type SafeRegex,
 } from '@goodvibes/sandbox';
@@ -1199,12 +1198,9 @@ function assertNoSymlinkSegments(baseDir: string, targetPath: string, label: str
   }
 }
 
+/** `filePath` is a real path. */
 function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): string {
-  const openFlags =
-    fsConstants.O_RDONLY
-    | (fsConstants.O_NOFOLLOW ?? 0)
-    | (fsConstants.O_NONBLOCK ?? 0);
-  const fd = openSync(filePath, openFlags);
+  const fd = openInPlace(filePath);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
@@ -2412,7 +2408,7 @@ export function createSkillsModule(
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
-    readonly isNonOwnerCaller?: (() => boolean) | undefined;
+    readonly lacksFullRights?: (() => boolean) | undefined;
     readonly projectRoot?: string | undefined;
     readonly projectRoots?: readonly string[] | undefined;
     readonly getProjectRoots?: (() => readonly string[]) | undefined;
@@ -2423,6 +2419,7 @@ export function createSkillsModule(
     readonly projectOf?: ((sessionId: string) => string | undefined) | undefined;
     /** The project folder meant with a folder the user works in, such as a worktree. */
     readonly projectFor?: ((folder: string) => string) | undefined;
+    readonly onProposalsChanged?: (() => void) | undefined;
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
@@ -2472,7 +2469,8 @@ export function createSkillsModule(
           isNonOwnerSession: options?.isNonOwnerSession,
           isSessionExposed: options?.isSessionExposed,
           isSessionTainted: options?.isSessionTainted,
-          isNonOwnerCaller: options?.isNonOwnerCaller,
+          lacksFullRights: options?.lacksFullRights,
+          onChanged: options?.onProposalsChanged,
         },
       }).dispose;
       ctx.registerRpc({

@@ -635,7 +635,7 @@ export async function handleDaemonManagementCommand(input: {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list|models <program>|install <program>|update <program>]`, parsed.output, out, errOut);
     }
     const [res, setups] = await Promise.all([
-      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {}),
       loadProgramSetups(call).catch(() => []),
     ]);
     const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
@@ -644,7 +644,7 @@ export async function handleDaemonManagementCommand(input: {
     for (const d of res.drivers) {
       const setup = setups.find(({ driverId }) => driverId === d.id);
       const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}\n`);
     }
     if (acpPresets.length > 0) {
       out('\nACP Presets:\n');

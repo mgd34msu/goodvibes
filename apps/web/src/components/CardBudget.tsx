@@ -1,8 +1,9 @@
 /** What was spent with a card today and this month, and all that was bought with it. */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { usePagedList } from '../lib/use-paged-list.ts';
+import { useListReading } from '../lib/readings.ts';
 import { ListEnd } from './ListEnd.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 interface CardPurchase {
   readonly id: string;
@@ -20,22 +21,18 @@ interface BudgetPage {
   readonly total?: number | undefined;
 }
 
-export function CardBudget({ client, profileId, label, onClose, onError }: {
+export function CardBudget({ client, profileId, label, onClose }: {
   readonly client: GoodVibesClient | null;
   readonly profileId: string;
   readonly label: string;
   readonly onClose: () => void;
-  readonly onError: (err: unknown) => void;
 }) {
   const [spent, setSpent] = useState<BudgetPage>();
-  const purchases = usePagedList<CardPurchase>(client, async (c, { limit, offset }) => {
-    const page = await c.call<BudgetPage>('payments.budgetStatus', { profileId, limit, offset });
+  const { list: purchases, reading, load } = useListReading<CardPurchase>(client, client !== null, undefined, async (call, { limit, offset }) => {
+    const page = await call('payments.budgetStatus', { profileId, limit, offset }) as BudgetPage;
     setSpent(page);
     return { items: page.recent, total: page.total ?? page.recent.length };
-  }, onError);
-  useEffect(() => {
-    purchases.reload().catch(onError);
-  }, [client, profileId]);
+  }, true);
 
   return (
     <div className="gv-card">
@@ -43,7 +40,7 @@ export function CardBudget({ client, profileId, label, onClose, onError }: {
         <strong>Budget Status: {label}</strong>
         <button type="button" className="gv-btn" onClick={onClose}>Close</button>
       </div>
-      {!spent && <div className="gv-muted" style={{ fontSize: 12 }} role="status">Loading…</div>}
+      <ReadingLine reading={reading} what="The purchases with this card" onLoad={load} />
       {spent && (
         <div className="gv-muted" style={{ fontSize: 12 }}>
           Daily spent: ${spent.dailySpentUsd.toFixed(2)} · Monthly spent: ${spent.monthlySpentUsd.toFixed(2)}

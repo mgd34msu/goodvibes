@@ -1175,7 +1175,6 @@ async function buildPluginInto(
     writeFileSync(join(stagedDir, BUILT_STYLE_SHEET), css, 'utf8');
   }
   writeFileSync(join(stagedDir, builtEntry), code, 'utf8');
-  const builtEntrySize = Buffer.byteLength(code, 'utf8') + Buffer.byteLength(css ?? '', 'utf8');
 
   if (parsedManifestObj) {
     const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj, main: builtEntry };

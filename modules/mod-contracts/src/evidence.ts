@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, read } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
-import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, assertWithinWorkspace, openInPlace } from '@goodvibes/sandbox';
 
 export type ContractStakes = 'high' | 'critical';
 
@@ -190,10 +191,9 @@ export interface WorkspaceArtifactProof {
   readonly reason?: string | undefined;
 }
 
-export const MAX_PROOF_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_PROOF_PATHS = 200;
-const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
+const PIECE = 1024 * 1024;
+const readPiece = promisify(read);
 
 function toCanonicalWorkspaceRelPath(canonicalRoot: string, absPath: string): string {
   const rel = relative(canonicalRoot, absPath);
@@ -203,16 +203,17 @@ function toCanonicalWorkspaceRelPath(canonicalRoot: string, absPath: string): st
 /**
  * Host-side execution proof artifact verifier:
  * - Confines every claimed file strictly inside `workspaceRoot` (`assertSafeWorkspaceDir` + `assertWithinWorkspace`).
- * - Opens with `O_NOFOLLOW | O_NONBLOCK` to block symlink races and FIFO hangs, re-verifies containment
- *   after `openSync` and after hashing, and verifies regular file identity via `bigint` `fstatSync` + `lstatSync`.
+ * - Opens with `openInPlace` to block symlink races and FIFO hangs, re-verifies containment after opening
+ *   and after hashing, and verifies regular file identity via `bigint` `fstatSync` + `lstatSync`.
  * - Canonicalizes all artifact paths and `expectedDigests` keys to workspace-relative POSIX paths and fails
  *   closed if any required key in `expectedDigests` was unreferenced or mismatched.
+ * - Reads the files in pieces, so that others go on meanwhile and a file can have any size.
  */
-export function verifyWorkspaceArtifacts(
+export async function verifyWorkspaceArtifacts(
   workspaceRoot: string,
   relPaths: readonly string[],
   expectedDigests?: Readonly<Record<string, string>>,
-): WorkspaceArtifactProof {
+): Promise<WorkspaceArtifactProof> {
   if (relPaths.length === 0) {
     return {
       verified: false,
@@ -323,7 +324,7 @@ export function verifyWorkspaceArtifacts(
 
   const artifacts: AttestedArtifact[] = [];
   const verifiedCanonicalPaths = new Set<string>();
-  const maxProofBytesBigInt = BigInt(MAX_PROOF_FILE_BYTES);
+  const piece = Buffer.allocUnsafe(PIECE);
   for (const rawPath of relPaths) {
     const lexicalPath = toRootRelativeLexical(rawPath);
     let absPath: string;
@@ -361,18 +362,10 @@ export function verifyWorkspaceArtifacts(
     if (verifiedCanonicalPaths.has(preCanonicalRelPath)) {
       continue;
     }
-    if (preStat.size > maxProofBytesBigInt) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'artifact-too-large',
-        reason: `Artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes: ${rawPath}`,
-      };
-    }
 
     let fd = -1;
     try {
-      fd = openSync(lexicalPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
+      fd = openInPlace(lexicalPath);
       const fdStat = fstatSync(fd, { bigint: true });
       if (!fdStat.isFile() || fdStat.ino !== preStat.ino || fdStat.dev !== preStat.dev) {
         return {
@@ -380,14 +373,6 @@ export function verifyWorkspaceArtifacts(
           artifacts,
           failureCode: 'toctou-inode-mismatch',
           reason: `File identity changed during open: ${rawPath}`,
-        };
-      }
-      if (fdStat.size > maxProofBytesBigInt) {
-        return {
-          verified: false,
-          artifacts,
-          failureCode: 'artifact-too-large',
-          reason: `Artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes: ${rawPath}`,
         };
       }
       let postOpenAbsPath: string;
@@ -410,21 +395,13 @@ export function verifyWorkspaceArtifacts(
         };
       }
       const hasher = createHash('sha256');
-      const buf = Buffer.alloc(64 * 1024);
       let totalRead = 0;
-      while (true) {
-        const n = readSync(fd, buf, 0, buf.length, null);
-        if (n <= 0) break;
-        totalRead += n;
-        if (totalRead > MAX_PROOF_FILE_BYTES) {
-          return {
-            verified: false,
-            artifacts,
-            failureCode: 'artifact-too-large',
-            reason: `Artifact grew beyond max proof size while hashing: ${rawPath}`,
-          };
-        }
-        hasher.update(buf.subarray(0, n));
+      // One that grows meanwhile has changed, which shows below. It isn't followed to its end, which may never come.
+      while (totalRead <= fdStat.size) {
+        const { bytesRead } = await readPiece(fd, piece, 0, PIECE, totalRead);
+        if (bytesRead === 0) break;
+        totalRead += bytesRead;
+        hasher.update(piece.subarray(0, bytesRead));
       }
       let postReadAbsPath: string;
       try {

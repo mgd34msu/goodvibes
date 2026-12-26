@@ -1,5 +1,5 @@
 /** Messages of the channels that wait for the user: those that did not arrive or came in a backup, and what unknown senders wrote to a Telegram bot. */
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   decideHeldMessage,
   heldMessages,
@@ -11,12 +11,12 @@ import {
   type UndeliveredMessage,
   type WaitingMessages,
 } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { isRead, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { usePagedList, type PagedList } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const TEXT_CHARS = 160;
 
@@ -31,43 +31,31 @@ interface PanelProps {
 
 const callOf = (client: GoodVibesClient): ProgramRpcCall => (method, params, options) => client.call(method, params, options);
 
+type Waiting<T extends { readonly id: string }> = ReturnType<typeof useListReading<T>>;
+
 function useWaiting<T extends { readonly id: string }>(
   { client, isConnected, changes }: PanelProps,
   read: (call: ProgramRpcCall, page: { readonly limit: number; readonly offset: number }) => Promise<WaitingMessages<T>>,
-  onError: (err: unknown) => void,
-): Waiting<T> & { readonly refresh: () => void } {
-  const [last, setLast] = useState<{ readonly from: GoodVibesClient; readonly problem?: string }>();
-  const list = usePagedList<T>(client, (c, { limit, offset }) => read(callOf(c), { limit, offset }), onError);
-  const refresh = (): void => {
-    if (!client) return;
-    list.reload().then((isShown) => { if (isShown) setLast({ from: client }); }, (err: unknown) => setLast({ from: client, problem: errMsg(err) }));
-  };
-  useEffect(() => {
-    if (isConnected) refresh();
-  }, [client, isConnected, changes]);
-  const isRead = last !== undefined && last.from === client;
-  return { list, isRead: isRead && last.problem === undefined, problem: isRead ? last.problem : undefined, refresh };
+): Waiting<T> {
+  return useListReading<T>(client, isConnected, changes, (call, { limit, offset }) => read(call, { limit, offset }));
 }
 
-interface Waiting<T> {
-  readonly list: PagedList<T>;
-  readonly isRead: boolean;
-  /** Why the messages could not be loaded. */
-  readonly problem: string | undefined;
-}
-
-function WaitingList<T extends { readonly id: string }>({ waiting: { list, isRead, problem }, whenNone, children }: {
+function WaitingList<T extends { readonly id: string }>({ waiting: { list, reading, load }, whenNone, children }: {
   readonly waiting: Waiting<T>;
   readonly whenNone: string;
   readonly children: (item: T) => ReactNode;
 }) {
-  if (problem !== undefined) return <div role="alert" style={{ fontSize: 12 }}>The messages could not be loaded: {problem}</div>;
-  if (!isRead || list.total === 0) return <div className="gv-muted" style={{ fontSize: 12 }}>{isRead ? whenNone : 'Loading…'}</div>;
   return (
-    <div className="gv-long-list" style={{ maxHeight: 420 }}>
-      {list.items.map(children)}
-      <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
-    </div>
+    <>
+      <ReadingLine reading={reading} what="The messages" onLoad={load} />
+      {isRead(reading) && list.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>{whenNone}</div>}
+      {list.total > 0 && (
+        <div className="gv-long-list" style={{ maxHeight: 420 }}>
+          {list.items.map(children)}
+          <ListEnd shown={list.items.length} hasMore={list.hasMore} onMore={list.loadMore} />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -75,11 +63,11 @@ type Decision = 'approved' | 'denied';
 
 function useHeldMessages(props: PanelProps, isFromBackup: boolean, doneText: (message: HeldMessage, decision: Decision) => string) {
   const { client, onNotify } = props;
-  const { run, tellError } = useClientCalls(client, onNotify);
-  const waiting = useWaiting<HeldMessage>(props, (call, page) => heldMessages(call, page, { isFromBackup }), tellError);
+  const { run } = useClientCalls(client, onNotify);
+  const waiting = useWaiting<HeldMessage>(props, (call, page) => heldMessages(call, page, { isFromBackup }));
   const decide = (message: HeldMessage, decision: Decision): void => {
-    void run((c) => decideHeldMessage(callOf(c), message.id, decision), async () => {
-      await waiting.list.reload();
+    void run((c) => decideHeldMessage(callOf(c), message.id, decision), () => {
+      waiting.load({ isChanged: true });
       onNotify(doneText(message, decision), 'success');
     });
   };
@@ -91,11 +79,11 @@ export function MessagesOfBackup(props: PanelProps) {
   const { channelName } = props;
   const { waiting, decide } = useHeldMessages(props, true, ({ channelId }, decision) =>
     decision === 'approved' ? `The agent answers in ${channelName(channelId)}` : 'The message was removed');
-  const { list, isRead } = waiting;
-  if (!isRead || list.total === 0) return null;
+  const { list, reading } = waiting;
+  if (!reading || reading.isOff || (isRead(reading) && list.total === 0)) return null;
   return (
     <div className="gv-card" data-testid="unanswered-messages-panel">
-      <strong>Messages Without an Answer ({list.total})</strong>
+      <strong>Messages Without an Answer{reading.isShown ? ` (${list.total})` : ''}</strong>
       <div className="gv-muted" style={{ fontSize: 12 }}>
         The agent had not begun with them when the backup was made. They may have been answered since, so it does not begin by itself.
       </div>
@@ -120,12 +108,12 @@ export function UnknownSenderMessages(props: PanelProps & { readonly children?: 
   const { channelName, children } = props;
   const { waiting, decide } = useHeldMessages(props, false, ({ sender }, decision) =>
     `${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${sender}`);
-  const { list, isRead, refresh } = waiting;
+  const { list, reading, load } = waiting;
   return (
     <div className="gv-card" data-testid="telegram-quarantine-panel">
       <div className="gv-row-between">
-        <strong>Telegram Unknown-Sender Quarantine{isRead ? ` (${list.total} pending)` : ''}</strong>
-        <button type="button" className="gv-btn" onClick={refresh}>Refresh</button>
+        <strong>Telegram Unknown-Sender Quarantine{reading?.isShown ? ` (${list.total} pending)` : ''}</strong>
+        <button type="button" className="gv-btn" onClick={() => load()}>Refresh</button>
       </div>
       {children}
       <WaitingList waiting={waiting} whenNone="No quarantined Telegram messages awaiting review.">
@@ -149,9 +137,9 @@ export function UnknownSenderMessages(props: PanelProps & { readonly children?: 
 export function UndeliveredMessages(props: PanelProps) {
   const { client, channelName, onNotify } = props;
   const [toNewAddress, setToNewAddress] = useState<UndeliveredMessage>();
-  const { run, tellError } = useClientCalls(client, onNotify, () => setToNewAddress(undefined));
-  const waiting = useWaiting<UndeliveredMessage>(props, (call, page) => undeliveredMessages(call, page), tellError);
-  const { list, isRead, refresh } = waiting;
+  const { run } = useClientCalls(client, onNotify, () => setToNewAddress(undefined));
+  const waiting = useWaiting<UndeliveredMessage>(props, (call, page) => undeliveredMessages(call, page));
+  const { list, reading, load } = waiting;
   const sendAgain = (message: UndeliveredMessage, isToNewAddress = false): void => {
     void run((c) => sendMessageAgain(callOf(c), message.id, isToNewAddress), (isSent) => {
       if (!isSent) {
@@ -159,13 +147,13 @@ export function UndeliveredMessages(props: PanelProps) {
         return;
       }
       onNotify(`Sent to ${channelName(message.channelId)}`, 'success');
-    }).finally(refresh);
+    }).finally(() => load({ isChanged: true }));
   };
   return (
     <div className="gv-card" data-testid="channel-dlq-panel">
       <div className="gv-row-between">
-        <strong>Messages That Did Not Arrive{isRead ? ` (${list.total})` : ''}</strong>
-        <button type="button" className="gv-btn" onClick={refresh}>Refresh</button>
+        <strong>Messages That Did Not Arrive{reading?.isShown ? ` (${list.total})` : ''}</strong>
+        <button type="button" className="gv-btn" onClick={() => load()}>Refresh</button>
       </div>
       <WaitingList waiting={waiting} whenNone="Every message arrived.">
         {(message) => (

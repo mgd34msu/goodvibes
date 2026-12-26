@@ -4,9 +4,9 @@ import { LIMITS } from './limits-table.ts';
 
 /**
  * Why a judgment call failed. Every kind but `aborted` means the decision
- * model gave no usable answer, and the decision takes its declared fallback
- * (`isDecisionModelFailure`, port/model-failure.ts). Configured failover
- * exhausts after one finite chain, including a single configured target.
+ * model gave no usable answer, and the decision takes its declared fallback.
+ * Configured failover exhausts after one finite chain, including a single
+ * configured target.
  */
 export type JudgmentErrorKind =
   /** The request broke a documented limit and was never sent. */

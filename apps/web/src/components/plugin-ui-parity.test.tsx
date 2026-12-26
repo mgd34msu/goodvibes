@@ -1149,15 +1149,12 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       await flushMicrotasks();
     });
 
-    // Initial load called plugins.status, plugins.bundles.list, plugins.trust.list via callWithStepUp
+    // What loads by itself never asks for the passkey.
     const readMethods = client.calls.map((c) => c.method);
     expect(readMethods).toContain('plugins.status');
     expect(readMethods).toContain('plugins.bundles.list');
     expect(readMethods).toContain('plugins.trust.list');
-    const stepUpMethods = stepUpCalls.map((c) => c.method);
-    expect(stepUpMethods).toContain('plugins.status');
-    expect(stepUpMethods).toContain('plugins.bundles.list');
-    expect(stepUpMethods).toContain('plugins.trust.list');
+    expect(stepUpCalls).toEqual([]);
 
     // 1. Verify plugin -> calls plugins.verify via callWithStepUp
     const verifyBtn = rootEl.querySelector('[data-plugin-verify="demo-plug"]');

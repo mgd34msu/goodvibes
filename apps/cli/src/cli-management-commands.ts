@@ -57,7 +57,7 @@ import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, typ
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
-import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { detectWhatConfines, endSignals, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
@@ -1555,9 +1555,7 @@ export async function handleAcpCommand(input: {
         if (drainStarted) return;
         drainStarted = true;
         acpShuttingDown = true;
-        process.off('SIGINT', onSig);
-        process.off('SIGTERM', onSig);
-        process.off('SIGHUP', onSig);
+        for (const signal of endSignals()) process.off(signal, onSig);
         abortActiveTurns();
         const shutdownDrain = host.dispose().catch(() => {}).then(() => Promise.allSettled([...inflightLines]));
         const shutdownTimeout = new Promise<void>((r) => {
@@ -1567,9 +1565,7 @@ export async function handleAcpCommand(input: {
         void Promise.race([shutdownDrain, shutdownTimeout]).finally(resolveAcp);
       },
     });
-    process.on('SIGINT', onSig);
-    process.on('SIGTERM', onSig);
-    process.on('SIGHUP', onSig);
+    for (const signal of endSignals()) process.on(signal, onSig);
   });
   return 0;
   } finally {

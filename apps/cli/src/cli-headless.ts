@@ -24,6 +24,7 @@ import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
+import { endSignals } from '@goodvibes/sandbox/program-end';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -816,9 +817,7 @@ export async function executeHeadlessRun(
       settled = true;
       if (timer) { clearTimeout(timer); timer = null; }
       if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
-      process.off('SIGHUP', onSignal);
+      for (const signal of endSignals()) process.off(signal, onSignal);
       unsub();
       unsubState();
       if (intakeMeta && !keepIntakeForRecovery && intakeRecord) {
@@ -1127,9 +1126,7 @@ export async function executeHeadlessRun(
       }, true);
     };
 
-    process.on('SIGINT', onSignal);
-    process.on('SIGTERM', onSignal);
-    process.on('SIGHUP', onSignal);
+    for (const signal of endSignals()) process.on(signal, onSignal);
 
     const unsubState = client.subscribeState((st) => {
       if (st.connection === 'disconnected' && !settled && !cancelling) {

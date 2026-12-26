@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
-import { endProgram } from '@goodvibes/sandbox';
+import { endProgram, endSignals } from '@goodvibes/sandbox';
 import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
@@ -171,6 +171,5 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
     })();
     return shutdownPromise;
   };
-  process.on('SIGINT', () => { void shutdown(); });
-  process.on('SIGTERM', () => { void shutdown(); });
+  for (const signal of endSignals()) process.on(signal, () => { void shutdown(); });
 }

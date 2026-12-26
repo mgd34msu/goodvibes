@@ -1,11 +1,10 @@
 import { setTimeout as pause } from 'node:timers/promises';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from '@goodvibes/kernel/home-lock';
+import { endSignals } from '@goodvibes/sandbox/program-end';
 
 const LOOK_MS = 1_000;
 /** After a try that found no room on the disk, the next one comes after so many times as long as that has taken. */
 export const REST_AFTER_TRY = 10;
-
-const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
 
 /** For a service that can't start yet: has the data folder meanwhile, so that everybody who waits for it is told `why`. */
 export async function holdUntil(dataDir: string, why: string, isOver: () => boolean): Promise<void> {
@@ -17,7 +16,7 @@ export async function holdUntil(dataDir: string, why: string, isOver: () => bool
     // Someone else has it, or there is no room for the lock either. Whoever needs it next says so.
   }
   const letGo = (): void => {
-    for (const signal of SIGNALS) process.off(signal, endWithIt);
+    for (const signal of endSignals()) process.off(signal, endWithIt);
     lock?.release();
   };
   /** It says why nothing happens, so it must not stay behind. */
@@ -25,7 +24,7 @@ export async function holdUntil(dataDir: string, why: string, isOver: () => bool
     letGo();
     if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
   };
-  for (const signal of SIGNALS) process.on(signal, endWithIt);
+  for (const signal of endSignals()) process.on(signal, endWithIt);
   do await pause(LOOK_MS); while (!isOver());
   letGo();
 }

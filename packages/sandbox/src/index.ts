@@ -52,7 +52,7 @@ export { fetchPublicFile } from './public-file.ts';
 export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
-export { endProgram, endWithout } from './program-end.ts';
+export { endProgram, endSignals, endWithout } from './program-end.ts';
 export { terminalLine, type TerminalLine } from './terminal-line.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';

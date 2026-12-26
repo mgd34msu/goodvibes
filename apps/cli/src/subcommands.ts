@@ -19,7 +19,7 @@ import {
   type ProjectRecord,
   type WorkflowUse,
 } from '@goodvibes/contracts';
-import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
+import { endSignals, removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
 import {
   dropUnreadEntry,
@@ -631,9 +631,7 @@ export async function handleExtendedSubcommand(input: {
         setupAborted = true;
         closeAccessibleReader?.();
       };
-      process.once('SIGINT', onSetupAbort);
-      process.once('SIGTERM', onSetupAbort);
-      process.once('SIGHUP', onSetupAbort);
+      for (const signal of endSignals()) process.once(signal, onSetupAbort);
       if (effectiveAccessible && !pickerImpl) {
         const queuedLines: string[] = [];
         let pendingResolver: ((line: string | null) => void) | null = null;
@@ -723,9 +721,7 @@ export async function handleExtendedSubcommand(input: {
           }
         }
       } finally {
-        process.off('SIGINT', onSetupAbort);
-        process.off('SIGTERM', onSetupAbort);
-        process.off('SIGHUP', onSetupAbort);
+        for (const signal of endSignals()) process.off(signal, onSetupAbort);
         if (sharedSetupRl) {
           try { sharedSetupRl.close(); } catch { /* ignore */ }
         }
@@ -981,9 +977,7 @@ export async function handleExtendedSubcommand(input: {
         }
       });
       const onSig = (): void => { finishWait(130, 'Interrupted while waiting on fleet node'); };
-      process.on('SIGINT', onSig);
-      process.on('SIGTERM', onSig);
-      process.on('SIGHUP', onSig);
+      for (const signal of endSignals()) process.on(signal, onSig);
       const timer = timeoutMs && timeoutMs > 0
         ? setTimeout(() => finishWait(124, `Timed out waiting on fleet node ${prefix}`), timeoutMs)
         : null;
@@ -1022,9 +1016,7 @@ export async function handleExtendedSubcommand(input: {
         return 0;
       } finally {
         if (timer) clearTimeout(timer);
-        process.off('SIGINT', onSig);
-        process.off('SIGTERM', onSig);
-        process.off('SIGHUP', onSig);
+        for (const signal of endSignals()) process.off(signal, onSig);
         unsubEvents();
         unsubState();
       }
@@ -1081,9 +1073,7 @@ export async function handleExtendedSubcommand(input: {
           if (debounceTimer) clearTimeout(debounceTimer);
           unsub();
           unsubState();
-          process.off('SIGINT', finishWatch);
-          process.off('SIGTERM', finishWatch);
-          process.off('SIGHUP', finishWatch);
+          for (const signal of endSignals()) process.off(signal, finishWatch);
           resolveWatch();
         };
         const runRefresh = (): void => {
@@ -1126,9 +1116,7 @@ export async function handleExtendedSubcommand(input: {
         const unsubState = client.subscribeState((st) => {
           if (st.connection === 'disconnected') finishWatch();
         });
-        process.on('SIGINT', finishWatch);
-        process.on('SIGTERM', finishWatch);
-        process.on('SIGHUP', finishWatch);
+        for (const signal of endSignals()) process.on(signal, finishWatch);
         if (timeoutMs && timeoutMs > 0) {
           timer = setTimeout(finishWatch, timeoutMs);
         }

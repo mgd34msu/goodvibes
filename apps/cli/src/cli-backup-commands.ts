@@ -20,6 +20,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   createContainedKeychainRunner,
+  endSignals,
   freeSpaceIn,
   isCloudMetadataHost,
   proxyTo,
@@ -337,15 +338,14 @@ async function stoppable<T>(
   const controller = new AbortController();
   const progress = progressLine(write);
   const stop = (): void => controller.abort(new StoppedError('Stopped before it was finished. Nothing half done is left.'));
-  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
-  for (const name of signals) process.on(name, stop);
+  for (const name of endSignals()) process.on(name, stop);
   try {
     return await work(controller.signal, progress.show);
   } catch (err) {
     throw controller.signal.aborted ? controller.signal.reason : err;
   } finally {
     progress.end();
-    for (const name of signals) process.off(name, stop);
+    for (const name of endSignals()) process.off(name, stop);
   }
 }
 

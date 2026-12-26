@@ -2,13 +2,15 @@ import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { firstChars } from '@goodvibes/contracts';
+import { firstChars, readableErrorBody, refusal } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  readFittingText,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -26,6 +28,7 @@ import { ProviderHttpError } from './retry.ts';
 
 export type CloudAuthFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/** Ends when nothing comes any more, or with `init.signal`. */
 async function fetchPinnedDestination(
   dest: ResolvedDestination,
   fetchFn: CloudAuthFetchLike,
@@ -40,26 +43,38 @@ async function fetchPinnedDestination(
 ): Promise<Response> {
   const url = targetUrl ?? dest.url;
   const redirectMode = init.redirect ?? 'error';
-  if (fetchFn === fetch && dest.addresses.length > 0) {
-    const resp = await pinnedHttpRequestAnyAddress(url, dest.addresses, {
-      method: init.method ?? 'GET',
-      headers: init.headers,
-      body: init.body,
-      signal: init.signal,
-    });
-    if (redirectMode === 'error' && resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Unexpected redirect (HTTP ${resp.status}) from ${url.origin}`);
+  return requestUntilSilent(url.host, async (signal) => {
+    if (fetchFn === fetch && dest.addresses.length > 0) {
+      const resp = await pinnedHttpRequestAnyAddress(url, dest.addresses, {
+        method: init.method ?? 'GET',
+        headers: init.headers,
+        body: init.body,
+        signal,
+      });
+      if (redirectMode === 'error' && resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(`Unexpected redirect (HTTP ${resp.status}) from ${url.origin}`);
+      }
+      return resp;
     }
-    return resp;
-  }
-  return fetchFn(url.toString(), {
-    method: init.method ?? 'GET',
-    redirect: redirectMode,
-    ...(init.headers !== undefined ? { headers: init.headers } : {}),
-    ...(init.body !== undefined ? { body: init.body } : {}),
-    ...(init.signal !== undefined ? { signal: init.signal } : {}),
-  });
+    return fetchFn(url.toString(), {
+      method: init.method ?? 'GET',
+      redirect: redirectMode,
+      ...(init.headers !== undefined ? { headers: init.headers } : {}),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      signal,
+    });
+  }, init.signal);
+}
+
+/** What a cloud answers when it is asked for its models. */
+async function readModelList(who: string, resp: Response): Promise<Record<string, unknown>> {
+  const text = await readFittingText(resp, `The list of models of ${who}`);
+  if (!resp.ok) throw new ProviderHttpError(refusal(who, resp.status, readableErrorBody(text)).message, { statusCode: resp.status });
+  let listed: Record<string, unknown> | null = null;
+  try { listed = asRecord(JSON.parse(text)); } catch { /* a page, or nothing at all */ }
+  if (!listed) throw new ProviderHttpError(`${who} answers, but not with a list of models`, { statusCode: 502 });
+  return listed;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -261,11 +276,6 @@ function extractReleaseDateScore(id: string): number {
   return m?.[1] ? Number(m[1]) : 0;
 }
 
-function combineTimeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
-
 function createAbortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
   if (reason instanceof Error) return reason;
@@ -341,17 +351,9 @@ export async function listBedrockModels(options: {
     method: 'GET',
     headers: authHeadersFor(fmUrl),
     redirect: 'manual',
-    signal: combineTimeoutSignal(15_000, options.signal),
+    signal: options.signal,
   }, new URL(fmUrl));
-  if (!fmRes.ok) {
-    await fmRes.body?.cancel().catch(() => {});
-    throw new ProviderHttpError(`Bedrock foundation-models returned HTTP ${fmRes.status}`, { statusCode: fmRes.status });
-  }
-  const fmRaw = await readBoundedJsonStrict(fmRes, 16 * 1024 * 1024, 'Bedrock foundation-models');
-  const fmJson = asRecord(fmRaw);
-  if (!fmJson) {
-    throw new ProviderHttpError('Bedrock foundation-models returned a non-object JSON response', { statusCode: 502 });
-  }
+  const fmJson = await readModelList('Amazon Bedrock', fmRes);
   const summariesRaw = fmJson['modelSummaries'];
   if (summariesRaw !== undefined && !Array.isArray(summariesRaw)) {
     throw new ProviderHttpError('Bedrock foundation-models returned a non-array modelSummaries field', { statusCode: 502 });
@@ -403,37 +405,28 @@ export async function listBedrockModels(options: {
       method: 'GET',
       headers: authHeadersFor(ipUrl),
       redirect: 'manual',
-      signal: combineTimeoutSignal(15_000, options.signal),
+      signal: options.signal,
     }, new URL(ipUrl));
-    if (ipRes.ok) {
-      const ipRaw = await readBoundedJsonStrict(ipRes, 16 * 1024 * 1024, 'Bedrock inference-profiles');
-      const ipJson = asRecord(ipRaw);
-      if (!ipJson) {
-        throw new ProviderHttpError('Bedrock inference-profiles returned a non-object JSON response', { statusCode: 502 });
-      }
-      const profilesRaw = ipJson['inferenceProfileSummaries'];
-      if (Array.isArray(profilesRaw)) {
-        for (const rawProf of profilesRaw) {
-          const prof = asRecord(rawProf);
-          if (!prof) continue;
-          const inferenceProfileId = typeof prof['inferenceProfileId'] === 'string' ? prof['inferenceProfileId'] : '';
-          const status = typeof prof['status'] === 'string' ? prof['status'] : '';
-          if (!inferenceProfileId || (status && status !== 'ACTIVE')) continue;
-          const modelsArr = Array.isArray(prof['models']) ? prof['models'] : [];
-          const servesActive = modelsArr.some((rawModel) => {
-            const m = asRecord(rawModel);
-            const arn = typeof m?.['modelArn'] === 'string' ? m['modelArn'] : '';
-            const idx = arn.indexOf('foundation-model/');
-            const fmId = idx >= 0 ? arn.slice(idx + 'foundation-model/'.length) : arn;
-            return activeFoundationIds.has(fmId);
-          });
-          if (servesActive) {
-            registerCandidate(inferenceProfileId);
-          }
+    const profilesRaw = (await readModelList('Amazon Bedrock', ipRes))['inferenceProfileSummaries'];
+    if (Array.isArray(profilesRaw)) {
+      for (const rawProf of profilesRaw) {
+        const prof = asRecord(rawProf);
+        if (!prof) continue;
+        const inferenceProfileId = typeof prof['inferenceProfileId'] === 'string' ? prof['inferenceProfileId'] : '';
+        const status = typeof prof['status'] === 'string' ? prof['status'] : '';
+        if (!inferenceProfileId || (status && status !== 'ACTIVE')) continue;
+        const modelsArr = Array.isArray(prof['models']) ? prof['models'] : [];
+        const servesActive = modelsArr.some((rawModel) => {
+          const m = asRecord(rawModel);
+          const arn = typeof m?.['modelArn'] === 'string' ? m['modelArn'] : '';
+          const idx = arn.indexOf('foundation-model/');
+          const fmId = idx >= 0 ? arn.slice(idx + 'foundation-model/'.length) : arn;
+          return activeFoundationIds.has(fmId);
+        });
+        if (servesActive) {
+          registerCandidate(inferenceProfileId);
         }
       }
-    } else {
-      await ipRes.body?.cancel().catch(() => {});
     }
   } catch (err) {
     if (options.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -718,7 +711,6 @@ export class GoogleVertexAuthManager {
     const res = await fetchPinnedDestination(tokenDest, fetchFn, {
       method: 'POST',
       redirect: 'error',
-      signal: AbortSignal.timeout(15_000),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
     });
@@ -805,17 +797,9 @@ export async function listVertexAnthropicModels(options: {
       ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
     },
     redirect: 'manual',
-    signal: combineTimeoutSignal(15_000, options.signal),
+    signal: options.signal,
   }, new URL(`${baseUrl}/publishers/anthropic/models`));
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new ProviderHttpError(`Vertex model listing returned HTTP ${res.status}`, { statusCode: res.status });
-  }
-  const rawJson = await readBoundedJsonStrict(res, 8 * 1024 * 1024, 'Vertex models');
-  const json = asRecord(rawJson);
-  if (!json) {
-    throw new ProviderHttpError('Vertex model listing returned a non-object JSON response', { statusCode: 502 });
-  }
+  const json = await readModelList('Google Cloud', res);
   const publisherModels = json['publisherModels'];
   if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
     throw new ProviderHttpError('Vertex model listing returned a non-array publisherModels field', { statusCode: 502 });
@@ -942,7 +926,6 @@ export async function exchangeOpenAiCodexAuthCode(input: {
   const res = await fetchPinnedDestination(tokenDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: form.toString(),
   });
@@ -1212,7 +1195,6 @@ export class OpenAiCodexAuthManager {
       res = await fetchPinnedDestination(tokenDest, fetchFn, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
         body: form.toString(),
       });
@@ -1487,7 +1469,6 @@ export class GitHubCopilotSessionManager {
       method: 'GET',
       headers: commonHeaders,
       redirect: 'manual',
-      signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) {
       const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'Copilot session exchange');
@@ -1538,7 +1519,6 @@ export class GitHubCopilotSessionManager {
         method: 'GET',
         headers: commonHeaders,
         redirect: 'manual',
-        signal: AbortSignal.timeout(15_000),
       });
       if (!acctRes.ok) {
         await acctRes.body?.cancel().catch(() => {});
@@ -1598,7 +1578,7 @@ export async function startCopilotDeviceAuth(options?: {
   const res = await fetchPinnedDestination(deviceDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
-    signal: combineTimeoutSignal(15_000, options?.signal),
+    signal: options?.signal,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -1660,7 +1640,7 @@ export async function pollCopilotDeviceAuth(input: {
   const res = await fetchPinnedDestination(tokenDest, fetchFn, {
     method: 'POST',
     redirect: 'error',
-    signal: combineTimeoutSignal(15_000, input.signal),
+    signal: input.signal,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',

@@ -370,12 +370,15 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
         ],
         discoverProviderModels: async () => {
           discoverCalls += 1;
-          return mode === 'offline' ? defaultOpenAi : richOpenAi;
+          if (mode === 'offline') throw new Error('api.openai.com refused the connection.');
+          return richOpenAi;
         },
       });
 
-      await svc.refresh({ includeModelsDev: false, force: false });
+      const first = await svc.refresh({ includeModelsDev: false, force: false });
       expect(discoverCalls).toBe(1);
+      expect(first.models.some((m) => m.id === 'openai/o3')).toBe(true);
+      expect(first.reports.find(({ providerId }) => providerId === 'openai')).toMatchObject({ source: 'builtin', error: 'api.openai.com refused the connection.' });
 
       mode = 'rich';
       const recovered = await svc.refresh({ includeModelsDev: false, force: false });
@@ -532,7 +535,7 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
         },
       }),
     );
-    expect(brCalls).toBe(2);
+    expect(brCalls).toBe(1);
 
     // L-17: OpenAiCodexAuthManager clears revoked this.current on session-dead (401)
     let nowMs = 1_000_000;

@@ -36,7 +36,7 @@ import {
 } from './shell-ast/option-flag-specs.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 
@@ -707,7 +707,7 @@ export function expandTargetPathsWithRealpath(
         const norm = normalizeCandidatePath(p, baseDir, homeDir);
         if (!norm) continue;
         out.add(norm);
-        out.add(resolvePathThroughSymlinks(norm));
+        out.add(realPathOf(norm));
         const trimmedP = p.trim().replace(/^["']|["']$/g, '');
         if (trimmedP && !/^file:\/\//i.test(trimmedP) && !trimmedP.startsWith('~') && !trimmedP.startsWith('$HOME') && !trimmedP.startsWith('${HOME}')) {
           out.add(resolvePathFollowSymlinks(baseDir, trimmedP));
@@ -748,7 +748,7 @@ export function expandCommandPathsForSensitiveCheck(
         if (!norm) continue;
         out.add(norm);
         try {
-          out.add(resolvePathThroughSymlinks(norm));
+          out.add(realPathOf(norm));
           const trimmedV = variant.trim().replace(/^["']|["']$/g, '');
           if (trimmedV && !/^file:\/\//i.test(trimmedV) && !trimmedV.startsWith('~') && !trimmedV.startsWith('$HOME') && !trimmedV.startsWith('${HOME}')) {
             out.add(resolvePathFollowSymlinks(cwd, trimmedV));

@@ -2,6 +2,8 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  // The page finds its files next to it, so that it also opens under an address with a path.
+  base: './',
   plugins: [react()],
   server: {
     host: '127.0.0.1',

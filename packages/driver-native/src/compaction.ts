@@ -2206,6 +2206,13 @@ export class CompactionManager {
     return entry;
   }
 
+  removeContextEdit(editId: string): void {
+    const at = this._contextEdits.findIndex((edit) => edit.editId === editId);
+    if (at < 0) return;
+    this._contextEdits.splice(at, 1);
+    this.invalidateCachedUsage('context_edit');
+  }
+
   getContextEdits(): readonly ContextEditEntry[] {
     return [...this._contextEdits];
   }

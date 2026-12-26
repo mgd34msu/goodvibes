@@ -42,6 +42,9 @@ const at = (time: number): string => new Date(time).toLocaleString([], { dateSty
 
 export const whoWrote = (role: MessageRecord['role']): string => (role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note');
 
+/** Another number once the messages may be others: a chat without branches names no last message. */
+export const messagesAsOf = ({ status, updatedAt }: SessionRecord): number => (status === 'idle' ? updatedAt : 0);
+
 /** The branches, the one that was used last first, and the messages of the one that is shown, oldest first. */
 export function branchesOf({ activeLeafId, nodes, summaries }: ChatTree): { readonly branches: readonly Branch[]; readonly shown: readonly TreeMessage[] } {
   const byId = new Map(nodes.map(({ message }) => [message.id, message]));
@@ -97,7 +100,7 @@ export function ChatBranches({ client, call, isConnected, session, onNotify }: {
 
   useEffect(() => {
     if (isConnected) load();
-  }, [client, isConnected, sessionId, activeLeafId]);
+  }, [client, isConnected, sessionId, activeLeafId, messagesAsOf(session)]);
 
   const { branches, shown } = tree ? branchesOf(tree) : { branches: [], shown: [] };
   const isAtEnd = !tree?.activeLeafId || branches.some(({ end }) => end.id === tree.activeLeafId);

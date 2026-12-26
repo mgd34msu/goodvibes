@@ -52,6 +52,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './rpc-parts.ts';
+export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
@@ -517,9 +518,12 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 }
 
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
+/** What a client may send in one message. */
 export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+/** What the service sends in one message at most. A browser holds little more than this in one text. */
+export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
 
-export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 export const WsChunkFrameSchema = z.object({
   type: z.literal('chunk'),

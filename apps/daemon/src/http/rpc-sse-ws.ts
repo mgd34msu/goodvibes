@@ -2,8 +2,10 @@ import { resolve } from 'node:path';
 import { compactWireIds } from '@goodvibes/client-runtime';
 import {
   EventDomainSchema,
+  eventWithFilesUpTo,
   getEventDomain,
   MAX_RPC_CALL_BYTES,
+  STREAM_FILES_CHARS,
   unrefTimer,
   type EventDomain,
   type EventEnvelope,
@@ -50,7 +52,6 @@ import {
   type WsData,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
-import { eventWithoutLargeFiles } from '../large-files.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { rpcParts, type RpcBody } from './rpc-parts.ts';
 import {
@@ -710,7 +711,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             );
             if (!sanitizedEnv) return false;
             const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
-            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(filesLater ? eventWithoutLargeFiles(sanitizedEnv) : sanitizedEnv)}\n\n`);
+            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(filesLater ? eventWithFilesUpTo(sanitizedEnv, STREAM_FILES_CHARS) : sanitizedEnv)}\n\n`);
             return !closed;
           };
 

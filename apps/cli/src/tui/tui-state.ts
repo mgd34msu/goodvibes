@@ -1264,7 +1264,9 @@ export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
 
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
-  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch(() => {});
+  void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch((err: unknown) => {
+    setTransientStatus(`The reply could not be stopped: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`);
+  });
   // Another program can take some seconds, which the line above the composer shows.
   if (getActiveSession(s).driverId === 'native') setTransientStatus('Cancelled active turn');
 }

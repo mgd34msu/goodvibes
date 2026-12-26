@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -667,7 +668,11 @@ export function populateOptInCatalog(deps: {
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
-      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      if (!eng) return;
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      eng.onRefused = ({ sessionId, note }) => {
+        if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
+      };
     },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(

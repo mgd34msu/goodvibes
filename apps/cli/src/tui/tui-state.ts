@@ -1466,6 +1466,7 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
   const isLong = isLongDraft(unsent.draft);
   const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
   const text = draftText(stored);
+  const wasOnlyShown = !isLong && s.foldStore.isUntouched(sessionId, text);
   const keepLive = s.live.keep(sessionId, unsent);
   const saveView = s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
   // It goes from the place where it was once it is at the new one, and stays there when that can't be written.
@@ -1475,7 +1476,7 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
     // Another window has left something else in this chat. That comes back first, and this after it.
     const isThere = (s.foldStore.loadView(sessionId).draft ?? '') === text;
     if (isThere) yield* s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
-    if (!isLong) yield* keepLive(isThere ? text : undefined);
+    if (!isLong) yield* keepLive(isThere || wasOnlyShown ? text : undefined);
   });
 }
 
@@ -1509,11 +1510,15 @@ export function goOnOnOtherService(s: TuiSessionState): void {
 /** Go on where the session on screen was left. */
 export function restoreSessionView(s: TuiSessionState): void {
   const { activeSessionId: sessionId } = s;
-  const own = s.drafts.get(sessionId);
+  const before = s.drafts.get(sessionId);
+  // One that was only shown here is as another window has left it meanwhile.
+  const isStill = (draft: ComposerDraft): boolean => s.foldStore.isUntouched(sessionId, draftText(draft));
+  const own = before && (isLongDraft(before) || !isStill(before)) ? before : undefined;
   const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = own ? s.foldStore.loadView(sessionId) : s.foldStore.takeView(sessionId);
   s.compositor.setScrollOffset(scroll);
   const left = own ? undefined : s.live.take(sessionId, kept);
-  s.composer.setDraft(own ?? left?.draft ?? s.draftImages.load(sessionId, kept));
+  const shown = own ?? left?.draft ?? (before && isStill(before) ? before : undefined);
+  s.composer.setDraft(shown ?? s.draftImages.load(sessionId, kept));
   noteOpenedOn(s, sessionId, left ? left.service : keptFor);
   for (const message of left ? messagesIn(left) : unanswered) rememberUnanswered(s.client, sessionId, message);
   if (!own && !left) {

@@ -105,8 +105,8 @@ import {
   readSignInProvider,
   WORKTREES_OVER_SSH,
 } from './tui/setting-switches.ts';
+import { copyToClipboard, formatCopyReceipt } from './tui/selection-clipboard.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
-import { copyToClipboard } from './tui-helpers.ts';
 import {
   formatCheckpointLine,
   formatLeftAlone,
@@ -750,14 +750,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && m.content.trim());
         if (!lastAssistant) { ctx.write('There is no reply in this chat yet.\n'); return; }
-        const res = await copyToClipboard(lastAssistant.content, ctx.cwd);
-        if (res.outcome === 'copied') {
-          ctx.write('Copied the last reply.\n');
-        } else if (res.outcome === 'sent') {
-          ctx.write('Gave the last reply to your terminal to copy.\n');
-        } else {
-          ctx.write('Could not copy the last reply: this computer has no program for the clipboard.\n');
-        }
+        const outcome = await copyToClipboard(lastAssistant.content, {
+          cwd: ctx.cwd,
+          writeTerminal: process.stdout.isTTY ? (seq) => { process.stdout.write(seq); } : undefined,
+        });
+        ctx.write(`${formatCopyReceipt(outcome, 'the last reply')}.\n`);
       },
     }),
     defineCommand({

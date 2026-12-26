@@ -144,7 +144,7 @@ import { LongMarkdown } from './long-markdown.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { isRowGroup, type GroupLink, type RowGroup, type SelectedLook } from './row-group.ts';
 import type { BlockStart } from './transcript-rows.ts';
-import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
+import { BookmarkStore, movedPoint, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
 import { ansiWrap, getThemeTokens, type TuiThemePalette } from './themes.ts';
@@ -864,14 +864,6 @@ export interface TuiSessionActions {
  */
 export function sanitizeTranscriptAnsi(raw: string): string {
   return sanitizeStyledAnsi(raw);
-}
-
-/** What became of copying `what`: its name, or how many characters it has. */
-export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
-  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
-  if (outcome === 'copied') return `Copied ${named}`;
-  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
-  return `Could not copy ${named}: this computer has no program for the clipboard`;
 }
 
 export function extractTranscriptActionBlocks(

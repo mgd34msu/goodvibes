@@ -25,10 +25,9 @@ import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
-import { copyToClipboard } from '../selection-clipboard.ts';
+import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
-  formatCopyReceipt,
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,

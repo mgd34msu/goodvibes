@@ -27,7 +27,7 @@ import {
   removeMcpField,
   switchMcpSecret,
 } from '../mcp-form.ts';
-import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
+import { copyNotice, doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -675,9 +675,9 @@ export function handleProvidersModalKey(
       const toCopy = oi.kind === 'device-code' ? (oi.userCode ?? oi.verificationUri ?? '') : (oi.authorizationUrl ?? '');
       if (toCopy) {
         void copyToClipboard(toCopy, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-          .then(() => {
+          .then((outcome) => {
             if (tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = doneNotice(oi.kind === 'device-code' ? `Copied the code ${toCopy}` : 'Copied the link');
+              wm.statusNotice = copyNotice(outcome, oi.kind === 'device-code' && oi.userCode ? `the code ${toCopy}` : 'the link');
               actions.renderNow();
             }
           })

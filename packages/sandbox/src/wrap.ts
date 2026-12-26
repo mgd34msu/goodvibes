@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -96,6 +97,8 @@ export interface WrappedCommand {
   readonly keepFor?: ((pid: number) => void) | undefined;
   /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
   readonly pushes?: readonly GitPush[] | undefined;
+  /** The id that the sandbox is known by (see "mac-families.ts"). It is the command's own as well. */
+  readonly id?: string | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -215,6 +218,8 @@ export function wrapContainedCommand(
      */
     readonly hasOwnTerminal?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
+    /** The id the caller has for the command already. */
+    readonly id?: string | undefined;
   },
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -1521,7 +1526,9 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const id = options.id ?? randomUUID();
       const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+        id,
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
         extraRwBinds: options.extraRwBinds,
         writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
@@ -1555,6 +1562,7 @@ export function wrapContainedCommand(
             end();
             return release.release?.() ?? [];
           }),
+          id,
           sandboxedWithBwrap: false,
           sandboxBackend: 'seatbelt',
           containmentStatus: 'active',

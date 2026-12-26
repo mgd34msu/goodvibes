@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
@@ -61,6 +61,7 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
+import { isGitDir } from '@goodvibes/sandbox';
 import { commitAndKeep } from './begun-commits.ts';
 import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
@@ -2454,8 +2455,8 @@ function isInsideGitRepo(cwd: string): boolean {
   let cur = resolve(cwd);
   for (;;) {
     const dotGit = join(cur, '.git');
-    // Git passes over an empty folder of this name, as Codex leaves one in /tmp. In a worktree it is a file
-    if (existsSync(join(dotGit, 'HEAD')) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
+    // Codex leaves an empty folder of this name in /tmp. In a worktree it is a file
+    if (isGitDir(dotGit) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
     const parent = dirname(cur);
     if (parent === cur) return false;
     cur = parent;

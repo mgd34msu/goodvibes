@@ -22,6 +22,8 @@ import {
   createContainedKeychainRunner,
   freeSpaceIn,
   isCloudMetadataHost,
+  proxyTo,
+  requestHeld,
   sizeText,
   wasConnectionLost,
   type ContainedKeychainCommandRunner,
@@ -51,7 +53,6 @@ export interface BackupCommandOptions {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly fetchImpl?: typeof fetch | undefined;
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
   readonly kdfN?: number | undefined;
   readonly keyStorage?: MasterKeyStorageMode | undefined;
@@ -814,13 +815,13 @@ export async function runBackupCommand(
       return await stoppable(progressTo, async (signal, onProgress) => {
         onProgress(`Waiting for the backup from ${parsedUrl.origin}`);
         // It takes the other side as long to begin as its databases are large, and the way here as long as it takes.
-        const request: RequestInit & { readonly timeout: false } = {
+        // It comes no faster than this computer can store it.
+        const response = await requestHeld(new URL(`${parsedUrl.toString().replace(/\/+$/, '')}/api/backup/export`), {
           method: 'POST',
-          redirect: 'error',
           headers: {
-            Authorization: `Bearer ${capturedToken}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/octet-stream',
+            authorization: `Bearer ${capturedToken}`,
+            'content-type': 'application/json',
+            accept: 'application/octet-stream',
           },
           body: JSON.stringify({
             passphrase: entered,
@@ -828,9 +829,8 @@ export async function runBackupCommand(
             ...(transferOutFile !== undefined ? { freeBytes: freeSpaceFor(transferOutFile) } : {}),
           }),
           signal,
-          timeout: false,
-        };
-        const response = await (opts?.fetchImpl ?? fetch)(`${parsedUrl.toString().replace(/\/+$/, '')}/api/backup/export`, request);
+          proxy: proxyTo(parsedUrl.hostname),
+        });
 
         if (response.status >= 300 && response.status < 400) {
           await response.body?.cancel().catch(() => {});

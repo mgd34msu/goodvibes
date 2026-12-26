@@ -7,7 +7,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl, isCloudMetadataHost, isRestrictedHost,
-  MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, resolveSafePublicDestination, resolveSafeServiceDestination, untilSilent, type DnsLookupFn,
+  MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -108,7 +108,8 @@ interface ChannelInboundPort {
 const HeardSchema = z.object({ time: z.number(), ids: z.array(z.string()) });
 type Heard = z.infer<typeof HeardSchema>;
 /** For Slack and Discord: where the last message stands, and whether Slack brings more than what mentions its app. */
-const ReachedSchema = z.object({ position: z.string().regex(/^\d+(?:\.\d+)?$/).optional(), hearsAll: z.boolean().optional() });
+const PositionSchema = z.string().regex(/^\d+(?:\.\d+)?$/).optional();
+const ReachedSchema = z.object({ position: PositionSchema, hearsAll: z.boolean().optional(), repliesMissingFrom: PositionSchema });
 type Reached = z.infer<typeof ReachedSchema>;
 type NtfyIntake = Pick<ConstructorParameters<typeof NtfySubscriber>[0], 'since' | 'onOpen' | 'onMessage'>;
 
@@ -117,8 +118,6 @@ const MAX_CHANNEL_SENDER_CHARS = 128;
 const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
 const UpdateSchema = z.object({ update_id: z.number() });
-/** A service that sends nothing at all for so long has gone. */
-const QUIET_MS = 15_000;
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
@@ -1057,7 +1056,9 @@ export class ChannelManager implements MessageTaker {
       history: isSlack ? slackHistory({ ...from, hearsAll: () => channel.startsWith('D') || this.reached(id).hearsAll === true }) : discordHistory(from),
       heard: () => this.reached(id).position,
       keep: (position) => this.keepReached(id, { ...this.reached(id), position }),
-      take: (message, position) => this.pass({
+      repliesMissing: () => this.reached(id).repliesMissingFrom,
+      keepRepliesMissing: (repliesMissingFrom) => this.keepReached(id, { ...this.reached(id), repliesMissingFrom }),
+      take:(message, position) => this.pass({
         ...message, place: `${kind}:${channel}`, sessionId, ...(isSlack ? { writtenAt: position } : {}),
       }, id),
       onChanged: () => this.onChanged?.(),
@@ -1468,9 +1469,9 @@ export class ChannelManager implements MessageTaker {
     try {
       const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true }) : undefined;
       if (!isCurrent()) return undefined;
-      resp = await untilSilent((signal) => (dest
+      resp = await requestUntilSilent('Telegram', (signal) => (dest
         ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', signal })
-        : fetchImpl(url, { redirect: 'error', signal })), QUIET_MS, stopped);
+        : fetchImpl(url, { redirect: 'error', signal })), stopped);
       if (dest && resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(movedText('Telegram', resp.status));
@@ -1987,7 +1988,7 @@ export class ChannelManager implements MessageTaker {
       webSocketFactory: this.options?.webSocketFactory,
       onReady: () => missed.begin(),
       onStateChange: (state) => {
-        if (state === 'disconnected') missed.interrupted();
+        if (state === 'disconnected') missed.interrupted(client.aliveAt);
         else if (state === 'fatal') this.refused(this.slackSockets, channelId, client);
       },
       onEvent: (ev) => {
@@ -2345,7 +2346,7 @@ export class ChannelManager implements MessageTaker {
   /** A token goes out over https only. */
   private readonly callService: ServiceCall = (method, url, init = {}) => this.requestPublic(method, url, init, init.headers?.['authorization'] !== undefined);
 
-  private async requestPublic(method: string, rawUrl: string, { headers = {}, body }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
+  private async requestPublic(method: string, rawUrl: string, { headers = {}, body, signal: stopped }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const dest = fetchImpl === fetch || this.options?.dnsLookupFn
@@ -2353,9 +2354,9 @@ export class ChannelManager implements MessageTaker {
       : { url: parsedUrl, addresses: [] as readonly string[] };
     const init = { method, headers: { ...headers }, ...(body !== undefined ? { body } : {}) };
     const isPinned = fetchImpl === fetch && dest.addresses.length > 0;
-    const resp = await untilSilent((signal) => (isPinned
+    const resp = await requestUntilSilent(service, (signal) => (isPinned
       ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, signal })
-      : fetchImpl(dest.url.toString(), { ...init, signal, redirect: 'error' })), QUIET_MS);
+      : fetchImpl(dest.url.toString(), { ...init, signal, redirect: 'error' })), stopped);
     if (isPinned && resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(movedText(service, resp.status));

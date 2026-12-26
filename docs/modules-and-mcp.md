@@ -66,7 +66,7 @@ A message you send from a chat channel runs at your level, as if you typed it in
 
 What you write while GoodVibes is off is answered when it starts again, each message once:
 
-- **Slack and Discord**: However long it was off. GoodVibes reads what was written since it last listened, and the replies in the threads of the newest messages before that. For this the Slack app needs the permission `channels:history` (`groups:history` for a private channel, `im:history` for a direct message), and the Discord bot needs **Read Message History**. Without it, the channel says so in **Places** → **Channels**. A Slack app that only gets the messages that mention it is also only answered for those.
+- **Slack and Discord**: However long it was off. GoodVibes reads what was written since it last listened. Replies in older threads of a Slack channel can come a little later: Slack lists them with the message they answer, so GoodVibes looks through the whole channel for them, which takes about a minute for 40,000 messages. After an interruption of less than 5 minutes it does that once a day. For this the Slack app needs the permission `channels:history` (`groups:history` for a private channel, `im:history` for a direct message), and the Discord bot needs **Read Message History**. Without it, the channel says so in **Places** → **Channels**. A Slack app that only gets the messages that mention it is also only answered for those.
 - **WhatsApp**: Meta sends a message again for up to 7 days.
 - **Telegram**: Telegram keeps messages for 24 hours.
 - **ntfy**: As long as the ntfy server still has it (12 hours on ntfy.sh).

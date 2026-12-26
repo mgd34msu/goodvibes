@@ -231,6 +231,16 @@ export class EmailService {
   }>();
   private autoSyncCursor = 0;
   private disposed = false;
+  private isChangeOnItsWay = false;
+
+  private readonly mailsChanged = (): void => {
+    if (this.isChangeOnItsWay || !this.transport?.onMailsChanged) return;
+    this.isChangeOnItsWay = true;
+    setImmediate(() => {
+      this.isChangeOnItsWay = false;
+      if (!this.disposed) this.transport?.onMailsChanged?.();
+    });
+  };
 
   private hasSessionsTable(): boolean {
     try {
@@ -683,6 +693,7 @@ export class EmailService {
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
+    this.mailsChanged();
 
     if (!isReceived) return this.readRawRow(finalId)!;
 
@@ -984,6 +995,7 @@ export class EmailService {
       givenInReplyTo !== undefined ? 1 : 0,
       givenInReplyTo !== undefined || givenReferences !== undefined ? 1 : 0,
     );
+    this.mailsChanged();
     return this.readRawRow(id)!;
   }
 
@@ -1082,6 +1094,7 @@ export class EmailService {
     return this.db.transaction(() => {
       if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return false;
       this.db.query('DELETE FROM mod_email_attachments WHERE email_id = ?').run(id);
+      this.mailsChanged();
       return true;
     })();
   }
@@ -1104,6 +1117,7 @@ export class EmailService {
   private placeGmailMail(row: { readonly id: string; readonly from_addr: string; readonly to_addr: string }, labels: readonly string[]): void {
     this.db.query('UPDATE mod_emails SET folder = ?, flags_json = ? WHERE id = ?')
       .run(storedGmailFolder(labels, { from: row.from_addr, to: row.to_addr }), JSON.stringify(labels), row.id);
+    this.mailsChanged();
   }
 
   /** Follow what happened in Gmail to mails that are stored here. */
@@ -1187,6 +1201,7 @@ export class EmailService {
         } else if (isFirstLook && isOwn(row)) {
           // Gmail stores a draft anew at each change and forgets the version before, which 4.3.0 kept as a mail.
           this.db.query("UPDATE mod_emails SET folder = 'drafts', flags_json = ? WHERE id = ?").run(JSON.stringify(['\\Draft']), row.id);
+          this.mailsChanged();
         } else {
           this.placeGmailMail(row, []);
         }
@@ -1416,7 +1431,9 @@ export class EmailService {
     const { accountId, uidValidity, isStopped } = input;
     const mailbox = { ...input.mailbox, signal: this.disposeController.signal };
     const storedId = (uid: number, numbering = uidValidity): string => externalMailId(`imap:${input.externalScope}:${numbering}:${uid}`);
-    this.catchUp(`texts of ${accountId}`, () => rereadOldImapMails({ db: this.db, accountId, mailbox, uidValidity, storedId, isStopped }));
+    this.catchUp(`texts of ${accountId}`, () => rereadOldImapMails({
+      db: this.db, accountId, mailbox, uidValidity, storedId, isStopped, onChanged: this.mailsChanged,
+    }));
     this.catchUpOldMails(accountId, {
       isImap: true,
       // Every look logs in anew
@@ -1484,7 +1501,7 @@ export class EmailService {
     const refusedWait = Date.now() < (this.refusedMailsWaitUntil.get(accountId) ?? 0);
     this.catchUp(`mails of ${accountId}`, async () => {
       const isDone = await lookAtOldMails({
-        ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped, refusedWait,
+        ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped, refusedWait, onChanged: this.mailsChanged,
       });
       if (!isDone && !refusedWait) this.refusedMailsWaitUntil.set(accountId, Date.now() + ASK_REFUSED_AGAIN_MS);
     });
@@ -2096,6 +2113,7 @@ export class EmailService {
     if (safeAttachments) {
       for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
+    this.mailsChanged();
     return {
       id: rowId,
       folder: 'sent',

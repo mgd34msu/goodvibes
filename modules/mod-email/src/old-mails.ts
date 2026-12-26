@@ -107,6 +107,7 @@ export async function lookAtOldMails(job: OldMailLookUp & {
   readonly isStopped: () => boolean;
   /** Whether mails that were refused before are left alone for now. */
   readonly refusedWait: boolean;
+  readonly onChanged: () => void;
 }): Promise<boolean> {
   const { db, accountId, isStopped } = job;
   let mails = nextOldMails(db, accountId, job);
@@ -117,15 +118,20 @@ export async function lookAtOldMails(job: OldMailLookUp & {
     } catch { /* counted below */ }
     if (isStopped()) return true;
     let isAllRefused = true;
+    let isAnyChanged = false;
     db.transaction(() => {
       for (const mail of mails) {
         const now = found ? found.get(mail) : 'refused';
-        if (now !== undefined && now !== 'refused') takeOver(db, mail.id, now);
+        if (now !== undefined && now !== 'refused') {
+          takeOver(db, mail.id, now);
+          isAnyChanged = true;
+        }
         const isRefused = now === 'refused' || now?.isUnread === true;
         db.query('UPDATE mod_emails SET attachment_tries = ? WHERE id = ?').run(isRefused ? mail.tries - 1 : null, mail.id);
         isAllRefused &&= isRefused;
       }
     })();
+    if (isAnyChanged) job.onChanged();
     if (isAllRefused) return false;
     mails = nextOldMails(db, accountId, job);
     if (mails.length > 0 && job.pauseMs > 0) await pause(job.pauseMs, job.signal);

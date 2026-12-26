@@ -647,7 +647,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         if (idx >= 0) plans.splice(idx, 1);
         return { deleted: idx >= 0 };
       },
-      'email.list': () => ({ messages: [] }),
+      'email.list': () => ({ messages: [], total: 0 }),
       'email.accounts.list': () => ({ accounts: [] }),
       'email.expectations.list': () => ({ expectations: [...expectations] }),
       'email.expectations.add': (p) => {

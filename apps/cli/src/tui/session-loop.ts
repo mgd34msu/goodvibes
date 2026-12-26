@@ -165,7 +165,7 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
-import { openMailScreen } from './mail-screen.ts';
+import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -2773,6 +2773,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui, actions);
+    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');

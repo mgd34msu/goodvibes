@@ -1,5 +1,5 @@
 /** "Import conversations" in the terminal app: opening it, its keys and its clicks. */
-import { ConversationList, conversationTitle, NO_CONVERSATIONS_YET, type ConversationRow } from '@goodvibes/client-runtime';
+import { ConversationList, conversationTitle, NO_CONVERSATIONS_YET, whyNotDone, type ConversationRow } from '@goodvibes/client-runtime';
 import { selectedConversation, type ImportScreen } from './modals/import-conversations.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { openChat, type OpenChatActions } from './open-chat.ts';
@@ -126,7 +126,7 @@ async function importRows(tui: TuiSessionState, actions: Actions, screen: Import
   }
   const [failure] = failed;
   const said = !failure ? `Imported ${imported.length} conversation${imported.length === 1 ? '' : 's'}`
-    : rows.length === 1 ? `"${conversationTitle(failure.row)}" could not be imported: ${failure.reason}`
+    : rows.length === 1 ? whyNotDone(`"${conversationTitle(failure.row)}" could not be imported`, failure.reason)
       : `Imported ${imported.length} of ${rows.length}. The selected row says why it failed.`;
   if (!isShown()) {
     if (!tui.closed) actions.setTransientStatus(said);

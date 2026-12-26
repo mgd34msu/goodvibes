@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { firstChars, type PluginLog, type PluginLogLine } from '@goodvibes/contracts';
 import { ensurePrivateDir } from '@goodvibes/sandbox';
 import { pluginLogFile } from '@goodvibes/tools-core';
+import { logProblem } from './log-problem.ts';
 
 /** Of each plugin, so that one that writes a lot takes nothing away from the others. */
 const LINES_KEPT = 200;
@@ -136,6 +137,6 @@ export class PluginLogs {
   private tell(pluginId: string, err: unknown): void {
     if (this.isProblemTold) return;
     this.isProblemTold = true;
-    console.warn(`[goodvibes-daemon] The log of the plugin "${pluginId}" is not kept for the next start: ${err instanceof Error ? err.message : String(err)}`);
+    logProblem(`The log of the plugin "${pluginId}" is not kept for the next start`, err, this.dataDir);
   }
 }

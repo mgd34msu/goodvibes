@@ -15,7 +15,7 @@ use crate::media::{
     command_exists_in_path, resolve_whisper_model_candidates, select_speech_backend,
     spoken_language, whisper_language, DesktopSpeechResult, SpeechBackendPlan,
 };
-use crate::sanitize_notification_text;
+use crate::{outside, sanitize_notification_text};
 
 /// `hear` ends when it has understood nothing new for so many seconds.
 const SILENCE_SECS: &str = "5";
@@ -122,6 +122,10 @@ pub(crate) fn end_recording(window: &str) {
     if all.window == window {
         all.ended = all.last_turn;
     }
+}
+
+pub(crate) fn is_recording() -> bool {
+    recordings().is_running
 }
 
 /// Lets go of the microphone before the app is gone.
@@ -312,7 +316,7 @@ pub(crate) fn dictate_with_hear(
 ) -> DesktopSpeechResult {
     const BACKEND: &str = "macos-hear";
     let mut child = match start(
-        Command::new(program).args(["-p", "-d", "-t", SILENCE_SECS, "-l", language]),
+        outside::command(program).args(["-p", "-d", "-t", SILENCE_SECS, "-l", language]),
     ) {
         Ok(child) => child,
         Err(reason) => return unavailable(BACKEND, reason),
@@ -351,7 +355,7 @@ pub(crate) fn dictate_with_hear(
 
 /// It gives the sound to its output, so that it can't go on when the app is gone.
 fn record_command(recorder: &str) -> Command {
-    let mut cmd = Command::new(recorder);
+    let mut cmd = outside::command(recorder);
     match recorder {
         "arecord" => {
             cmd.args(["-q", "-f", "S16_LE", "-r", "16000", "-c", "1"])
@@ -419,7 +423,7 @@ fn transcribe(whisper: &str, model: &Path, kept: &Kept, language: &str) -> Deskt
         return failure(e.to_string());
     }
     let started = start(
-        Command::new(whisper)
+        outside::command(whisper)
             .arg("-m")
             .arg(model)
             .arg("-f")

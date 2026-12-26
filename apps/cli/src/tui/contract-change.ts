@@ -22,7 +22,7 @@ import {
   inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './modal-keys/loaders.ts';
 import type { ResourceInspectorItem } from './modals.ts';
-import { doneNotice, failedNotice, failure, listNotLoaded } from './modals/notice.ts';
+import { doneNotice, failedNotice, failure, listNotLoaded, markFor } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { rowOfHit, type PagesOnScreen } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -294,8 +294,13 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
     else if (isHere()) {
-      const wasRefused = !(err instanceof LostAnswerError || err instanceof StoppedWaitingError);
-      tellAfterLeaving(tui, actions, `Your changes to "${before.title}"${wasRefused ? ' were not saved, and' : ''} are still in it: ${messageOf(err)}`, failedNotice);
+      const yours = `Your changes to "${before.title}"`;
+      const isUnsure = err instanceof LostAnswerError || err instanceof StoppedWaitingError;
+      tellAfterLeaving(
+        tui, actions,
+        isUnsure ? `${messageOf(err)} ${yours} are still in it.` : `${yours} were not saved, and are still in it: ${messageOf(err)}`,
+        markFor(err),
+      );
     }
   }).finally(spendAgain);
 }
@@ -316,7 +321,7 @@ function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScree
   };
   void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }, { idempotencyKey: newIdempotencyKey() }).then(
     () => end(`Started ${candidates} attempts`, doneNotice),
-    (err: unknown) => end(messageOf(err), failedNotice),
+    (err: unknown) => end(messageOf(err), markFor(err)),
   );
 }
 

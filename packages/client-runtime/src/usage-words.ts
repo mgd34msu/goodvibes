@@ -3,6 +3,7 @@ import {
   addFigures, allTokens, KEEPS_ALL_RECORDS, NO_USAGE, wholeCost,
   type ConversationUsage, type UsageFigures, type UsageRequest, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
+import { whyNotDone } from './not-reached.ts';
 import type { UsageMachineState, UsageProgramSource, UsageProgramSum } from './usage-history.ts';
 import { usageRate } from './usage-prices.ts';
 
@@ -238,7 +239,7 @@ export function usageMachineLine({ status, reading, error }: UsageMachineState):
     case 'done': return 'up to date';
     case 'unreachable': return 'no connection';
     case 'tooOld': return 'its GoodVibes is too old for this; update it there';
-    case 'failed': return `no answer: ${error ?? 'unknown error'}`;
+    case 'failed': return whyNotDone('no answer', error ?? 'unknown error');
   }
 }
 

@@ -2,71 +2,103 @@ import { createHash } from 'node:crypto';
 import {
   closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type Stats,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { relayed, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
 
-/** One line of a settings file that matters here: a name or email, a hook, a list of ignored files, or another file with its condition. */
+/**
+ * One line of a settings file: a hook, a list of ignored files, another file with its condition, or any other setting that
+ * Git needs in a repository. Keys and values are given byte for byte, each byte as one character. The value is null where only the
+ * name of the setting stands there. `fault`: what Git says when it can't read the file.
+ */
 type Setting =
-  | { readonly key: string; readonly value: string }
+  | { readonly key: string; readonly value: string | null }
   | { readonly hook: string }
   | { readonly ignored: string }
-  | { readonly file: string; readonly condition: string | null };
+  | { readonly file: string; readonly condition: string | null }
+  | { readonly fault: string };
 
 /** Git's own parser reads the files. It gets no environment that could lead it elsewhere. */
-const askGit = (args: readonly string[], cwd = '/', env: readonly string[] = ['HOME=/']): string | null => {
+const runConfig = (args: readonly string[], cwd: string, env: readonly string[]): { readonly bytes?: Buffer; readonly fault?: string } => {
   try {
     const res = runBackendSyncProbe(
       ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, ...env, 'git', '-C', cwd, 'config', ...args],
-      { stdout: 'pipe', stderr: 'ignore' },
+      { stdout: 'pipe', stderr: 'pipe' },
     );
-    return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
-  } catch {
-    return null;
+    return res.exitCode === 0 ? { bytes: Buffer.from(res.stdout) } : { fault: Buffer.from(res.stderr ?? []).toString().trim() };
+  } catch (err) {
+    return { fault: err instanceof Error ? err.message : String(err) };
   }
 };
+const askGit = (args: readonly string[], cwd = '/', env: readonly string[] = ['HOME=/']): string | null => runConfig(args, cwd, env).bytes?.toString() ?? null;
 
 /** Another one once the file has changed. */
 const stampOf = ({ dev, ino, size, mtimeMs, ctimeMs }: Stats): string => `${dev}:${ino}:${size}:${mtimeMs}:${ctimeMs}`;
 
+/** Empty when there is no such file. */
+function stampAt(file: string): string {
+  try {
+    const st = statSync(file);
+    return st.isFile() ? stampOf(st) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The settings that say how Git works in a repository. The others lead to other computers or start programs, and can hold passwords. */
+const FOR_REPOSITORIES = new Set([
+  'add', 'advice', 'apply', 'author', 'blame', 'branch', 'checkout', 'clean', 'color', 'column', 'commit', 'committer', 'core', 'diff', 'feature', 'fetch',
+  'filter', 'format', 'fsck', 'gc', 'grep', 'help', 'i18n', 'index', 'init', 'log', 'merge', 'notes', 'pack', 'pull', 'push', 'rebase', 'rerere', 'revert',
+  'safe', 'showbranch', 'splitindex', 'stash', 'status', 'submodule', 'switch', 'tag', 'user', 'versionsort', 'worktree',
+]);
+const OF_PERSON = /^(?:user|author|committer)\./;
+const NAME_OR_EMAIL = /^(?:user|author|committer)\.(?:name|email)$/;
+
+/** Where a path in the settings leads. Null for one in the home folder of somebody else. */
+function pathIn(value: string, file: string, home: string): string | null {
+  const text = Buffer.from(value, 'latin1').toString();
+  const [, name, rest = ''] = /^~([^/]*)([^]*)$/.exec(text) ?? [];
+  if (name === undefined) return resolve(dirname(file), text);
+  if (name === '') return join(home, rest);
+  const own = userInfo();
+  return own.username === name ? join(own.homedir, rest) : null;
+}
+
 const filesRead = new Map<string, { readonly stamp: string; readonly settings: readonly Setting[] }>();
 
 function readSettings(file: string, home: string): readonly Setting[] {
-  let stamp: string;
-  try {
-    const st = statSync(file);
-    if (!st.isFile()) return [];
-    stamp = stampOf(st);
-  } catch {
-    return [];
-  }
+  const stamp = stampAt(file);
+  if (stamp === '') return [];
   const before = filesRead.get(file);
   if (before?.stamp === stamp) return before.settings;
-  const settings: Setting[] = [];
-  for (const entry of (askGit(['--file', file, '--no-includes', '-z', '--list']) ?? '').split('\0')) {
-    const cut = entry.indexOf('\n');
-    if (cut < 0) continue;
-    const key = entry.slice(0, cut);
-    const value = entry.slice(cut + 1);
-    if (/^(?:user|author|committer)\.(?:name|email)$/.test(key)) {
-      settings.push({ key, value });
-      continue;
-    }
-    const hook = /^hook\.([^]+)\.event$/.exec(key)?.[1];
-    if (hook !== undefined) {
-      settings.push({ hook });
-      continue;
-    }
-    const condition = key === 'include.path' ? null : /^includeif\.([^]*)\.path$/.exec(key)?.[1];
-    if ((condition === undefined && key !== 'core.excludesfile') || /^~[^/]|^%\(/.test(value)) continue;
-    const path = value.startsWith('~/') ? join(home, value.slice(2)) : resolve(dirname(file), value);
-    settings.push(condition === undefined ? { ignored: path } : { file: path, condition: condition === null ? null : inOneSpelling(condition, file, home) });
-  }
+  const { bytes, fault } = runConfig(['--file', file, '--no-includes', '-z', '--list'], '/', ['HOME=/']);
+  const settings = fault === undefined
+    ? (bytes?.toString('latin1') ?? '').split('\0').flatMap((entry) => (entry === '' ? [] : settingOf(entry, file, home)))
+    : [{ fault }];
   filesRead.set(file, { stamp, settings });
   return settings;
+}
+
+function settingOf(entry: string, file: string, home: string): readonly Setting[] {
+  const cut = entry.indexOf('\n');
+  const key = cut < 0 ? entry : entry.slice(0, cut);
+  const value = cut < 0 ? null : entry.slice(cut + 1);
+  const hook = /^hook\.([^]+)\.event$/.exec(key)?.[1];
+  if (hook !== undefined) return value === null ? [] : [{ hook: Buffer.from(hook, 'latin1').toString() }];
+  const condition = key === 'include.path' ? null : /^includeif\.([^]*)\.path$/.exec(key)?.[1];
+  if (condition !== undefined || key === 'core.excludesfile') {
+    const path = value === null || value.startsWith('%(') ? null : value === '' && condition === undefined ? '' : pathIn(value, file, home);
+    if (path === null) return [];
+    if (condition === undefined) return [{ ignored: path }];
+    return [{ file: path, condition: condition === null ? null : inOneSpelling(Buffer.from(condition, 'latin1').toString(), file, home) }];
+  }
+  if (!FOR_REPOSITORIES.has(key.split('.', 1)[0]!)) return [];
+  // Now and then somebody writes a password down here.
+  return OF_PERSON.test(key) && !NAME_OR_EMAIL.test(key) && !/^user\.(?:useconfigonly|signingkey)$/.test(key) ? [] : [{ key, value }];
 }
 
 /** A folder condition by the real path of its folder: in the sandbox, that is the only one there is. */
@@ -172,28 +204,117 @@ export function explainHookName(stderr: string, folder: string): string {
  */
 export function gitIdentityFolder(home: string, shown: readonly string[], asSystemFile: boolean): string | null {
   if (!home) return null;
+  const [own = '', ...included] = writeOut(usedSettingsFiles(home), home, (setting) => {
+    if ('key' in setting) return NAME_OR_EMAIL.test(setting.key) ? lineFor(setting.key, setting.value) : '';
+    return 'file' in setting && (setting.condition === null || canApply(setting.condition, shown));
+  });
+  if (own === '') return null;
+  const texts = [asSystemFile ? `[include]\n\tpath = ${quoted(inBytes(findSystemFile()))}\n${own}` : own, ...included];
+  return keptFolder(home, hashOf(texts.join('\0')), texts.map((text, i) => [String(i), Buffer.from(text, 'latin1')]));
+}
+
+const inBytes = (text: string): string => Buffer.from(text).toString('latin1');
+
+/** One setting as it stands in a settings file. */
+function lineFor(key: string, value: string | null): string {
+  const [, section, part, name] = /^([^.]+)\.(?:([^]*)\.)?([^.]+)$/.exec(key) ?? [];
+  if (!section || !name) return '';
+  return `[${section}${part === undefined ? '' : ` "${part.replace(/[\\"]/g, '\\$&')}"`}]\n\t${name}${value === null ? '' : ` = ${quoted(value)}`}\n`;
+}
+
+/**
+ * The text of a settings file that stands for these ones, and behind it the files that it includes under a condition, which are
+ * called by their number, with `prefix` before it. `write` says what is written for a setting, and whether a file is included.
+ */
+function writeOut(files: readonly string[], home: string, write: (setting: Setting, file: string) => string | boolean, prefix = ''): readonly string[] {
   const texts: string[] = [''];
   const render = (file: string, above: readonly string[]): string => {
     if (above.includes(file) || above.length >= 10) return '';
     let text = '';
     for (const setting of readSettings(file, home)) {
-      if ('hook' in setting || 'ignored' in setting) continue;
-      if ('key' in setting) {
-        const [section, name] = setting.key.split('.');
-        text += `[${section}]\n\t${name} = ${quoted(setting.value)}\n`;
-        continue;
-      }
-      if (setting.condition !== null && !canApply(setting.condition, shown)) continue;
+      const written = write(setting, file);
+      if (typeof written === 'string') text += written;
+      if (written !== true || !('file' in setting)) continue;
       const included = render(setting.file, [...above, file]);
       if (setting.condition === null || included === '') text += included;
-      else text += `[includeIf ${quoted(setting.condition)}]\n\tpath = "${texts.push(included) - 1}"\n`;
+      else text += `[includeIf ${quoted(inBytes(setting.condition))}]\n\tpath = "${prefix}${texts.push(included) - 1}"\n`;
     }
     return text;
   };
-  const own = usedSettingsFiles(home).map((file) => render(file, [])).join('');
-  if (own === '') return null;
-  texts[0] = asSystemFile ? `[include]\n\tpath = ${quoted(findSystemFile())}\n${own}` : own;
-  return keptFolder(home, hashOf(texts.join('\0')), texts.map((text, i) => [String(i), text]));
+  texts[0] = files.map((file) => render(file, [])).join('');
+  return texts;
+}
+
+/** The person's settings for the Git runs of GoodVibes itself, which can't read the files of the person. */
+export interface GitSettings {
+  /** For `GIT_CONFIG_GLOBAL`. */
+  readonly file: string;
+  /** The same without the filters of the person. */
+  readonly withoutFilters: string;
+  /** Folders in which Git finds these files and what they name. */
+  readonly folders: readonly string[];
+  /** Which list of ignored files each copy is of. The empty name stands for one that is empty, missing or closed to commands. */
+  readonly ignoreLists: ReadonlyMap<string, string>;
+  /** The folder with the programs of the person's filters, for `relayed`. Null when there are none. */
+  readonly filters: string | null;
+  /** Whether they name programs that join two versions of a file. */
+  readonly hasMergePrograms: boolean;
+}
+
+let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, string>; readonly settings: GitSettings } | undefined;
+
+/**
+ * Git goes wherever a path in the project leads, so it could store whatever it can read there. That is why it doesn't get
+ * the person's own settings files, but others that hold what it needs of them, and the list of ignored files as a copy.
+ */
+export function gitSettings(home = process.env['HOME']?.trim() || homedir()): GitSettings {
+  if (lastSettings?.home === home && [...lastSettings.stamps].every(([path, stamp]) => stampAt(path) === stamp)) return lastSettings.settings;
+  const files = gitSettingsFiles(home);
+  const stamps = new Map(files.map((file) => [file, stampAt(file)]));
+  const folders = new Set<string>();
+  const ignoreLists = new Map<string, string>();
+  const listOf = (path: string): string => {
+    stamps.set(path, stampAt(path));
+    const folder = path === '' ? null : keptIgnoreList(path, home);
+    const copy = folder === null ? '' : join(folder, 'git', 'ignore');
+    ignoreLists.set(copy, path);
+    if (folder !== null) {
+      folders.add(folder);
+      stamps.set(copy, stampAt(copy));
+    }
+    return lineFor('core.excludesfile', inBytes(copy));
+  };
+  // Git looks for it at its usual place otherwise, and gives up when it may not read it.
+  const usualList = listOf(usualIgnoreList(home));
+  const programs: string[] = [];
+  let hasMergePrograms = false;
+  const write = (withFilters: boolean) => (setting: Setting, file: string): string | boolean => {
+    if ('fault' in setting) throw new Error(`Git can't read the settings in "${file}": ${setting.fault}`);
+    if ('hook' in setting) return false;
+    if ('ignored' in setting) return listOf(setting.ignored);
+    if ('file' in setting) {
+      stamps.set(setting.file, stampAt(setting.file));
+      return true;
+    }
+    const { key, value } = setting;
+    if (/^merge\.[^]+\.driver$/.test(key)) hasMergePrograms = true;
+    if (!key.startsWith('filter.')) return lineFor(key, value);
+    if (!withFilters) return '';
+    const way = /^filter\.[^]+\.(clean|smudge|process)$/.exec(key)?.[1];
+    return lineFor(key, way === undefined || !value?.trim() ? value : relayed(`p${programs.push(relayProgram(value, way === 'process'))}`, way === 'process'));
+  };
+  const texts = writeOut(files, home, write(true));
+  const plain = writeOut(files, home, write(false), 'without-');
+  const all: ReadonlyArray<readonly [string, Buffer]> = [
+    ...texts.map((text, i) => [String(i), Buffer.from(`${i === 0 ? usualList : ''}${text}`, 'latin1')] as const),
+    ...plain.map((text, i) => [`without-${i}`, Buffer.from(`${i === 0 ? usualList : ''}${text}`, 'latin1')] as const),
+  ];
+  const folder = keptFolder(home, `git-${hashOf(Buffer.concat(all.flatMap(([, text]) => [text, Buffer.of(0)])))}`, all);
+  const filters = programs.length === 0 ? null : keptFolder(home, `filters-${hashOf(programs.join('\0'))}`, programs.map((text, i) => [`p${i + 1}`, Buffer.from(text, 'latin1')]));
+  if (folder === null || (programs.length > 0 && filters === null)) throw new Error('the settings for Git could not be written down');
+  const settings: GitSettings = { file: join(folder, '0'), withoutFilters: join(folder, 'without-0'), folders: [folder, ...folders], ignoreLists, filters, hasMergePrograms };
+  lastSettings = { home, stamps: stamps.set(join(folder, '0'), stampAt(join(folder, '0'))), settings };
+  return settings;
 }
 
 const usedSettingsFiles = (home: string): readonly string[] => {
@@ -229,7 +350,32 @@ function keptFolder(home: string, name: string, files: ReadonlyArray<readonly [p
 
 /** Git takes no longer list either. */
 const MOST_IGNORED_BYTES = 100 * 1024 * 1024;
-let lastIgnored: { readonly stamp: string; readonly folder: string | null } | undefined;
+const ignoreLists = new Map<string, { readonly stamp: string; readonly folder: string | null }>();
+
+const usualIgnoreList = (home: string): string => join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'ignore');
+
+/** A folder with a copy of this list as `git/ignore`. Null when there is nothing in it, or it is where no command can read it. */
+function keptIgnoreList(named: string, home: string): string | null {
+  let fd: number | undefined;
+  try {
+    const path = resolveRealOrParent(named);
+    if (placesClosedToCommands().some((place) => isPathAtOrInside(path, place))) return null;
+    fd = openInPlace(path);
+    const list = fstatSync(fd);
+    if (!list.isFile() || list.size === 0 || list.size > MOST_IGNORED_BYTES) return null;
+    const stamp = stampOf(list);
+    const before = ignoreLists.get(named);
+    if (before?.stamp === stamp && (before.folder === null || existsSync(before.folder))) return before.folder;
+    const content = readFileSync(fd);
+    const folder = keptFolder(home, `ignored-${hashOf(content)}`, [['git/ignore', content]]);
+    ignoreLists.set(named, { stamp, folder });
+    return folder;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 /**
  * A folder for programs that leave out what Git ignores, to use as their home folder and as `XDG_CONFIG_HOME`: it holds
@@ -247,22 +393,5 @@ export function gitIgnoreFolder(home = process.env['HOME']?.trim() || homedir())
     }
   };
   for (const file of usedSettingsFiles(home)) look(file, []);
-  let fd: number | undefined;
-  try {
-    const path = resolveRealOrParent(named ?? join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'ignore'));
-    if (placesClosedToCommands().some((place) => isPathAtOrInside(path, place))) return null;
-    fd = openInPlace(path);
-    const list = fstatSync(fd);
-    if (!list.isFile() || list.size === 0 || list.size > MOST_IGNORED_BYTES) return null;
-    const stamp = stampOf(list);
-    if (lastIgnored?.stamp !== stamp || (lastIgnored.folder && !existsSync(lastIgnored.folder))) {
-      const content = readFileSync(fd);
-      lastIgnored = { stamp, folder: keptFolder(home, `ignored-${hashOf(content)}`, [['git/ignore', content]]) };
-    }
-    return lastIgnored.folder;
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  return named === '' ? null : keptIgnoreList(named ?? usualIgnoreList(home), home);
 }

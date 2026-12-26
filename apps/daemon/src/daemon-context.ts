@@ -490,6 +490,8 @@ export interface SpawnDelegatedSessionResult {
   readonly hostNodeId?: string | undefined;
   /** What the machine it works on is called. */
   readonly hostName?: string | undefined;
+  /** Why it runs here although it was meant for another machine. */
+  readonly whyHere?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }

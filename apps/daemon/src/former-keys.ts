@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus, nameStoredKey } from '@goodvibes/driver-native';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
+import { logProblem } from './log-problem.ts';
 
 interface FormerKey {
   readonly providerId: string;
@@ -144,7 +145,7 @@ export class FormerKeys {
       const file = this.read();
       if (file) this.writeChoices(file);
     } catch (err) {
-      console.warn(`[goodvibes-daemon] The new key of ${providerId} may have to be set again after a restart: ${err instanceof Error ? err.message : String(err)}`);
+      logProblem(`The new key of ${providerId} may have to be set again after a restart`, err, this.context.dataDir);
     }
   }
 

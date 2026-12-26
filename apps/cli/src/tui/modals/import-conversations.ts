@@ -3,6 +3,7 @@ import {
   additionalFoldersText,
   conversationTitle,
   lastUsedText,
+  whyNotDone,
   type ConversationList,
   type ConversationListView,
   type ConversationRow,
@@ -79,7 +80,7 @@ function hintsOf(screen: DrawnScreen, focused: ConversationRow | undefined): Kit
 
 function noteOf(screen: DrawnScreen, row: ConversationRow): string | undefined {
   const failure = screen.failures.get(row.key);
-  if (failure) return `Not imported: ${failure}`;
+  if (failure) return whyNotDone('Not imported', failure);
   if (row.sessionId) return 'Already here';
   if (row.isFolderGone) return 'Its folder no longer exists';
   return row.isWithoutHistory ? 'What was said in it cannot be shown here' : undefined;

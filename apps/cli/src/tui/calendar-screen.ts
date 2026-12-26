@@ -29,6 +29,7 @@ import {
   syncCalendar,
   syncedText,
   syncFeed,
+  whyNotDone,
   whyNotLoaded,
   withStart,
   type CalendarAccount,
@@ -321,7 +322,7 @@ class CalendarScreen extends PagesScreen<Page> {
       lines: [
         { text: `${MONTH.format(first)}${count}` },
         ...(events && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
-        ...(problem === undefined ? [] : [{ text: `The events could not be loaded: ${problem}`, isWarning: true }]),
+        ...(problem === undefined ? [] : [{ text: whyNotDone('The events could not be loaded', problem), isWarning: true }]),
       ],
       rows: [
         { id: 'new', label: 'New event', run: () => this.openForm() },

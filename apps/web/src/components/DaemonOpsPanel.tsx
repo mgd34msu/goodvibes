@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Power, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
+import { errMsg, failedLabel, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -64,7 +64,7 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
-        setResultTitle(`${label} (error)`);
+        setResultTitle(failedLabel(label, err));
         setResultJson(msg);
         onNotify?.(msg, 'error');
       }

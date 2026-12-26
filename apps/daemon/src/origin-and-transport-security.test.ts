@@ -5858,7 +5858,7 @@ describe('origin and transport security', () => {
         provider: 'openai',
       });
       expect(voiceMismatch.ok).toBe(false);
-      expect(voiceMismatch.message ?? '').toMatch(/vault OPENAI_API_KEY/i);
+      expect(voiceMismatch.message ?? '').toContain('(OPENAI_BASE_URL). Save it in GoodVibes too');
     } finally {
       if (savedHaUrl === undefined) delete process.env['HOME_ASSISTANT_URL'];
       else process.env['HOME_ASSISTANT_URL'] = savedHaUrl;

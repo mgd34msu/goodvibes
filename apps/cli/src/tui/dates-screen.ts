@@ -19,6 +19,7 @@ import {
   REMINDERS_BY_ITSELF,
   saveOccasion,
   savePlan,
+  whyNotDone,
   whyNotLoaded,
   type GiftDraft,
   type Occasion,
@@ -160,7 +161,7 @@ class DatesScreen extends PagesScreen<Page> {
     return {
       title: '',
       lines: [
-        ...(problem === undefined ? [] : [{ text: `The dates could not be loaded: ${problem}`, isWarning: true }]),
+        ...(problem === undefined ? [] : [{ text: whyNotDone('The dates could not be loaded', problem), isWarning: true }]),
         ...(all === undefined && problem === undefined ? [{ text: 'Loading…' }] : []),
         ...(all && dates.length + plans.length === 0 ? [{ text: 'Birthdays and other dates GoodVibes should remind you of, and your plans, stand here.' }] : []),
       ],

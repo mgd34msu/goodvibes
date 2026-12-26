@@ -1,5 +1,4 @@
 /** Ends a sign-in in the service, after the client that was signed in with it is wiped. */
-import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 import { getBrowserOrigin, hasBrowserWindow, resolveFetchImpl } from './mobile-adapter.ts';
 import { relayBase64UrlEncode, relayDialer, type ClientRelayDialOptions, type RelayTunnelDialer } from './relay-client.ts';
 
@@ -55,11 +54,7 @@ export async function endSignIn(
   const askOver = async (route: NonNullable<SignInToEnd['relay']>): Promise<boolean> => {
     const tunnel = await dialer.dial(route, signal);
     try {
-      const { status } = await tunnel.request({
-        method: 'POST',
-        path: '/api/logout',
-        headers: { ...access, ...(route.relayCode ? { [RELAY_CODE_HEADER]: route.relayCode } : {}) },
-      });
+      const { status } = await tunnel.request({ method: 'POST', path: '/api/logout', headers: access });
       return isFromService(status);
     } finally {
       tunnel.close('signed-out');

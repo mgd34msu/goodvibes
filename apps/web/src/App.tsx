@@ -1435,6 +1435,8 @@ export function App() {
             activeEnvId={activeEnvId}
             connection={connection}
             lastError={lastError}
+            shows={destination === 'chat' && activeSessionId ? `session/${activeSessionId}`
+              : destination === 'plugins' && activePluginPageKey ? `plugins/${activePluginPageKey}` : destination}
             onSwitchEnvironment={handleSwitchPoolEnvironment}
             onSwitchHost={handleSwitchHost}
           />
@@ -1638,6 +1640,7 @@ export function App() {
             onOpenArtifacts={() => setArtifactsOpen(true)}
             onOpenInspector={openInspector}
             onToggleInspector={toggleInspector}
+            onNotify={notify}
           />
 
           {banners}

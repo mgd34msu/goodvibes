@@ -5,6 +5,7 @@ import {
   approvedText,
   commitDoneLine,
   commitRunLine,
+  COMMIT_NOT_BEGUN,
   foundText,
   isUnknownMethod,
   lookForUpdate,
@@ -15,6 +16,7 @@ import {
   searchChats,
   sendToChannel,
   stateWords,
+  StoppedWaitingError,
   unofferedApprovalText,
   versionLine,
   whyNotDone,
@@ -124,6 +126,8 @@ import {
 import type { CommandView } from './typed-command.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
+const DELEGATE_USAGE = '/delegate [--node <machine>] [--capability <cap>...] [--fallback-local | --no-fallback-local] <title> :: <prompt>';
+
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
 /** Essential daily-driver slash commands surfaced in `/help` and top-level autocomplete; all other actions live in the interactive Command Palette (`Ctrl+K` / `/menu`). */
@@ -174,7 +178,6 @@ export type ResourceInspectorModalKind =
   | 'channels'
   | 'templates'
   | 'browser'
-  | 'cluster'
   | 'worktrees'
   | 'work'
   | 'checkpoints';
@@ -208,6 +211,7 @@ export type WorkspaceModalKind =
   | 'home'
   | 'purchases'
   | 'ssh'
+  | 'cluster'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -898,7 +902,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'delegate',
       category: 'fleet',
       summary: 'Give a task to another agent that works beside this chat, on this machine or another one',
-      usage: '/delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
+      usage: DELEGATE_USAGE,
       async run(args, ctx) {
         if (ctx.sshActive) {
           ctx.write(`${DELEGATE_OVER_SSH}\n`);
@@ -967,7 +971,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = titleTokens.join(' ').trim();
         const prompt = promptTokens.join(' ').trim();
         if (!title || !prompt) {
-          ctx.write('Usage: /delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
+          ctx.write(`Usage: ${DELEGATE_USAGE}\n`);
           return;
         }
         const hasPlacement =
@@ -981,16 +985,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               ...(fallbackLocal !== undefined ? { fallbackLocal } : {}),
             }
           : undefined;
-        const res = await ctx.client.call<{ sessionId: string; hostName?: string }>('delegate.spawn', {
+        const res = await ctx.client.call<{ sessionId: string; hostName?: string; whyHere?: string }>('delegate.spawn', {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
           prompt,
-          ...(targetNodeId ? { targetNodeId } : {}),
+          // Alone it means that machine and no other one.
+          ...(targetNodeId && !fallbackLocal ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
         });
         const where = res.hostName ? ` on the machine ${sanitizeDisplayText(res.hostName)}` : '';
-        ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.\n`);
+        const why = res.whyHere ? ` ${sanitizeDisplayText(res.whyHere)}` : '';
+        ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.${why}\n`);
       },
     }),
     defineCommand({
@@ -1289,7 +1295,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },
@@ -2145,7 +2151,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'cluster',
       category: 'modules',
-      summary: 'The machines that share the work: see them, or which one a task would go to',
+      summary: 'Your machines as a group: let one in, connect it, take it out, or see which one a task would go to',
       usage: '/cluster [list|route <capability...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
@@ -2560,7 +2566,11 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
+    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
+      // The commit goes on, and how it ends is still said.
+      ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
+      return { stopped: false };
+    });
     if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }
@@ -2612,7 +2622,7 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
+    ctx.write(err instanceof StoppedWaitingError ? `${COMMIT_NOT_BEGUN}\n` : `Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { ContainmentUnavailableError } from './backends.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
+import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -216,6 +217,7 @@ export function buildLandlockWrappedCommand(
     readonly gitIdentity?: string | undefined;
     /** Another folder with settings, see `wrapContainedCommand`. */
     readonly settingsFolder?: string | undefined;
+    readonly forGit?: ForGit | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
     /** The home folder a program has for itself. It lies in GoodVibes' own folder, which stays closed otherwise. */
@@ -646,10 +648,10 @@ export function buildLandlockWrappedCommand(
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   if (options.settingsFolder) roSet.add(options.settingsFolder);
-  for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
-  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
+  for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
+  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
-  const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
+  const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
   const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],

@@ -51,18 +51,26 @@ export interface DesktopHostsProps {
   readonly activeEnvId: string;
   readonly connection: ConnectionState;
   readonly lastError: string | undefined;
+  /** What is open, as in the address of the page: `session/<id>`, `work`. */
+  readonly shows: string;
   readonly onSwitchEnvironment: (envId: string) => void;
   readonly onSwitchHost: (hostId: string) => void;
 }
 
-/** Tells the desktop app where this window is, for its title and the dot in the menus. */
-const tellWhere = (host: { readonly hostId: string | null; readonly label: string; readonly routeTier: string; readonly isConnected: boolean }): void => {
+/** Tells the desktop app where this window is, for its title, the dot in the menus and the same window after an update. */
+const tellWhere = (host: {
+  readonly hostId: string | null;
+  readonly label: string;
+  readonly routeTier: string;
+  readonly isConnected: boolean;
+  readonly shows?: string;
+}): void => {
   void invokeTauri('show_desktop_host', { host }).catch(() => {});
 };
 
 /** Brings the window to its host, and says so when that can't be reached. */
 export function DesktopHosts(props: DesktopHostsProps) {
-  const { environments, activeEnvId, connection, onSwitchHost } = props;
+  const { environments, activeEnvId, connection, shows, onSwitchHost } = props;
   const { hosts, note, form } = useHostsView();
   const latest = useRef(props);
   latest.current = props;
@@ -88,8 +96,8 @@ export function DesktopHosts(props: DesktopHostsProps) {
   }, []);
 
   useEffect(() => {
-    if (label) tellWhere({ hostId: shownId ?? null, label, routeTier: kind ? formatRouteTierBadge(kind) : '', isConnected });
-  }, [shownId, label, kind, isConnected]);
+    if (label) tellWhere({ hostId: shownId ?? null, label, routeTier: kind ? formatRouteTierBadge(kind) : '', isConnected, shows });
+  }, [shownId, label, kind, isConnected, shows]);
 
   // The window opens on this computer at once, and goes on to its host as soon as that answers
   useEffect(() => {

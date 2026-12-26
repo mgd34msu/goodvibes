@@ -244,21 +244,13 @@ describe('origin and transport security', () => {
       writeDiscoveryFile: false,
     });
     try {
-      // B-R9 P2-1: auth.deviceFlow.start accepts `domain` for github-copilot and delegates to startCopilotDeviceAuth (rejecting loopback SSRF domain)
-      const badDomainStart = await callRpc(daemon.url, daemon.token, 'auth.deviceFlow.start', {
+      // B-R9 P2-1: a sign-in with GitHub takes a `domain`, but none in the own network
+      const badDomainStart = await callRpc(daemon.url, daemon.token, 'auth.subscription.start', {
         provider: 'github-copilot',
         domain: '127.0.0.1',
       });
       expect(badDomainStart.ok).toBe(false);
       expect(badDomainStart.message ?? '').toMatch(/private|loopback|hostname|domain|blocked|refused/i);
-
-      const badDomainPoll = await callRpc(daemon.url, daemon.token, 'auth.deviceFlow.poll', {
-        provider: 'github-copilot',
-        domain: '127.0.0.1',
-        deviceCode: 'dev_code_stub',
-      });
-      expect(badDomainPoll.ok).toBe(false);
-      expect(badDomainPoll.message ?? '').toMatch(/private|loopback|hostname|domain|blocked|refused/i);
 
       // B-R9 P2-2: secrets.set clears ProviderHealthTracker auth holds on NativeAgentDriver
       const native = daemon.drivers.get('native');

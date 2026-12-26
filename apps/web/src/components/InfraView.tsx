@@ -22,10 +22,12 @@ import {
   type ClusterPowerSummary,
   type ClusterRoutesFetchResult,
 } from '../lib/cluster-routes.ts';
+import { asNewestOf, insteadOf, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const CloudflareOperatorPanel = lazy(() =>
   import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
@@ -288,6 +290,17 @@ const INFRA_MOD: Record<InfraSubTab, string> = {
   onepassword: 'secrets-1password',
 };
 
+const WHAT_IS_READ: Record<InfraSubTab, string> = {
+  browser: 'The open pages',
+  voice: 'The voices',
+  tailscale: 'Your Tailscale devices',
+  cloudflare: 'The settings for Cloudflare',
+  ssh: 'The SSH hosts',
+  peers: 'The links to other computers',
+  cluster: 'The computers of your group',
+  onepassword: 'The settings for 1Password',
+};
+
 export function InfraView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -535,7 +548,14 @@ export function InfraView(props: {
     }
   };
 
-  const loadTab = async (expectedTab: InfraSubTab = tab): Promise<void> => {
+  const { readings, load } = useReadings(client);
+  const loadTab = (expectedTab: InfraSubTab = tab, why: WhyRead = { isChanged: true }): Promise<void> => (
+    load(expectedTab, asNewestOf(loadGenRef, (from) => readTab(expectedTab, from)), why)
+  );
+  /** For a heading; nothing while it is not known how many there are. */
+  const count = (listed: readonly unknown[]): string => (readings[tab]?.isShown ? ` (${listed.length})` : '');
+
+  const readTab = async (expectedTab: InfraSubTab, from: Asker): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient) return;
     if (activeTabRef.current !== expectedTab) return;
@@ -545,39 +565,39 @@ export function InfraView(props: {
     setDisabledMod(null);
     try {
       if (targetTab === 'browser') {
-        const res = await reqClient.call<{ pages: typeof pages }>('browser.list', {});
+        const res = await from.call<{ pages: typeof pages }>('browser.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setPages(res.pages ?? []);
       } else if (targetTab === 'voice') {
-        const res = await reqClient.call<{ providers: typeof voiceProviders }>('voice.providers', {});
+        const res = await from.call<{ providers: typeof voiceProviders }>('voice.providers', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const providers = res.providers ?? [];
         setVoiceProviders(providers);
         setTtsProvider((prev) => (prev && providers.some((v) => v.supportsTts && v.id === prev) ? prev : ''));
       } else if (targetTab === 'tailscale') {
-        const st = await reqClient.call<NonNullable<typeof tsStatus>>('tailscale.status', {});
+        const st = await from.call<NonNullable<typeof tsStatus>>('tailscale.status', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTsStatus(st);
-        const pr = await reqClient.call<{ peers: typeof tsPeers }>('tailscale.peers', {}).catch(() => ({ peers: [] }));
+        const pr = await from.call<{ peers: typeof tsPeers }>('tailscale.peers', {}).catch(insteadOf({ peers: [] as typeof tsPeers }));
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setTsPeers(pr.peers ?? []);
       } else if (targetTab === 'cloudflare') {
-        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        const mods = await from.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         if (!mods.modules.find((m) => m.id === 'mod-cloudflare')?.enabled) setDisabledMod('mod-cloudflare');
       } else if (targetTab === 'ssh') {
-        const res = await reqClient.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
+        const res = await from.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const hosts = res.hosts ?? [];
         setSshHosts(hosts);
         setSshCmdHostId((prev) => (prev && hosts.some((h) => h.id === prev) ? prev : (hosts[0]?.id ?? '')));
       } else if (targetTab === 'peers') {
-        const res = await reqClient.call<{ links: typeof peers }>('peers.listLinks', {});
+        const res = await from.call<{ links: typeof peers }>('peers.listLinks', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setPeers(res.links ?? []);
       } else if (targetTab === 'cluster') {
         const [nodesRes, routesRes] = await Promise.all([
-          reqClient.call<{ nodes: typeof nodes }>('cluster.listNodes', {}),
+          from.call<{ nodes: typeof nodes }>('cluster.listNodes', {}),
           fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -589,14 +609,14 @@ export function InfraView(props: {
           onClusterRoutesLoaded?.(routesRes.routes);
         }
       } else if (targetTab === 'onepassword') {
-        const mods = await reqClient.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
+        const mods = await from.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         if (!mods.modules.find((m) => m.id === 'secrets-1password')?.enabled) setDisabledMod('secrets-1password');
       }
     } catch (err) {
       if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       if (isRpcNotFound(err)) setDisabledMod(INFRA_MOD[targetTab]);
-      else notifyRpcErr(err);
+      throw err;
     }
   };
 
@@ -618,7 +638,7 @@ export function InfraView(props: {
     if (tab !== 'peers') {
       clearIssuedPeerToken();
     }
-    if (state.connection === 'connected') void loadTab();
+    if (state.connection === 'connected') void loadTab(tab, {});
     return () => {
       loadGenRef.current += 1;
     };
@@ -670,6 +690,9 @@ export function InfraView(props: {
         </div>
       ) : (
         <>
+          {readings[tab] && (
+            <ReadingLine reading={readings[tab]} what={WHAT_IS_READ[tab]} onLoad={() => void loadTab(tab, { isByPerson: true })} />
+          )}
           {tab === 'browser' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -695,7 +718,7 @@ export function InfraView(props: {
                 </div>
               </div>
               <div className="gv-card">
-                <strong>Open Pages ({pages.length})</strong>
+                <strong>Open Pages{count(pages)}</strong>
                 {pages.map((p) => (
                   <div key={p.pageId} className="gv-card">
                     <div className="gv-row-between">
@@ -925,7 +948,7 @@ export function InfraView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>SSH Hosts ({sshHosts.length}) &amp; Remote Command</strong>
+                <strong>SSH Hosts{count(sshHosts)} &amp; Remote Command</strong>
                 {sshHosts.map((h) => (
                   <div key={h.id} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span><strong>{h.label}</strong> ({h.username}@{h.host}:{h.port})</span>
@@ -1044,7 +1067,7 @@ export function InfraView(props: {
                 )}
               </div>
               <div className="gv-card">
-                <strong>Peer Links ({peers.length})</strong>
+                <strong>Peer Links{count(peers)}</strong>
                 {peers.map((p) => (
                   <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span><strong>{p.label}</strong> ({p.modeCeiling}) · {p.url}</span>
@@ -1134,7 +1157,7 @@ export function InfraView(props: {
                 onConnectRoute={onConnectClusterRoute}
                 onSelectEnvironment={onSelectEnvironment}
                 onDisconnectEnvironment={onDisconnectEnvironment}
-                onRefresh={() => void loadTab()}
+                onRefresh={() => void loadTab(tab, { isByPerson: true })}
               />
             </div>
           )}

@@ -554,7 +554,7 @@ export async function handleExtendedSubcommand(input: {
     }
     let [provs, drvs, snap] = await Promise.all([
       client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
-      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
       client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
     ]);
     const interactive = Boolean(isTty && output === 'text' && (subArgs[0] ?? '').toLowerCase() !== 'status');
@@ -625,7 +625,7 @@ export async function handleExtendedSubcommand(input: {
       }
       try {
         const driverChoices = drvs.drivers
-          .filter((d) => !d.e2eTestingPaused && (d.id === 'native' || d.installed))
+          .filter((d) => d.id === 'native' || d.installed)
           .map((d) => ({
             id: d.id,
             label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
@@ -676,7 +676,7 @@ export async function handleExtendedSubcommand(input: {
       }
       [provs, drvs, snap] = await Promise.all([
         client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
-        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
         client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
       ]);
     }

@@ -126,14 +126,18 @@ interface PendingJobClaimChunkTransfer {
   readonly senderId: string;
   readonly totalChunks: number;
   readonly sha256: string;
-  readonly createdAt: number;
+  /** When the last piece of it arrived. */
+  heardAt: number;
+  /** When its machine was told last that it is still arriving. */
+  toldAt: number;
   readonly chunks: Map<number, Buffer>;
   bytesReceived: number;
 }
 
 const MAX_CLAIM_CHUNK_BYTES = 12 * 1024;
 const MAX_CLAIM_REASSEMBLED_BYTES = 4 * 1024 * 1024;
-const CLAIM_CHUNK_TTL_MS = 30_000;
+/** Longer than a link may be silent before it is closed, and with it what was on its way. */
+const CLAIM_CHUNK_TTL_MS = 60_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
@@ -299,6 +303,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     detachFns.push(unsubMem);
   };
 
+  const tellClaimArriving = (nodeId: string, transferId: string): void => {
+    try {
+      clusterService?.group.sendEnvelope('job.claim.arriving', { kind: 'job.claim.arriving', transferId }, nodeId);
+    } catch {
+      // The link was lost, so the rest does not arrive either.
+    }
+  };
+
   const ingestJobClaimChunk = (senderId: string, rawPayload: unknown): JobClaimFrame | null => {
     if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) return null;
     const rec = rawPayload as Record<string, unknown>;
@@ -314,7 +326,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const now = getDaemon().clockNow();
     for (const [k, tx] of pendingClaimChunks.entries()) {
-      if (now - tx.createdAt > CLAIM_CHUNK_TTL_MS) pendingClaimChunks.delete(k);
+      if (now - tx.heardAt > CLAIM_CHUNK_TTL_MS) pendingClaimChunks.delete(k);
     }
     const decoded = Buffer.from(dataBase64, 'base64');
     if (decoded.byteLength === 0 || decoded.byteLength > MAX_CLAIM_CHUNK_BYTES) return null;
@@ -327,7 +339,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         senderId,
         totalChunks,
         sha256,
-        createdAt: now,
+        heardAt: now,
+        toldAt: 0,
         chunks: new Map<number, Buffer>(),
         bytesReceived: 0,
       };
@@ -336,6 +349,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       pendingClaimChunks.delete(key);
       return null;
     }
+    tx.heardAt = now;
     if (!tx.chunks.has(index)) {
       if (tx.bytesReceived + decoded.byteLength > MAX_CLAIM_REASSEMBLED_BYTES) {
         pendingClaimChunks.delete(key);
@@ -344,7 +358,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       tx.chunks.set(index, decoded);
       tx.bytesReceived += decoded.byteLength;
     }
-    if (tx.chunks.size < tx.totalChunks) return null;
+    if (tx.chunks.size < tx.totalChunks) {
+      if (now - tx.toldAt > TELL_AGAIN_MS) {
+        tx.toldAt = now;
+        tellClaimArriving(senderId, transferId);
+      }
+      return null;
+    }
     pendingClaimChunks.delete(key);
     const ordered: Buffer[] = [];
     for (let i = 0; i < tx.totalChunks; i += 1) {
@@ -758,7 +778,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       issuedAt: daemon.clockNow(),
     };
     try {
-      clusterRt.sendMeshExecutionFrame(clusterService.group, claimFrame, nodeId);
+      jobLeaseManager.sendClaim(clusterService.group, claimFrame);
     } catch (err) {
       jobsElsewhere.couldNotBegin(agent, err instanceof Error ? err.message : String(err));
       throw err;
@@ -966,22 +986,18 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
       const outcome = elsewhere.awaitStep(lease, signal, context, mayStopSteps);
       try {
-        clusterRt.sendMeshExecutionFrame(
-          svc.group,
-          {
-            kind: 'job.claim',
-            jobId: lease.jobId,
-            sessionId: lease.sessionId,
-            ownerNodeId: lease.ownerNodeId,
-            workerNodeId: nodeId,
-            fencingEpoch: lease.fencingEpoch,
-            leaseTtlMs: lease.leaseTtlMs,
-            method: 'workflows.executeStep',
-            params: { ...params, startedFrom: from },
-            issuedAt: daemon.clockNow(),
-          },
-          nodeId,
-        );
+        leases.sendClaim(svc.group, {
+          kind: 'job.claim',
+          jobId: lease.jobId,
+          sessionId: lease.sessionId,
+          ownerNodeId: lease.ownerNodeId,
+          workerNodeId: nodeId,
+          fencingEpoch: lease.fencingEpoch,
+          leaseTtlMs: lease.leaseTtlMs,
+          method: 'workflows.executeStep',
+          params: { ...params, startedFrom: from },
+          issuedAt: daemon.clockNow(),
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         endLease(leases, lease, { ok: false, error: message });

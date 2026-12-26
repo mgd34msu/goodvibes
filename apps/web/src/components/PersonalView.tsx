@@ -822,7 +822,7 @@ export function PersonalView(props: {
                 <div className="gv-section-label">Limits for Shops{countOf(standingRules.length)}</div>
                 <div className="gv-muted" style={{ fontSize: 12 }}>At Max and YOLO, a purchase above the amount at one of these shops is bought only if you confirm it. For other shops only the card's limit counts.</div>
                 <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Address of the shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
+                  <input className="gv-input" style={{ flex: '1 1 250px', minWidth: 0 }} aria-label="Address of the shop" placeholder="Shop, such as shop.example.com" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
                   <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
                   <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
                     <option value="">Choose the card…</option>

@@ -64,11 +64,9 @@ function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChange
         {field('address', 'Email address')}
         {draft.provider === 'imap-smtp' ? (
           <>
-            <div className="gv-row">
-              {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
-              {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
-            </div>
-            {field('password', 'Password', 'Password, or app password if your provider wants one')}
+            {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
+            {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
+            {field('password', 'Password', 'Password, or the app password')}
           </>
         ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}
       </div>
@@ -153,7 +151,7 @@ function ReplyExpectations({ expectations, run, onChanged, onNotify }: SetupProp
       <div className="gv-row-wrap">
         <input
           className="gv-input"
-          style={{ flex: 1, minWidth: 140 }}
+          style={{ flex: '1 1 250px', minWidth: 0 }}
           aria-label="Its sender"
           placeholder="Sender: an address, or example.com"
           value={fromPattern}
@@ -161,7 +159,7 @@ function ReplyExpectations({ expectations, run, onChanged, onNotify }: SetupProp
         />
         <input
           className="gv-input"
-          style={{ flex: 1, minWidth: 140 }}
+          style={{ flex: '1 1 160px', minWidth: 0 }}
           aria-label="Words in its subject"
           placeholder="Words in the subject"
           value={subjectPattern}

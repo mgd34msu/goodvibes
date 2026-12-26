@@ -495,8 +495,8 @@ export function AutomationView(props: {
                     <Plus size={12} /> Add Step
                   </button>
                 </div>
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <input className="gv-input" style={{ flex: '1 1 230px', minWidth: 0 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
                   <label className="gv-row gv-muted" style={{ fontSize: 12 }}>
                     Steps at the same time
                     <input className="gv-input" style={{ width: 64 }} type="number" min={1} max={16} value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
@@ -531,10 +531,10 @@ export function AutomationView(props: {
                           </button>
                         )}
                       </div>
-                      <div className="gv-row">
+                      <div className="gv-row-wrap">
                         <input
                           className="gv-input gv-mono"
-                          style={{ width: 120 }}
+                          style={{ width: 100 }}
                           aria-label={`Step ${idx + 1} ID`}
                           placeholder={`step-${idx + 1}`}
                           value={step.id}
@@ -542,7 +542,7 @@ export function AutomationView(props: {
                         />
                         <input
                           className="gv-input"
-                          style={{ flex: 1 }}
+                          style={{ flex: '1 1 140px', minWidth: 0 }}
                           aria-label={`Step ${idx + 1} name`}
                           placeholder={`Step ${idx + 1} name`}
                           value={step.name}
@@ -574,20 +574,20 @@ export function AutomationView(props: {
                         onChange={(e) => updateStep({ prompt: e.target.value })}
                       />
                       {step.kind === 'tool' && (
-                        <div className="gv-row">
+                        <div className="gv-row-wrap">
                           <input
                             className="gv-input gv-mono"
-                            style={{ flex: 1 }}
+                            style={{ flex: '1 1 180px', minWidth: 0 }}
                             aria-label={`Step ${idx + 1} tool name`}
-                            placeholder="Name of the tool, such as exec"
+                            placeholder="Tool, such as exec"
                             value={step.toolName}
                             onChange={(e) => updateStep({ toolName: e.target.value })}
                           />
                           <input
                             className="gv-input gv-mono"
-                            style={{ flex: 1 }}
+                            style={{ flex: '1 1 260px', minWidth: 0 }}
                             aria-label={`Step ${idx + 1} tool input JSON`}
-                            placeholder='What it gets, as JSON, such as {"cmd":"bun test"}'
+                            placeholder='Its input: {"cmd":"bun test"}'
                             value={step.toolInputJson}
                             onChange={(e) => updateStep({ toolInputJson: e.target.value })}
                           />
@@ -597,7 +597,7 @@ export function AutomationView(props: {
                         <input
                           className="gv-input"
                           aria-label={`Step ${idx + 1} approval choices`}
-                          placeholder="What you can choose from, such as deploy, hold (optional)"
+                          placeholder="Choices (optional): deploy, hold"
                           value={step.choicesText}
                           onChange={(e) => updateStep({ choicesText: e.target.value })}
                         />
@@ -628,18 +628,18 @@ export function AutomationView(props: {
                       )}
                       <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
                         <input
-                          className="gv-input gv-mono"
-                          style={{ flex: 1, minWidth: 120 }}
+                          className="gv-input"
+                          style={{ flex: '1 1 210px', minWidth: 0 }}
                           aria-label={`Machine of step ${idx + 1}`}
-                          placeholder="ID of the machine it runs on (optional)"
+                          placeholder="ID of its machine (optional)"
                           value={step.placementNodeId}
                           onChange={(e) => updateStep({ placementNodeId: e.target.value })}
                         />
                         <input
                           className="gv-input"
-                          style={{ flex: 1, minWidth: 150 }}
+                          style={{ flex: '1 1 210px', minWidth: 0 }}
                           aria-label={`What the machine of step ${idx + 1} needs`}
-                          placeholder="What the machine needs, such as gpu"
+                          placeholder="What it needs, such as gpu"
                           value={step.placementCapabilitiesText}
                           onChange={(e) => updateStep({ placementCapabilitiesText: e.target.value })}
                         />
@@ -914,9 +914,9 @@ export function AutomationView(props: {
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   A trigger can run a command instead of asking the agent. It runs exactly what you enter here.
                 </div>
-                <div className="gv-row">
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Your name" placeholder="Your name" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <input className="gv-input gv-mono" style={{ flex: '2 1 250px', minWidth: 0 }} aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
+                  <input className="gv-input" style={{ flex: '1 1 120px', minWidth: 0 }} aria-label="Your name" placeholder="Your name" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
                 </div>
                 <input className="gv-input" aria-label="What the command does" placeholder="What it does" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
                 <div className="gv-row">

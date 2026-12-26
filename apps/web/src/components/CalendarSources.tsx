@@ -114,7 +114,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
           <>
             <input
               className="gv-input"
-              placeholder="Address of the CalDAV server (https://…)"
+              placeholder="CalDAV server (https://…)"
               aria-label="Address of the CalDAV server"
               value={account.url}
               onChange={(e) => setAccount({ ...account, url: e.target.value })}
@@ -180,7 +180,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         className="gv-input"
         type="url"
         aria-label="Address of the feed"
-        placeholder="Address of the feed (https://…), which is stored encrypted"
+        placeholder="Its address (https://…), stored encrypted"
         value={feed.url}
         onChange={(e) => setFeed({ ...feed, url: e.target.value })}
       />

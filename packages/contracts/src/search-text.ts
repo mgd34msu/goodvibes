@@ -1,6 +1,7 @@
 /**
  * How search compares text. Apart from the schemas, so the web app does not load those when it starts.
  */
+import { withoutFileTexts } from './message-files.ts';
 
 /** Letters that are written with a mark but don't come apart into letter and mark. */
 const WHOLE_LETTERS: Readonly<Record<string, string>> = {
@@ -38,8 +39,10 @@ function firstTermAt(text: string, terms: readonly string[]): number {
   return 0;
 }
 
-/** The piece of a text around the first word that was searched for, on one line. */
-export function textAroundTerm(text: string, terms: readonly string[], chars = 160): string {
+/** The piece of a message around the first word that was searched for, on one line. Only words that nobody wrote in it are shown in its files. */
+export function textAroundTerm(content: string, terms: readonly string[], chars = 160): string {
+  const { text: written } = withoutFileTexts(content);
+  const text = written === content || holdsEveryTerm(foldSearchText(written), terms) ? written : content;
   // The words between signs too, which a search for words finds one by one
   const at = firstTermAt(text, [...terms, ...terms.flatMap((term) => term.split(/[^\p{L}\p{N}]+/u)).filter(Boolean)]);
   const before = text.slice(Math.max(0, at - Math.floor(chars / 4)), at);

@@ -218,7 +218,7 @@ interface Correction {
 }
 
 /** The command can put a link in the place of a folder at any time, so it is changed as it was opened. */
-function changeIn(path: string, change: (folder: HeldFolder) => void): void {
+export function changeIn(path: string, change: (folder: HeldFolder) => void): void {
   const folder = openFolder(path);
   try {
     change(folder);

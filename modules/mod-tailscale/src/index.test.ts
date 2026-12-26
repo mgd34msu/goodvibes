@@ -65,6 +65,53 @@ describe('mod-tailscale', () => {
     expect(calls.at(-1)).toEqual(['serve', '--tcp=5432', 'off']);
   });
 
+  test('closes one address under a former name, or of a running tailscale serve, and leaves every other as it was', async () => {
+    const page = (port: number) => ({ Handlers: { '/': { Proxy: `http://127.0.0.1:${port}` } } });
+    interface Config {
+      readonly TCP: Record<string, unknown>;
+      readonly Web: Record<string, { readonly Handlers: Record<string, unknown> }>;
+      readonly AllowFunnel: Record<string, boolean>;
+      Foreground: Record<string, unknown>;
+    }
+    let config: Config = {
+      TCP: { 443: { HTTPS: true }, 8443: { HTTPS: true }, 5432: { TCPForward: '127.0.0.1:5432' } },
+      Web: {
+        'old.tail.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:1' }, '/photos': { Proxy: 'http://127.0.0.1:2', AcceptAppCaps: ['a'] } } },
+        'old.tail.ts.net:8443': page(3),
+        'new.tail.ts.net:443': page(4),
+      },
+      AllowFunnel: { 'old.tail.ts.net:8443': true, 'new.tail.ts.net:443': true },
+      Foreground: { s1: { TCP: { 10000: { HTTPS: true } }, Web: { 'new.tail.ts.net:10000': page(5) } } },
+    };
+    const calls: string[] = [];
+    const svc = new TailscaleService(async (args, input) => {
+      calls.push(args.join(' '));
+      if (input !== undefined) config = JSON.parse(input) as Config;
+      const answer = args[0] === 'status' ? { BackendState: 'Running', Self: { DNSName: 'new.tail.ts.net.' } } : config;
+      return { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' };
+    });
+    const expected = structuredClone(config);
+
+    expect(await svc.listServed()).toHaveLength(6);
+    await svc.serveDisable('https://old.tail.ts.net/');
+    delete expected.Web['old.tail.ts.net:443']!.Handlers['/'];
+    expect(config).toEqual(expected);
+    // Port 443 stays: it is open under the name of today too.
+    await svc.serveDisable('https://old.tail.ts.net/photos/');
+    delete expected.Web['old.tail.ts.net:443'];
+    expect(config).toEqual(expected);
+    await svc.serveDisable('https://old.tail.ts.net:8443/');
+    delete expected.Web['old.tail.ts.net:8443'];
+    delete expected.TCP['8443'];
+    delete expected.AllowFunnel['old.tail.ts.net:8443'];
+    expect(config).toEqual(expected);
+    await svc.serveDisable('https://new.tail.ts.net:10000/');
+    expected.Foreground = {};
+    expect(config).toEqual(expected);
+    await svc.serveDisable('https://new.tail.ts.net/');
+    expect(calls.at(-1)).toBe('serve --https=443 --set-path=/ off');
+  });
+
   test('refuses serveEnable when Funnel is active on target port or BackendState is not Running', async () => {
     let backendState = 'Running';
     let serveStatusOutput = JSON.stringify({

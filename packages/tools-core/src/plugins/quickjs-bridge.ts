@@ -77,6 +77,8 @@ export interface QuickJsVmSession {
   readonly dumpVm: (handle: QuickJSHandle) => unknown;
   /** Copy of a value to save or pass on. Throws when it isn't complete. */
   readonly takeVm: (handle: QuickJSHandle) => unknown;
+  /** Copy of a value to pass on. Throws when it is too large. */
+  readonly takeSent: (handle: QuickJSHandle, what: string) => unknown;
   /** Copy of a text, however long it is. */
   readonly takeText: (handle: QuickJSHandle, what: string) => string;
   readonly toQuickJsValue: (value: unknown) => QuickJSHandle;
@@ -232,23 +234,22 @@ export async function createQuickJsVmSession(
     return isLongNumber(value) ? value.rawJSON : value;
   };
 
-  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean): unknown => {
+  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean, what: string): unknown => {
     let missing: string | undefined;
     const value = safeDumpVm(ctx, handle, {
       intrinsics,
       checkInterrupted: isInterrupted,
-      onMissing: (what, tooLarge) => {
-        if (tooLarge || !onlyTooLarge) missing ??= what;
+      onMissing: (part, tooLarge) => {
+        if (tooLarge || !onlyTooLarge) missing ??= part;
       },
     });
-    if (missing !== undefined) {
-      throw new Error(`${onlyTooLarge ? 'What the plugin returned' : 'The value'} can't be passed on whole: it contains ${missing}.`);
-    }
+    if (missing !== undefined) throw new Error(`${what} can't be passed on whole: it contains ${missing}.`);
     return value;
   };
-  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false);
+  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false, 'The value');
+  const takeSent = (handle: QuickJSHandle, what: string): unknown => takeComplete(handle, true, what);
   /** What a function of the plugin returned. */
-  const takeResult = (handle: QuickJSHandle): unknown => takeComplete(handle, true);
+  const takeResult = (handle: QuickJSHandle): unknown => takeSent(handle, 'What the plugin returned');
   const takeText = (handle: QuickJSHandle, what: string): string => {
     let isWhole = true;
     const text = readQuickJsValue(ctx, handle, {
@@ -1366,6 +1367,7 @@ export async function createQuickJsVmSession(
     },
     dumpVm,
     takeVm,
+    takeSent,
     takeText,
     toQuickJsValue: toVmValue,
     newSafeError,

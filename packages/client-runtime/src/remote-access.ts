@@ -1,6 +1,9 @@
 /** How other devices reach this computer, as both apps show and change it: pairing them, the relay, and what is paired. */
+import type { LentDevice } from '@goodvibes/contracts';
+import { neverLine } from '@goodvibes/contracts/lent-devices';
 import { isLoopbackHostName } from './host-address.ts';
 import type { ProgramRpcCall } from './program-models.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 export const REMOTE_ACCESS_MODULE = 'mod-remote-access';
 
@@ -147,4 +150,23 @@ export async function renameDevice(call: ProgramRpcCall, { id }: Pick<PairedDevi
 export async function removeDevice(call: ProgramRpcCall, { id, name }: Pick<PairedDevice, 'id' | 'name'>): Promise<string> {
   await call('remote.revokeDevice', { deviceId: id });
   return `"${name}" is removed.`;
+}
+
+/** The devices the person has lent to the agent. A device gets only itself, and before version 4.5.0 there was no such list. */
+export async function readLentDevices(call: ProgramRpcCall): Promise<readonly LentDevice[]> {
+  try {
+    const { devices } = await call('phone.lent', {}) as { readonly devices: readonly LentDevice[] };
+    return devices;
+  } catch (err) {
+    if (isUnknownMethod(err)) return [];
+    throw err;
+  }
+}
+
+export const lentLine = (device: LentDevice): string => `The agent may use it${device.never.length > 0 ? `, but ${neverLine(device)}` : ''}.`;
+export const aboutTakingBack = (name: string): string => `The agent can't use "${name}" any more, and what it asked for there ends. It can be lent again on the device itself.`;
+
+export async function takeBackDevice(call: ProgramRpcCall, { deviceId, name }: Pick<LentDevice, 'deviceId' | 'name'>): Promise<string> {
+  await call('phone.takeBack', { deviceId });
+  return `The agent can no longer use "${name}".`;
 }

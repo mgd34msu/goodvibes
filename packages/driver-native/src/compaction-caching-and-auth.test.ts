@@ -14,7 +14,6 @@ import {
   BUILTIN_PROVIDER_MAP,
   buildVertexAnthropicUrl,
   CacheHitTracker,
-  CIRCUIT_BREAKER_TRIPPED,
   classifyProviderFailure,
   CompactionManager,
   CompactionQualityError,
@@ -24,7 +23,6 @@ import {
   compactStructured,
   computeStablePromptCacheKey,
   computeUsageCostUsd,
-  ConsecutiveErrorBreaker,
   ContextWindowRegistry,
   DEFAULT_PROMPT_CACHE_WARMING_SETTINGS,
   defaultResolveEndpoint,
@@ -521,7 +519,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     })).toEqual({ status: 'slow_down', extraIntervalSec: 5 });
   });
 
-  test('Catalog pricing (5m/1h cache), context-window learning, Retry-After + jitter, circuit breaker, health & parallel tool waves', async () => {
+  test('Catalog pricing (5m/1h cache), context-window learning, Retry-After + jitter, health & parallel tool waves', async () => {
     // 1. Pricing precedence & cache-write 5m (1.25x) vs 1h (2.0x)
     expect(resolveModelPricing('openai-codex/gpt-5.4').status).toBe('subscription');
     expect(computeUsageCostUsd('openai-codex/gpt-5.4', { inputTokens: 1000, outputTokens: 500 })).toBeNull();
@@ -576,15 +574,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     );
     expect(retriedVal).toBe('ok');
     expect(retryDelays).toEqual([4_500]);
-
-    // Circuit breaker & ProviderHealthTracker
-    const breaker = new ConsecutiveErrorBreaker();
-    for (let i = 0; i < 4; i += 1) expect(breaker.recordAllFailed()).toBe('ok');
-    expect(breaker.recordAllFailed()).toBe('warn');
-    for (let i = 0; i < 4; i += 1) expect(breaker.recordAllFailed()).toBe('warn');
-    expect(breaker.recordAllFailed()).toBe('break');
-    breaker.recordSuccess();
-    expect(breaker.consecutiveErrors).toBe(0);
 
     const health = new ProviderHealthTracker();
     health.recordCallOutcome('openai', new ProviderHttpError('429', { statusCode: 429, retryAfterMs: 12_000 }), 1_000);
@@ -724,7 +713,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(result.content).toBe('Part 1 Part 2 complete.');
     expect(deltas.join('')).toBe('Part 1 Part 2 complete.');
     expect(driver.compactionSnapshots.list('sess_e2e_b').length).toBeGreaterThanOrEqual(1);
-    expect(CIRCUIT_BREAKER_TRIPPED).toBe('circuit_breaker');
     // Normal round (before repair) has undefined repair context
     expect(seenRepairContexts).toEqual([undefined, undefined]);
     await sess.stop();
@@ -1157,7 +1145,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const redirSess = await redirDriver.startSession({ sessionId: 's-redir', cwd: '/tmp', model: 'openai/gpt-4.1' });
     await expect(
       redirSess.sendTurn('hi', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(/redirect/i);
+    ).rejects.toThrow('sends requests on to another address');
     expect(seenRedirect).toBe('error');
 
     // 2. P1-4: SSE EOF without trailing newline + mid-stream SSE error surfacing + Anthropic redacted_thinking replay + output cap clamp
@@ -1263,7 +1251,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const modelTurn = gemContents.find((c) => c.role === 'model');
     expect(modelTurn?.parts[0]?.['thoughtSignature']).toBe('sig_gem_999');
 
-    // 5. P1-5: User AbortError (both pre-aborted AND mid-flight abort) NEVER trips ConsecutiveErrorBreaker
+    // 5. P1-5: User AbortError (both pre-aborted AND mid-flight abort) keeps nothing from the next turn
     const abortDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
@@ -2113,38 +2101,26 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(midStreamFetchCalls).toBe(1);
     expect(midStreamDeltas).toEqual(['Partial ']);
 
-    // 7. P2-8: Messages of failed turns stay in the conversation + ConsecutiveErrorBreaker 10-failure trip
+    // 7. P2-8: Messages of failed turns stay in the conversation, and each one goes out however many failed before
     const seenHistoryCounts: number[] = [];
-    let breakerFetches = 0;
     const breakerDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
       maxRetries: 0,
       dnsLookupFn: publicDns,
       resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test' }),
       fetchImpl: async (_url, init) => {
-        breakerFetches += 1;
         const parsed = JSON.parse(String(init?.body ?? '{}')) as { messages?: unknown[] };
         seenHistoryCounts.push(parsed.messages?.length ?? 0);
         return new Response('server unavailable', { status: 503 });
       },
     });
     const breakerSess = await breakerDriver.startSession({ sessionId: 's-breaker', cwd: '/tmp', model: 'openai/gpt-4.1' });
-    for (let i = 1; i <= 9; i += 1) {
+    for (let i = 1; i <= 12; i += 1) {
       await expect(
         breakerSess.sendTurn(`attempt ${i}`, { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-      ).rejects.toThrow(/HTTP 503/);
+      ).rejects.toThrow(/^OpenAI .*server unavailable \(HTTP 503\)/);
     }
-    // 10th failure trips CIRCUIT_BREAKER_TRIPPED
-    await expect(
-      breakerSess.sendTurn('attempt 10', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(CIRCUIT_BREAKER_TRIPPED);
-    expect(breakerFetches).toBe(10);
-    expect(seenHistoryCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    // 11th call is blocked immediately without hitting fetch!
-    await expect(
-      breakerSess.sendTurn('attempt 11', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(CIRCUIT_BREAKER_TRIPPED);
-    expect(breakerFetches).toBe(10);
+    expect(seenHistoryCounts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 
     // 8. P2-8 + P3-1: Serialized approvals across parallel write wave + AbortSignal forwarded as 2nd argument!
     const writeTools = new ToolRegistry();
@@ -2460,13 +2436,13 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const chSess = await makeRawBedrockDriver(corruptHeaderFrame).startSession({ sessionId: 's-br-corrupt', cwd: '/tmp', model: 'amazon-bedrock/anthropic.claude-sonnet-4' });
     await expect(
       chSess.sendTurn('hi', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(/headers length out of bounds/i);
+    ).rejects.toThrow('a piece of it is broken');
 
     const truncatedFrame = new Uint8Array(10); // < 12 bytes, stream ends early!
     const truncSess = await makeRawBedrockDriver(truncatedFrame).startSession({ sessionId: 's-br-trunc', cwd: '/tmp', model: 'amazon-bedrock/anthropic.claude-sonnet-4' });
     await expect(
       truncSess.sendTurn('hi', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-    ).rejects.toThrow(/truncated trailing frame/i);
+    ).rejects.toThrow('ended its answer before it was complete');
 
     // 2d. Codex stream error codes map accurately via classifyOpenAiErrorStatus
     const codexCodeExpectations: ReadonlyArray<readonly [string, number]> = [
@@ -3359,7 +3335,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           new AbortController().signal,
         ),
-      ).rejects.toThrow(/No provider endpoint configured/);
+      ).rejects.toThrow('belongs to a provider that is not set up here');
       expect(customFetchUrls).toEqual([]);
 
       // Custom localOnly provider works without an API key
@@ -4964,7 +4940,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         const vtxSess = await vtxDriver.startSession({ sessionId: 's-r6-p3-3', cwd: '/tmp', model: 'anthropic/claude-sonnet-4' });
         await expect(
           vtxSess.sendTurn('hi', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal),
-        ).rejects.toThrow('GCP project ID');
+        ).rejects.toThrow('the ID of your Google Cloud project');
         await vtxSess.stop();
         vtxDriver.dispose();
       }
@@ -5078,8 +5054,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return { body: capturedBody, headers: capturedHeaders };
       };
 
-      // Effort-typed models: Claude 4.7, 4.8, 5.x send output_config.effort and omit thinking + interleaved-thinking
+      // From Claude 4.6 on the thinking level goes along as an effort, and thinking comes back with its text
       for (const effortModel of [
+        'anthropic/claude-opus-4-6',
         'anthropic/claude-opus-4-7',
         'anthropic/claude-opus-4-8',
         'anthropic/claude-opus-5',
@@ -5089,7 +5066,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       ]) {
         const res = await captureAnthropicRequest(effortModel, 'high');
         expect(res.body['output_config']).toEqual({ effort: 'high' });
-        expect(res.body['thinking']).toBeUndefined();
+        expect(res.body['thinking']).toEqual({ type: 'adaptive', display: 'summarized' });
         expect(res.headers['anthropic-beta'] ?? '').not.toContain('interleaved-thinking-2025-05-14');
       }
 
@@ -5146,6 +5123,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         maxTokens: 128_000,
         thinkingBudget: 0,
         outputEffort: 'max',
+        isAdaptive: true,
       });
       expect(resolveAnthropicReasoningParams('anthropic-vertex/claude-3-5-sonnet-v2@20241022', 'high')).toEqual({
         mode: 'none',
@@ -5271,7 +5249,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         model: 'openai/gpt-4.1',
       });
       // Run 11 consecutive turns that fail primary (503) and abort during fallback resolveLiveEndpoint.
-      // If errorBreaker were incremented, CONSECUTIVE_ERROR_BREAK (10) would permanently trip the circuit breaker.
       for (let i = 0; i < 11; i += 1) {
         activeAbortController = new AbortController();
         await expect(
@@ -5282,7 +5259,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           ),
         ).rejects.toThrow(/aborted/i);
       }
-      // Next healthy turn must succeed (errorBreaker was NOT incremented and pending user turns were rolled back)
+      // Next healthy turn must succeed (pending user turns were rolled back)
       mode = 'succeed';
       const afterFoAbort = await foAbortSess.sendTurn(
         'healthy now',

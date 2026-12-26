@@ -67,7 +67,7 @@ import {
   arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks, type UnansweredMessage,
 } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
-import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
+import { filesNotice, readSentPrompt } from '../tui-helpers.ts';
 import type { HeldMessage, TakenBackMessage } from '../taken-back.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -496,7 +496,8 @@ export type TranscriptBlock =
   | {
     readonly kind: 'card';
     readonly text: string;
-    readonly attachedFiles: readonly string[];
+    /** Which files it came with. */
+    readonly files: string;
     readonly sent?: SentPrompt | undefined;
     renderedCount: number;
     /** The rows of the text, and what they were made for. */
@@ -1837,9 +1838,9 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   const own = s.transcriptBlocks.findLast((b) => b.kind === 'card' && b.sent !== undefined
     && (b.sent.messageId === undefined ? b.sent.content === m.content : b.sent.messageId === m.id));
   if (own) putBlock(s, undefined, (b) => b === own);
-  const { text, attachedFiles } = readSentPrompt(m.content);
+  const { text, files } = readSentPrompt(m.content);
   const drawn = own?.kind === 'card' && own.text === text ? own.drawn : undefined;
-  putBlock(s, { kind: 'card', text, attachedFiles, renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
+  putBlock(s, { kind: 'card', text, files: filesNotice(files), renderedCount: 0, ...(drawn ? { drawn } : {}) }, () => false);
 }
 
 /** Show why the program went on by itself, where the user's message stands otherwise. */
@@ -1851,7 +1852,7 @@ function showOwnTurn(s: TuiSessionState, m: MessageRecord): void {
 /** Show what is about to be sent from here. */
 export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
   const sent: SentPrompt = {};
-  putBlock(s, { kind: 'card', text, attachedFiles: [], sent, renderedCount: 0 }, () => false);
+  putBlock(s, { kind: 'card', text, files: '', sent, renderedCount: 0 }, () => false);
   return sent;
 }
 
@@ -1866,8 +1867,8 @@ export function updateSentPrompt(s: TuiSessionState, sent: SentPrompt, content: 
     putBlock(s, undefined, (b) => b === card);
     return;
   }
-  const { attachedFiles } = readSentPrompt(content);
-  if (attachedFiles.length !== card.attachedFiles.length) putBlock(s, { ...card, attachedFiles }, (b) => b === card);
+  const files = filesNotice(readSentPrompt(content).files);
+  if (files !== card.files) putBlock(s, { ...card, files }, (b) => b === card);
 }
 
 /** A message that was not sent, or waited in the queue and was taken out of it, is no longer shown. */
@@ -2230,9 +2231,7 @@ function cardRows(s: TuiSessionState, block: CardBlock): readonly TranscriptRow[
   const { cols } = s.getSize();
   const look = `${cols} ${themeKeyOf(s, theme)}`;
   if (block.drawn?.look !== look) block.drawn = { look, rows: userMessageRows(block.text, cols, theme, s.deps.noColor, 'message') };
-  return block.attachedFiles.length > 0
-    ? [...block.drawn.rows, ...pushRenderedLines(s, attachedFilesNotice(block.attachedFiles))]
-    : block.drawn.rows;
+  return block.files ? [...block.drawn.rows, ...pushRenderedLines(s, block.files)] : block.drawn.rows;
 }
 
 /** The rows a block takes in `transcriptLines`. */

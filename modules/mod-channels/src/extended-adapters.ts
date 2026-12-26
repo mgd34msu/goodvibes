@@ -72,7 +72,8 @@ export interface ExtendedChannel extends SavedSecrets {
   readonly post: (url: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined) => Promise<Response>;
 }
 
-const MATRIX_ROOM_ID_RE = /^![A-Za-z0-9._~+-]+:[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+/** With the server it was made on, or from version 12 of the rooms on a hash alone. */
+const MATRIX_ROOM_ID_RE = /^!(?:[A-Za-z0-9._~+-]+:[A-Za-z0-9.-]+(?::\d{1,5})?|[\w-]{43})$/;
 const MATTERMOST_CHANNEL_ID_RE = /^[a-z0-9]{16,64}$/i;
 /** Everything but a space and a comma, which end a name in the commands to the server. */
 const IRC_CHANNEL_RE = /^[#&][^\s,]{1,199}$/u;
@@ -221,7 +222,7 @@ export function parseMatrixTarget(rawTarget: string): { readonly homeserverUrl: 
     }
   }
   if (!MATRIX_ROOM_ID_RE.test(roomId)) {
-    throw new Error('The ID of a Matrix room looks like !room:matrix.example.org. It stands in the settings of the room.');
+    throw new Error('The ID of a Matrix room begins with ! and stands in the settings of the room. It looks like !room:matrix.example.org, or in newer rooms like ! and 43 letters, digits and signs. All of it belongs here.');
   }
   return { homeserverUrl: `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`, roomId };
 }

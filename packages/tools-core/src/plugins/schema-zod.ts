@@ -5,6 +5,7 @@ import { roundLongNumbers } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import type { BundleActivationCallbacks, PluginHookStage } from './bundle-activation.ts';
 import type { BundleCapabilityGuard, BundleKind } from './bundles.ts';
+import type { EventsForPlugin } from './host-calls.ts';
 import type {
   BridgedPluginHookAction,
   BridgedPluginHookType,
@@ -17,10 +18,6 @@ import type {
 import type { PluginTrustTier } from './trust.ts';
 
 export const MAX_PLUGIN_EVENT_DEPTH = 8;
-/** A plugin that still works on so many events gets no more of them until it has done one. */
-export const MAX_PLUGIN_EVENT_PENDING = 128;
-export const MAX_PLUGIN_EVENTS_PER_WINDOW = 64;
-export const PLUGIN_EVENT_WINDOW_MS = 1_000;
 
 export const RISK_CLASS_SET = new Set<string>(RISK_CLASSES);
 const MAX_JSON_SCHEMA_DEPTH = 16;
@@ -449,8 +446,7 @@ export interface ActivePluginRecord {
   readonly guard: BundleCapabilityGuard;
   readonly instance: SandboxedPluginInstance;
   readonly unloadState: { unloaded: boolean };
-  /** The events it was given and still works on. */
-  readonly unfinishedEvents: { count: number };
+  readonly events: EventsForPlugin;
   readonly tools: readonly PluginRuntimeToolRegistration[];
   readonly commands: readonly PluginRuntimeCommandRegistration[];
   readonly hooks: readonly PluginRuntimeHookRegistration[];

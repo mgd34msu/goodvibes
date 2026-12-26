@@ -8,6 +8,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
+import { orAborted } from '@goodvibes/driver-core';
 import type {
   FleetControlVerb,
   FleetProcessNode,
@@ -531,6 +532,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return called && others.length === 0 ? called.id : named;
   };
 
+  /** Waits for a machine whose link was just lost, as long as it may be back. */
+  const untilLinked = async (svc: ClusterService, nodeId: string, canReach: (nodeId: string) => boolean, signal?: AbortSignal): Promise<void> => {
+    if (!canReach(nodeId) && svc.group.listMembers().some((m) => m.nodeId === nodeId && !m.revoked)) await orAborted(svc.lookForPeer(nodeId), signal);
+  };
+
   /** The machines that can take a job now, the one to take first at the front. */
   const nodesForJob = (
     svc: ClusterService,
@@ -562,6 +568,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     readonly mayRunHere: boolean;
     readonly canReach: (nodeId: string) => boolean;
     readonly signal?: AbortSignal | undefined;
+    readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
   }): Promise<{ readonly nodeId: string; readonly projectId: string } | { readonly whyNone: string }> => {
     const { project, nodeIds, signal } = job;
     const svc = clusterService;
@@ -575,8 +582,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const silent: string[] = [];
       for (const [i, nodeId] of ids.entries()) {
         const answer = await answers[i]!;
-        if (answer === 'silent') silent.push(nodeId);
-        else if (answer !== 'missing') found.push({ nodeId, projectId: answer.projectId });
+        if (answer === 'missing') continue;
+        if ('projectId' in answer) found.push({ nodeId, projectId: answer.projectId });
+        else silent.push(nodeId);
         if (onlyFirst && found.length > 0) break;
       }
       return { found, silent, isRecognizable, onlyIn };
@@ -596,13 +604,20 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!isRecognizable) {
       throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
     }
+    let problems: readonly string[] = [];
+    if (silent.length > 0) {
+      job.onWaiting?.(`Waiting until ${labels(silent)} ${silent.length === 1 ? 'says whether it has' : 'say whether they have'} the project "${project.name}".`);
+      const later = await search.waitForOneWith(silent, project, signal).finally(() => job.onWaiting?.(undefined));
+      if (later.found) return later.found;
+      if (signal?.aborted) throw new Error('Cancelled');
+      problems = [...later.problems.values()];
+    }
     const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {
-      const noAnswer = silent.length > 0 ? ` No answer came from ${labels(silent)}: check that it is awake and runs the same version of GoodVibes.` : '';
-      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}${noAnswer}`);
+      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}${problems.map((problem) => ` ${problem}`).join('')}`);
     }
-    if (silent.length > 0) {
-      throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. Check that it is awake and runs the same version of GoodVibes.`);
+    if (problems[0]) {
+      throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. ${problems[0]}`);
     }
     const others = (await withProject(nodesForJob(svc, job.canReach, undefined, nodeIds), false)).found.map(({ nodeId }) => nodeId);
     const who = others.length === 0 ? 'No other machine that can be reached has it.' : `${labels(others)} ${others.length === 1 ? 'has' : 'have'} it.`;
@@ -629,6 +644,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId);
     const namedId = machineIdOf(svc, targetNodeId || placement?.nodeId?.trim());
     if (namedId === svc.group.nodeId) return null;
+    if (namedId) await untilLinked(svc, namedId, canReach);
     const why = namedId && whyNotFree(svc, namedId, canReach);
     if (why) {
       const others = svc.coordinator.listNodes().filter(({ id }) => id !== svc.group.nodeId);
@@ -940,13 +956,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const namedId = machineIdOf(svc, placement.nodeId?.trim());
       if (namedId === svc.group.nodeId) return null;
       if (namedId && excludeNodeIds.includes(namedId)) return null;
+      if (namedId) await untilLinked(svc, namedId, canReach, signal);
       const whyNone = namedId && whyNotFree(svc, namedId, canReach);
       if (whyNone) return { whyNone };
       const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
       const projects = getDaemon().sink.listProjects();
       const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
       if (!project) return null;
-      const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal });
+      const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal, onWaiting: context?.onWaiting });
       return 'whyNone' in at ? at : { nodeId: at.nodeId, name: machineName(svc, at.nodeId), fencingToken, projectId: at.projectId };
     },
     executeRemoteStep: async ({ runId, step, nodeId, fencingToken, projectId, priorOutputs, signal, context }) => {

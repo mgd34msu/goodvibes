@@ -763,8 +763,8 @@ describe('P2 & P3 Parity & Edge Cases', () => {
       rows: 24,
     });
     const mcpFormText = mcpFormLayer.lines.map((r) => r.map((c) => c.char).join('')).join('\n');
-    expect(mcpFormText).toContain('Transport');
-    expect(mcpFormText).toContain('sse');
+    expect(mcpFormText).toContain('Kind');
+    expect(mcpFormText).toContain('a server at an address (SSE)');
   });
 
   test('Work Tree light bg, row clipping, turn/lane folding, per-session folds, saved blocks, and empty clipboard guard', async () => {

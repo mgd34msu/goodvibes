@@ -1014,18 +1014,18 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     title: 'Composer & Navigation',
     global: true,
     actions: [
-      { id: 'composer.line-start', label: 'Move to line start', defaultBindings: ['ctrl+a', 'home'] },
-      { id: 'composer.line-end', label: 'Move to line end', defaultBindings: ['ctrl+e', 'end'] },
-      { id: 'composer.undo', label: 'Undo composer edit', defaultBindings: ['ctrl+z'] },
+      { id: 'composer.line-start', label: 'Go to the start of the line', defaultBindings: ['ctrl+a', 'home'] },
+      { id: 'composer.line-end', label: 'Go to the end of the line', defaultBindings: ['ctrl+e', 'end'] },
+      { id: 'composer.undo', label: 'Take back what you typed last', defaultBindings: ['ctrl+z'] },
       { id: 'composer.paste', label: 'Paste text or an image', defaultBindings: ['ctrl+v', 'ctrl+shift+v', 'shift+insert'] },
       { id: 'secret.field', label: 'Go to the secret the agent asks for, and back', defaultBindings: ['ctrl+s'] },
-      { id: 'composer.word-left', label: 'Move word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
-      { id: 'composer.word-right', label: 'Move word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
-      { id: 'scroll.page-up', label: 'Scroll transcript page up', defaultBindings: ['pageup'] },
-      { id: 'scroll.page-down', label: 'Scroll transcript page down', defaultBindings: ['pagedown', 'alt+down'] },
-      { id: 'scroll.bottom', label: 'Scroll transcript to bottom', defaultBindings: ['ctrl+end'] },
-      { id: 'scroll.top', label: 'Scroll transcript to top', defaultBindings: ['ctrl+home'] },
-      { id: 'blocks.actions', label: 'Open transcript block actions', defaultBindings: ['alt+a'] },
+      { id: 'composer.word-left', label: 'Go one word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
+      { id: 'composer.word-right', label: 'Go one word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
+      { id: 'scroll.page-up', label: 'Scroll the chat up by a page', defaultBindings: ['pageup'] },
+      { id: 'scroll.page-down', label: 'Scroll the chat down by a page', defaultBindings: ['pagedown', 'alt+down'] },
+      { id: 'scroll.bottom', label: 'Go to the end of the chat', defaultBindings: ['ctrl+end'] },
+      { id: 'scroll.top', label: 'Go to the start of the chat', defaultBindings: ['ctrl+home'] },
+      { id: 'blocks.actions', label: 'Copy, save or bookmark a reply or its code', defaultBindings: ['alt+a'] },
     ],
   });
 
@@ -1299,7 +1299,7 @@ export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: 
     setTransientStatus(sanitizeDisplayText(whyNotDone('The reply could not be stopped', err)));
   });
   // Another program can take some seconds, which the line above the composer shows.
-  if (getActiveSession(s).driverId === 'native') setTransientStatus('Cancelled active turn');
+  if (getActiveSession(s).driverId === 'native') setTransientStatus('You stopped the reply');
 }
 
 /** What the program expects the user to say next, while the message box is empty. */
@@ -2262,7 +2262,7 @@ function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } 
   const cost = usage && costText(usage);
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
-    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
+    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Stopped]')] : []),
     ...(state === 'failed' && error ? failedRows(error) : ['']),
   ];
 }

@@ -480,7 +480,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
     expect(isStreamingOnlyStateDelta(base, withSignal, 'sess_1')).toBe(false);
   });
 
-  test('handleTuiSessionControlEvent sanitizes ANSI/OSC/BiDi sequences in turn.resumed resumedBy and sibling control events', () => {
+  test('handleTuiSessionControlEvent sanitizes ANSI/OSC/BiDi sequences in what it shows of a chat that waits and goes on', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'gv-cli-secret-prompt-'));
     try {
       const session = {
@@ -552,34 +552,34 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
         copyActiveSelection: () => false,
       };
 
-      // Untrusted remote wire payload with ANSI CSI, OSC 52, and BiDi override in `resumedBy`
-      const maliciousResumedEvent: SessionEvent = JSON.parse(
+      // Untrusted remote wire payload with ANSI CSI, OSC 52, and BiDi override in what is shown of it
+      const evil = (word: string): string => `\u001b]52;c;ZXZpbA==\u0007\u001b[31m${word}\u202e\u001b[0m`;
+      const waits: SessionEvent = JSON.parse(
+        JSON.stringify({
+          type: 'turn.suspended',
+          sessionId: 'sess_ctrl_1',
+          turnId: 'turn_1',
+          suspensionId: 'susp_1',
+          reason: evil('for the build'),
+          signalName: evil('build-done'),
+        }),
+      );
+      expect(handleTuiSessionControlEvent(tui, actions, waits)).toBe(true);
+      expect(tui.transcriptLines.join('\n')).toContain('This chat waits: for the build. It goes on with the signal "build-done".');
+
+      const goesOn: SessionEvent = JSON.parse(
         JSON.stringify({
           type: 'turn.resumed',
           sessionId: 'sess_ctrl_1',
           turnId: 'turn_1',
           suspensionId: 'susp_1',
-          resumedBy: '\u001b]52;c;ZXZpbA==\u0007\u001b[31mmanual\u202e\u001b[0m',
+          resumedBy: evil('manual'),
         }),
       );
-      expect(handleTuiSessionControlEvent(tui, actions, maliciousResumedEvent)).toBe(true);
-
-      // Control-only resumedBy strips cleanly without empty parentheses or raw ESC bytes
-      const controlOnlyResumedEvent: SessionEvent = JSON.parse(
-        JSON.stringify({
-          type: 'turn.resumed',
-          sessionId: 'sess_ctrl_1',
-          turnId: 'turn_1',
-          suspensionId: 'susp_2',
-          resumedBy: '\u001b]0;pwned\u0007\u001b[2J',
-        }),
-      );
-      expect(handleTuiSessionControlEvent(tui, actions, controlOnlyResumedEvent)).toBe(true);
+      expect(handleTuiSessionControlEvent(tui, actions, goesOn)).toBe(true);
 
       const transcriptText = tui.transcriptLines.join('\n');
-      expect(transcriptText).toContain('[Turn resumed (manual)]');
-      expect(transcriptText).toContain('[Turn resumed]');
-      expect(transcriptText).not.toContain('()');
+      expect(transcriptText).toContain('This chat goes on.');
       expect(transcriptText).not.toContain('\u001b');
       expect(transcriptText).not.toContain('\u0007');
       expect(transcriptText).not.toContain('\u202e');

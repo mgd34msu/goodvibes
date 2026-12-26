@@ -251,17 +251,17 @@ export function toggleModuleEntry(
   const nextEnabled = !picked.enabled;
   const rawIdx = wm.modules.findIndex((m) => m.id === picked.id);
   if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled, bootError: undefined };
-  wm.statusNotice = `Switching ${picked.id} ${nextEnabled ? 'on' : 'off'}…`;
+  wm.statusNotice = `Turning ${picked.name} ${nextEnabled ? 'on' : 'off'}…`;
   actions.renderNow();
   void tui.client.call('modules.setEnabled', { moduleId: picked.id, enabled: nextEnabled })
     .then(() => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
-      tellOutcome(tui, actions, wm, doneNotice, `Switched ${picked.id} ${nextEnabled ? 'on' : 'off'}`);
+      tellOutcome(tui, actions, wm, doneNotice, `${picked.name} is ${nextEnabled ? 'on' : 'off'}`);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
       if (rawIdx >= 0) wm.modules[rawIdx] = picked;
-      tellFailure(tui, actions, wm, `${picked.id} could not be switched ${nextEnabled ? 'on' : 'off'}`, err);
+      tellFailure(tui, actions, wm, `${picked.name} could not be turned ${nextEnabled ? 'on' : 'off'}`, err);
     });
 }
 

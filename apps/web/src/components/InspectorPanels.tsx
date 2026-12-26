@@ -1285,7 +1285,7 @@ export function InspectorPanels(props: {
                 {checkpoints.map((cp) => (
                   <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
                     <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                      {cp.label} · <code>{cp.commitSha.slice(0, 8)}</code>
+                      {cp.label} · {new Date(cp.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · <code>{cp.commitSha.slice(0, 8)}</code>
                       {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}
                     </span>
                     <button

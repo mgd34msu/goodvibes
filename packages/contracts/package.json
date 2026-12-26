@@ -20,6 +20,10 @@
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
     },
+    "./no-answer": {
+      "types": "./src/no-answer.ts",
+      "default": "./src/no-answer.ts"
+    },
     "./own-turn": {
       "types": "./src/own-turn.ts",
       "default": "./src/own-turn.ts"

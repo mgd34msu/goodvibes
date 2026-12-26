@@ -933,7 +933,7 @@ describe('Plugin trust store, bundle installation, activation, and unload harden
       writeFileSync(join(receipt.installDir, 'assets', '01.bin'), 'tampered', 'utf8');
       const afterTamper = await loader.reload();
       expect(afterTamper[0]!.state).toBe('quarantined');
-      expect(afterTamper[0]!.reason).toBe('tampered_files');
+      expect(afterTamper[0]!.reason).toStartWith('Its files have changed');
       loader.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });

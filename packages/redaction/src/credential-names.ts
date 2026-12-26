@@ -115,35 +115,80 @@ function looksLikeSecret(value: string, name: string): boolean {
 
 /** What has letters and digits in it and is known: `oauth2`, `sha256`, `RFC7519`, `10:00am`, `30seconds`, `foo@1.2.3`, `dan@example.com`. */
 const KNOWN_FORM_RE = new RegExp([
-  '^(?:oauth|openid|base|sha|md|hs|rs|es|ps|rfc|iso|aes|rsa|ed|utf|http|error|code|version|node|python|java|step|line|page|port|win|arm|amd|ipv)-?v?\\d+\\w?$',
+  '^(?:oauth|openid|base|sha|md|hs|rs|es|ps|rfc|iso|aes|rsa|utf|http|error|code|version|node|python|java|step|line|page|port|win|arm|amd|ipv)-?v?\\d{1,6}\\w?$',
+  '^ed(?:25519|448)$',
   '^\\d{1,2}(?::\\d\\d){1,2}(?:\\.\\d+)?(?:am|pm|z)?$',
   '^\\d+(?:[.,]\\d+)?-?(?:ms|s|sec|seconds?|min|minutes?|h|hours?|days?|weeks?|months?|years?|x|th|st|nd|rd|px|[kmgt]i?b|bytes?|bits?|chars?|characters?|digits?|letters?)$',
-  '^@?[a-z][\\w./-]*@[~^]?\\d+(?:\\.[\\dx]+){0,2}(?:-[a-z]+[.\\d]*)?$',
   '^[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+$',
   '^[\\w./-]+\\.(?:md|html?)#[\\w-]+$',
-  '^%\\w+%$',
 ].join('|'), 'i');
+/** `foo@1.2.3`, `@scope/foo@^2`. */
+const PACKAGE_RE = /^(@?[a-z]+(?:\d{1,2}[a-z]?)?(?:[-_./][a-z]*(?:\d{1,2}[a-z]?)?)*)@[~^]?\d+(?:\.[\dx]+){0,2}(?:-[a-z]+[.\d]*)?$/;
+/** `$HOME`, `%PATH%`, `%LocalAppData%`. */
+const VARIABLE_RE = /^(?:\$[A-Z][A-Z\d_]*|%(?:[A-Z][A-Z\d_]*|[A-Za-z_]+)%)$/;
+const SIGN_RE = /[!@#$%^&*?+=~]/g;
 
 /** Whether a word of a sentence is a password or a key: letters, digits and signs mixed as in no word, name, number or address. */
 export function standsOutAsSecret(word: string): boolean {
   if (word.length < 5 || JOINED_WORDS_RE.test(word) || NO_SECRET_RE.test(word) || CODE_RE.test(word) || KNOWN_FORM_RE.test(word)) return false;
-  if (/^\$[A-Z][A-Z\d_]*$/.test(word)) return false;
+  if (VARIABLE_RE.test(word)) return false;
+  const packageName = PACKAGE_RE.exec(word)?.[1];
+  if (packageName !== undefined) return hasRarePairs(packageName);
   if (/^\d{6,}$/.test(word)) return true;
   if (!/[A-Za-z]/.test(word)) return false;
   // `C++` and `docs?` end in a sign and are words, `aBcD^` is none
-  if (/\d|[A-Za-z][!@#$%^&*?+=~]+[A-Za-z]|[A-Za-z][!?]*[@#$%^&=~]/.test(word)) return true;
+  if (/\d|[A-Za-z][!@#$%^&*?+=~]+[A-Za-z]|[A-Za-z][!?*+]*[@#$%^&=~]/.test(word) || new Set(word.match(SIGN_RE)).size >= 3) return true;
   const letters = word.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
   return letters.length >= 5 && /^[A-Za-z]+$/.test(letters) && !isMadeOfWords(letters);
 }
 
+/**
+ * Letters that hardly ever follow each other in a word, counted over the words of a few hundred documents: each group is a
+ * letter and those that are rare behind it.
+ */
+const RARE_PAIRS = new Set((
+  'aaehjoq bdfghkmnpqtvwxz cbdfgjmnpqvwxz dhknpqwz ekz fbcdghjknpqsvwxz gbcdjkqvwxz hbcdfghjpqsvwxz ihijquwy jbcdfghijklmnpqrtvwxyz '
+  + 'kbcfghjkmpquvwxyz lcghjqrwxz mcfghjknqrtvwxyz nqrwxz ohqz pbfgjknqvwxz qabcdefghijkmnopqrstvwxyz rbhjqxz sgjrvz tjkqvxz uhjkquvwxyz '
+  + 'vbcdfghjklmnpqrstvwxyz wbcdfgjkmpqtuvwxyz xbdfghklmnoqrsuvwxyz yabdfhjkqruvwxyz zbcdfghjklmnopqrstuvwxyz'
+).split(' ').flatMap((group) => [...group.slice(1)].map((letter) => pairOf(group.charCodeAt(0) - 97, letter.charCodeAt(0) - 97))));
+
+function pairOf(first: number, second: number): number {
+  return first * 26 + second;
+}
+
+/** Whether text has two pairs of such letters. Where a word begins inside another one (`getById`), any two may meet. */
+export function hasRarePairs(text: string): boolean {
+  let count = 0;
+  let before = -1;
+  let wasSmall = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    const isSmall = code >= 97 && code <= 122;
+    const letter = isSmall ? code - 97 : code >= 65 && code <= 90 ? code - 65 : -1;
+    if (letter !== -1 && before !== -1 && (isSmall || !wasSmall) && RARE_PAIRS.has(pairOf(before, letter))) {
+      count += 1;
+      if (count === 2) return true;
+    }
+    before = letter;
+    wasSmall = isSmall;
+  }
+  return false;
+}
+
+/** Capitals inside a word of small letters: `parseURL`, `MySQL`. */
+const ABBREVIATION_RE =
+  /^(?:A[IP]I?|ASCII|AWS|C[DILS]I?|CORS|CPU|CSS|CSV|DB|DNS|DOM|ECMA|E[SU]|GCP|GPU|GRPC|HTML|HTTPS?|I[DOP]|IDE|ISO|J[ST]|JSON|JWT|L[LT]M|MD|MCP|MFA|OIDC|OS|P[RTD]F?|QA|QL|REST|RPC|SDK|SQL|SS[HLO]|TLS|TOML|TS|TTY|U[IX]|UR[IL]|UTF|UUID|VM|VS|XML|YAML|[A-Z])s?$/;
+
 /** Whether letters read like one word or, as in `userId` and `PostgreSQL`, like several. */
 function isMadeOfWords(letters: string): boolean {
   if (/[^aeiouy]{6,}/i.test(letters) && /[a-z]/.test(letters)) return false;
+  if (hasRarePairs(letters)) return false;
   if (/^[A-Z]?[a-z]+$|^[A-Z]+$/.test(letters)) return letters.length <= 24;
   const parts = letters.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(' ');
   const isReadable = (part: string, i: number): boolean => {
     if (part.length === 1) return i === 0 && /[eiosux]/i.test(part);
-    return /[aeiouy]/i.test(part) || /^(?:[A-Z]{2,4}|[Jj]s|[Tt]s|[Dd]b|[Ff]s|[Vv]m|[Pp]r)$/.test(part);
+    if (/^[A-Z]+$/.test(part)) return ABBREVIATION_RE.test(part);
+    return /[aeiouy]/i.test(part) || /^(?:[Jj]s|[Tt]s|[Dd]b|[Ff]s|[Vv]m|[Pp]r)$/.test(part);
   };
   return parts.every(isReadable) && (parts.length < 3 || letters.length / parts.length >= 3) && parts.filter((part) => /^[^aeiouyAEIOUYa-z]+$/.test(part)).length < 2;
 }

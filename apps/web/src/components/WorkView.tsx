@@ -6,6 +6,7 @@ import {
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
+import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -33,6 +34,7 @@ export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDee
 interface ContractRow extends ChangeableContract {
   readonly projectId: string;
   readonly createdAt: number;
+  readonly updatedAt: number;
 }
 
 interface ContractTaskRow {
@@ -76,10 +78,12 @@ export function WorkView(props: {
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
-  const [contracts, setContracts] = useState<ContractRow[]>([]);
+  const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
+  const [hasAllContracts, setHasAllContracts] = useState(true);
   const [selectedContractId, setSelectedContractId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<ContractTaskRow[]>([]);
-  const [attempts, setAttempts] = useState<AttemptRow[]>([]);
+  const [attempts, setAttempts] = useState<readonly AttemptRow[]>([]);
+  const [hasAllAttempts, setHasAllAttempts] = useState(true);
   const [newTitle, setNewTitle] = useState('');
   const [newGoal, setNewGoal] = useState('');
   const [newCriteria, setNewCriteria] = useState('');
@@ -134,6 +138,12 @@ export function WorkView(props: {
     }
   };
 
+  const contractsRef = useRef(contracts);
+  contractsRef.current = contracts;
+  const attemptsRef = useRef(attempts);
+  attemptsRef.current = attempts;
+  /** The machine whose contracts are all listed, and the time of their last change when they were. */
+  const listedContractsRef = useRef<{ readonly client: GoodVibesClient; readonly newestChange: number } | undefined>(undefined);
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
   const outboxGenRef = useRef(0);
@@ -180,11 +190,14 @@ export function WorkView(props: {
       setAddingTask(false);
       setContractsEnabled(true);
       setObserveEnabled(true);
+      listedContractsRef.current = undefined;
       setContracts([]);
+      setHasAllContracts(true);
       setSelectedContractId(null);
       prevSelectedContractIdRef.current = null;
       setTasks([]);
       setAttempts([]);
+      setHasAllAttempts(true);
       setNewTaskDep('');
       setNewTaskTitle('');
       setUnknownOutboxRows([]);
@@ -211,15 +224,34 @@ export function WorkView(props: {
     if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'contracts') return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++contractsGenRef.current;
+    const isWanted = (): boolean =>
+      reqGen === contractsGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeSubTabRef.current === 'contracts';
+    const listedBefore = listedContractsRef.current;
+    let newestChange = 0;
     try {
-      const res = await reqClient.call<{ contracts?: ContractRow[] }>('contracts.list', {});
-      if (reqGen !== contractsGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'contracts') return;
-      const nextContracts = Array.isArray(res?.contracts) ? res.contracts : [];
-      setContractsEnabled(true);
-      setContracts(nextContracts);
-      setSelectedContractId((prev) => (prev && nextContracts.some((c) => c.id === prev) ? prev : (nextContracts[0]?.id ?? null)));
+      await refreshList<ContractRow>({
+        readPage: async (cursor) => {
+          const res = await reqClient.call<{ contracts?: ContractRow[]; nextCursor?: string }>('contracts.list', cursor ? { cursor } : {});
+          const items = Array.isArray(res?.contracts) ? res.contracts : [];
+          if (!cursor) newestChange = items[0]?.updatedAt ?? 0;
+          return { items, nextCursor: res?.nextCursor };
+        },
+        idOf: ({ id }) => id,
+        shown: () => contractsRef.current,
+        // The first page has every contract that changed since then, so the others need not come again
+        isAsShown: ({ updatedAt }) => listedBefore?.client === reqClient && updatedAt < listedBefore.newestChange,
+        show: (nextContracts, isWhole) => {
+          if (!isWanted()) return false;
+          if (isWhole) listedContractsRef.current = { client: reqClient, newestChange };
+          setContractsEnabled(true);
+          setContracts(nextContracts);
+          setHasAllContracts(isWhole);
+          setSelectedContractId((prev) => (prev && (!isWhole || nextContracts.some((c) => c.id === prev)) ? prev : (nextContracts[0]?.id ?? null)));
+          return true;
+        },
+      });
     } catch (err) {
-      if (reqGen !== contractsGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'contracts') return;
+      if (!isWanted()) return;
       if (isRpcNotFound(err)) setContractsEnabled(false);
       else notifyRpcErr(err);
     }
@@ -230,21 +262,40 @@ export function WorkView(props: {
     if (!reqClient || activeClientRef.current !== reqClient || selectedContractIdRef.current !== contractId) return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++detailGenRef.current;
-    try {
-      const res = await reqClient.call<{ contract?: ContractRow; tasks?: ContractTaskRow[]; attempts?: AttemptRow[] }>(
+    const isWanted = (): boolean =>
+      reqGen === detailGenRef.current && isCurrentHost(reqClient, reqHostGen) && selectedContractIdRef.current === contractId;
+    const readAttempts = async (cursor: string): Promise<ListPage<AttemptRow>> => {
+      if (cursor) {
+        const page = await reqClient.call<{ attempts: AttemptRow[]; nextCursor?: string }>('contracts.attempts.list', { contractId, cursor });
+        return { items: page.attempts, nextCursor: page.nextCursor };
+      }
+      const res = await reqClient.call<{ contract?: ContractRow; tasks?: ContractTaskRow[]; attempts?: AttemptRow[]; nextAttempts?: string }>(
         'contracts.detail',
         { contractId },
       );
-      if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
-      const nextTasks = Array.isArray(res?.tasks) ? res.tasks : [];
-      const fresh = res?.contract;
-      if (fresh) setContracts((prev) => prev.map((c) => (c.id === fresh.id ? fresh : c)));
-      setTasks(nextTasks);
-      setAttempts(Array.isArray(res?.attempts) ? res.attempts : []);
-      setNewTaskDep((prev) => (prev && nextTasks.some((t) => t.id === prev && t.contractId === contractId) ? prev : ''));
+      if (isWanted()) {
+        const nextTasks = Array.isArray(res?.tasks) ? res.tasks : [];
+        const fresh = res?.contract;
+        if (fresh) setContracts((prev) => prev.map((c) => (c.id === fresh.id ? fresh : c)));
+        setTasks(nextTasks);
+        setNewTaskDep((prev) => (prev && nextTasks.some((t) => t.id === prev && t.contractId === contractId) ? prev : ''));
+      }
+      return { items: Array.isArray(res?.attempts) ? res.attempts : [], nextCursor: res?.nextAttempts };
+    };
+    try {
+      await refreshList<AttemptRow>({
+        readPage: readAttempts,
+        idOf: ({ id }) => id,
+        shown: () => attemptsRef.current.filter((attempt) => attempt.contractId === contractId),
+        show: (nextAttempts, isWhole) => {
+          if (!isWanted()) return false;
+          setAttempts(nextAttempts);
+          setHasAllAttempts(isWhole);
+          return true;
+        },
+      });
     } catch (err) {
-      if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
-      notifyRpcErr(err);
+      if (isWanted()) notifyRpcErr(err);
     }
   };
 
@@ -297,7 +348,11 @@ export function WorkView(props: {
 
   // Loaded again whenever a contract changes: an attempt begins, is paused or ends, a round is used, one is added.
   useEffect(() => {
-    if (state.connection !== 'connected') return undefined;
+    if (state.connection !== 'connected') {
+      // Its data can be another one afterwards, after a backup was restored
+      listedContractsRef.current = undefined;
+      return undefined;
+    }
     if (subTab === 'contracts') void loadContracts();
     return () => {
       contractsGenRef.current += 1;
@@ -312,6 +367,7 @@ export function WorkView(props: {
       setNewTaskDep('');
       setTasks([]);
       setAttempts([]);
+      setHasAllAttempts(true);
     }
     if (selectedContractId && contractsEnabled && state.connection === 'connected' && subTab === 'contracts') void loadContractDetail(selectedContractId);
     return () => {
@@ -446,7 +502,7 @@ export function WorkView(props: {
                 <Plus size={13} /> {creatingContract ? 'Creating…' : 'Create Contract'}
               </button>
 
-              <div className="gv-section-label">Contracts ({contracts.length})</div>
+              <div className="gv-section-label">Contracts ({contracts.length}{hasAllContracts ? '' : '+'})</div>
               {contracts.map((c) => (
                 <button
                   key={c.id}
@@ -661,7 +717,7 @@ export function WorkView(props: {
                     </div>
                   ))}
 
-                  <div className="gv-section-label">Best-of-N Attempts ({attempts.length})</div>
+                  <div className="gv-section-label">Best-of-N Attempts ({attempts.length}{hasAllAttempts ? '' : '+'})</div>
                   <AttemptComparison
                     key={selectedContractId}
                     client={client}

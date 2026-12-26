@@ -16,7 +16,10 @@ import { DiscordGatewayClient } from './discord-gateway.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
-import { placeOf, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
+import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
+import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
+import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
+import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
@@ -26,7 +29,7 @@ export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
 export * from './homeassistant-chat.ts';
-export type { ArrivedMessage, MessageSharing, MessageTaker } from './sharing.ts';
+export type { AnsweringMachine, ArrivedMessage, MessageSharing, MessageTaker } from './sharing.ts';
 export * from './slack-socket.ts';
 export * from './telegram-delegated.ts';
 export * from './whatsapp-ntfy.ts';
@@ -47,6 +50,8 @@ export interface ChannelProfile {
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
+  readonly missingSecrets?: readonly string[] | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
   readonly quarantineNonOwner?: boolean | undefined;
   /** Several accounts can write here, so only the ones in `allowedSenderIds` reach GoodVibes. */
@@ -107,11 +112,21 @@ const MAX_CHANNEL_SENDER_CHARS = 128;
 const MAX_CHANNEL_CONTENT_CHARS = 32_768;
 const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
+const UpdateSchema = z.object({ update_id: z.number() });
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
+/** Which kind of channel listens with a secret. */
+const LISTENS_WITH: Readonly<Record<string, ChannelKind>> = {
+  TELEGRAM_BOT_TOKEN: 'telegram', SLACK_APP_TOKEN: 'slack', DISCORD_BOT_TOKEN: 'discord', NTFY_ACCESS_TOKEN: 'ntfy', NTFY_SERVER_URL: 'ntfy',
+};
+/** What else says whether a channel has the secrets it needs. */
+const OTHER_CHANNEL_SECRETS = new Set(['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'slack.signingSecret']);
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
 const SLACK_ALLOWED_SUBTYPES = new Set(['file_share', 'thread_broadcast']);
+
+/** The token is a part of the address there. */
+const TELEGRAM_STATUSES = { 404: 'token' } as const;
 
 class TelegramPollHttpError extends Error {
   readonly status: number;
@@ -184,6 +199,10 @@ function assertValidTelegramToken(token: string): string {
     throw new Error('TELEGRAM_BOT_TOKEN format is invalid (expected <bot_id>:<secret>)');
   }
   return clean;
+}
+
+function updateIdOf(update: unknown): number | undefined {
+  return UpdateSchema.safeParse(update).data?.update_id;
 }
 
 function maskSingleChannelUrl(rawUrl: string): string {
@@ -354,6 +373,7 @@ export class ChannelManager implements MessageTaker {
   private readonly telegramPollInFlight = new Set<string>();
   /** The channels that are polled again and again. */
   private readonly telegramPolling = new Set<string>();
+  private readonly telegramTurn = new TelegramTurn();
   private readonly dlqReplayInFlight = new Set<string>();
   /** Something about the channels has changed that a screen shows. */
   onChanged: (() => void) | undefined;
@@ -744,6 +764,33 @@ export class ChannelManager implements MessageTaker {
     };
   }
 
+  /** The secrets a channel can't listen or answer without, as far as they are not saved. */
+  private missingSecrets(kind: string, target: string): string[] {
+    if (/^https?:\/\//i.test(target)) return [];
+    const has = (key: string): boolean => {
+      try {
+        return this.lookupSecret(key) !== undefined;
+      } catch {
+        // It is saved and can't be read now.
+        return true;
+      }
+    };
+    switch (kind) {
+      case 'telegram': return has('TELEGRAM_BOT_TOKEN') ? [] : ['TELEGRAM_BOT_TOKEN'];
+      case 'discord': return has('DISCORD_BOT_TOKEN') ? [] : ['DISCORD_BOT_TOKEN'];
+      case 'slack': return [
+        // With the signing secret Slack can send the messages here by itself.
+        ...(has('SLACK_APP_TOKEN') || has('SLACK_SIGNING_SECRET') || has('slack.signingSecret') ? [] : ['SLACK_APP_TOKEN']),
+        ...(has('SLACK_BOT_TOKEN') ? [] : ['SLACK_BOT_TOKEN']),
+      ];
+      default: return [];
+    }
+  }
+
+  private named(id: string): { readonly id: string; readonly label: string } {
+    return { id, label: this.readProfileRow(id)?.label ?? id };
+  }
+
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
     if (!r) return undefined;
@@ -780,7 +827,10 @@ export class ChannelManager implements MessageTaker {
     return this.db
       .query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles ORDER BY created_at DESC`)
       .all()
-      .map((r) => this.toProfile(r, maskChannelTarget(r.target)));
+      .map((r) => {
+        const missingSecrets = r.enabled === 1 ? this.missingSecrets(r.kind, r.target) : [];
+        return { ...this.toProfile(r, maskChannelTarget(r.target)), ...(missingSecrets.length > 0 ? { missingSecrets } : {}) };
+      });
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
@@ -870,6 +920,28 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
+  async claimAtService({ place, id, content, writtenAt }: ArrivedMessage, me: AnsweringMachine): Promise<boolean> {
+    const profile = this.channelAt(place);
+    switch (profile?.kind) {
+      case 'slack': {
+        // Slack gives a message to one machine only, but one that mentions the app a second time, maybe to another.
+        const token = writtenAt && content.includes('<@') ? await this.lookupSecretAsync('SLACK_BOT_TOKEN') : undefined;
+        return !token || markInSlack(this.callService, token, profile.target, writtenAt!, me);
+      }
+      case 'discord': {
+        const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
+        return !token || markInDiscord(this.callService, token, profile.target, id.replace(/^discord_/, ''), me);
+      }
+      case 'ntfy': {
+        if (!writtenAt) return true;
+        const token = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
+        return markOnNtfy(this.callService, token, profile.target, { id: id.replace(/^ntfy_/, ''), since: writtenAt }, me);
+      }
+      // Telegram gave it to this machine alone (see `telegram-turn.ts`), and WhatsApp knows only one address to send to.
+      default: return true;
+    }
+  }
+
   isTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
     return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:${id}`));
   }
@@ -913,7 +985,7 @@ export class ChannelManager implements MessageTaker {
    * A message in a Slack channel. Slack gives each one to a single connection of its app, so it can be for another
    * channel here than the one that got it, or for another machine.
    */
-  async receiveFromSlack(message: { readonly slackChannel: string; readonly sender: string; readonly content: string; readonly id?: string | undefined; readonly sessionId?: string | undefined }, channelId?: string): Promise<boolean> {
+  async receiveFromSlack(message: { readonly slackChannel: string; readonly sender: string; readonly content: string; readonly id?: string | undefined; readonly writtenAt?: string | undefined; readonly sessionId?: string | undefined }, channelId?: string): Promise<boolean> {
     const { slackChannel, ...rest } = message;
     const place = `slack:${slackChannel}`;
     return await this.pass({ ...rest, place }, channelId ?? this.channelAt(place)?.id) !== false;
@@ -967,15 +1039,46 @@ export class ChannelManager implements MessageTaker {
     return { started, skipped };
   }
 
+  /** A secret was saved, replaced or removed: what listens with it goes on with the new one, or ends when there is none. */
+  secretChanged(key: string): void {
+    const kind = LISTENS_WITH[key];
+    if (this.disposed || (!kind && !OTHER_CHANNEL_SECRETS.has(key))) return;
+    this.onChanged?.();
+    if (!kind || !this.isRunning) return;
+    const rows = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 AND kind = ? ORDER BY created_at, id').all(kind);
+    for (const { id } of rows) void this.listen(id, 0, true);
+  }
+
+  /** Ends a connection that was made with another token than the one that is saved now. */
+  private async endWithOldToken(id: string): Promise<void> {
+    const profile = this.readableProfile(id);
+    if (!profile) return;
+    const { kind, target } = profile;
+    if (kind !== 'telegram' && kind !== 'slack' && kind !== 'discord' && kind !== 'ntfy') return;
+    const token = await (kind === 'ntfy' ? this.resolvePinnedNtfyAccessTokenAsync(target) : this.lookupSecretAsync(LISTENER_TOKENS[kind])).catch(() => undefined);
+    if (kind === 'telegram') {
+      // Each poll reads the token, so another one needs nothing.
+      if (token || !this.telegramPolling.has(id)) return;
+      this.stopTelegramPolling(id, { persistStopped: false });
+    } else {
+      if (this.connectionOf(id)?.isMadeWith(token) !== false) return;
+      if (kind === 'slack') this.stopSlackSocketMode(id, { persistStopped: false });
+      else if (kind === 'discord') this.stopDiscordGateway(id, { persistStopped: false });
+      else this.stopNtfySubscriber(id, { persistStopped: false });
+    }
+    this.changed();
+  }
+
   /**
    * Begins to listen to a channel, unless it is off, was stopped by the user or has no token. A service that can't be
    * reached, as when the computer has no network yet, is tried again until it can.
    */
-  private listen(id: string, attempt = 0): Promise<boolean> {
+  private listen(id: string, attempt = 0, isTokenNew = false): Promise<boolean> {
     const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
       clearTimeout(this.retries.get(id));
       this.retries.delete(id);
       try {
+        if (isTokenNew) await this.endWithOldToken(id);
         const isListening = await this.beginToListen(id);
         if (!isListening && this.connectionOf(id)) throw new Error('The user is starting it, and it is not known yet whether that works');
         return isListening;
@@ -995,15 +1098,19 @@ export class ChannelManager implements MessageTaker {
     return begun;
   }
 
+  private readableProfile(id: string): ChannelProfile | undefined {
+    try {
+      return this.getRawProfile(id);
+    } catch {
+      // Its address can't be read; it has to be entered again.
+      return undefined;
+    }
+  }
+
   private async beginToListen(id: string): Promise<boolean> {
     if (!this.isListenerWanted(id)) return false;
     if (this.isListenerActive(id) || this.connectionOf(id)) return this.isListenerActive(id);
-    let profile: ChannelProfile | undefined;
-    try {
-      profile = this.getRawProfile(id);
-    } catch {
-      // Its address can't be read; it has to be entered again.
-    }
+    const profile = this.readableProfile(id);
     if (!profile) return false;
     const { kind, target } = profile;
     const isUrl = /^https?:\/\//i.test(target);
@@ -1065,7 +1172,7 @@ export class ChannelManager implements MessageTaker {
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${input.channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
 
     const checksAccount = needsKnownAccount(profile.kind, profile.target);
     const code = checksAccount && profile.accountCode && accountCodeIn(input.content) === profile.accountCode
@@ -1147,69 +1254,115 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return [];
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const gen = this.telegramPollGen.get(channelId) ?? 0;
+    const isCurrent = (): boolean => !this.disposed && (this.telegramPollGen.get(channelId) ?? 0) === gen;
     const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
-    if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return [];
+    if (!isCurrent()) return [];
     if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
     const token = assertValidTelegramToken(rawToken);
-    const pollErrorSecrets = [rawToken, token];
     const botId = this.setTelegramBot(token);
     const { sharing } = this.options ?? {};
-    if (this.telegramPollInFlight.size > 0 || sharing?.fetchesHere(`telegram:${botId}`) === false) return [];
+    if (this.telegramPollInFlight.size > 0) return [];
+    const account = `telegram:${botId}`;
+    const fetchesHere = sharing?.fetchesHere(account) !== false;
+    if (!fetchesHere) this.telegramTurn.leave();
+    if (!fetchesHere && this.keptUpdates(botId).length === 0) return [];
     this.telegramPollInFlight.add(channelId);
     const pollAc = new AbortController();
     this.telegramPollControllers.set(channelId, pollAc);
+    const polled: ChannelProfile = {
+      ...profile,
+      ...(options?.allowedSenderIds !== undefined ? { allowedSenderIds: normalizeAllowedSenderIds(options.allowedSenderIds) } : {}),
+      ...(options?.quarantineNonOwner !== undefined ? { quarantineNonOwner: options.quarantineNonOwner } : {}),
+    };
+    const ingested: ChannelInboundMessage[] = [];
+    const take = (update: unknown): Promise<boolean> => this.takeTelegramUpdate(update, { botId, polled, sessionId, isCurrent, ingested });
+    const takeKept = async (): Promise<boolean> => {
+      for (const { update_id, update_json } of this.keptUpdates(botId)) {
+        if (!await take(JSON.parse(update_json))) return false;
+        this.db.query('DELETE FROM mod_channel_fetched_updates WHERE bot_id = ? AND update_id = ?').run(botId, update_id);
+      }
+      return true;
+    };
     try {
+      if (!fetchesHere) await takeKept();
+      while (fetchesHere) {
+        const askedAt = Date.now();
+        const offset = this.offsets.getBotOffset(botId, channelId);
+        const updates = await this.askTelegram(token, offset, pollAc.signal, isCurrent);
+        // Telegram gives nobody any more what comes before the offset.
+        if (!updates || !await takeKept()) break;
+        const ids = updates.map(updateIdOf).filter((id) => id !== undefined);
+        const place = sharing?.placeAmongUnreached(account);
+        if (!this.telegramTurn.isMine(place, askedAt, ids.length > 0 ? Math.min(...ids) : undefined)) break;
+        if (place === undefined) {
+          for (const update of updates) {
+            if (!await take(update)) break;
+            // Only now, so that it comes again when GoodVibes ends in the middle.
+            const id = updateIdOf(update);
+            if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
+          }
+          break;
+        }
+        if (ids.length === 0) break;
+        // Another machine may be there that can't be asked. It must not get them too, so they are taken from Telegram first.
+        this.db.transaction(() => {
+          for (const update of updates) {
+            const id = updateIdOf(update);
+            if (id !== undefined) {
+              this.db.query('INSERT OR IGNORE INTO mod_channel_fetched_updates (bot_id, update_id, update_json) VALUES (?, ?, ?)').run(botId, id, JSON.stringify(update));
+            }
+          }
+          this.offsets.saveBotOffset(botId, channelId, Math.max(...ids) + 1);
+        })();
+      }
+      return ingested;
+    } finally {
+      if (this.telegramPollControllers.get(channelId) === pollAc) {
+        this.telegramPollControllers.delete(channelId);
+      }
+      this.telegramPollInFlight.delete(channelId);
+    }
+  }
+
+  /** What was taken from Telegram but not answered yet. */
+  private keptUpdates(botId: string): { readonly update_id: number; readonly update_json: string }[] {
+    return this.db.query<{ update_id: number; update_json: string }, [string]>(
+      'SELECT update_id, update_json FROM mod_channel_fetched_updates WHERE bot_id = ? ORDER BY update_id',
+    ).all(botId);
+  }
+
+  /** The messages from this offset on; undefined when the poll was stopped meanwhile. */
+  private async askTelegram(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean): Promise<readonly unknown[] | undefined> {
+    const pollErrorSecrets = [token];
     const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const currentOffset = this.offsets.getBotOffset(botId, channelId);
-    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${currentOffset}&limit=25`;
+    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=25`;
     let resp: Response;
     try {
-      const signal = AbortSignal.any([pollAc.signal, AbortSignal.timeout(15_000)]);
+      const signal = AbortSignal.any([stopped, AbortSignal.timeout(15_000)]);
       if (fetchImpl === fetch) {
         const dest = await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true });
-        if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return [];
+        if (!isCurrent()) return undefined;
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`Telegram getUpdates redirect rejected (HTTP ${resp.status})`);
+          throw new Error(movedText('Telegram', resp.status));
         }
       } else {
         resp = await fetchImpl(url, { redirect: 'error', signal });
       }
     } catch (err) {
-      if (this.disposed || pollAc.signal.aborted || (this.telegramPollGen.get(channelId) ?? 0) !== gen) {
-        return [];
-      }
-      throw new Error(`Telegram getUpdates failed: ${maskChannelTarget(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
+      if (stopped.aborted || !isCurrent()) return undefined;
+      throw new Error(maskChannelTarget(unreachableText('Telegram', err, false), pollErrorSecrets));
     }
-    if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) {
+    if (!isCurrent()) {
       await resp.body?.cancel().catch(() => {});
-      return [];
+      return undefined;
     }
     if (!resp.ok) {
-      let retryAfterMs: number | undefined;
-      const retryHeader = resp.headers?.get?.('retry-after')?.trim();
-      if (retryHeader && /^\d+$/.test(retryHeader)) {
-        retryAfterMs = Number.parseInt(retryHeader, 10) * 1000;
-      }
-      if (resp.status === 429 && retryAfterMs === undefined) {
-        try {
-          const errBody = await readBoundedJsonStrict(resp, 16 * 1024, 'Telegram error') as {
-            parameters?: { retry_after?: unknown } | null;
-          };
-          const sec = errBody?.parameters?.retry_after;
-          if (typeof sec === 'number' && Number.isFinite(sec) && sec > 0) {
-            retryAfterMs = Math.round(sec * 1000);
-          }
-        } catch {
-          await resp.body?.cancel().catch(() => {});
-        }
-      } else {
-        await resp.body?.cancel().catch(() => {});
-      }
-      throw new TelegramPollHttpError(resp.status, `Telegram getUpdates failed: HTTP ${resp.status}`, retryAfterMs);
+      const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES);
+      throw new TelegramPollHttpError(resp.status, maskChannelTarget(text, pollErrorSecrets), waitMs);
     }
     let rawBody: unknown;
     try {
@@ -1223,82 +1376,73 @@ export class ChannelManager implements MessageTaker {
           result?: unknown;
         })
       : {};
-    if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return [];
-    const ingested: ChannelInboundMessage[] = [];
-    const updates = Array.isArray(body.result) ? body.result : [];
-    const polled: ChannelProfile = {
-      ...profile,
-      ...(options?.allowedSenderIds !== undefined ? { allowedSenderIds: normalizeAllowedSenderIds(options.allowedSenderIds) } : {}),
-      ...(options?.quarantineNonOwner !== undefined ? { quarantineNonOwner: options.quarantineNonOwner } : {}),
-    };
-    const polledPlace = placeOf('telegram', profile.target, botId);
-    for (const updRaw of updates) {
-      if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) break;
-      if (!updRaw || typeof updRaw !== 'object' || Array.isArray(updRaw)) continue;
-      const upd = updRaw as {
-        update_id?: number;
-        message?: {
-          chat?: { id?: number | string; type?: string } | null;
-          from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
-          text?: string;
-        } | null;
-      };
-      const msg = (upd.message && typeof upd.message === 'object' && !Array.isArray(upd.message)) ? upd.message : undefined;
-      const rawFrom = (msg?.from && typeof msg.from === 'object' && !Array.isArray(msg.from)) ? msg.from : undefined;
-      const fromId = typeof rawFrom?.id === 'number' && Number.isSafeInteger(rawFrom.id)
-        ? String(rawFrom.id)
-        : (typeof rawFrom?.id === 'string' && /^-?\d+$/.test(rawFrom.id.trim()) ? rawFrom.id.trim() : '');
-      // Require an explicit non-bot sender with a valid immutable from.id (reject missing msg.from / msg.from.id).
-      if (msg?.text && rawFrom && rawFrom.is_bot !== true && fromId) {
-        const chatId = String(msg.chat?.id ?? '');
-        const sender = `tg:${fromId}`;
-        const place = `telegram:${botId}:${chatId}`;
-        // The chat MUST explicitly match a non-HTTP target (never an HTTP URL or wildcard)
-        const target = place === polledPlace ? polled : this.channelAt(place);
-        const isGroupChat = msg.chat?.type === 'group' || msg.chat?.type === 'supergroup' || chatId.startsWith('-');
-        // Payment approvals require a verified 1:1 private owner DM (fail-closed: explicit private chat + sender matches chat)
-        const isPrivateOwnerDm = !isGroupChat
-          && /^[1-9]\d*$/.test(chatId)
-          && msg.chat?.type === 'private'
-          && fromId === chatId;
-        const externalMessageId = typeof upd.update_id === 'number' ? `tg_${upd.update_id}` : undefined;
-        const listenerSessionId = target === polled ? sessionId || undefined : undefined;
-        const isShared = externalMessageId !== undefined && sharing?.isShared(place) === true;
-        const isAnswered = isShared && await sharing!.settle({
-          place, id: externalMessageId, sender, content: msg.text, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
-        });
-        if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) break;
+    if (!isCurrent()) return undefined;
+    return Array.isArray(body.result) ? body.result : [];
+  }
 
-        // Enforce sender allowlist when configured, AND require an explicit sender allowlist for group/supergroup chats.
-        if (!target || !this.isTelegramSenderAllowed(target, fromId, isGroupChat)) {
-          const holder = target ?? polled;
-          if (!isAnswered && holder.quarantineNonOwner) {
-            this.delegatedReviews.enqueue({ channelId: holder.id, sender, content: msg.text });
-          }
-        } else if (!isShared) {
-          const takenByPayments = isPrivateOwnerDm && await this.offerReply(msg.text, false);
-          if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) break;
-          if (!takenByPayments) {
-            try {
-              ingested.push(this.receiveInbound({ channelId: target.id, sender, content: msg.text, sessionId: listenerSessionId, externalMessageId }));
-            } catch (err) {
-              if (!isDroppedInbound(err)) throw err;
-            }
-          }
+  /** Gives a message to the machine and channel it is for; false when the poll was stopped meanwhile. */
+  private async takeTelegramUpdate(updRaw: unknown, { botId, polled, sessionId, isCurrent, ingested }: {
+    readonly botId: string;
+    readonly polled: ChannelProfile;
+    readonly sessionId: string | undefined;
+    readonly isCurrent: () => boolean;
+    readonly ingested: ChannelInboundMessage[];
+  }): Promise<boolean> {
+    if (!isCurrent()) return false;
+    if (!updRaw || typeof updRaw !== 'object' || Array.isArray(updRaw)) return true;
+    const upd = updRaw as {
+      update_id?: number;
+      message?: {
+        chat?: { id?: number | string; type?: string } | null;
+        from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
+        text?: string;
+      } | null;
+    };
+    const msg = (upd.message && typeof upd.message === 'object' && !Array.isArray(upd.message)) ? upd.message : undefined;
+    const rawFrom = (msg?.from && typeof msg.from === 'object' && !Array.isArray(msg.from)) ? msg.from : undefined;
+    const fromId = typeof rawFrom?.id === 'number' && Number.isSafeInteger(rawFrom.id)
+      ? String(rawFrom.id)
+      : (typeof rawFrom?.id === 'string' && /^-?\d+$/.test(rawFrom.id.trim()) ? rawFrom.id.trim() : '');
+    // Require an explicit non-bot sender with a valid immutable from.id (reject missing msg.from / msg.from.id).
+    if (!msg?.text || !rawFrom || rawFrom.is_bot === true || !fromId) return true;
+    const { sharing } = this.options ?? {};
+    const chatId = String(msg.chat?.id ?? '');
+    const sender = `tg:${fromId}`;
+    const place = `telegram:${botId}:${chatId}`;
+    // The chat MUST explicitly match a non-HTTP target (never an HTTP URL or wildcard)
+    const target = place === placeOf('telegram', polled.target, botId) ? polled : this.channelAt(place);
+    const isGroupChat = msg.chat?.type === 'group' || msg.chat?.type === 'supergroup' || chatId.startsWith('-');
+    // Payment approvals require a verified 1:1 private owner DM (fail-closed: explicit private chat + sender matches chat)
+    const isPrivateOwnerDm = !isGroupChat
+      && /^[1-9]\d*$/.test(chatId)
+      && msg.chat?.type === 'private'
+      && fromId === chatId;
+    const externalMessageId = typeof upd.update_id === 'number' ? `tg_${upd.update_id}` : undefined;
+    const listenerSessionId = target === polled ? sessionId || undefined : undefined;
+    const isShared = externalMessageId !== undefined && sharing?.isShared(place) === true;
+    const isAnswered = isShared && await sharing!.settle({
+      place, id: externalMessageId, sender, content: msg.text, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
+    });
+    if (!isCurrent()) return false;
+
+    // Enforce sender allowlist when configured, AND require an explicit sender allowlist for group/supergroup chats.
+    if (!target || !this.isTelegramSenderAllowed(target, fromId, isGroupChat)) {
+      const holder = target ?? polled;
+      if (!isAnswered && holder.quarantineNonOwner) {
+        this.delegatedReviews.enqueue({ channelId: holder.id, sender, content: msg.text });
+      }
+    } else if (!isShared) {
+      const takenByPayments = isPrivateOwnerDm && await this.offerReply(msg.text, false);
+      if (!isCurrent()) return false;
+      if (!takenByPayments) {
+        try {
+          ingested.push(this.receiveInbound({ channelId: target.id, sender, content: msg.text, sessionId: listenerSessionId, externalMessageId }));
+        } catch (err) {
+          if (!isDroppedInbound(err)) throw err;
         }
       }
-      // Advance durable offset ONLY AFTER processing completes cleanly
-      if (!this.disposed && (this.telegramPollGen.get(channelId) ?? 0) === gen && typeof upd.update_id === 'number' && upd.update_id >= currentOffset) {
-        this.offsets.saveBotOffset(botId, channelId, upd.update_id + 1);
-      }
     }
-    return ingested;
-    } finally {
-      if (this.telegramPollControllers.get(channelId) === pollAc) {
-        this.telegramPollControllers.delete(channelId);
-      }
-      this.telegramPollInFlight.delete(channelId);
-    }
+    return true;
   }
 
   /** Verify an inbound Slack Events webhook using `SLACK_SIGNING_SECRET` (or `slack.signingSecret`). */
@@ -1413,7 +1557,7 @@ export class ChannelManager implements MessageTaker {
       }
       const profile = this.getRawProfile(pending.channelId);
       if (!profile) throw new Error(`Unknown channel profile: ${pending.channelId}`);
-      if (!profile.enabled) throw new Error(`Channel "${pending.channelId}" is disabled`);
+      if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     }
     const review = this.delegatedReviews.resolve(id, decision);
     if (decision === 'approved') {
@@ -1443,7 +1587,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     this.stopTelegramPolling(channelId, { persistStopped: false });
     this.persistListenerSettings(channelId, {
       allowedSenderIds: opts?.allowedSenderIds,
@@ -1452,10 +1596,10 @@ export class ChannelManager implements MessageTaker {
     this.telegramPolling.add(channelId);
     this.setListenerEnabledFlag(channelId, true);
     const gen = this.bumpStartGen(this.telegramPollGen, channelId);
-    const rawInterval = opts?.intervalMs ?? 5_000;
+    const rawInterval = opts?.intervalMs ?? TELEGRAM_POLL_MS;
     const baseIntervalMs = Number.isFinite(rawInterval)
       ? Math.max(1_000, Math.min(Math.floor(rawInterval), TELEGRAM_POLL_MAX_BACKOFF_MS))
-      : 5_000;
+      : TELEGRAM_POLL_MS;
     let consecutiveFailures = 0;
 
     const scheduleNext = (delayMs: number): void => {
@@ -1475,7 +1619,7 @@ export class ChannelManager implements MessageTaker {
           () => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             if (consecutiveFailures > 0) {
-              const alert = this.health.recordSuccess(channelId, this.healthyPeerChannelIds(channelId));
+              const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
               if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             }
             consecutiveFailures = 0;
@@ -1485,11 +1629,12 @@ export class ChannelManager implements MessageTaker {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             consecutiveFailures += 1;
             const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
-            const alert = this.health.recordFailure(channelId, safeMsg, this.healthyPeerChannelIds(channelId));
+            const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             if (err instanceof TelegramPollHttpError && (err.status === 401 || err.status === 403)) {
-              // Fatal authentication error: halt polling permanently instead of hammering Telegram.
-              this.stopTelegramPolling(channelId);
+              // Telegram refuses the token: no more polls until another one is saved.
+              this.stopTelegramPolling(channelId, { persistStopped: false });
+              this.changed();
               return;
             }
             const expBackoff = Math.min(
@@ -1599,7 +1744,7 @@ export class ChannelManager implements MessageTaker {
   ): ChannelInboundMessage[] {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const appSecret =
       options?.resolvedAppSecret?.trim()
       || this.lookupSecret('WHATSAPP_APP_SECRET')
@@ -1632,7 +1777,7 @@ export class ChannelManager implements MessageTaker {
   ): Promise<ChannelInboundMessage[]> {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     let appSecret = options?.resolvedAppSecret?.trim();
     if (appSecret) {
       if (isUnresolvedSecretRef(appSecret)) {
@@ -1696,7 +1841,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'slack') throw new Error(`Unknown slack channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     if (/^https?:\/\//i.test(profile.target)) {
       throw new Error(`Slack channel "${channelId}" target must be a Slack channel ID (not a webhook URL) for Socket Mode`);
     }
@@ -1748,6 +1893,7 @@ export class ChannelManager implements MessageTaker {
             sender: ev.sender,
             content: ev.text,
             id: stableExternalId,
+            writtenAt: ev.eventTs,
             sessionId: isOwn ? sessionId?.trim() || undefined : undefined,
           }, isOwn ? channelId : undefined).catch(() => { /* a repeat, an account that is not added, or the one-time code */ });
         }
@@ -1797,7 +1943,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'discord') throw new Error(`Unknown discord channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     if (/^https?:\/\//i.test(profile.target) || !/^\d{1,32}$/.test(profile.target.trim())) {
       throw new Error(`Discord channel "${channelId}" target must be a numeric Discord channel ID (not a webhook URL) for Gateway mode`);
     }
@@ -1983,7 +2129,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'ntfy') throw new Error(`Unknown ntfy channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     this.stopNtfySubscriber(channelId, { persistStopped: false });
     const gen = this.bumpStartGen(this.ntfyStartGen, channelId);
     const accessToken = (this.options?.vaultSecretResolverAsync || this.options?.secretResolverAsync)
@@ -2002,6 +2148,7 @@ export class ChannelManager implements MessageTaker {
         id: `ntfy_${ev.id}`,
         sender: ev.title ?? ev.topic,
         content: ev.message,
+        writtenAt: String(Math.floor(ev.timeMs / 1000)),
         sessionId: sessionId || undefined,
       }, channelId)),
     });
@@ -2065,6 +2212,25 @@ export class ChannelManager implements MessageTaker {
     return ids.length > 0;
   }
 
+  /** A token goes out over https only. */
+  private readonly callService: ServiceCall = (method, url, init = {}) => this.requestPublic(method, url, init, init.headers?.['authorization'] !== undefined);
+
+  private async requestPublic(method: string, rawUrl: string, { headers = {}, body }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
+    const fetchImpl = this.options?.fetchImpl ?? fetch;
+    const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
+    const dest = fetchImpl === fetch || this.options?.dnsLookupFn
+      ? await resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps })
+      : { url: parsedUrl, addresses: [] as readonly string[] };
+    const init = { method, headers: { ...headers }, ...(body !== undefined ? { body } : {}), signal: AbortSignal.timeout(15_000) };
+    if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...init, redirect: 'error' });
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(movedText(service, resp.status));
+    }
+    return resp;
+  }
+
   async send(
     channelId: string,
     text: string,
@@ -2078,7 +2244,7 @@ export class ChannelManager implements MessageTaker {
     }
     const profile = this.getRawProfile(channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const errorSecrets = extractTargetSecrets(profile.target);
     const addErrorSecret = (secret: string | undefined): void => {
       const trimmed = secret?.trim();
@@ -2089,7 +2255,7 @@ export class ChannelManager implements MessageTaker {
       if (delivered) {
         if (!this.disposed) {
           const peers = this.healthyPeerChannelIds(profile.id);
-          const alert = this.health.recordSuccess(profile.id, peers);
+          const alert = this.health.recordSuccess(profile, peers);
           if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         }
         return { delivered: true };
@@ -2108,7 +2274,7 @@ export class ChannelManager implements MessageTaker {
           errorReason: reason,
         });
       }
-      const alert = this.health.recordFailure(profile.id, reason, peers);
+      const alert = this.health.recordFailure(profile, reason, peers);
       if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
       return { delivered: false, error: reason };
     };
@@ -2137,38 +2303,15 @@ export class ChannelManager implements MessageTaker {
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const isUrl = /^https?:\/\//i.test(profile.target);
+    const service = serviceName(profile.kind);
 
-    const postPinnedPublic = async (
-      rawUrl: string,
-      headers: Record<string, string>,
-      body: string,
-      requireHttps = false,
-    ): Promise<Response> => {
-      const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
-      const dest = fetchImpl === fetch || this.options?.dnsLookupFn
-        ? await resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps })
-        : { url: parsedUrl, addresses: [] as readonly string[] };
-      const signal = AbortSignal.timeout(15_000);
-      if (fetchImpl === fetch && dest.addresses.length > 0) {
-        const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-          method: 'POST',
-          headers,
-          body,
-          signal,
-        });
-        if (resp.status >= 300 && resp.status < 400) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Channel redirect rejected (HTTP ${resp.status})`);
-        }
-        return resp;
-      }
-      return fetchImpl(dest.url.toString(), {
-        method: 'POST',
-        redirect: 'error',
-        headers,
-        signal,
-        body,
-      });
+    const postPinnedPublic = (rawUrl: string, headers: Record<string, string>, body: string, requireHttps = false): Promise<Response> =>
+      this.requestPublic('POST', rawUrl, { headers, body }, requireHttps, service);
+
+    const record = async (resp: Response, meaning?: Parameters<typeof refusalOf>[2]): Promise<ReturnType<typeof recordOk>> => {
+      if (!resp.ok) return recordOk(false, (await refusalOf(service, resp, meaning)).text);
+      await resp.body?.cancel().catch(() => {});
+      return recordOk(true);
     };
 
     let deliveryResult: { readonly delivered: boolean; readonly error?: string | undefined };
@@ -2176,7 +2319,7 @@ export class ChannelManager implements MessageTaker {
       if (profile.kind === 'telegram' && !isUrl) {
         const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
         addErrorSecret(rawToken);
-        if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
+        if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is missing');
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
@@ -2186,12 +2329,11 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify({ chat_id: telegramChatId, text }),
           true,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp, TELEGRAM_STATUSES);
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('SLACK_BOT_TOKEN is not configured');
+        if (!token) throw new Error('SLACK_BOT_TOKEN is missing');
         const resp = await postPinnedPublic(
           'https://slack.com/api/chat.postMessage',
           { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -2199,22 +2341,18 @@ export class ChannelManager implements MessageTaker {
           true,
         );
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          deliveryResult = recordOk(false, `HTTP ${resp.status}`);
+          deliveryResult = await record(resp);
         } else {
           const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
           const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
             ? (rawData as { ok?: unknown; error?: unknown })
             : {};
-          const slackErr = typeof data.error === 'string' && data.error.trim()
-            ? data.error.trim()
-            : (data.ok === true ? undefined : `Slack API error (HTTP ${resp.status})`);
-          deliveryResult = recordOk(data.ok === true, slackErr);
+          deliveryResult = recordOk(data.ok === true, refusalSaid(service, typeof data.error === 'string' ? data.error : undefined));
         }
       } else if (profile.kind === 'discord' && !isUrl) {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('DISCORD_BOT_TOKEN is not configured');
+        if (!token) throw new Error('DISCORD_BOT_TOKEN is missing');
         const safeChan = profile.target.trim();
         if (!/^\d{1,32}$/.test(safeChan)) {
           throw new Error('Invalid Discord channel ID: expected a 1-32 digit numeric snowflake');
@@ -2225,12 +2363,11 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify({ content: text }),
           true,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
-        if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is not configured');
+        if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is missing');
         // Target format: `<phoneNumberId>:<recipientPhone>` (wildcard '*' is strictly inbound-only)
         const [phoneNumberId, rawTo] = profile.target.split(':');
         const to = rawTo?.trim();
@@ -2245,7 +2382,7 @@ export class ChannelManager implements MessageTaker {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'WhatsApp API error');
+        deliveryResult = recordOk(res.delivered, res.error);
       } else if (profile.kind === 'ntfy') {
         const accessToken = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
         addErrorSecret(accessToken);
@@ -2256,7 +2393,7 @@ export class ChannelManager implements MessageTaker {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'ntfy publish error');
+        deliveryResult = recordOk(res.delivered, res.error);
       } else if (profile.kind === 'homeassistant') {
         const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
         const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
@@ -2374,7 +2511,7 @@ export class ChannelManager implements MessageTaker {
           });
           if (resp.status >= 300 && resp.status < 400) {
             await resp.body?.cancel().catch(() => {});
-            throw new Error(`Home Assistant redirect rejected (HTTP ${resp.status})`);
+            throw new Error(movedText(service, resp.status));
           }
         } else {
           resp = await fetchImpl(endpoint, {
@@ -2385,8 +2522,7 @@ export class ChannelManager implements MessageTaker {
             body,
           });
         }
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       } else if (isExtendedChannelKind(profile.kind)) {
         const hasVault = Boolean(this.options?.vaultSecretResolverAsync || this.options?.secretResolver || this.options?.secretStore);
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
@@ -2412,12 +2548,10 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify(payload),
           requireHttps,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       }
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const res = recordOk(false, rawMsg);
+      const res = recordOk(false, unreachableText(service, err));
       throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
     }
     return finalize(deliveryResult);
@@ -2427,7 +2561,7 @@ export class ChannelManager implements MessageTaker {
    * Replay a dead-lettered message. Enforces destination-changed guard: if the channel's target
    * changed since the original failure, requires explicit `toCurrent: true`.
    */
-  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined }): Promise<{ readonly delivered: boolean }> {
+  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined }): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -2450,7 +2584,7 @@ export class ChannelManager implements MessageTaker {
       const res = await this.send(item.channelId, item.text, { skipDlq: true });
       if (this.disposed) return res;
       if (res.delivered) this.dlq.markReplayed(dlqId);
-      else this.dlq.recordReplayFailure(dlqId, 'Replay rejected by destination');
+      else this.dlq.recordReplayFailure(dlqId, res.error ?? 'The channel did not take the message.');
       return res;
     } catch (err) {
       if (!this.disposed) {

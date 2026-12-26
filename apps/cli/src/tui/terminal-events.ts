@@ -53,6 +53,7 @@ import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
+import { clickPurchase } from './purchase-screen.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
@@ -594,6 +595,8 @@ export function handleTerminalEvent(
             clickConnection(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'channel') {
             clickChannel(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'purchases') {
+            clickPurchase(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {
             clickContractChange(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {

@@ -164,6 +164,10 @@ export class SlackSocketModeClient {
     return this.connected;
   }
 
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.appToken === token;
+  }
+
   async openSocketUrl(): Promise<string> {
     const appToken = this.options.appToken.trim();
     if (!appToken || isUnresolvedSecretValue(appToken)) {

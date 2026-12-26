@@ -286,6 +286,12 @@ export interface ChannelHealthAnnouncement {
   readonly message: string;
 }
 
+/** A channel, and its name as the apps show it. */
+interface WatchedChannel {
+  readonly id: string;
+  readonly label: string;
+}
+
 const HEALTH_ALERT_REPEAT_MS = 6 * 60 * 60_000;
 
 /**
@@ -339,7 +345,7 @@ export class ChannelHealthWatcher {
   }
 
   recordFailure(
-    channelId: string,
+    { id: channelId, label }: WatchedChannel,
     errorReason: string,
     otherHealthyChannelIds: readonly string[],
     nowMs = Date.now(),
@@ -367,14 +373,16 @@ export class ChannelHealthWatcher {
         failedChannelId: channelId,
         notifyChannelId: fallbackChannel,
         kind: 'degraded',
-        message: `Channel "${channelId}" failed (${failures}×): ${lastError}`,
+        message: failures === 1
+          ? `The channel "${label}" doesn't work: ${lastError}`
+          : `The channel "${label}" doesn't work after ${failures} tries. The last time: ${lastError}`,
       };
     }
     return null;
   }
 
   recordSuccess(
-    channelId: string,
+    { id: channelId, label }: WatchedChannel,
     otherHealthyChannelIds: readonly string[],
     nowMs = Date.now(),
   ): ChannelHealthAnnouncement | null {
@@ -397,7 +405,7 @@ export class ChannelHealthWatcher {
         failedChannelId: channelId,
         notifyChannelId: fallbackChannel,
         kind: 'recovered',
-        message: `Channel "${channelId}" recovered after ${prev.consecutiveFailures} failure(s).`,
+        message: `The channel "${label}" works again after ${prev.consecutiveFailures} failed ${prev.consecutiveFailures === 1 ? 'try' : 'tries'}.`,
       };
     }
     return null;

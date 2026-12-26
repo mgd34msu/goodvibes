@@ -34,9 +34,11 @@ import {
   type ExportRedactionContext,
 } from '@goodvibes/redaction';
 import {
+  NoAnswerError,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  wasNeverSent,
 } from '@goodvibes/sandbox';
 import type { PeerRpcError } from '@goodvibes/mod-peer-links';
 import { execHardenedGit } from '@goodvibes/vcs-git';
@@ -192,16 +194,15 @@ function buildHandoffExportRedactionContext(daemon: DaemonContext): ExportRedact
 /** How long sending so much and the work with it on the other side may take, also over a slow line. */
 const answerTimeoutMs = (bytes: number): number => 2 * 60_000 + Math.ceil(bytes / 64);
 
-const NOTHING_LISTENS = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ConnectionRefused|Unable to connect|Could not resolve/i;
-
 /** Why the other computer did not take the session, for the person who sent it. */
 function notHandedOver(err: unknown, sentWhole: boolean): Error {
   const remote = err instanceof Error && err.name === 'PeerRpcError' ? (err as PeerRpcError) : undefined;
   if (remote?.status === 401) return new Error('The other computer does not accept this token.');
   if (remote?.remoteMessage) return new Error(remote.remoteMessage);
   if (remote?.status) return remote;
-  const text = err instanceof Error ? `${(err as { code?: unknown }).code ?? ''} ${err.message}` : String(err);
-  if (NOTHING_LISTENS.test(text)) return new Error('The other computer can\'t be reached. The session stays here.');
+  if (err instanceof Error && (wasNeverSent(err) || (err instanceof NoAnswerError && err.isLookup))) {
+    return new Error(`${err.message} The session stays here.`);
+  }
   return new Error(sentWhole
     ? 'The other computer did not answer. The session stays here, but may have arrived there as well: sending it again makes no second copy as long as nothing changes here.'
     : 'The connection to the other computer was lost. The session stays here.');

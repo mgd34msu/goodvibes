@@ -47,7 +47,7 @@ import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
-import { foldersOfPerson, linksToFolders, sessionMounts, sharedTmp } from './session-folder.ts';
+import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { closedIn, gitAccessFor, gitFolderView, type GitFolder, removePlanted, settingsFileOf } from './worktree-git.ts';
 
 export interface WrappedCommand {
@@ -1257,13 +1257,19 @@ export function wrapContainedCommand(
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
     const writableGitFolders = isOfSession && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     const gitCopies = writableGitFolders.length > 0 ? StandInFolders.open(rawHome, []) : null;
-    const gitCommand = gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
+    const hasHelper = !seatbelt && Boolean(landlockHelper);
+    const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
+    const gitCommand = hasHelper ? undefined : gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })));
     gitCopies?.begin([], [], true);
-    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()), keepFor: (pid: number) => gitCopies.keepFor(pid) } : {};
+    const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
+    const release = {
+      ...(gitCopies || shared ? { release: onlyOnce(() => [...(gitCopies?.finish() ?? []), ...(shared ? noteOnTaken(shared) : [])]) } : {}),
+      ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
+    };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1336,7 +1342,8 @@ export function wrapContainedCommand(
             helper: landlockHelper,
             gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
             gitCommand,
-            shared: landlockHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined,
+            gitSettings,
+            shared,
             extraRwBinds: options.extraRwBinds,
             ownFolders,
             ownHome,

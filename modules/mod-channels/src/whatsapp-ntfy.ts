@@ -8,6 +8,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { movedText, refusalOf } from './refusals.ts';
 
 const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -157,7 +158,7 @@ export async function sendWhatsAppMessage(params: {
   readonly accessToken: string;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined }> {
+}): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined; readonly error?: string | undefined }> {
   const accessToken = params.accessToken.trim();
   if (!accessToken || isUnresolvedSecretValue(accessToken)) {
     throw new Error('WhatsApp accessToken is missing, malformed, or contains an unresolved secret reference');
@@ -191,7 +192,7 @@ export async function sendWhatsAppMessage(params: {
     resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`WhatsApp redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('WhatsApp', resp.status));
     }
   } else {
     resp = await fetchImpl(url, {
@@ -202,10 +203,7 @@ export async function sendWhatsAppMessage(params: {
       signal,
     });
   }
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return { delivered: false };
-  }
+  if (!resp.ok) return { delivered: false, error: (await refusalOf('WhatsApp', resp)).text };
   const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'WhatsApp send');
   const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
     ? (rawData as { messages?: unknown })
@@ -234,7 +232,7 @@ export async function publishNtfy(params: {
   readonly accessToken?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean }> {
+}): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
   const accessToken = params.accessToken?.trim();
   if (accessToken && isUnresolvedSecretValue(accessToken)) {
     throw new Error('ntfy accessToken is malformed or contains an unresolved secret reference');
@@ -265,7 +263,7 @@ export async function publishNtfy(params: {
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`ntfy publish redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('ntfy', resp.status));
     }
   } else {
     resp = await fetchImpl(dest.url.toString(), {
@@ -276,8 +274,9 @@ export async function publishNtfy(params: {
       signal,
     });
   }
+  if (!resp.ok) return { delivered: false, error: (await refusalOf('ntfy', resp)).text };
   await resp.body?.cancel().catch(() => {});
-  return { delivered: resp.ok };
+  return { delivered: true };
 }
 
 /**
@@ -344,6 +343,10 @@ export class NtfySubscriber {
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
+
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.accessToken === token;
+  }
 
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();

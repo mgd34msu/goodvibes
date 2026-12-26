@@ -287,6 +287,7 @@
       "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/documents": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/policy": "workspace:*",

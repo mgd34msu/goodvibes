@@ -30,6 +30,14 @@ import {
   type PluginHostDispatchContext,
 } from './host-dispatch.ts';
 import {
+  ALL_REFUSED_BY_POLICY,
+  filesNotRead,
+  FOLDER_ELSEWHERE,
+  notTrusted,
+  REFUSED_BY_POLICY,
+  UNLOADED,
+} from './not-running.ts';
+import {
   ALLOWED_PLUGIN_EXTENSIONS,
   bundleLimitedPluginSource,
   clampPluginToolRiskClass,
@@ -117,6 +125,10 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly runtimeVersion?: string | undefined;
   readonly fallbackPluginKv: Map<string, Map<string, { readonly json: string; readonly bytes: number }>>;
   readonly statuses: Map<string, PluginRuntimeStatus>;
+  /** Unloaded before they had come up. */
+  readonly unwanted: Set<string>;
+  /** Ends the loading of the plugin that is being loaded now. */
+  readonly beingLoaded: Map<string, AbortController>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
   handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void;
@@ -219,7 +231,7 @@ export async function performUnloadPlugin(
         version: active.version,
         trustTier: active.trustTier,
         state: 'disabled',
-        reason: 'unloaded_by_owner',
+        reason: UNLOADED,
       }),
     );
     unloadedPlugin = true;
@@ -382,7 +394,7 @@ export async function performPluginReload(
           version: receipt.version,
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: 'managed_policy_disabled',
+          reason: ALL_REFUSED_BY_POLICY,
         }),
       );
     }
@@ -426,13 +438,23 @@ export async function performPluginReload(
     );
   };
 
-  for (const receipt of installed) {
+  ctx.unwanted.clear();
+  const oneAfterTheOther = function* (): Generator<InstalledBundleReceipt> {
+    for (const receipt of installed) {
+      const wasLoading = ctx.statuses.get(receipt.id)?.state === 'loading';
+      yield receipt;
+      if (wasLoading) ctx.callbacks.onPluginSettled?.(receipt.id);
+    }
+  };
+
+  for (const receipt of oneAfterTheOther()) {
     if (ctx.isDisposed()) break;
+    if (ctx.unwanted.has(receipt.id)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, 'managed_policy_not_allowed');
+      setQuarantinedReceipt(receipt, REFUSED_BY_POLICY);
       continue;
     }
 
@@ -440,7 +462,7 @@ export async function performPluginReload(
     if (!installDir) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, 'unsafe_install_dir');
+      setQuarantinedReceipt(receipt, FOLDER_ELSEWHERE);
       continue;
     }
 
@@ -469,7 +491,7 @@ export async function performPluginReload(
     } catch (err) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, `snapshot_failed: ${err instanceof Error ? err.message : String(err)}`);
+      setQuarantinedReceipt(receipt, filesNotRead(err));
       continue;
     }
 
@@ -494,7 +516,7 @@ export async function performPluginReload(
     if (!runtimeCheck.ok) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
       if (ctx.isDisposed()) break;
-      setQuarantinedReceipt(receipt, runtimeCheck.reason ?? 'min_runtime_version_not_met', {
+      setQuarantinedReceipt(receipt, runtimeCheck.reason, {
         id: manifest.id,
         displayName: manifest.name,
         version: manifest.version,
@@ -517,15 +539,7 @@ export async function performPluginReload(
     if (resolvedTrust.effectiveTier === 'untrusted') {
       await deactivateAndUnloadPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
-      const quarantineReason =
-        resolvedTrust.unappliedTier === 'files-changed'
-          ? 'tampered_files'
-          : resolvedTrust.unappliedTier === 'moved'
-            ? 'plugin_moved'
-            : resolvedTrust.unappliedTier === 'unbound'
-              ? 'trust_unbound'
-              : 'untrusted';
-      setQuarantinedReceipt(receipt, quarantineReason, { id: manifest.id, displayName: manifest.name, version: manifest.version });
+      setQuarantinedReceipt(receipt, notTrusted(resolvedTrust), { id: manifest.id, displayName: manifest.name, version: manifest.version });
       continue;
     }
 
@@ -550,7 +564,7 @@ export async function performPluginReload(
           version: manifest.version,
           trustTier: effectiveTier,
           state: 'quarantined',
-          reason: plan.quarantine.reason ?? 'high_risk_capabilities_withheld',
+          reason: plan.quarantine.reason,
         }),
       );
       continue;
@@ -613,6 +627,20 @@ export async function performPluginReload(
     const seenChannelWebhookPaths = new Set<string>();
     const seenPanelIds = new Set<string>();
 
+    if (!ctx.activePlugins.has(manifest.id)) {
+      ctx.statuses.set(
+        manifest.id,
+        buildInactivePluginStatus({
+          id: manifest.id,
+          displayName: manifest.name,
+          version: manifest.version,
+          trustTier: effectiveTier,
+          state: 'loading',
+        }),
+      );
+    }
+    const end = new AbortController();
+    ctx.beingLoaded.set(manifest.id, end);
     let newInstance: SandboxedPluginInstance | undefined;
     try {
       const bridgedToolMap = new WeakMap<BridgedPluginTool, PluginRuntimeToolRegistration>();
@@ -649,6 +677,7 @@ export async function performPluginReload(
         ...(ctx.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: ctx.uiPromptWaitTimeoutMs } : {}),
         ...(ctx.memoryBytes !== undefined ? { memoryBytes: ctx.memoryBytes } : {}),
         ...(ctx.useWorker !== undefined ? { useWorker: ctx.useWorker } : {}),
+        signal: end.signal,
         host: {
           log: (level, msg) => ctx.callbacks.log?.(manifest.id, level, msg),
           getConfig: (key) => {
@@ -1742,6 +1771,7 @@ export async function performPluginReload(
         releasePluginEventReservations(ctx, manifest.id);
       }
       if (ctx.isDisposed()) break;
+      if (ctx.unwanted.has(manifest.id)) continue;
       const errMsg = err instanceof Error ? err.message : String(err);
       if (prior && !downgraded && ctx.activePlugins.has(manifest.id)) {
         ctx.statuses.set(
@@ -1764,6 +1794,8 @@ export async function performPluginReload(
           }),
         );
       }
+    } finally {
+      ctx.beingLoaded.delete(manifest.id);
     }
   }
 

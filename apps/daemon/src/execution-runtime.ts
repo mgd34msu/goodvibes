@@ -383,7 +383,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         .filter((r) => r.readOnly !== true)
         .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
     ];
-    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs });
+    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs, signal });
     const gitRepos = folders.map((folder) => {
       const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
       return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
@@ -400,6 +400,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         turnNumber,
         turnId,
         requireOsContainment: requireOs,
+        signal,
       });
       if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
         daemon.sink.recordCheckpoint({
@@ -418,6 +419,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       turnId,
       repos: gitRepos,
       requireOsContainment: requireOs,
+      signal,
     });
     if (!daemon.live.daemonStopped && !daemon.sink.isClosed() && !signal.aborted && daemon.sink.getSession(sessionId)) {
       for (const cp of group.checkpoints) {
@@ -660,6 +662,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   };
 
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {
+    daemon.live.channelManager?.secretChanged(rawKey.trim());
     const affectedServers = mcpServersOfValue(daemon, rawKey.trim());
     if (affectedServers.length === 0) return;
 

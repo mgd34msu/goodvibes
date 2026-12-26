@@ -51,7 +51,8 @@ const MAX_EMAIL_EXPECTATIONS = 1_000;
 const MAX_EXPECTATION_TEXT_CHARS = 256;
 const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const DISALLOWED_SUPERVISOR_INTERNAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
-const CANONICAL_ADDR_SPEC_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\=?]+\.[^\s@<>(),;:"\\=?]+$/;
+/** The first dot of the host with something in front is found without going back, for others write these headers. */
+const CANONICAL_ADDR_SPEC_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\=?][^\s@<>(),;:"\\=?.]*\.[^\s@<>(),;:"\\=?]+$/;
 
 /**
  * Extract the canonical RFC 5322 addr-spec (`local@domain`) from a RAW (pre-RFC-2047) `From:` header,

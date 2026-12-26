@@ -354,17 +354,27 @@ export class StandInFolders {
 
   /** The mounts that show the command a copy of its own in place of each of these settings files of Git. */
   showGitSettings(files: readonly string[]): readonly Mount[] {
+    this.setGitSettings(files);
+    return this.gitSettings.flatMap((copy) => copy.begin());
+  }
+
+  private setGitSettings(files: readonly string[]): void {
     const before = this.gitSettings;
     for (const [i, copy] of before.entries()) if (copy.file !== files[i]) copy.remove();
     this.gitSettings = files.map((file, i) => {
       const last = before[i];
       return last?.file === file ? last : new GitSettingsCopy(this.dir, i, file);
     });
-    return this.gitSettings.flatMap((copy) => copy.begin());
+  }
+
+  /** The same for Landlock: for each of these Git folders, the folder with the copy that its helper uses instead. */
+  copyGitSettings(gitFolders: readonly string[]): ReadonlyMap<string, string> {
+    this.setGitSettings(gitFolders.map((folder) => join(folder, 'config')));
+    return new Map(this.gitSettings.flatMap((copy) => (copy.prepare() ? [[dirname(copy.file), copy.folder] as const] : [])));
   }
 
   /**
-   * The same where nothing can be mounted: a `git` for the command that uses these copies. For each repository, its Git
+   * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each repository, its Git
    * folder, the names in there that a command must not change, and a folder with files of its own.
    */
   makeGitCommand(repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[]): GitCommand | null {

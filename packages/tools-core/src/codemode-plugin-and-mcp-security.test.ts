@@ -483,7 +483,7 @@ describe('Plugin trust, bundle verification, activation, and runtime host harden
       symlinkSync(outside, join(receipt.installDir, 'SKILL.md'));
       const symlinkStatuses = await loader.reload();
       expect(symlinkStatuses[0]?.state).toBe('quarantined');
-      expect(symlinkStatuses[0]?.reason).toContain('snapshot_failed');
+      expect(symlinkStatuses[0]?.reason).toStartWith('Its files could not be read');
 
       loader.dispose();
     } finally {

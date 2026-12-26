@@ -862,6 +862,7 @@ export function handlePluginDaemonEvent(
       }
     }
     void actions.refreshPluginCommands?.();
+    void actions.refreshOpenModelList?.();
     void refreshActivePluginModal(tui, actions);
     actions.renderNow();
     return true;

@@ -1,5 +1,6 @@
 import {
   assertSafeServiceBaseUrl,
+  NoAnswerError,
   pinnedHttpRequestAnyAddress,
   resolveSafeServiceDestination,
   type ResolvedDestination,
@@ -152,7 +153,8 @@ export async function requestWithoutDeadline(
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
       const msg = err instanceof Error ? err.message : '';
       if (
-        !/DNS resolution (?:failed|returned no addresses)/i.test(msg)
+        !(err instanceof NoAnswerError)
+        && !/DNS resolution failed/i.test(msg)
         && /Blocked\b.*(?:metadata|private|restricted|loopback)/i.test(msg)
       ) {
         throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');

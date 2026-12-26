@@ -73,6 +73,11 @@ export function readModelMessages(db: Database, sessionId: string, turnId: strin
   return row ? unpack(row.body) : [];
 }
 
+/** Keep these messages in the place of those of a part. */
+export function changeModelMessages(db: Database, sessionId: string, turnId: string, seq: number, messages: readonly ModelMessage[]): void {
+  db.query('UPDATE conversation_parts SET body = ? WHERE session_id = ? AND turn_id = ? AND seq = ?').run(pack(messages), sessionId, turnId, seq);
+}
+
 /** Undo summaries: the turns they were made in, and later ones, go on from the whole conversation again. */
 export function dropSummaries(db: Database, sessionId: string, summaryIds: readonly string[]): void {
   const drop = db.query('DELETE FROM conversation_parts WHERE session_id = ? AND summary_id = ?');

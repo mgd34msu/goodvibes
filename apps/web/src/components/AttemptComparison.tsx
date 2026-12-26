@@ -35,6 +35,18 @@ export function getAttemptUnifiedDiff(att: ContractAttemptView): string | undefi
   return att.unifiedDiff ?? att.diff;
 }
 
+const parsedDiffs = new WeakMap<ContractAttemptView, ReturnType<typeof parseUnifiedDiff>>();
+
+/** The files an attempt changed. Read once for each attempt, since a contract can have hundreds of them. */
+function worktreeDiffOf(att: ContractAttemptView): ReturnType<typeof parseUnifiedDiff> {
+  const known = parsedDiffs.get(att);
+  if (known) return known;
+  const rawDiff = getAttemptUnifiedDiff(att);
+  const parsed = rawDiff ? parseUnifiedDiff(rawDiff) : [];
+  parsedDiffs.set(att, parsed);
+  return parsed;
+}
+
 export function getAttemptEffectiveStatus(
   att: ContractAttemptView,
 ): 'pending' | 'running' | 'passed' | 'completed' | 'failed' | 'cancelled' | undefined {
@@ -72,7 +84,8 @@ export function AttemptComparison(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, contractId, attempts, onWinnerPicked, onNotify } = props;
-  const [selectedWinnerId, setSelectedWinnerId] = useState<string>(() => resolveInitialWinnerId(attempts, ''));
+  /** The attempt that was clicked on. Until then it is the winner, which can be on a later page, or the first one. */
+  const [clickedId, setClickedId] = useState('');
   const [leftId, setLeftId] = useState<string>('');
   const [rightId, setRightId] = useState<string>('');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
@@ -110,14 +123,13 @@ export function AttemptComparison(props: {
     setVerdicts({});
     setExpandedDiffId(null);
     setWholeId(null);
+    setClickedId('');
     setLeftId('');
     setRightId('');
   }, [client, contractId]);
 
-  // Re-sync selected winner whenever async attempts arrive or winner changes,
-  // and reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
+  // Reconcile/close confirmPick if the staged candidate becomes ineligible (failed/cancelled/winner/removed).
   useEffect(() => {
-    setSelectedWinnerId((prev) => resolveInitialWinnerId(attempts, prev));
     setConfirmPick((prev) => {
       if (!prev) return null;
       const latest = attempts.find((a) => a.id === prev.id);
@@ -180,7 +192,8 @@ export function AttemptComparison(props: {
     return <div className="gv-muted" style={{ fontSize: 12 }}>No candidate attempts recorded yet.</div>;
   }
 
-  const chosenAttempt = attempts.find((a) => a.id === selectedWinnerId) ?? attempts[0]!;
+  const chosenId = resolveInitialWinnerId(attempts, clickedId);
+  const chosenAttempt = attempts.find((a) => a.id === chosenId) ?? attempts[0]!;
 
   return (
     <div className="gv-dest-stack">
@@ -191,8 +204,7 @@ export function AttemptComparison(props: {
           const effectiveStatus = getAttemptEffectiveStatus(att);
           const isFailed = isAttemptFailed(att);
           const isPassed = isAttemptPassed(att);
-          const rawDiff = getAttemptUnifiedDiff(att);
-          const parsedWorktreeDiff = rawDiff ? parseUnifiedDiff(rawDiff) : [];
+          const parsedWorktreeDiff = worktreeDiffOf(att);
           return (
             <div key={att.id} className={`gv-attempt-card ${isSelected ? 'selected' : ''}`}>
               <div className="gv-row-between">
@@ -201,7 +213,7 @@ export function AttemptComparison(props: {
                     type="radio"
                     name={`winner-${contractId}`}
                     checked={isSelected}
-                    onChange={() => setSelectedWinnerId(att.id)}
+                    onChange={() => setClickedId(att.id)}
                   />
                   <strong>{att.label}</strong>
                 </label>

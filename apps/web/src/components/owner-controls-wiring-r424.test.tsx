@@ -872,6 +872,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         merchantDomain: 'acme.example',
         summary: 'USB-C Dock',
         currency: 'USD',
+        totalMinor: 4999,
         amountUsd: 49.99,
         state: 'pending_approval',
         createdAt: 1_700_000_000_000,
@@ -885,6 +886,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         merchantDomain: 'beta.example',
         summary: 'Keyboard',
         currency: 'USD',
+        totalMinor: 12_000,
         amountUsd: 120,
         state: 'approved',
         createdAt: 1_700_000_000_000,
@@ -898,6 +900,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
         merchantDomain: 'done.example',
         summary: 'Completed Order',
         currency: 'USD',
+        totalMinor: 1900,
         amountUsd: 19,
         state: 'confirmed',
         createdAt: 1_700_000_000_000,
@@ -934,10 +937,10 @@ describe('R424-B4 Owner Controls Wiring', () => {
       });
 
       // Terminal confirmed window has NO Cancel button
-      expect(doc.body.querySelector('[aria-label="Cancel purchase window for Done Mart"]')).toBeNull();
+      expect(doc.body.querySelector('[aria-label="Cancel: the purchase at Done Mart"]')).toBeNull();
 
       // Active approved window HAS Cancel button and calls payments.windows.cancel
-      const cancelApproved = findByAriaLabel(doc.body, 'Cancel purchase window for Beta Shop');
+      const cancelApproved = findByAriaLabel(doc.body, 'Cancel: the purchase at Beta Shop');
       await act(async () => {
         cancelApproved.click();
         await flushMicrotasks();
@@ -946,7 +949,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
       expect(cancelCall?.params).toEqual({ windowId: 'win_approved' });
       expect(client.calls.filter((c) => c.method === 'payments.windows.list').length).toBe(2);
       // Once cancelled, the cancel button disappears on Beta Shop
-      expect(doc.body.querySelector('[aria-label="Cancel purchase window for Beta Shop"]')).toBeNull();
+      expect(doc.body.querySelector('[aria-label="Cancel: the purchase at Beta Shop"]')).toBeNull();
     } finally {
       act(() => root.unmount());
     }

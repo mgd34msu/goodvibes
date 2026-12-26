@@ -107,6 +107,8 @@ const RECENTLY_HEARD_MS = 5_000;
 const CONNECTION_ANSWER_MS = 10_000;
 /** How long a session may take to come in. A line that died is noticed long before. */
 const SESSION_TIMEOUT_MS = 5 * 60_000;
+/** Calls that last as long as the files of a repository, a model or a download need. They end with their answer or their connection. */
+const OPEN_ENDED = /^(?:git\.|contracts\.|github\.(?:commit|push)$|plugins\.bundles\.install$|session\.(?:compact|delete|handoff|restoreCheckpoint|rewind)$)/;
 const DEFAULT_PART_CHARS = 150_000;
 
 /**
@@ -959,9 +961,10 @@ export class GoodVibesClient {
     if (t.closed) {
       throw new Error('Client is closed');
     }
+    const limitMs = timeoutMs ?? (OPEN_ENDED.test(method) ? 0 : undefined);
     const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
-      ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
-      : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
+      ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? limitMs }
+      : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs: limitMs };
     if (this.options.showsFiles) this.lateFiles.keep(params);
     return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
   }

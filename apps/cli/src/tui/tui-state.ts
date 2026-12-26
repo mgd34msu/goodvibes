@@ -101,6 +101,7 @@ import {
 import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
+import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
@@ -130,6 +131,7 @@ export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
   | ChannelScreen
+  | PurchaseScreen
   | ContractChangeScreen
   | {
       readonly kind: 'context';
@@ -696,6 +698,7 @@ export interface TuiSessionActions {
   readonly closeModal: (picked: PickerItem | null) => void;
   readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
   readonly refreshPluginCommands?: (() => Promise<void>) | undefined;
+  readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;

@@ -21,7 +21,7 @@ import {
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
-import { openContractChange } from '../contract-change.ts';
+import { openContractChange, showContracts } from '../contract-change.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
@@ -733,6 +733,15 @@ export function handleInspectorModalKey(
     inspectorRefreshTicketMap.set(wm, ticket);
     wm.statusNotice = REFRESHING;
     actions.renderNow();
+    if (wm.resourceKind === 'work') {
+      void showContracts(tui, actions, wm).then(() => {
+        // Not where it says why it could not be read, or where something else is refreshed by now
+        if (tui.closed || tui.activeWorkspaceModal !== wm || wm.statusNotice !== REFRESHING) return;
+        wm.statusNotice = doneNotice(`Refreshed (${wm.items.length} items)`);
+        actions.renderNow();
+      });
+      return;
+    }
     const refreshTask = wm.resourceKind === 'skills'
       ? callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: projectFolder(tui) }).catch(() => {}).then(() => loadResourceInspector(tui, wm.resourceKind))
       : loadResourceInspector(tui, wm.resourceKind);

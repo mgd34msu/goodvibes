@@ -25,6 +25,7 @@ export type {
   VerifyAttemptResult,
   WorkContractRecord,
 } from './types.ts';
+export type { RefusedResult } from './refusal.ts';
 export { ContractEngine } from './engine.ts';
 export { createContractsModule } from './module.ts';
 export { MOD_CONTRACTS_MIGRATIONS, MOD_CONTRACTS_OWNED_TABLES } from './migrations.ts';

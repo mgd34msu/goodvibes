@@ -13,7 +13,7 @@ import { ClaudeCodeAgentDriver, type ClaudeCodeDriverOptions } from '@goodvibes/
 import { CodexAgentDriver, type CodexDriverOptions } from '@goodvibes/driver-codex';
 import { accountEnv, withAccount, type AccountStart, type AgentDriver, type HarnessProviderService } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
-import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
+import { OpenCodeAgentDriver, takeLeftServersAway } from '@goodvibes/driver-opencode';
 import type { ProgramAccounts } from './program-accounts.ts';
 
 const MUSE_KEY = 'META_API_KEY';
@@ -72,6 +72,12 @@ export function codex({ accounts, harnessProviderService, dataDir, requireOsCont
 
 export function openCode({ accounts, dataDir, requireOsContainment }: AccountDriversDeps): AgentDriver {
   const shared = { stateDir: dataDir, requireOsContainment };
+  // One that does not answer now is cleared with the next conversation in it.
+  void takeLeftServersAway(dataDir, async () => {
+    const set = await accounts.start({ driverId: 'opencode' });
+    const address = set?.fields[ADDRESS_FIELD];
+    return address === undefined ? undefined : { address, password: set?.fields[PASSWORD_FIELD] };
+  }).catch(() => {});
   return withAccount(new OpenCodeAgentDriver(shared), {
     accounts,
     create: (set) => {

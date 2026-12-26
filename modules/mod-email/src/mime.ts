@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { readCharacters } from '@goodvibes/contracts';
+import { readImapLiteralSize } from './imap-protocol.ts';
 import type { MailPart } from './mail-content.ts';
 
 /**
@@ -93,23 +94,13 @@ function parseSExpr(input: string): SExpr | null {
       }
       return Buffer.from(bytes).toString('utf8');
     }
-    if (b === 0x7b) { // '{'
-      const close = buf.indexOf(0x7d, pos + 1); // '}'
-      if (close !== -1) {
-        const sizeText = buf.subarray(pos + 1, close).toString('ascii');
-        if (/^\d+$/.test(sizeText)) {
-          const size = Number.parseInt(sizeText, 10);
-          if (Number.isFinite(size) && size >= 0) {
-            let start = close + 1;
-            if (buf[start] === 0x0d && buf[start + 1] === 0x0a) start += 2;
-            else if (buf[start] === 0x0a) start += 1;
-            const end = Math.min(len, start + size);
-            const lit = buf.subarray(start, end).toString('utf8');
-            pos = end;
-            return lit;
-          }
-        }
-      }
+    const literal = readImapLiteralSize(buf, pos);
+    if (literal) {
+      let start = literal.end;
+      if (buf[start] === 0x0d && buf[start + 1] === 0x0a) start += 2;
+      else if (buf[start] === 0x0a) start += 1;
+      pos = Math.min(len, start + literal.size);
+      return buf.subarray(start, pos).toString('utf8');
     }
     const atomStart = pos;
     while (pos < len) {
@@ -397,12 +388,13 @@ export function encodeAddressHeader(value: string): string {
   return entries.map((entry) => {
     const text = entry.trim();
     if (isPlainHeaderText(text)) return text;
-    const m = /^(.*?)\s*<([^<>]*)>$/.exec(text);
-    if (!m) return text.includes('@') ? text : encodeHeaderWords(text);
-    if (!m[1]) return text;
-    const quoted = /^"(.*)"$/.exec(m[1]);
-    const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : m[1];
-    return `${encodeHeaderWords(name)}\r\n <${m[2]!}>`;
+    const open = text.lastIndexOf('<');
+    if (open === -1 || text.indexOf('>', open) !== text.length - 1) return text.includes('@') ? text : encodeHeaderWords(text);
+    const written = text.slice(0, open).trimEnd();
+    if (!written) return text;
+    const quoted = /^"(.*)"$/.exec(written);
+    const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : written;
+    return `${encodeHeaderWords(name)}\r\n ${text.slice(open)}`;
   }).join(isLong ? ',\r\n ' : ', ');
 }
 

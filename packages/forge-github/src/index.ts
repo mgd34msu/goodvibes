@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -86,17 +86,12 @@ function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string |
 async function readStreamBoundedGit(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
-  killSignal: AbortSignal,
 ): Promise<{ readonly text: string; readonly truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
-  const onKill = (): void => {
-    void reader.cancel().catch(() => {});
-  };
-  killSignal.addEventListener('abort', onKill, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -115,9 +110,8 @@ async function readStreamBoundedGit(
       }
     }
   } catch {
-    // Stream cancelled during forced termination
+    // Nothing more can be read
   } finally {
-    killSignal.removeEventListener('abort', onKill);
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   const combined = new Uint8Array(total);
@@ -799,9 +793,8 @@ export class GitHubForgeService {
   private async runHardenedGit(
     safeCwd: string,
     args: readonly string[],
-    timeoutMs = 30_000,
-    maxOutputBytes?: number,
     options?: {
+      readonly maxOutputBytes?: number | undefined;
       readonly allowHttpsProtocol?: boolean | undefined;
       readonly pinnedCurloptResolves?: readonly string[] | undefined;
     },
@@ -830,7 +823,7 @@ export class GitHubForgeService {
       ...repository,
     });
     try {
-      return await this.runPreparedGit(safeCwd, filters, args, gitEnv, { requireContainment, effectiveUseBubblewrap, timeoutMs, maxOutputBytes });
+      return await this.runPreparedGit(safeCwd, filters, args, gitEnv, { requireContainment, effectiveUseBubblewrap, maxOutputBytes: options?.maxOutputBytes });
     } finally {
       filters.finish();
     }
@@ -844,11 +837,10 @@ export class GitHubForgeService {
     options: {
       readonly requireContainment: boolean;
       readonly effectiveUseBubblewrap: boolean;
-      readonly timeoutMs: number;
       readonly maxOutputBytes: number | undefined;
     },
   ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
-    const { requireContainment, effectiveUseBubblewrap, timeoutMs, maxOutputBytes } = options;
+    const { requireContainment, effectiveUseBubblewrap, maxOutputBytes } = options;
     const hardenedArgs = [...filters.flags, ...args];
     const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
@@ -889,36 +881,17 @@ export class GitHubForgeService {
       });
       filters.begun(handle.pid);
 
-      const readerKillController = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        if (timeoutMs > 0) {
-          timer = setTimeout(() => {
-            handle.kill('SIGTERM');
-            killTimer = setTimeout(() => {
-              handle.kill('SIGKILL');
-              readerKillController.abort();
-            }, 1_500);
-            unrefTimer(killTimer);
-          }, timeoutMs);
-          unrefTimer(timer);
-        }
-        const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-          readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
-          readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
-          handle.exited,
-        ]);
-        return {
-          exitCode,
-          stdout: stdoutRes.text,
-          stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-          truncated: stdoutRes.truncated || stderrRes.truncated,
-        };
-      } finally {
-        if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-      }
+      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+        readStreamBoundedGit(handle.stdout, maxBytes),
+        readStreamBoundedGit(handle.stderr, maxBytes),
+        handle.exited,
+      ]);
+      return {
+        exitCode,
+        stdout: stdoutRes.text,
+        stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+      };
     }
 
     const res = await runContained(['git', ...hardenedArgs], {
@@ -927,7 +900,6 @@ export class GitHubForgeService {
       env: hardenedEnv,
       replaceEnv: true,
       allowDangerousEnvKeys: ['GIT_ASKPASS'],
-      timeoutMs,
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
@@ -967,8 +939,7 @@ export class GitHubForgeService {
     const remoteUrlRes = await this.runHardenedGit(
       safeCwd,
       ['remote', 'get-url', '--push', '--all', '--', safeRemote],
-      30_000,
-      MAX_REMOTE_URL_LIST_BYTES,
+      { maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES },
     );
     if (remoteUrlRes.truncated) {
       throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
@@ -1018,7 +989,7 @@ export class GitHubForgeService {
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
     const args = ['push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
-    const res = await this.runHardenedGit(safeCwd, args, 60_000, undefined, {
+    const res = await this.runHardenedGit(safeCwd, args, {
       allowHttpsProtocol: true,
       pinnedCurloptResolves: [...pinnedByHostPort.values()],
     });
@@ -1258,7 +1229,7 @@ export class GitHubForgeService {
     return [...(await this.pageOfIssues(owner, repo, state)).items];
   }
 
-  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues: a page can be short or empty. */
+  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues, so a page can be short. */
   pageOfIssues(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubIssue>> {
     return this.pageOfList<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }, GitHubIssue>(
       'issues',

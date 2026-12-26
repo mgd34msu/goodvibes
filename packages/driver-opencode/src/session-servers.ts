@@ -1,4 +1,4 @@
-/** Hands the MCP servers of GoodVibes to an OpenCode server that was started for one session. */
+/** Hands the MCP servers of GoodVibes to an OpenCode server, and takes them away again. */
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
@@ -12,14 +12,43 @@ import {
 
 type Fields = Readonly<Record<string, unknown>>;
 
+/** OpenCode has a list of MCP servers for each folder it works in. */
+export interface ServerList {
+  /** For OpenCode 1 its headers name the folder. */
+  readonly server: OpenCodeServer;
+  readonly generation: OpenCodeGeneration;
+  readonly directory: string;
+}
+
 const MAX_ANSWER_BYTES = 1024 * 1024;
 /** Connecting and reading the list of tools: GoodVibes itself gives a server 30 seconds for each. */
 const CONNECT_LIMIT_MS = 60_000;
 /** OpenCode ends a call after its limit and has no word for "never"; this is the longest a timer can run, 24 days. */
 const NO_CALL_LIMIT_MS = 2_147_483_647;
 
+/** In a server the user runs, `gv2_tickets` is the server `tickets` of the conversation that has the second place in the folder. */
+const PLACE = /^gv([1-9]\d*)_/;
+
+export function placeOf(name: string): number | undefined {
+  const [, place] = PLACE.exec(name) ?? [];
+  return place === undefined ? undefined : Number(place);
+}
+
+/** The name of a server or of its tool as GoodVibes has it. */
+export const withoutPlace = (name: string): string => name.replace(PLACE, '');
+
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
+
+const inFolder = (directory: string): string => new URLSearchParams({ 'location[directory]': directory }).toString();
+
+const v2Path = (directory: string, name: string): string =>
+  `/api/experimental/mcp/${encodeSafePathSegment(name, 'MCP server')}?${inFolder(directory)}`;
+
+export function withinConnectLimit(signal?: AbortSignal): AbortSignal {
+  const limit = AbortSignal.timeout(CONNECT_LIMIT_MS);
+  return signal ? AbortSignal.any([signal, limit]) : limit;
+}
 
 function whereToFind({ command, env, url, headers }: DriverMcpServerSpec): Fields {
   return command && command.length > 0
@@ -27,16 +56,9 @@ function whereToFind({ command, env, url, headers }: DriverMcpServerSpec): Field
     : { type: 'remote', url, ...(headers ? { headers } : {}), oauth: false };
 }
 
-async function addServer(
-  server: OpenCodeServer,
-  generation: OpenCodeGeneration,
-  directory: string,
-  spec: DriverMcpServerSpec,
-  signal: AbortSignal,
-): Promise<void> {
+async function addServer({ server, generation, directory }: ServerList, spec: DriverMcpServerSpec, signal: AbortSignal): Promise<void> {
   if (generation === 'v2') {
-    const where = new URLSearchParams({ 'location[directory]': directory }).toString();
-    const response = await requestOpenCode(server, 'PUT', `/api/experimental/mcp/${encodeSafePathSegment(spec.id, 'MCP server')}?${where}`, {
+    const response = await requestOpenCode(server, 'PUT', v2Path(directory, spec.id), {
       body: { config: { ...whereToFind(spec), timeout: { execution: NO_CALL_LIMIT_MS } } },
       signal,
     });
@@ -44,7 +66,6 @@ async function addServer(
     await discardBody(response);
     return;
   }
-  // The folder is in the headers of every request to OpenCode 1.
   const response = await requestOpenCode(server, 'POST', '/mcp', {
     body: { name: spec.id, config: { ...whereToFind(spec), timeout: NO_CALL_LIMIT_MS } },
     signal,
@@ -56,22 +77,17 @@ async function addServer(
 
 /**
  * The names of the servers OpenCode took. One it cannot use does not keep the conversation from starting.
- * A server of the user's own OpenCode settings that has the same name is replaced for this session.
+ * A server that is in the list under the same name is replaced.
  */
 export async function giveSessionServers(
-  server: OpenCodeServer,
-  { generation, directory, servers, signal }: {
-    readonly generation: OpenCodeGeneration;
-    readonly directory: string;
-    readonly servers: readonly DriverMcpServerSpec[];
-    readonly signal?: AbortSignal | undefined;
-  },
+  list: ServerList,
+  servers: readonly DriverMcpServerSpec[],
+  signal?: AbortSignal,
 ): Promise<readonly string[]> {
-  const limit = AbortSignal.timeout(CONNECT_LIMIT_MS);
-  const until = signal ? AbortSignal.any([signal, limit]) : limit;
+  const until = withinConnectLimit(signal);
   const taken = await Promise.all(servers.map(async (spec) => {
     try {
-      await addServer(server, generation, directory, spec, until);
+      await addServer(list, spec, until);
       return [spec.id];
     } catch (err) {
       signal?.throwIfAborted();
@@ -80,4 +96,27 @@ export async function giveSessionServers(
     }
   }));
   return taken.flat();
+}
+
+/** The MCP servers OpenCode has in the folder, with their state: `connected`, `failed`, `disabled` and others. */
+export async function listServers({ server, generation, directory }: ServerList, signal?: AbortSignal): Promise<ReadonlyMap<string, string>> {
+  // A folder it has not worked in yet begins with connecting to the user's own servers.
+  const response = await requestOpenCode(server, 'GET', generation === 'v2' ? `/api/mcp?${inFolder(directory)}` : '/mcp', { signal: withinConnectLimit(signal) });
+  if (!response.ok) throw new Error(`OpenCode did not list its MCP servers (${await refusalOf(response)}).`);
+  const answer = record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode MCP servers'));
+  const listed = answer['data'];
+  const states: ReadonlyArray<readonly [unknown, unknown]> = generation === 'v2'
+    ? (Array.isArray(listed) ? listed : []).map((entry: unknown) => [record(entry)['name'], record(entry)['status']] as const)
+    : Object.entries(answer);
+  return new Map(states.map(([name, state]) => [String(name), String(record(state)['status'])]));
+}
+
+/** OpenCode 1 can only switch a server off: it stays in the list as one that is not in use, until OpenCode ends. */
+export async function removeServer({ server, generation, directory }: ServerList, name: string): Promise<void> {
+  const response = generation === 'v2'
+    ? await requestOpenCode(server, 'DELETE', v2Path(directory, name))
+    : await requestOpenCode(server, 'POST', `/mcp/${encodeSafePathSegment(name, 'MCP server')}/disconnect`);
+  // One it does not have, because it was started again since, is gone as well.
+  if (!response.ok && response.status !== 404) throw new Error(await refusalOf(response));
+  await discardBody(response);
 }

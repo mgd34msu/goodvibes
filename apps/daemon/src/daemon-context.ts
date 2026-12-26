@@ -291,6 +291,8 @@ export interface McpServerConnectionState {
   readonly lastAttemptAt: number;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount: number;
+  /** A saved server that has not been connected since the start, nor has it failed to be. */
+  readonly isFirstTry?: true | undefined;
   /** New and changed tools of the server; they are not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
   /** The server refuses requests until the user signs in to it. */
@@ -638,9 +640,14 @@ export interface DaemonContext {
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
   cancelMcpReconnect: (id: string) => void;
-  /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
+  /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
-  disposeMcpReconnectTimers: () => void;
+  /** The saved servers that are being connected for the first time since the start: all, those a session gets, or that of a tool. */
+  mcpServersInFirstTry: (of?: { readonly sessionId: string } | { readonly toolName: string }) => string[];
+  /** Settles once the first try of these servers is over, whatever came of it, or the limit is reached. */
+  whenFirstTriesAreOver: (ids: readonly string[], limit?: AbortSignal) => Promise<void>;
+  /** Nothing is connected any more by itself; settles once what was being connected has ended. */
+  disposeMcpReconnectTimers: () => Promise<void>;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   narrowSessionCeiling: (

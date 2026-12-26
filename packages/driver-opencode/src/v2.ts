@@ -59,6 +59,7 @@ import {
   type OpenCodePolicy,
   type OpenCodeServer,
 } from './session-controls.ts';
+import { withoutPlace } from './session-servers.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -167,11 +168,12 @@ function modelReference(model: string | undefined, variant?: string | undefined)
 
 export async function createOpenCodeV2Session(
   server: OpenCodeServer,
-  { cwd, title, model, policy }: {
+  { cwd, title, model, isReadOnly, rules }: {
     readonly cwd: string;
     readonly title: string;
     readonly model: string | undefined;
-    readonly policy: OpenCodePolicy;
+    readonly isReadOnly: boolean;
+    readonly rules: readonly OpenCodeV2Rule[];
   },
 ): Promise<string> {
   const reference = modelReference(model);
@@ -179,8 +181,8 @@ export async function createOpenCodeV2Session(
     body: {
       title,
       location: { directory: cwd },
-      permissions: openCodeV2Rules(policy),
-      ...(policy.isReadOnly ? { agent: 'plan' } : {}),
+      permissions: rules,
+      ...(isReadOnly ? { agent: 'plan' } : {}),
       ...(reference ? { model: reference } : {}),
     },
     signal: AbortSignal.timeout(START_TIMEOUT_MS),
@@ -242,6 +244,8 @@ export interface OpenCodeV2SessionInput {
   readonly assertServerAlive: () => void;
   /** Ends the server and resolves when it is gone; `isForced` gives it no time to end by itself. */
   readonly stopServer: (isForced?: boolean) => Promise<void>;
+  /** What has to be so before OpenCode gets a message. */
+  readonly beforeTurn?: (() => Promise<void>) | undefined;
   readonly systemAppend: string;
   /** The conversation before this session, as text for the first message. */
   readonly handoffPrefix: string;
@@ -471,6 +475,7 @@ class OpenCodeV2Conversation implements DriverSession {
     await this.useModel(variant, over.signal);
     if (refused.length > 0) isolated(() => { callbacks.onOptionsRefused?.(refused); });
     await this.giveInstructions(over.signal);
+    if (this.input.beforeTurn) await doneOrAborted(this.input.beforeTurn(), over.signal);
     const isCompaction = isCompactCommand(prompt);
     const command = isCompaction ? undefined : await openCodeCommandOf(prompt, this.input.loadCommands);
     if (over.signal.aborted) return;
@@ -1107,7 +1112,7 @@ class OpenCodeV2Conversation implements DriverSession {
     const id = words(data['id']);
     if (!id) return;
     if (type === 'session.tool.input.started') {
-      turn.calls.set(id, { name: words(data['name']) ?? 'tool', startedAt: Date.now(), input: {} });
+      turn.calls.set(id, { name: withoutPlace(words(data['name']) ?? 'tool'), startedAt: Date.now(), input: {} });
       this.showCall(turn, id);
       return;
     }

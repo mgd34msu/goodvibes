@@ -83,7 +83,7 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   try {
     const { synced, mailboxes, failed, goesOn } = await tui.client.call<{
       synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>; goesOn: boolean;
-    }>('email.sync', { limit: 15 }, { timeoutMs: 0 });
+    }>('email.sync', { limit: 15 });
     await screen.mails.reload();
     const news = `${synced} new mail${synced === 1 ? '' : 's'}`;
     say(tui, actions, screen, [

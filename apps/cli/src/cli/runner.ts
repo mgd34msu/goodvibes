@@ -260,6 +260,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         options,
         dataDir,
         lifecycle,
+        errOut,
       });
 
       if (parsed.command === 'mcp') {
@@ -372,7 +373,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {
-      errOut(`Error: ${stripAllAnsi(msg)}\n`);
+      const wasStopped = err instanceof Error && err.name === 'StoppedCallError';
+      errOut(`${wasStopped ? '' : 'Error: '}${stripAllAnsi(msg)}\n`);
     }
     return 1;
   }

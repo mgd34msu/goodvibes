@@ -230,6 +230,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'calendar.syncMicrosoftGraph': ADMIN_FORBIDDEN_RELAY,
   'calendar.upsert': ADMIN_FORBIDDEN_RELAY,
   'calibration.reload': ADMIN_FORBIDDEN_RELAY,
+  // Everyone asks only after calls of their own
+  'calls.follow': SCOPED_READ_PEER_SESSION_FILTERED,
+  'calls.stop': SCOPED_READ_PEER_SESSION_FILTERED,
   'channels.createAccountCode': ADMIN_FORBIDDEN_RELAY,
   'channels.delegated.list': ADMIN_FORBIDDEN_RELAY,
   'channels.delegated.resolve': ADMIN_FORBIDDEN_RELAY,

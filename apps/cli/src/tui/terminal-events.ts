@@ -75,6 +75,7 @@ import {
   showKeptNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
+  shownWaiting,
   stopActiveSession,
   syncMessages,
   treeBlockAt,
@@ -1188,6 +1189,11 @@ export function handleTerminalEvent(
     const files = shownFilesOnTheWay(tui);
     if (files) {
       files.stop();
+      return;
+    }
+    const waiting = shownWaiting(tui)?.stops;
+    if (waiting) {
+      for (const callId of waiting.callIds) tui.client.stopCall(callId);
       return;
     }
     const suggestion = offeredNextMessage(tui);

@@ -30,7 +30,7 @@ export async function sendLargeFile(client: Caller, sessionId: string, file: Lar
     const { received, storedAs } = await client.call<{ readonly received: number; readonly storedAs?: string }>(
       'session.addFile',
       { sessionId, fileId, name, sizeBytes, offset, dataBase64 },
-      { isRepeatable: true, signal: hooks.signal },
+      { isRepeatable: true, signal: hooks.signal, isShown: true },
     ).catch((err: unknown) => {
       throw isUnknownMethod(err) ? new Error(`GoodVibes on that computer is too old for a file as large as "${name}". Update it there first.`) : err;
     });
@@ -55,7 +55,7 @@ export async function* largeFilePieces(
     const piece: { readonly dataBase64: string; readonly nextOffset?: number } = await client.call(
       'session.file',
       { ...file, offset },
-      { isRepeatable: true, signal },
+      { isRepeatable: true, signal, isShown: true },
     );
     yield piece.dataBase64;
     offset = piece.nextOffset;

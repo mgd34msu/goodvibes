@@ -12,8 +12,6 @@ import type { ConversationImport, ConversationPage, ConversationSource, ListedCo
 import { emitUsageError, IMPORT_USAGE, type ParsedCliArgs } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
-const LIST_TIMEOUT_MS = 2 * 60_000;
-
 type Row = ListedConversation & { readonly program: string };
 
 interface ReadList {
@@ -38,7 +36,7 @@ async function readRows(
         ...programParams(source),
         ...(cwd ? { cwd } : {}),
         ...(cursor === undefined ? {} : { cursor }),
-      }, { timeoutMs: LIST_TIMEOUT_MS });
+      });
     } catch (err) {
       return { rows, problem: `${source.name}: ${err instanceof Error ? err.message : String(err)}` };
     }
@@ -85,7 +83,7 @@ export async function runImportConversations(
       const answer = await client.call<ConversationImport>('conversations.import', {
         ...programParams(source),
         conversations: found.map(pickedConversation),
-      }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() });
+      }, { idempotencyKey: newIdempotencyKey() });
       imported.push(...answer.imported.map((one) => ({ ...one, title: conversationTitle(found.find(({ id }) => id === one.id) ?? { title: '' }) })));
       failed.push(...answer.failed);
     }

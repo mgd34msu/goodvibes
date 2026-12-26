@@ -1603,7 +1603,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       maxChars: z.number().int().min(200).max(500_000).optional(),
       focus: z.string().max(4000).optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
@@ -1698,6 +1698,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             strategy: 'autocompact',
             preferDistiller: true,
             judgmentPort: live.currentJudgmentPort,
+            ...(call ? { signal: call.signal } : {}),
             ...(focusNote ? { reinjectedInstructions: focusNote } : {}),
             ...(canRunLiveDistiller && effectiveModel
               ? {
@@ -1788,6 +1789,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon is shutting down');
         }
+        call?.signal.throwIfAborted();
         // Re-check session existence, idle state, and transcript version before committing to SQLite
         // so async compaction never resurrects deleted sessions or wipes concurrent active turns.
         const liveSess = sink.getSession(p.sessionId);

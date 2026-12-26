@@ -1,6 +1,6 @@
 /** What the user says about the models in the usage history: their prices, and which ones do not count. */
 import type { ModelRates, OwnPrice, UsagePrices } from '@goodvibes/contracts/usage';
-import { isUnknownMethod, USAGE_TIMEOUT_MS, type UsageMachine } from './usage-machines.ts';
+import { isUnknownMethod, type UsageMachine } from './usage-machines.ts';
 
 /** What went wrong on a machine, or `undefined` where it is saved. */
 export type UsageSaving = ReadonlyMap<string, string | undefined>;
@@ -9,7 +9,7 @@ async function saveOn(machines: readonly UsageMachine[], method: string, params:
   return new Map(await Promise.all(machines.map(async ({ id, client, isReachable }): Promise<readonly [string, string | undefined]> => {
     if (!isReachable) return [id, 'no connection'];
     try {
-      await client.call(method, params, { timeoutMs: USAGE_TIMEOUT_MS });
+      await client.call(method, params);
       return [id, undefined];
     } catch (err) {
       return [id, isUnknownMethod(err) ? 'its GoodVibes is too old for this' : err instanceof Error ? err.message : String(err)];
@@ -38,7 +38,7 @@ export interface KnownUsagePrices {
 export async function loadUsagePrices(machines: readonly UsageMachine[]): Promise<KnownUsagePrices> {
   const answers = await Promise.all(machines.filter(({ isReachable }) => isReachable).map(async ({ client }): Promise<readonly UsagePrices[]> => {
     try {
-      return [await client.call('usage.prices', {}, { timeoutMs: USAGE_TIMEOUT_MS }) as UsagePrices];
+      return [await client.call('usage.prices', {}) as UsagePrices];
     } catch {
       return [];
     }

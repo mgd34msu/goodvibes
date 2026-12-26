@@ -7,6 +7,8 @@ import {
   contractChange,
   contractRounds,
   draftOfCriteria,
+  LostAnswerError,
+  newIdempotencyKey,
   unchangeableReason,
   type ChangeableContract,
   type ContractAttemptState,
@@ -27,7 +29,7 @@ import { deleteLastCodePoint } from './width.ts';
 export interface ContractChangeScreen {
   readonly kind: 'contract-change';
   /** The list it was opened from, which is shown again afterwards. */
-  readonly list: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
+  list: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
   readonly contractId: string;
   contract?: ChangeableContract | undefined;
   attempts: readonly ContractAttemptState[];
@@ -46,7 +48,10 @@ export interface ContractChangeScreen {
   statusNotice?: string | undefined;
 }
 
-type Actions = Pick<TuiSessionActions, 'renderNow'>;
+type Screen = Pick<TuiSessionActions, 'renderNow'>;
+type Actions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus'>;
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function hasChanges({ before, draft }: ContractChangeScreen): boolean {
   return before !== undefined && !contractChange(before, draft).isEmpty;
@@ -130,13 +135,18 @@ function whileShown(tui: TuiSessionState, screen: ContractChangeScreen): () => b
   return () => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === screen;
 }
 
+/** Contracts left while they were being saved, by the machine they are on. Opened again they are as they were left. */
+const leftUnsaved = new WeakMap<TuiSessionState['client'], Map<string, ContractChangeScreen>>();
+
 export function openContractChange(
   tui: TuiSessionState,
   actions: Actions,
   list: ContractChangeScreen['list'],
   contractId: string,
 ): void {
-  const screen: ContractChangeScreen = {
+  const left = leftUnsaved.get(tui.client)?.get(contractId);
+  if (left) left.list = list;
+  const screen: ContractChangeScreen = left ?? {
     kind: 'contract-change', list, contractId, attempts: [], draft: [], candidates: 2, drivers: [], isLaunching: false,
     selectedIndex: 0, isLeaving: false, isSaving: false,
   };
@@ -193,7 +203,7 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
 /** Shows the contracts page by page. `opened` is what the list was opened with, so that its page isn't read twice. */
 export async function showContracts(
   tui: TuiSessionState,
-  actions: Actions,
+  actions: Screen,
   list: ContractChangeScreen['list'],
   opened?: ResourceInspectorList,
 ): Promise<void> {
@@ -243,8 +253,19 @@ function backToList(tui: TuiSessionState, actions: Actions, { list }: ContractCh
   actions.renderNow();
 }
 
+/** Says how something ended in the list of contracts, or below the chat when that is closed too. */
+function tellAfterLeaving(tui: TuiSessionState, actions: Actions, text: string, mark: (text: string) => string): void {
+  const shown = tui.activeWorkspaceModal;
+  if (shown?.kind === 'inspector' && shown.resourceKind === 'work') {
+    shown.statusNotice = mark(text);
+    actions.renderNow();
+  } else {
+    actions.setTransientStatus(text);
+  }
+}
+
 function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
-  const { before, contractId, list } = screen;
+  const { before, contractId } = screen;
   if (!before || screen.isSaving) return;
   const { instruction, add, reword, dropIds, problem } = contractChange(before, screen.draft);
   if (problem) {
@@ -252,30 +273,42 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     return;
   }
   screen.isSaving = true;
+  const { client, hostGen } = tui;
+  const left = leftUnsaved.get(client) ?? new Map<string, ContractChangeScreen>();
+  leftUnsaved.set(client, left.set(contractId, screen));
+  const isHere = (): boolean => !tui.closed && tui.hostGen === hostGen;
   const isShown = whileShown(tui, screen);
-  void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
-    await showContracts(tui, actions, list);
+  void client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() }).then(async () => {
+    left.delete(contractId);
+    await showContracts(tui, actions, screen.list);
     if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
+    else if (isHere()) tellAfterLeaving(tui, actions, `Changed the contract "${before.title}". It has new rounds.`, doneNotice);
   }).catch((err: unknown) => {
     screen.isSaving = false;
     screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
+    else if (isHere()) {
+      const wasRefused = !(err instanceof LostAnswerError);
+      tellAfterLeaving(tui, actions, `Your changes to "${before.title}"${wasRefused ? ' were not saved, and' : ''} are still in it: ${messageOf(err)}`, failedNotice);
+    }
   });
 }
 
 function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
   if (screen.isLaunching) return;
-  const { contractId, candidates, drivers } = screen;
+  const { contractId, candidates, drivers, contract } = screen;
   screen.isLaunching = true;
+  const { hostGen } = tui;
   const isShown = whileShown(tui, screen);
-  const end = (notice: string): void => {
+  const end = (text: string, mark: (text: string) => string): void => {
     screen.isLaunching = false;
-    screen.statusNotice = notice;
+    screen.statusNotice = mark(text);
     if (isShown()) actions.renderNow();
+    else if (!tui.closed && tui.hostGen === hostGen) tellAfterLeaving(tui, actions, `${contract?.title ?? contractId}: ${text}`, mark);
   };
-  void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }).then(
-    () => end(doneNotice(`Launched Best-of-${candidates} contract run`)),
-    (err: unknown) => end(failure(err)),
+  void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }, { idempotencyKey: newIdempotencyKey() }).then(
+    () => end(`Launched Best-of-${candidates} contract run`, doneNotice),
+    (err: unknown) => end(messageOf(err), failedNotice),
   );
 }
 
@@ -284,6 +317,10 @@ const after = <T>(all: readonly T[], now: T): T => all[(all.indexOf(now) + 1) % 
 /** Esc: out of the line that is typed in, then back to the list. */
 export function leaveContractChange(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
   const { editor } = screen;
+  if (screen.isSaving) {
+    backToList(tui, actions, screen, `Saving "${screen.contract?.title ?? screen.contractId}"…`);
+    return;
+  }
   if (!screen.isLeaving && (editor ? editor.text !== editor.before : hasChanges(screen))) {
     screen.isLeaving = true;
     screen.statusNotice = editor ? 'Esc again drops what you typed. Enter keeps it.' : 'Esc again drops your changes.';
@@ -297,6 +334,7 @@ export function leaveContractChange(tui: TuiSessionState, actions: Actions, scre
     showFreshCriteria(screen);
     actions.renderNow();
   } else {
+    leftUnsaved.get(tui.client)?.delete(screen.contractId);
     backToList(tui, actions, screen);
   }
 }

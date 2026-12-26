@@ -23,12 +23,20 @@ export {
 /** Written without spaces between the words, so a word can begin and end next to any other letter. */
 const UNSPACED_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
 
-/** One word each, in the spellings speech recognition writes it in, in all of its languages. Spaces inside don't matter. */
-const SPELLINGS: readonly (readonly string[])[] = [
-  'goodvibes goodvibez goodvibe グッドバイブス グッドヴァイブス グッドバイブ 굿바이브스 굿바이브즈 굿바이브 гудвайбс гудвайбз गुडवाइब्स गुडवाइब جودفايبس جودفايبز גודוייבס กู๊ดไวบ์',
-  'hey heey hei hej ehi ey hé ヘイ へい 헤이 хей хэй эй हे हेय هاي היי เฮ้ 嘿',
-  'okay ok okey okej oké オーケー オッケー オーケイ オッケイ 오케이 окей ок ओके اوكي أوكي אוקיי אוקי โอเค',
-].map((line) => line.normalize('NFC').split(' '));
+/** A word in the spellings speech recognition writes it in, in all of its languages, the longest first. Spaces inside don't matter. */
+const spelled = (line: string): readonly string[] => line.normalize('NFC').split(' ').sort((a, b) => b.length - a.length);
+
+// The two halves of the name by themselves, as often only one is in the letters of another language: "гуд vibes". Or it is
+// in that language's word for "good", as "god vibes" in Danish, or ends as hard as words do there: "got vibes" in Finnish.
+const GOOD = spelled('good got goot god gut gott グッド グット 굿 굳 гуд гут गुड جود قود گود گڈ גוד กู๊ด գուդ գուտ գոտ');
+const VIBES = spelled(
+  'vibes vibez vibe バイブス バイブズ バイブ ヴァイブス ヴァイブズ ヴァイブ 바이브스 바이브즈 바이브 вайбс вайбз ваибс վայբս वाइब्स वाईब्स वाएब्स वाइब्ज़ वाइब ' +
+  'فايبس فايبز وایبز وایبس ویبز فایبز فیبز وائبز وائبس فائبز וייבס וייבז ויבס ไวบส์ ไวบส ไวบ์ ไวบ',
+);
+const GREETINGS = [
+  spelled('hey heey hei hej ehi ey hé ヘイ へい 헤이 хей хэй эй हे हेय هاي هی های ہی היי հեյ เฮ้ย เฮ้ 嘿'),
+  spelled('okay ok okey okej okei oké オーケー オッケー オーケイ オッケイ 오케이 окей ок ओके اوكي أوكي اوکی اوکے אוקיי אוקי օքեյ օկեյ โอเค οκ'),
+];
 
 export function normalizeWakeText(text: string): string {
   return text
@@ -49,10 +57,16 @@ interface HeardSign {
 function heardSigns(spoken: string): HeardSign[] {
   const signs: HeardSign[] = [];
   let before: HeardSign['before'] = 'stop';
-  for (const { 0: part, index } of spoken.matchAll(/[\p{L}\p{M}\p{N}]|[^\p{L}\p{M}\p{N}]+/gu)) {
-    const end = index + part.length;
-    if (/^[^\p{L}\p{M}\p{N}]/u.test(part)) before = /^(?:[\s\p{Pd}'’·・]+|\.)$/u.test(part) ? 'space' : 'stop';
-    else for (const sign of part.toLowerCase()) { signs.push({ sign, end, before }); before = 'letter'; }
+  for (const { 0: part, 1: word, index } of spoken.matchAll(/([\p{L}\p{M}\p{N}]+)|[^\p{L}\p{M}\p{N}]+/gu)) {
+    if (word === undefined) {
+      before = /^(?:[\s\p{Pd}'’·・]+|\.)$/u.test(part) ? 'space' : 'stop';
+      continue;
+    }
+    let end = index;
+    for (const letter of word) {
+      end += letter.length;
+      for (const sign of letter.toLowerCase()) { signs.push({ sign, end, before }); before = 'letter'; }
+    }
   }
   return signs;
 }
@@ -64,25 +78,44 @@ function isWordEdge(heard: readonly HeardSign[], at: number): boolean {
   return heard[at]?.before !== 'letter' || isUnspaced(heard[at]) || isUnspaced(heard[at - 1]);
 }
 
+interface PhraseWord {
+  readonly spellings: readonly string[];
+  /** Belongs to the word before it: "hey good, vibes are nice" does not hold the name. */
+  readonly isSecondHalf?: boolean;
+}
+
+const NAME: readonly PhraseWord[] = [{ spellings: GOOD }, { spellings: VIBES, isSecondHalf: true }];
+
+/** A word that is written in several ways, or the name. */
+function knownWord(written: string): readonly PhraseWord[] | undefined {
+  const spellings = GREETINGS.find((greeting) => greeting.includes(written));
+  if (spellings) return [{ spellings }];
+  return GOOD.some((good) => written.startsWith(good) && VIBES.includes(written.slice(good.length))) ? NAME : undefined;
+}
+
 /** The words of a phrase, each with its spellings. */
-function phraseWords(phrase: string): (readonly string[])[] {
-  const words: string[] = [];
-  const spellingsOf = (word: string): readonly string[] | undefined => SPELLINGS.find((spellings) => spellings.includes(word));
-  for (const word of phrase.split(' ')) {
-    if (words.length > 0 && spellingsOf(`${words.at(-1)}${word}`)) words.push(`${words.pop()}${word}`);
-    else words.push(word);
+function phraseWords(phrase: string): PhraseWord[] {
+  const written = phrase.split(' ');
+  const words: PhraseWord[] = [];
+  for (let i = 0; i < written.length; i += 1) {
+    const word = written[i]!;
+    const next = written[i + 1];
+    const ofBoth = next === undefined ? undefined : knownWord(`${word}${next}`);
+    if (ofBoth) i += 1;
+    words.push(...(ofBoth ?? knownWord(word) ?? [{ spellings: [word] }]));
   }
-  return words.map((word) => spellingsOf(word) ?? [word]);
+  return words;
 }
 
 /**
  * Where the phrase ends that begins at `at`. Each of its words may be heard as several ("good vibes"), and words that
  * follow each other as one ("heygoodvibes"), but not both at the same place: "hi there" is not in "hit here".
  */
-function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly (readonly string[])[]): number | undefined {
+function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly PhraseWord[]): number | undefined {
   const [word, ...following] = words;
   if (!word) return isWordEdge(heard, at) ? at : undefined;
-  for (const spelling of word) {
+  if (word.isSecondHalf && heard[at]?.before === 'stop') return undefined;
+  for (const spelling of word.spellings) {
     const signs = [...spelling];
     const end = at + signs.length;
     if (!signs.every((sign, i) => heard[at + i]?.sign === sign)) continue;
@@ -108,8 +141,10 @@ export function matchWakePhrase(
     const phrase = normalizeWakeText(rawPhrase);
     if (!phrase) continue;
     const words = phraseWords(phrase);
+    const firstSigns = new Set(words[0]?.spellings.map((spelling) => String.fromCodePoint(spelling.codePointAt(0)!)));
     for (let at = 0; at < heard.length; at += 1) {
-      const end = isWordEdge(heard, at) ? phraseEnd(heard, at, words) : undefined;
+      if (!firstSigns.has(heard[at]!.sign) || !isWordEdge(heard, at)) continue;
+      const end = phraseEnd(heard, at, words);
       if (end === undefined) continue;
       const rest = spoken.slice(heard[end - 1]!.end).replace(/^[\s\p{Pd}\p{Pe}\p{Pf},.:;!?…،、。，．：；！？]+/u, '').trim();
       return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '' };

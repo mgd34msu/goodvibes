@@ -1,3 +1,4 @@
+import { cutAt } from '@goodvibes/contracts';
 import type { BrowserControlSnapshot, BrowserPageControlSnapshot, MissingOfPage } from './snapshot.ts';
 
 /** Which part of a page to show. */
@@ -50,13 +51,13 @@ export function showControls(controls: readonly BrowserControlSnapshot[], view: 
 }
 
 /** Ends a piece of text at a line or at least between two words. */
-function cutAt(text: string, end: number, earliest: number): number {
+function endOfPart(text: string, end: number, earliest: number): number {
   if (end >= text.length) return text.length;
   for (const gap of ['\n', ' ']) {
     const at = text.lastIndexOf(gap, end - 1) + 1;
     if (at > earliest) return at;
   }
-  return end;
+  return cutAt(text, end);
 }
 
 function placesIn(text: string, finder: RegExp, from: number): TextShown {
@@ -71,12 +72,12 @@ function placesIn(text: string, finder: RegExp, from: number): TextShown {
   for (const { index, 0: found } of text.matchAll(finder)) {
     places += 1;
     if (index < from || next !== undefined) continue;
-    const end = Math.min(text.length, index + found.length + AROUND);
+    const end = cutAt(text, Math.min(text.length, index + found.length + AROUND));
     if (open && index - AROUND <= open.end) {
       open.end = end;
     } else {
       close();
-      open = { start: Math.max(0, index - AROUND), at: index, end };
+      open = { start: cutAt(text, index - AROUND), at: index, end };
     }
     if (shown.length + open.end - open.start <= TEXT_AT_ONCE) continue;
     next = index + found.length;
@@ -88,7 +89,7 @@ function placesIn(text: string, finder: RegExp, from: number): TextShown {
 export function showText(text: string, view: PageView): TextShown {
   const from = Math.min(view.textOffset ?? 0, text.length);
   if (view.query !== undefined) return placesIn(text, finderOf(view.query), from);
-  const end = cutAt(text, from + TEXT_AT_ONCE, from + TEXT_AT_ONCE / 2);
+  const end = endOfPart(text, from + TEXT_AT_ONCE, from + TEXT_AT_ONCE / 2);
   return { text: text.slice(from, end), from, ...(end < text.length ? { next: end } : {}), length: text.length };
 }
 

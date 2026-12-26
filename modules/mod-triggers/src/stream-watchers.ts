@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { doAtOnce, KeptInMemory, type SafeRegex } from '@goodvibes/sandbox';
 import { compileSafeTriggerRegex, EventPayload } from './extract.ts';
 
@@ -25,7 +26,7 @@ export interface StreamLineEvent {
 /** So much of a line is shown to whoever pushed it. */
 const LINE_SHOWN = 8_192;
 
-export const shownLine = (event: StreamLineEvent): StreamLineEvent => (event.truncated ? { ...event, line: event.line.slice(0, LINE_SHOWN) } : event);
+export const shownLine = (event: StreamLineEvent): StreamLineEvent => (event.truncated ? { ...event, line: firstChars(event.line, LINE_SHOWN) } : event);
 
 export interface StreamProcessorStats {
   readonly linesSeen: number;

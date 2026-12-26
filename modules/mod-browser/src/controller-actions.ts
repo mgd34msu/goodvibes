@@ -252,7 +252,7 @@ export async function snapshotControlsInternalImpl(
         ...livePage,
         url: storedPageUrl,
         title: rawSnap.title,
-        textExcerpt: rawSnap.textExcerpt.slice(0, KEPT_TEXT_CHARS),
+        textExcerpt: firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS),
         updatedAt: Date.now(),
       });
       const read = shownText?.(rawSnap) ?? [

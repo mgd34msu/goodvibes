@@ -27,6 +27,7 @@ import {
   type DriverResumeState,
   type DriverSession,
   type DriverSessionOptions,
+  type DriverShellCommand,
   type DriverTurnCallbacks,
   type DriverTurnPoint,
   type DriverTurnResult,
@@ -405,6 +406,8 @@ class OpenCodeV2Conversation implements DriverSession {
   private executions = 0;
   /** Helpers at work and running commands: every one that began and has not ended, and those known to be ours. */
   private readonly begun = new Map<string, WorkKind>();
+  /** Every command the server runs, by the turn it began in. */
+  private readonly shells = new Map<string, Omit<DriverShellCommand, 'isDone'> & { readonly isOurs: Promise<boolean>; readonly turn: Turn | undefined }>();
   private readonly work = new Map<string, DriverBackgroundWork & { readonly name: string | undefined }>();
   /** The requests OpenCode is known to have made. */
   private readonly asked = new Set<string>();
@@ -938,7 +941,19 @@ class OpenCodeV2Conversation implements DriverSession {
     this.onWorkChanged();
   }
 
+  private endShell(id: string, isDone: boolean): void {
+    const shell = this.shells.get(id);
+    if (!shell) return;
+    this.shells.delete(id);
+    const { isOurs, turn, ...command } = shell;
+    const isBackground = turn !== this.turn;
+    void isOurs.then((ours) => {
+      if (ours) isolated(() => { this.input.sessionOpts.onShellCommand?.({ ...command, isDone, isBackground }); });
+    });
+  }
+
   private endWork(id: string, how: Pick<OwnTurnCause, 'result' | 'exitCode'>): void {
+    this.endShell(id, how.result === 'finished');
     this.begun.delete(id);
     const work = this.work.get(id);
     if (!work) return;
@@ -956,6 +971,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private forgetWork(): void {
     const hadWork = this.backgroundWork().length > 0;
+    for (const id of [...this.shells.keys()]) this.endShell(id, false);
     this.begun.clear();
     this.work.clear();
     // When OpenCode still waits for them, they are asked after the next message.
@@ -1124,6 +1140,7 @@ class OpenCodeV2Conversation implements DriverSession {
     for (const [id, kind] of this.begun) {
       if (kind === 'shell' ? !shells || runs.has(id) : !active || active.has(id)) continue;
       if (!this.work.has(id)) {
+        this.endShell(id, false);
         this.begun.delete(id);
       } else if (kind === 'shell') {
         this.endWork(id, shellEnd(await readShell(this.server, this.input.sessionOpts.cwd, id, signal)));
@@ -1159,7 +1176,7 @@ class OpenCodeV2Conversation implements DriverSession {
     switch (type) {
       case 'shell.created': {
         const info = record(data['info']);
-        this.onCommandStart(words(info['id']), words(record(info['metadata'])['sessionID']), words(info['command']));
+        this.onCommandStart(words(info['id']), words(record(info['metadata'])['sessionID']), words(info['command']), words(info['cwd']));
         return;
       }
       case 'shell.exited':
@@ -1199,8 +1216,9 @@ class OpenCodeV2Conversation implements DriverSession {
     }
   }
 
-  private onCommandStart(id: string | undefined, sessionId: string | undefined, command: string | undefined): void {
+  private onCommandStart(id: string | undefined, sessionId: string | undefined, command: string | undefined, folder: string | undefined): void {
     if (!id || !sessionId) return;
+    this.shells.set(id, { isOurs: this.isOurs(sessionId), turn: this.turn, text: command, folder, startedAt: Date.now() });
     if (this.turn?.isHurried && sessionId === this.ownId) void this.releaseCommand();
     void this.beginWork(id, sessionId, 'shell', () => command);
   }

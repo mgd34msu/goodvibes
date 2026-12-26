@@ -13,7 +13,9 @@ const amount = (bytes: number): string => (bytes < 1e6 ? `${Math.ceil(bytes / 1e
 /** Four bytes at once, since files of any size are counted through. */
 export function newLinesIn(bytes: Uint8Array): number {
   const first = Math.min(bytes.length, (4 - (bytes.byteOffset % 4)) % 4);
-  const fours = new Int32Array(bytes.buffer, bytes.byteOffset + first, (bytes.length - first) >> 2);
+  const many = (bytes.length - first) >> 2;
+  // Even an array of none has to begin at a multiple of four.
+  const fours = many > 0 ? new Int32Array(bytes.buffer, bytes.byteOffset + first, many) : [];
   let count = 0;
   for (let at = 0; at < first; at += 1) if (bytes[at] === NEW_LINE) count += 1;
   for (let i = 0; i < fours.length; i += 1) {

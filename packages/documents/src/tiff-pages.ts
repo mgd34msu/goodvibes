@@ -101,15 +101,21 @@ const KINDS: Readonly<Record<number, readonly [number, 'getUint8' | 'getUint16' 
 
 const damaged = (): UnreadablePicture => new UnreadablePicture('It is damaged.');
 
-/** The pages, each named once: a damaged file can lead back to one that has been there. */
+/**
+ * The pages, each named once: a damaged file can lead back to one that has been there. Their entries never lie over one
+ * another. Where they do, a small file can name so many that they are never read to the end, so it ends once they are larger
+ * together than the file.
+ */
 function pagesIn(view: DataView): readonly Page[] {
   const isLittleEndian = view.getUint8(0) === 0x49;
   const pages = new Map<number, Page>();
-  for (let at = view.getUint32(4, isLittleEndian); at !== 0 && at + 2 <= view.byteLength && !pages.has(at);) {
+  let left = view.byteLength;
+  for (let at = view.getUint32(4, isLittleEndian); at !== 0 && at + 2 <= view.byteLength && left > 0 && !pages.has(at);) {
     const start = at + 2;
     const count = view.getUint16(at, isLittleEndian);
     pages.set(at, { view, isLittleEndian, start, count });
     const end = start + count * 12;
+    left -= end + 4 - at;
     at = end + 4 <= view.byteLength ? view.getUint32(end, isLittleEndian) : 0;
   }
   return [...pages.values()];

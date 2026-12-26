@@ -2442,6 +2442,13 @@ export class NativeAgentDriver implements AgentDriver {
         cacheWarmer?.pause();
         return compactionManager.recordContextEdit(edit);
       },
+      removeContextEdit(editId: string): void {
+        if (turnInFlight) {
+          throw new Error(`Native session "${sessionOpts.sessionId}" cannot edit context while a turn is in flight`);
+        }
+        cacheWarmer?.pause();
+        compactionManager.removeContextEdit(editId);
+      },
       getContextEdits(): readonly ContextEditEntry[] {
         return compactionManager.getContextEdits();
       },

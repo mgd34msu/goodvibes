@@ -3,11 +3,14 @@ import { useState } from 'react';
 import { Link2 } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { GuestAccessRole, SessionRecord } from '@goodvibes/contracts';
+import {
+  addressForLinks, assessPairingOrigin, isThroughRelay, savePairingOrigin, type PairingOriginPosture,
+} from '../lib/pairing-origin.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { Field } from './FormField.tsx';
+import { AS_TYPED, Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -35,6 +38,14 @@ function stateOf({ expiresAt, maxUses, usesCount }: ShareLink): string {
   return `until ${until}, ${opened}, ${usesCount >= maxUses ? 'can\'t be opened again' : `can be opened ${times(maxUses - usesCount)}${usesCount > 0 ? ' more' : ''}`}`;
 }
 
+function addressHelp(posture: PairingOriginPosture, isRelayed: boolean): string | undefined {
+  if (posture === 'loopback-unreachable') {
+    return 'A link with this address opens only on this computer. For other devices, enter the address they reach it at, such as the one from Tailscale or Cloudflare Tunnel.';
+  }
+  if (isRelayed) return "You are connected through the relay, but a link doesn't go through it. Enter an address at which others reach the computer GoodVibes runs on.";
+  return posture === 'invalid' ? 'Enter an address that begins with https:// or http://.' : undefined;
+}
+
 export function ShareLinks({ client, call, isConnected, session, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
@@ -47,23 +58,37 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
   const [role, setRole] = useState<'view' | 'participate'>('view');
   const [ttlMs, setTtlMs] = useState<number>(DAY_MS);
   const [uses, setUses] = useState('1');
-  const [madeUrl, setMadeUrl] = useState<string>();
+  /** Only what is being typed; the field shows the known address otherwise. */
+  const [typed, setTyped] = useState<string>();
+  const [token, setToken] = useState<string>();
   const { list, reading, load } = useListReading<ShareLink>(client, isConnected, undefined, async (from, { limit, offset }) => {
     const { links, total } = await from('share.list', { sessionId, limit, offset }) as { readonly links: readonly ShareLink[]; readonly total: number };
     return { items: links, total };
   });
-  const { act, isBusy } = useAct(client, onNotify, () => setMadeUrl(undefined));
+  const { act, isBusy } = useAct(client, onNotify, () => {
+    setTyped(undefined);
+    setToken(undefined);
+  });
   const isOff = isBusy || !isConnected;
   const maxUses = Number(uses);
   const isCount = Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= MOST_USES;
+  const { origin, posture } = assessPairingOrigin(typed ?? addressForLinks(client));
+  const isAddress = posture !== 'invalid';
+  const linkOf = (secret: string): string => `${origin}/#/share/${encodeURIComponent(secret)}`;
+  const madeUrl = token !== undefined && isAddress ? linkOf(token) : undefined;
 
   const create = (): Promise<boolean> => act(async () => {
-    const { token } = await call('share.create', { sessionId, role, ttlMs, maxUses }) as { readonly token: string };
-    const url = `${window.location.origin}/#/share/${encodeURIComponent(token)}`;
-    setMadeUrl(url);
+    const made = await call('share.create', { sessionId, role, ttlMs, maxUses }) as { readonly token: string };
+    setToken(made.token);
     void load({});
-    return await safeCopyText(url) ? 'The link is made and copied.' : 'The link is made.';
+    return await safeCopyText(linkOf(made.token)) ? 'The link is made and copied.' : 'The link is made.';
   });
+  /** For the next link and for pairing. */
+  const keepAddress = (): void => {
+    if (typed === undefined) return;
+    const isKept = isAddress && savePairingOrigin(typed, client) === addressForLinks(client);
+    if (isKept || typed.trim() === '') setTyped(undefined);
+  };
   const copy = async (url: string): Promise<void> => {
     const isCopied = await safeCopyText(url);
     onNotify(isCopied ? 'Copied.' : "This browser didn't copy the link. Select it and copy it by hand.", isCopied ? 'success' : 'error');
@@ -93,8 +118,20 @@ export function ShareLinks({ client, call, isConnected, session, onNotify }: {
         <Field label="It can be opened (times)">
           <input className="gv-input" type="number" min={1} max={MOST_USES} style={{ width: 90 }} value={uses} onChange={(event) => setUses(event.target.value)} />
         </Field>
-        <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !isCount || status === 'closed'} onClick={() => void create()}>Make a link</button>
       </div>
+      <Field label="Address it begins with" help={addressHelp(posture, isThroughRelay(client))}>
+        <input
+          {...AS_TYPED}
+          className="gv-input gv-mono"
+          placeholder="https://my-computer.example"
+          value={typed ?? addressForLinks(client)}
+          onChange={(event) => setTyped(event.target.value)}
+          onBlur={keepAddress}
+        />
+      </Field>
+      <span>
+        <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !isCount || !isAddress || status === 'closed'} onClick={() => void create()}>Make a link</button>
+      </span>
       {madeUrl !== undefined && (
         <>
           <div className="gv-row-wrap" data-testid="share-link-url-row">

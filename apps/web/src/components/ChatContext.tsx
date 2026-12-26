@@ -6,7 +6,7 @@ import type { SessionRecord } from '@goodvibes/contracts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
-import { branchesOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
+import { branchesOf, messagesAsOf, whoWrote, type ChatTree } from './ChatBranches.tsx';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -20,6 +20,15 @@ interface Edit {
   readonly replacementContent?: string | undefined;
   readonly reason?: string | undefined;
 }
+
+/** What the service says after a change. */
+interface Edited {
+  readonly edits: readonly Edit[];
+  /** Shortening has taken the message in. */
+  readonly isInSummary?: boolean | undefined;
+}
+
+const AFTER_UNDOING = 'The chat was shortened since that message, so this counts for the model once you undo the shortening.';
 
 interface Shortened {
   readonly messagesBefore: number;
@@ -99,21 +108,22 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
   }, [client, isConnected, sessionId]);
   useEffect(() => {
     if (isConnected) void loadMessages();
-  }, [client, isConnected, sessionId, activeLeafId]);
+  }, [client, isConnected, sessionId, activeLeafId, messagesAsOf(session)]);
 
   const messages = tree ? branchesOf(tree).shown.filter(({ role }) => role !== 'system') : [];
   const target = messages.some(({ id }) => id === chosen) ? chosen : '';
   const add = async (): Promise<void> => {
     const isAdded = await act(async () => {
-      const { edits: now } = await call('session.contextEdit', {
+      const { edits: now, isInSummary } = await call('session.contextEdit', {
         sessionId,
         action: 'add',
         operation,
         targetMessageId: target,
         ...(operation === 'rewrite' ? { replacementContent: replacement } : {}),
         ...(reason.trim() ? { reason: reason.trim() } : {}),
-      }) as { readonly edits: readonly Edit[] };
+      }) as Edited;
       setEdits(now);
+      if (isInSummary) return `Saved. ${AFTER_UNDOING}`;
       return operation === 'omit' ? 'The model no longer gets this message.' : 'The model gets your text in place of this message.';
     });
     if (!isAdded) return;
@@ -121,6 +131,13 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
     setReplacement((now) => (now === replacement ? '' : now));
     setReason((now) => (now === reason ? '' : now));
   };
+  const takeBack = ({ editId, targetMessageId }: Edit): Promise<boolean> => act(async () => {
+    const { edits: now, isInSummary } = await call('session.contextEdit', { sessionId, action: 'remove', editId }) as Edited;
+    setEdits(now);
+    if (isInSummary) return `Taken back. ${AFTER_UNDOING}`;
+    const isChangedStill = targetMessageId !== undefined && now.some((edit) => edit.targetMessageId === targetMessageId);
+    return isChangedStill ? 'Taken back. What you saved for this message before holds again.' : 'Taken back. The model gets this message as it is again.';
+  });
   const nameOf = ({ targetMessageId, targetIndex }: Edit): string => {
     const message = targetMessageId === undefined ? messages[targetIndex ?? -1] : messages.find(({ id }) => id === targetMessageId);
     return message ? `${whoWrote(message.role)}: ${message.content || '(no text)'}` : 'A message that this branch doesn’t show';
@@ -137,7 +154,10 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
         <div className="gv-long-list" style={{ maxHeight: 260 }}>
           {newestFirst.slice(0, drawn).map((edit) => (
             <div key={edit.editId} style={SMALL}>
-              <span className="gv-pill">{edit.operation === 'omit' ? 'left out' : 'replaced'}</span> {nameOf(edit)}
+              <div className="gv-row-between">
+                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><span className="gv-pill">{edit.operation === 'omit' ? 'left out' : 'replaced'}</span> {nameOf(edit)}</span>
+                <button type="button" className="gv-btn" style={{ flexShrink: 0 }} disabled={isBusy || !isConnected || status !== 'idle'} onClick={() => void takeBack(edit)}>Take it back</button>
+              </div>
               {edit.operation === 'rewrite' && (
                 <div style={{ whiteSpace: 'pre-wrap' }}>It gets: <LongText text={edit.replacementContent || '(nothing)'} chars={200} /></div>
               )}
@@ -147,6 +167,7 @@ export function ContextEdits({ client, call, isConnected, session, onNotify }: C
           <ListEnd shown={drawn} hasMore={newestFirst.length > drawn} onMore={() => setDrawn((now) => now + EDITS_AT_ONCE)} />
         </div>
       )}
+      {edits.length > 0 && status !== 'idle' && <div className="gv-muted" style={SMALL}>You can take them back when nothing runs in the chat.</div>}
       <details>
         <summary>Leave out or replace a message</summary>
         <div className="gv-dest-stack" style={{ marginTop: 8, gap: 8 }}>

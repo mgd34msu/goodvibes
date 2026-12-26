@@ -1,3 +1,6 @@
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { createSystemOnePort } from '@goodvibes/judgment';
 import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
@@ -5,6 +8,7 @@ import {
   ExposureTracker,
   PolicyGate,
   createJudgmentPolicyEvaluator,
+  keptAnswerFor,
   resolveEffectiveCredentialScope,
   type ConversationExposure,
 } from './index.ts';
@@ -211,6 +215,29 @@ describe('@goodvibes/policy', () => {
       summary: 'read private', targetPaths: ['private/notes.txt'], mode: 'just-vibes',
     });
     expect(deniedRead.action).toBe('deny');
+  });
+
+  test('an answer kept for a file holds for that file only, not for the one a link leads to that takes its place', async () => {
+    const workspaceRoot = realpathSync(mkdtempSync(join(tmpdir(), 'gv-kept-file-')));
+    try {
+      for (const name of ['notes.txt', 'main.ts']) writeFileSync(join(workspaceRoot, name), 'x');
+      symlinkSync('notes.txt', join(workspaceRoot, 'link'));
+      const gate = new PolicyGate();
+      const writing = (path: string) => ({
+        sessionId: 's1', workspaceRoot, toolName: 'write', riskClass: 'write' as const, summary: `Writing ${path}`, targetPaths: [path], rawInput: { path }, mode: 'ask' as const,
+      });
+      const answers = async (): Promise<string[]> => Promise.all(['notes.txt', 'link', 'main.ts'].map(async (path) => (await gate.evaluate(writing(path))).action));
+      const { covers, ...rule } = keptAnswerFor(writing('link'), { fixedRule: false, deletes: [] });
+      expect(covers).toBe('notes.txt');
+      gate.remember({ ...rule, covers, scope: 'workspace', workspaceRoot, toolName: 'write', action: 'allow' });
+      expect(await answers()).toEqual(['allow', 'allow', 'ask']);
+
+      rmSync(join(workspaceRoot, 'notes.txt'));
+      symlinkSync('main.ts', join(workspaceRoot, 'notes.txt'));
+      expect(await answers()).toEqual(['ask', 'ask', 'ask']);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
   });
 
   test('never-run rail blocks subshells, command substitution, backticks, brace groups, and opaque dynamic eval even in yolo mode', async () => {

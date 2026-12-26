@@ -397,12 +397,13 @@ export function encodeAddressHeader(value: string): string {
   return entries.map((entry) => {
     const text = entry.trim();
     if (isPlainHeaderText(text)) return text;
-    const m = /^(.*?)\s*<([^<>]*)>$/.exec(text);
-    if (!m) return text.includes('@') ? text : encodeHeaderWords(text);
-    if (!m[1]) return text;
-    const quoted = /^"(.*)"$/.exec(m[1]);
-    const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : m[1];
-    return `${encodeHeaderWords(name)}\r\n <${m[2]!}>`;
+    const open = text.lastIndexOf('<');
+    if (open === -1 || text.indexOf('>', open) !== text.length - 1) return text.includes('@') ? text : encodeHeaderWords(text);
+    const written = text.slice(0, open).trimEnd();
+    if (!written) return text;
+    const quoted = /^"(.*)"$/.exec(written);
+    const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : written;
+    return `${encodeHeaderWords(name)}\r\n ${text.slice(open)}`;
   }).join(isLong ? ',\r\n ' : ', ');
 }
 

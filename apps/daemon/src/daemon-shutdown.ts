@@ -22,8 +22,8 @@ import type {
   DaemonLiveServices,
   DaemonOptions,
   McpClientEntry,
-  PendingPhoneCommandRecord,
 } from './daemon-context.ts';
+import type { DeviceRequests } from './device-requests.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
@@ -53,6 +53,7 @@ export interface DaemonCleanupRefs {
   writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
   projectPlaces: ProjectPlaces | null;
+  forgetAgentFolders: (() => void) | null;
   secrets: EncryptedSecretsStore | null;
   decisionLog: SqliteDecisionLog | null;
   engine: SessionEngine | null;
@@ -65,8 +66,9 @@ export interface DaemonCleanupRefs {
   browserSessionSweepTimer: ReturnType<typeof setInterval> | null;
   idleMaintenanceTimer: ReturnType<typeof setInterval> | null;
   calibrationWatcher: FSWatcher | null;
-  server: ReturnType<typeof Bun.serve<WsData>> | null;
-  /** Answers at the address until `server` does. */
+  /** One for each address (see `needsLocalAddress`). */
+  servers: ReturnType<typeof Bun.serve<WsData>>[];
+  /** Answers at the addresses until `servers` do. */
   startNotice: StartNotice | null;
   mcpClients: Map<string, McpClientEntry> | null;
   disposeMcpReconnectTimers: (() => Promise<void>) | null;
@@ -75,7 +77,7 @@ export interface DaemonCleanupRefs {
   auth: DaemonAuthManager | null;
   activeDriverSessions: Map<string, ActiveDriverSessionEntry> | null;
   activePreviewTunnels: Set<PreviewTunnelSession> | null;
-  pendingPhoneCommands: Map<string, PendingPhoneCommandRecord> | null;
+  deviceRequests: DeviceRequests | null;
   codeIndexSchedulers: Map<string, CodeIndexReindexScheduler> | null;
   codeIndexStores: Map<string, CodeIndexStore> | null;
   nativeDriver: NativeAgentDriver | undefined;
@@ -90,6 +92,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     writtenFolders: null,
     sink: null,
     projectPlaces: null,
+    forgetAgentFolders: null,
     secrets: null,
     decisionLog: null,
     engine: null,
@@ -102,7 +105,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     browserSessionSweepTimer: null,
     idleMaintenanceTimer: null,
     calibrationWatcher: null,
-    server: null,
+    servers: [],
     startNotice: null,
     mcpClients: null,
     disposeMcpReconnectTimers: null,
@@ -111,7 +114,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     auth: null,
     activeDriverSessions: null,
     activePreviewTunnels: null,
-    pendingPhoneCommands: null,
+    deviceRequests: null,
     codeIndexSchedulers: null,
     codeIndexStores: null,
     nativeDriver: undefined,
@@ -137,10 +140,35 @@ function endServer(server: ReturnType<typeof Bun.serve<WsData>>): void {
   close();
 }
 
+/**
+ * Ends the plugins. The function it returns settles when each has saved what it wants to keep, and tells which of them take
+ * their time for it: here, and to whoever asks what the service does.
+ */
+function endPlugins(host: DaemonPluginHost, say: (line: string) => void, homeLock: HeldHomeLock | null): () => Promise<void> {
+  const saved = host.dispose().catch(() => {});
+  return async () => {
+    const tell = setTimeout(() => {
+      const names = host.stillSaving.map((name) => `"${name}"`);
+      const line = names.length === 1
+        ? `Waiting until the plugin ${names[0]} has saved what it wants to keep…`
+        : `Waiting until these plugins have saved what they want to keep: ${names.join(', ')}…`;
+      say(line);
+      try { homeLock?.noteService('ending', line); } catch { /* ignore */ }
+    }, SAY_AFTER_MS);
+    await saved;
+    clearTimeout(tell);
+  };
+}
+
+function stopServers({ servers }: DaemonCleanupRefs): void {
+  for (const server of servers) {
+    try { void server.stop(true); } catch { /* ignore */ }
+  }
+}
+
 export function createDaemonStopper(deps: {
   readonly options: DaemonOptions;
   readonly discoveryPath: string;
-  readonly clockNow: () => number;
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
@@ -152,9 +180,8 @@ export function createDaemonStopper(deps: {
   readonly autoUpdater: DaemonAutoUpdater;
   readonly unsubRuntimeEvents: () => void;
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
-  readonly server: ReturnType<typeof Bun.serve<WsData>>;
   readonly hub: KernelWsHub;
-  readonly pendingPhoneCommands: Map<string, PendingPhoneCommandRecord>;
+  readonly deviceRequests: DeviceRequests;
   readonly pluginHost: DaemonPluginHost;
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
@@ -179,7 +206,6 @@ export function createDaemonStopper(deps: {
   const {
     options,
     discoveryPath,
-    clockNow,
     live,
     daemonShutdownAbort,
     cleanupRefs,
@@ -191,9 +217,8 @@ export function createDaemonStopper(deps: {
     autoUpdater,
     unsubRuntimeEvents,
     activePreviewTunnels,
-    server,
     hub,
-    pendingPhoneCommands,
+    deviceRequests,
     pluginHost,
     engine,
     activeDriverSessions,
@@ -289,24 +314,10 @@ export function createDaemonStopper(deps: {
       }
       activePreviewTunnels.clear();
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
-      try { endServer(server); } catch { /* ignore */ }
+      try { cleanupRefs.servers.forEach(endServer); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
-      const shutdownAt = clockNow();
-      for (const pending of [...pendingPhoneCommands.values()]) {
-        clearTimeout(pending.timer);
-        try {
-          pending.resolve({
-            commandId: pending.commandId,
-            deviceId: pending.deviceId,
-            command: pending.command,
-            ok: false,
-            error: 'GoodVibes was closed before an answer came from the phone.',
-            completedAt: shutdownAt,
-          });
-        } catch { /* ignore */ }
-      }
-      pendingPhoneCommands.clear();
-      try { pluginHost.dispose(); } catch { /* ignore */ }
+      deviceRequests.stop();
+      const pluginsSaved = endPlugins(pluginHost, say, cleanupRefs.homeLock);
       try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
       idleDriverSessions.clear();
@@ -360,11 +371,13 @@ export function createDaemonStopper(deps: {
       try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
       // One that does not end must not keep the rest from being stored, which may take any time.
       await runBoundedPhase([registry.disposeAll()], MODULES_END_WITHIN_MS);
-      try { server.stop(true); } catch { /* ignore */ }
+      stopServers(cleanupRefs);
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
+      await pluginsSaved();
       try { await sink.closeAsync(); } catch { /* ignore */ }
       cleanupRefs.projectPlaces?.stop();
+      cleanupRefs.forgetAgentFolders?.();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
       // Last, because everything is stored now, however long this takes.
@@ -425,12 +438,12 @@ export async function cleanupFailedStartup(deps: {
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
   readonly subscriptionFlows: SubscriptionFlowTracker;
-  readonly clockNow: () => number;
 }): Promise<void> {
-  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows, clockNow } = deps;
+  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows } = deps;
   live.daemonStopped = true;
   await cleanupRefs.startNotice?.stop();
-  try { cleanupRefs.server?.stop(true); cleanupRefs.server = null; } catch { /* ignore */ }
+  stopServers(cleanupRefs);
+  cleanupRefs.servers = [];
   try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
   try {
     cleanupRefs.relayReachability?.dispose();
@@ -477,24 +490,9 @@ export async function cleanupFailedStartup(deps: {
     }
     cleanupRefs.activePreviewTunnels.clear();
   }
-  if (cleanupRefs.pendingPhoneCommands) {
-    const abortAt = clockNow();
-    for (const pending of [...cleanupRefs.pendingPhoneCommands.values()]) {
-      clearTimeout(pending.timer);
-      try {
-        pending.resolve({
-          commandId: pending.commandId,
-          deviceId: pending.deviceId,
-          command: pending.command,
-          ok: false,
-          error: 'GoodVibes was closed before an answer came from the phone.',
-          completedAt: abortAt,
-        });
-      } catch { /* ignore */ }
-    }
-    cleanupRefs.pendingPhoneCommands.clear();
-  }
-  try { cleanupRefs.pluginHost?.dispose(); } catch { /* ignore */ }
+  cleanupRefs.deviceRequests?.stop();
+  const say = onceEach((line) => console.error(line));
+  const pluginsSaved = cleanupRefs.pluginHost && endPlugins(cleanupRefs.pluginHost, say, cleanupRefs.homeLock);
   try { cleanupRefs.engine?.dispose(); } catch { /* ignore */ }
   if (cleanupRefs.activeDriverSessions) {
     for (const ds of [...cleanupRefs.activeDriverSessions.values()]) {
@@ -540,16 +538,16 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.codeIndexStores.clear();
   }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
-  const say = onceEach((line) => console.error(line));
   const commandsFinished = letCommandsFinish(say);
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
   try { cleanupRefs.hub?.dispose(); } catch { /* ignore */ }
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }
-  try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
+  await pluginsSaved?.();
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
   cleanupRefs.projectPlaces?.stop();
+  cleanupRefs.forgetAgentFolders?.();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
   try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }

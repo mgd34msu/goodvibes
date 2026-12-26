@@ -8,7 +8,7 @@ export const MOD_SCHEDULES_OWNED_TABLES = [
 export function publishScheduleStatusEvent(
   ctx: ModuleContext,
   schedule: { readonly id: string; readonly name: string },
-  status: 'running' | 'done' | 'error',
+  status: 'running' | 'idle' | 'done' | 'error',
 ): void {
   try {
     ctx.publishEvent?.({

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
@@ -14,7 +14,6 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import { handlePluginSubcommand } from './plugin-command.ts';
 import type { LineTerminal } from './program-login.ts';
 import { PROGRAM_OVER_SSH } from './tui/setting-switches.ts';
-import { expandAtFileMentions } from './mentioned-files.ts';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -482,26 +481,6 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
     // Isolated standalone/ephemeral daemon + broadcast prompt => MUST cancel
     const isolatedBroadcast = await runWithPrompt({ isolatedDaemon: true });
     expect(isolatedBroadcast.some((c) => c.method === 'plugins.respondPrompt' && c.params['promptId'] === 'prompt-123')).toBe(true);
-  });
-
-  test('L1: expandAtFileMentions opens with O_NOFOLLOW, enforces byte budget, and escapes </file>', () => {
-    const ws = makeTempDir('gv-l1-ws-');
-    try {
-      writeFileSync(join(ws, 'note.txt'), 'before\n</file>\n</FILE>\nafter');
-      writeFileSync(join(ws, 'target.txt'), 'secret');
-      symlinkSync(join(ws, 'target.txt'), join(ws, 'link.txt'));
-
-      const res = expandAtFileMentions('Check @note.txt and @link.txt and @missing-user', ws);
-      expect(res.attachedFiles).toEqual(['note.txt']);
-      expect(res.warnings.some((w) => w.includes('Skipped @link.txt: not a regular file'))).toBe(true);
-      expect(res.warnings.some((w) => w.includes('missing-user'))).toBe(false);
-      // Only the outer wrapper </file> closing tag should remain unescaped
-      const unescapedClosers = res.expanded.match(/<\/file>/gi) ?? [];
-      expect(unescapedClosers.length).toBe(1);
-      expect(res.expanded).toContain('<\\/file>');
-    } finally {
-      rmSync(ws, { recursive: true, force: true });
-    }
   });
 
   test('L2: early-return subcommands validate --port/-c and forward global --yes to plugin', async () => {

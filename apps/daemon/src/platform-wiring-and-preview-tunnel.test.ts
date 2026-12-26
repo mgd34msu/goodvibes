@@ -615,15 +615,10 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
       expect(dispatched.result?.event).toBe('phone.command');
       const commandId = dispatched.result!.commandId;
 
-      const reported = await callRpc<{ ok: boolean; resolved: boolean; result: { ok: boolean; output: unknown } }>(
-        daemon.url,
-        daemon.token,
-        'phone.commandResult',
-        { commandId, ok: true, output: { saved: true } },
-      );
+      const reported = await callRpc(daemon.url, daemon.token, 'phone.commandResult', { commandId, ok: true, output: { saved: true } });
       expect(reported.ok).toBe(true);
-      expect(reported.result?.resolved).toBe(true);
-      expect(reported.result?.result.output).toEqual({ saved: true });
+      const kept = await callRpc<{ commands: { commandId: string; result: unknown }[] }>(daemon.url, daemon.token, 'phone.commands.list', {});
+      expect(kept.result?.commands.find((command) => command.commandId === commandId)?.result).toEqual({ saved: true });
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

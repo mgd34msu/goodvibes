@@ -35,6 +35,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
+import type { ListedWorkflow } from '../modals/inspectors.ts';
 import { dayOrTime, oneLine } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
@@ -459,12 +460,12 @@ async function readResourceInspector(
       };
     }
     case 'workflows': {
-      const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
+      const res = await callAutoEnableRpc<{ workflows?: ListedWorkflow[] }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
         title: 'Workflows',
         emptyMessage: 'There are no workflows yet.',
-        primaryHint: 'run',
+        primaryHint: 'run, steps and history',
         deleteHint: 'delete',
         items: list.map((w) => ({
           id: w.id,
@@ -472,7 +473,13 @@ async function readResourceInspector(
           desc: w.id,
           right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now, or Ctrl+D to delete it.'],
+          workflow: w,
+          detailLines: [
+            `Short name: ${w.id}`,
+            `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`,
+            '',
+            ...w.steps.map(({ name }, at) => `${at + 1}. ${name}`),
+          ],
         })),
       };
     }

@@ -16,6 +16,13 @@ interface KeptMail {
   readonly mail: UnsentMail;
 }
 
+interface StoredMail extends KeptMail {
+  readonly path: string;
+}
+
+/** `id` is that of the draft or the answered mail. */
+export const mailKey = (service: string, id: string): string => `${service} ${id}`;
+
 function readKept(path: string): KeptMail | undefined {
   try {
     const { key, mail } = JSON.parse(readRegularPrivateFile(path) ?? '{}') as Partial<KeptMail>;
@@ -36,7 +43,7 @@ function changedAt(path: string): number {
 
 /** Each app has a file of its own for each mail, named after its process. */
 export class UnsentMails {
-  /** By the machine they are written on and what they belong to. */
+  /** By `mailKey`. */
   private readonly mails = new Map<string, UnsentMail>();
   private readonly changed = new Map<string, UnsentMail | undefined>();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -99,8 +106,33 @@ export class UnsentMails {
     }
   }
 
+  /** What was written before the service said who it is is known by it from now on. */
+  goOnAs(service: string, computer: string): void {
+    for (const [key, mail] of this.mails) {
+      if (!key.startsWith(`${computer} `)) continue;
+      const now = mailKey(service, key.slice(computer.length + 1));
+      if (this.mails.has(now)) continue;
+      this.keep(now, mail);
+      this.forget(key);
+    }
+  }
+
+  /** This computer has nothing to do with the service any more. What another app that runs has written there goes as well. */
+  forgetService(service: string): void {
+    const isOfIt = (key: string): boolean => key.startsWith(mailKey(service, ''));
+    for (const key of [...this.mails.keys(), ...this.changed.keys()]) if (isOfIt(key)) this.forget(key);
+    this.flush();
+    for (const { key, path } of this.stored()) if (isOfIt(key)) this.files.order(() => remove(path));
+  }
+
   /** The newest first. */
-  private leftBehind(): ReadonlyArray<KeptMail & { readonly path: string }> {
+  private leftBehind(): readonly StoredMail[] {
+    return this.stored((process) => !isProcessRunning(process))
+      .map((one) => ({ ...one, at: changedAt(one.path) }))
+      .sort((a, b) => b.at - a.at);
+  }
+
+  private stored(isWanted: (process: string) => boolean = () => true): readonly StoredMail[] {
     let names: readonly string[] = [];
     try {
       names = readdirSync(this.folder);
@@ -108,11 +140,11 @@ export class UnsentMails {
       // Nothing was ever written there.
     }
     return names.flatMap((name) => {
-      if (!name.endsWith(ENDING) || isProcessRunning(name.slice(name.lastIndexOf('@') + 1, -ENDING.length))) return [];
+      if (!name.endsWith(ENDING) || !isWanted(name.slice(name.lastIndexOf('@') + 1, -ENDING.length))) return [];
       const path = join(this.folder, name);
       const kept = readKept(path);
-      return kept ? [{ ...kept, path, at: changedAt(path) }] : [];
-    }).sort((a, b) => b.at - a.at);
+      return kept ? [{ ...kept, path }] : [];
+    });
   }
 
   private pathOf(key: string): string {

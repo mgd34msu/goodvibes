@@ -24,7 +24,7 @@ import { writtenIn, writtenInV2 } from './own-messages.ts';
 import { encodeSafePathSegment, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 import { withoutPlace } from './session-servers.ts';
 import { openCodeToolOutput } from './tool-display.ts';
-import { callLabel, callResult, errorText } from './v2.ts';
+import { callLabel, callResult, errorText, reasonOf } from './v2.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 type ListOptions = Parameters<StoredConversations['list']>[0];
@@ -272,7 +272,7 @@ export function putSecondMessage(said: StoredMessages, message: Fields, cwd: str
     else if (part['type'] === 'tool') putSecondCall(said, part, cwd, planId, String(message['id']), createdAt);
   }
   if (isStoppedV2(message)) said.stopped();
-  else if (message['error'] !== undefined && !isAborted(message)) said.failed(errorText(message['error']), time(times['completed']));
+  else if (message['error'] !== undefined && !isAborted(message)) said.failed(reasonOf(message['error']), time(times['completed']));
 }
 
 const isAborted = ({ error, finish }: Fields): boolean => finish === 'aborted' || /abort|interrupt/i.test(String(record(error)['type']));

@@ -30,6 +30,10 @@ const PARTS: ReadonlySet<string> = new Set([
   'email.drafts.keepTyped',
   // Ends what was opened with a passkey
   'email.attachments.close',
+  // Whether the agent may ask a device is set on that device, and it answers with "no" by itself. What it gives the agent asks.
+  'phone.decline',
+  'phone.lend',
+  'phone.takeBack',
   // A file in many calls. It does nothing until a mail or a message is sent with it.
   'email.files.add',
   'session.addFile',
@@ -47,7 +51,7 @@ const MAIL_FILES: ReadonlySet<string> = new Set(['email.attachments.get', 'email
 
 /** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey(
-  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'recordings' | 'mailFiles'>,
+  { method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'voice' | 'mailFiles'>,
 ): boolean {
   if (riskClass === 'read') return false;
   if (MAIL_FILES.has(method)) return live.mailFiles?.covers(method, params, holder) !== true;
@@ -55,5 +59,5 @@ export function needsPasskey(
   if (!method.startsWith('voice.recordings.')) return false;
   // The dictation of another device is no part of what this one has asked for
   const id = params && typeof params === 'object' && 'recordingId' in params ? params.recordingId : undefined;
-  return typeof id !== 'string' || live.recordings?.isFree(id, holder) !== true;
+  return typeof id !== 'string' || live.voice?.recordings.isFree(id, holder) !== true;
 }

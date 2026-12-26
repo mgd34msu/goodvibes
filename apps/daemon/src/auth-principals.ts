@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import {
   autonomyLevelToPermissionMode,
@@ -75,6 +75,7 @@ import {
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
   shouldStripHostPathsForPrincipal,
+  snapshotForConnection,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   type AuthPrincipal,
@@ -122,6 +123,7 @@ export {
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
   shouldStripHostPathsForPrincipal,
+  snapshotForConnection,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
@@ -152,9 +154,9 @@ export function validateWorkspaceInUse(rawPath: string): string {
   return folder;
 }
 
-/** For a folder that the user is adding or asks about. */
+/** For a folder that the user is adding or asks about. `~` is the user's home, as in a shell. */
 export function validateWorkspacePath(rawPath: string): string {
-  const resolved = resolve(rawPath.trim());
+  const resolved = resolve(rawPath.trim().replace(/^~(?=\/|$)/, () => homedir()));
   assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
   const real = resolvePathThroughSymlinks(resolved);
   for (const c of [resolved, real]) {
@@ -390,6 +392,14 @@ export function isLoopbackHostName(hostname: string): boolean {
   return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1' || norm === '[::1]';
 }
 
+/**
+ * Whether a service that listens at `host` isn't reached at 127.0.0.1 by that. It listens there as well then: the apps on this
+ * computer look for it there, and passkeys work at localhost only.
+ */
+export function needsLocalAddress(host: string): boolean {
+  return !isLoopbackHostName(host) && !['0.0.0.0', '::', '[::]'].includes(host.trim());
+}
+
 export const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 export const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
 export const requestRpcTransportStorage = new AsyncLocalStorage<'http' | 'ws' | 'internal'>();
@@ -503,6 +513,7 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.delete',
   'session.addFile',
   'turn.send',
+  'turn.resend',
   'turn.cancel',
   'turn.steer',
   'queue.edit',
@@ -672,6 +683,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.tightenCeiling',
   'session.toolOutputs',
   'turn.send',
+  'turn.resend',
   'turn.cancel',
   'turn.steer',
   'queue.edit',
@@ -1478,6 +1490,7 @@ export interface DaemonAuthManager {
   revokePrincipalSessions(principalKey: string): void;
   revokeCookieConnections(cookieId: string): void;
   endBrowserSession(cookieId: string): void;
+  endRefusedSession(cookieId: string, entry: Pick<BrowserSessionEntry, 'rawToken'>): void;
   replacedBrowserSession(req: Request): string | undefined;
   isCookieSessionAlive(cookieId: string | undefined): boolean;
   revokeBrowserSessions(deviceId?: string, authKind?: DeviceAuthKind): void;
@@ -1513,6 +1526,9 @@ export interface DaemonAuthManager {
     headers: Headers,
     opts?: { readonly recordLastSeen?: boolean | undefined },
   ): Response | null;
+  /** Whether what a client signs in with, and isn't accepted, belongs to a device that was removed. */
+  isOfRemovedDevice(presented: { readonly token?: string | undefined; readonly relayCode?: string | undefined }): boolean;
+  isFromRemovedDevice(headers: Headers): boolean;
   readAllowedRemoteOrigins(): string[];
   extractValidatedHostHeaderHostname(hostHeader: string | null): string | null;
   isAllowedMcpHost(hostHeader: string | null): boolean;
@@ -1643,6 +1659,24 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     }
   };
 
+  /** Of browsers whose device was removed while GoodVibes runs. Nothing else tells it of a cookie: its session is gone. */
+  const cookiesOfRemoved = new Set<string>();
+  /** Whether what a client signs in with, and isn't accepted, belongs to a device that was removed. */
+  const isOfRemovedDevice = (presented: { readonly token?: string | undefined; readonly relayCode?: string | undefined }): boolean =>
+    deps.getRemoteAccessService()?.isOfRemovedDevice(presented) === true;
+  const isFromRemovedDevice = (headers: Headers): boolean => {
+    const token = /^bearer\s+(.+)$/i.exec(headers.get('authorization')?.trim() ?? '')?.[1];
+    const cookieId = token ? undefined : readCookieValueFromHeaders(headers, signInCookieName(headers));
+    return (cookieId ? cookiesOfRemoved.has(cookieId) : false)
+      || isOfRemovedDevice({ token, relayCode: headers.get(RELAY_CODE_HEADER) ?? undefined });
+  };
+  /** Signs out a browser whose key isn't accepted any more. */
+  const endRefusedSession = (cookieId: string, { rawToken }: Pick<BrowserSessionEntry, 'rawToken'>): void => {
+    if (isOfRemovedDevice({ token: rawToken })) cookiesOfRemoved.add(cookieId);
+    browserSessions.delete(cookieId);
+    revokeCookieConnections(cookieId);
+  };
+
   /** Signs the browser with this cookie out. */
   const endBrowserSession = (cookieId: string): void => {
     const entry = browserSessions.get(cookieId);
@@ -1720,10 +1754,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (!entry.deviceId) continue;
       if (authKind !== undefined && authKindForStoredEntry(entry) !== authKind) continue;
-      if (deviceId === undefined || entry.deviceId === deviceId) {
-        browserSessions.delete(cookieId);
-        revokeCookieConnections(cookieId);
-      }
+      if (deviceId === undefined || entry.deviceId === deviceId) endRefusedSession(cookieId, entry);
     }
     const targetKey = deviceId === undefined ? undefined : `device:${deviceId}`;
     for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
@@ -1968,10 +1999,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     if (deps.isDaemonStopped()) return;
     const now = deps.clockNow();
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
-      if (now > entry.expiresAt || !revalidateStoredPrincipal(entry)) {
-        browserSessions.delete(cookieId);
-        revokeCookieConnections(cookieId);
-      }
+      if (now > entry.expiresAt || !revalidateStoredPrincipal(entry)) endRefusedSession(cookieId, entry);
     }
     for (const [ticketKey, ticketVal] of [...wsTickets.entries()]) {
       if (now > ticketVal.expiresAt) {
@@ -2079,8 +2107,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         // Re-validate the underlying credential LIVE so revoked devices & disabled modules lose access immediately
         const livePrincipal = revalidateStoredPrincipal(entry);
         if (!livePrincipal) {
-          browserSessions.delete(cookieId);
-          revokeCookieConnections(cookieId);
+          endRefusedSession(cookieId, entry);
           return null;
         }
         return {
@@ -2393,6 +2420,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     revokePrincipalSessions,
     revokeCookieConnections,
     endBrowserSession,
+    endRefusedSession,
     replacedBrowserSession,
     isCookieSessionAlive,
     revokeBrowserSessions,
@@ -2412,6 +2440,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     resolveRequestPrincipal,
     isPresentedRelayCodeActive,
     rejectInvalidPresentedRelayCode,
+    isOfRemovedDevice,
+    isFromRemovedDevice,
     readAllowedRemoteOrigins: readAllowedOrigins,
     extractValidatedHostHeaderHostname,
     isAllowedMcpHost,

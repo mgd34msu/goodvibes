@@ -53,6 +53,10 @@ export interface WatchedFolder {
   readonly never: readonly string[];
   /** For a Git folder with a `worktrees` in it: the name of the one the command works in, or nothing. */
   readonly ownWorktree?: string | undefined;
+  /** For a Git folder whose settings the command has a copy of: the folder with that copy, where Git writes new ones. */
+  readonly settings?: string | undefined;
+  /** For a Git folder with a `modules` in it: where to ask about what is in there (see `helper-questions.ts`). */
+  readonly questions?: string | undefined;
 }
 
 /**
@@ -248,7 +252,7 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: Readonly<Record<'linking' | 'making' | 'moving', readonly string[]>>;
+  readonly after: Readonly<Record<'linking' | 'making' | 'moving' | 'writing', readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
@@ -273,6 +277,8 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       linking: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT), program],
       making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
       moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
+      // Whatever changes something in the Git folder of a submodule can be what it is first used for.
+      writing: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR), program],
     },
   };
 }
@@ -317,6 +323,26 @@ export interface HelperList {
   readonly watching: number;
 }
 
+/** How the helper sees something on this computer. */
+const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
+const listText = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
+const watchedParts = (watched: readonly WatchedFolder[]): readonly string[] =>
+  watched.flatMap(({ seenAt, target, standIn, isInProject, never, ownWorktree, settings, questions }) => [
+    ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
+    ...(isInProject ? ['project', '', ''] : []),
+    ...never.flatMap((name) => ['never', name, '']),
+    ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),
+    ...(settings === undefined ? [] : ['settings', real(settings), '']),
+    ...(questions === undefined ? [] : ['asks', real(questions), '']),
+  ]);
+
+/**
+ * What to tell the helper about the Git folder of a submodule when the command first changes something in it. The folders in it
+ * that aren't closed are opened by the helper, and then it makes these mounts.
+ */
+export const submoduleText = (watched: readonly WatchedFolder[], mounts: readonly Mount[]): string =>
+  listText([...watchedParts(watched), ...mounts.flatMap(({ kind, source, path }) => [kind, real(source), path])]);
+
 /** What to put in the helper's list. The `closed` mounts become read-only in the end. */
 export function helperList(
   mounts: readonly Mount[],
@@ -325,7 +351,6 @@ export function helperList(
   shared: readonly SharedCover[] = [],
   later: LaterCovers = { named: [] },
 ): HelperList {
-  const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
   const toClose = new Set(closed);
   const aboveOthers = new Set<string>();
   for (const { path } of mounts) {
@@ -335,12 +360,6 @@ export function helperList(
       aboveOthers.add(above);
     }
   }
-  const watching = watched.flatMap(({ seenAt, target, standIn, isInProject, never, ownWorktree }) => [
-    ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
-    ...(isInProject ? ['project', '', ''] : []),
-    ...never.flatMap((name) => ['never', name, '']),
-    ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),
-  ]);
   const fields = mounts.flatMap(({ kind, source, path }) => {
     if (kind === 'symlink') return [kind, source, path];
     if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
@@ -352,14 +371,13 @@ export function helperList(
     const source = realPathOf(path);
     return source === null ? [] : ['ro', real(source), path];
   });
-  const all = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
-  const first = all([
-    ...watching,
+  const first = listText([
+    ...watchedParts(watched),
     ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path]),
     ...later.named.flatMap(({ path, root }) => ['later', root, path]),
     ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
   ]);
-  const rest = all(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
+  const rest = listText(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
   return { text: first + rest, watching: Buffer.byteLength(first) };
 }
 
@@ -394,10 +412,6 @@ export const helperArgs = (
   argv: readonly string[],
 ): string[] => {
   const isMaking = watched.some(({ standIn, isInProject }) => !standIn || isInProject);
-  return [
-    ...args.before,
-    `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
-    ...(!isMaking ? args.after.moving : watched.some(({ standIn }) => standIn) ? args.after.linking : args.after.making),
-    ...argv,
-  ];
+  const kind = watched.some(({ questions }) => questions !== undefined) ? 'writing' : !isMaking ? 'moving' : watched.some(({ standIn }) => standIn) ? 'linking' : 'making';
+  return [...args.before, real(file), String(list.watching), HOST_FOLDER, cwd, ...args.after[kind], ...argv];
 };

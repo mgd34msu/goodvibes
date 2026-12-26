@@ -1,8 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
   buildNavigationRevokeBeaconTag,
   buildSandboxedSrcDocCsp,
   decodeHtmlEntities,
@@ -456,11 +454,8 @@ describe('sandbox-html-csp', () => {
     assertCleanBothModes(noScripts, buildSandboxedSrcDocCsp({ allowInlineScripts: false }));
   });
 
-  test('enforces byte cap and CSP option flags', () => {
+  test('takes the options for forms and scripts into the CSP', () => {
     expect(buildSandboxedSrcDocCsp({ allowForms: true, allowInlineScripts: false })).not.toContain('script-src');
     expect(buildSandboxedSrcDocCsp({ allowForms: true })).toContain("form-action 'self'");
-    expect(() => hardenSandboxedSrcDocHtml('a'.repeat(MAX_SANDBOXED_HTML_BYTES + 1))).toThrow(
-      SandboxedHtmlTooLargeError,
-    );
   });
 });

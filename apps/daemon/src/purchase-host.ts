@@ -6,7 +6,7 @@ import type { PurchaseHost } from '@goodvibes/mod-payments';
 import type { ChannelReplies } from './channel-replies.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { changeFailedResult } from './model-conversation.ts';
+import { answerCutOffCalls } from './model-conversation.ts';
 
 /** The question about each purchase as the chat was told it last. */
 const ASKED_IN_CHAT = 'payments.askedInChat';
@@ -23,6 +23,7 @@ export function createPurchaseHost(deps: {
   readonly channelReplies: ChannelReplies;
   readonly cutOffWork: Pick<CutOffWork, 'addResult' | 'sayFirst'>;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly worksByItself: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
   /** Whether a purchase on another machine waits for an answer from the same chat. */
@@ -106,7 +107,10 @@ export function createPurchaseHost(deps: {
       if (isStopped() || !sink.getSession(sessionId)) return;
       const isUsersOwn = !deps.isTriggerOrigin(sessionId) || engine.isSessionInteractiveOwner(sessionId);
       try {
-        deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, { explicitOwnerTurn: isUsersOwn }));
+        deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, {
+          explicitOwnerTurn: isUsersOwn,
+          beganByItself: deps.worksByItself(sessionId),
+        }));
       } catch {
         // The session was closed in the meantime; the purchase keeps its state on the Payments page.
       }
@@ -119,16 +123,7 @@ export function createPurchaseHost(deps: {
       for (const sessionId of new Set(orders.map((order) => order.sessionId))) {
         // Which call sent which of several orders can't be told any more.
         const text = orders.filter((order) => order.sessionId === sessionId).map(({ forAgent }) => forAgent).join('\n');
-        const { turnId, tools = [] } = sink.listMessages(sessionId).findLast(({ role }) => role === 'assistant') ?? {};
-        if (turnId !== undefined) {
-          for (const { callId } of tools.filter(isCutOffOrder)) {
-            sink.commit([{
-              sessionId,
-              event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
-            }]);
-            changeFailedResult(sink, { sessionId, turnId }, callId, text);
-          }
-        }
+        answerCutOffCalls(sink, sessionId, isCutOffOrder, text);
         deps.cutOffWork.addResult(sessionId, text);
       }
       for (const { sessionId, windowId, forUser, noteTold } of orders) {

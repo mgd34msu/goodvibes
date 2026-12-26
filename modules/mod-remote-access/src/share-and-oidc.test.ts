@@ -190,6 +190,7 @@ describe('OidcSsoService', () => {
     const nowSec = Math.floor(now / 1000);
     const secrets = createMemoryOidcSecrets();
     const capturedTokenForms: string[] = [];
+    const capturedHeaders: (string | undefined)[] = [];
     let nextIdToken = '';
 
     const oidc = new OidcSsoService(
@@ -218,6 +219,7 @@ describe('OidcSsoService', () => {
           }
           if (urlStr.endsWith('/token')) {
             capturedTokenForms.push(String(init?.body ?? ''));
+            capturedHeaders.push(init?.headers?.['authorization']);
             return Response.json({
               access_token: 'at_test_token',
               id_token: nextIdToken,
@@ -265,11 +267,12 @@ describe('OidcSsoService', () => {
     expect(verified1.emailVerified).toBe(true);
     expect(verified1.role).toBe('admin'); // highest-privilege mapped role
 
-    // Verify PKCE S256 verifier matches challenge and client_secret was transmitted
+    // Verify PKCE S256 verifier matches challenge and the client secret went in the header, as the service names no other way
     const formParams = new URLSearchParams(capturedTokenForms[0]);
     const sentVerifier = formParams.get('code_verifier') ?? '';
     expect(createHash('sha256').update(sentVerifier, 'ascii').digest('base64url')).toBe(start1.codeChallenge);
-    expect(formParams.get('client_secret')).toBe(secretFixture);
+    expect(capturedHeaders[0]).toBe(`Basic ${Buffer.from(`${clientId}:${secretFixture}`).toString('base64')}`);
+    expect(formParams.has('client_secret')).toBe(false);
 
     // State is single-use — replay MUST fail
     await expect(oidc.completeAuthorization({ code: 'auth-code-1', state: start1.state })).rejects.toThrow(
@@ -380,13 +383,13 @@ describe('OidcSsoService', () => {
     const algNone = signTestJwt({ alg: 'none', payload: basePayload });
     expect(() =>
       oidc.verifyIdToken(algNone, { expectedNonce: 'expected-nonce', expectedIssuer: issuer, jwks: jwksDoc }),
-    ).toThrow(/algorithm "none" is forbidden/i);
+    ).toThrow(/does not sign its answer/);
 
     // HS256 rejected
     const hs256 = signTestJwt({ alg: 'HS256', kid: 'rsa-key-1', payload: basePayload });
     expect(() =>
       oidc.verifyIdToken(hs256, { expectedNonce: 'expected-nonce', expectedIssuer: issuer, jwks: jwksDoc }),
-    ).toThrow(/symmetric algorithm "HS256" is forbidden/i);
+    ).toThrow(/signs its answer in the way "HS256"/);
 
     // Wrong nonce rejected
     const wrongNonce = signTestJwt({
@@ -397,7 +400,7 @@ describe('OidcSsoService', () => {
     });
     expect(() =>
       oidc.verifyIdToken(wrongNonce, { expectedNonce: 'expected-nonce', expectedIssuer: issuer, jwks: jwksDoc }),
-    ).toThrow(/nonce mismatch/i);
+    ).toThrow(/belongs to another sign-in/);
 
     // Expired token rejected
     const expired = signTestJwt({

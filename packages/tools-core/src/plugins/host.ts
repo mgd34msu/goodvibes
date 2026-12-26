@@ -19,6 +19,7 @@ import {
   sendPluginChannelMessage,
 } from './host-dispatch.ts';
 import {
+  endPlugin,
   performPluginReload,
   performUnloadPlugin,
   unregisterActiveSynchronously,
@@ -97,9 +98,9 @@ export class PluginRuntimeHost {
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
+  private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
-  private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
   private disposed = false;
@@ -164,8 +165,8 @@ export class PluginRuntimeHost {
       statuses: this.statuses,
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
+      saving: this.saving,
       hostEventListeners: this.hostEventListeners,
-      pluginEventWindows: this.pluginEventWindows,
       hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
@@ -397,9 +398,9 @@ export class PluginRuntimeHost {
   }
 
   /**
-   * Immediately unload a plugin (or non-plugin bundle): calls `instance.dispose()` to terminate
-   * and free the QuickJS WASM VM immediately, unregisters all 10 callback surfaces owned by the
-   * plugin, removes it from active maps, and marks its status `'disabled'`.
+   * Unload a plugin (or non-plugin bundle): unregisters all 10 callback surfaces owned by the plugin at once, removes it
+   * from active maps and marks its status `'disabled'`. Settles when the plugin has saved what it wants to keep and its
+   * QuickJS WASM VM is freed.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
     return (await this.unload(pluginId)).length > 0;
@@ -420,15 +421,21 @@ export class PluginRuntimeHost {
     // One whose files have changed is being loaded anew beside itself: that has to be over first.
     const isBeingReplaced = running.some((key) => this.beingLoaded.has(pluginIdOf(key) ?? ''));
     const run = (isBeingReplaced ? this.pendingOp : Promise.resolve()).then(async () => {
-      for (const key of running) {
-        await performUnloadPlugin(this.internalCtx, key);
-        const pluginId = pluginIdOf(key);
-        if (pluginId !== undefined) this.tellEnded([pluginId]);
-      }
+      const plugins = running.map(pluginIdOf).filter((pluginId) => pluginId !== undefined);
+      // All at the same time, as each may take a while to save what it wants to keep. What it had is gone before that.
+      const ending = Promise.all(plugins.map(async (pluginId) => {
+        await performUnloadPlugin(this.internalCtx, `plugin:${pluginId}`);
+        this.tellEnded([pluginId]);
+      }));
+      this.tellEnded(plugins);
+      for (const key of running) if (pluginIdOf(key) === undefined) await performUnloadPlugin(this.internalCtx, key);
+      await ending;
     });
     // What is loaded after this waits for it.
     this.pendingOp = Promise.allSettled([this.pendingOp, run]).then(() => undefined);
     await run;
+    // It may have been stopped before and still save.
+    await Promise.all([...this.saving].map(([active, saved]) => (id === undefined || isNamed(`plugin:${active.id}`, id) ? saved : undefined)));
     return ended;
   }
 
@@ -636,29 +643,30 @@ export class PluginRuntimeHost {
     return emitPluginEvent(this.internalCtx, eventName, payload, sourcePluginId, internalOpts);
   }
 
+  /** The names of those that end and still save what they want to keep. */
+  get stillSaving(): readonly string[] {
+    return [...this.saving.keys()].map(({ displayName }) => displayName);
+  }
+
   /**
-   * Immediately unload all active sandboxed plugins and non-plugin bundles and unregister all surfaces.
+   * Unload all active sandboxed plugins and non-plugin bundles and unregister all surfaces at once. Settles when each
+   * plugin has saved what it wants to keep.
    */
-  dispose(): void {
-    if (this.disposed) return;
+  async dispose(): Promise<void> {
+    if (!this.disposed) this.end();
+    await Promise.all(this.saving.values());
+  }
+
+  private end(): void {
     this.disposed = true;
     if (this.hotReloadWatcher) {
       this.hotReloadWatcher.close();
       this.hotReloadWatcher = null;
     }
     for (const load of this.beingLoaded.values()) load.abort();
-    for (const [pluginId, active] of [...this.activePlugins.entries()]) {
-      unregisterActiveSynchronously(this.internalCtx, active);
-      try {
-        active.instance.dispose();
-      } catch {
-        // ignore disposal errors during teardown
-      }
-      this.activePlugins.delete(pluginId);
-    }
+    for (const active of [...this.activePlugins.values()]) void endPlugin(this.internalCtx, active);
     this.statuses.clear();
     this.hostEventListeners.clear();
-    this.pluginEventWindows.clear();
     this.bundleLoader.dispose();
   }
 }

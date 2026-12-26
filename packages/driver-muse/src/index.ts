@@ -72,7 +72,8 @@ import {
   probeMuseModels,
   type MuseCommandRunner,
 } from './capabilities.ts';
-import { MuseOwnReplies, type MuseOwnReply } from './own-replies.ts';
+import { thoughtOf, words } from './fields.ts';
+import { MuseOwnReplies, type MuseNotice, type MuseOwnReply } from './own-replies.ts';
 import {
   addMuseRequestUsage,
   buildMuseMcpServersConfig,
@@ -84,6 +85,7 @@ import {
   sanitizeMuseErrorText as sanitizeDriverErrorText,
 } from './session-helpers.ts';
 import { openMuseConversations } from './stored-conversations.ts';
+import { ENDED_WITH_MUSE, isPlan, isResultReady, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
@@ -403,6 +405,7 @@ export class MuseAgentDriver implements AgentDriver {
   }
 
   async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    if (left.openCalls?.length) return true;
     const env = this.options.env ?? process.env;
     const { account, others } = this.recordFolders();
     const data = getEnvCaseInsensitive(env, 'XDG_DATA_HOME') || join(getEnvCaseInsensitive(env, 'HOME') || homedir(), '.local', 'share');
@@ -505,6 +508,21 @@ export class MuseAgentDriver implements AgentDriver {
     const itemAgentTexts = new Map<string, string>();
     const itemEmittedLen = new Map<string, number>();
     const itemKinds = new Map<string, string>();
+    /** The part of each thought that came last. */
+    const thoughtParts = new Map<string, string>();
+    const shownSteps = new Map<string, { readonly label: string; readonly startedAt: number }>();
+    /** Those of them that can go on after the reply and have no result yet. */
+    const openSteps = new Map<string, { readonly kind: 'shell' | 'monitor' | 'subagent'; readonly label: string }>();
+    /** Calls that go on after the reply that shows them, by the id of their row there. */
+    const left = new Set<string>();
+    /** The same from before Muse was started again: what became of them is read from it. */
+    const lostCalls = new Set<string>();
+    /** Results that wait for the rest of an output. The turn ends after them. */
+    const readings = new Set<Promise<void>>();
+    /** Messages that came with "…" at the end so far, which Muse also puts where it cuts one off. */
+    const openEnds = new Set<string>();
+    /** What Muse says while the rest of a message is being read. It comes after that rest. */
+    let held: MuseNotice[] | undefined;
     const shell = new ShellCommands(sessionOpts.onShellCommand);
     let sawUnkeyedItemDelta = false;
     const abortedTurnIds = new Set<string>();
@@ -572,10 +590,34 @@ export class MuseAgentDriver implements AgentDriver {
       itemAgentTexts.clear();
       itemEmittedLen.clear();
       itemKinds.clear();
+      thoughtParts.clear();
+      openEnds.clear();
+      shownSteps.clear();
+      openSteps.clear();
       itemRevisions.clear();
       joinedTurnIds.clear();
       sawUnkeyedItemDelta = false;
-      shell.endAll();
+      shell.endAll({ exceptLeft: true });
+    };
+
+    /** What goes on after the reply gets its result in the reply's row once Muse has it. */
+    const leaveOpenSteps = (turn: ActiveTurn, isStopped: boolean): void => {
+      for (const [id, { kind, label }] of openSteps) {
+        left.add(id);
+        shell.leave(id);
+        if (kind !== 'subagent') ownReplies.leave(id, kind, label);
+        if (!isStopped) safeInvokeCallback(() => { turn.callbacks.onToolResult(id, 'done', 'Still running in the background'); });
+      }
+      openSteps.clear();
+    };
+
+    const endLeft = async (id: string, item: Record<string, unknown>): Promise<void> => {
+      left.delete(id);
+      shell.end(id, resultOf(item).status === 'done');
+      const kept = keptOf(item);
+      const read = kept ? await readKept(readOutput, kept, sessionOpts.cwd).catch(() => undefined) : undefined;
+      safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId: id, ...resultOf(item, read) }); });
+      ownReplies.leftEnded(id);
     };
 
     const recordItemDelta = (key: string, delta: string): void => {
@@ -772,6 +814,9 @@ export class MuseAgentDriver implements AgentDriver {
 
     const isMuseAtWork = async (): Promise<boolean | undefined> => saysAtWork(await readSession(true));
 
+    const readOutput = (params: Readonly<Record<string, unknown>>): Promise<unknown> =>
+      request('item/readOutput', { sessionId: museSessionId, ...params }, SIDE_REQUEST_MS);
+
     /** Muse is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
     const endUnsaid = async (turn: ActiveTurn): Promise<void> => {
       const read = await readSession(false).catch(() => null);
@@ -780,7 +825,7 @@ export class MuseAgentDriver implements AgentDriver {
       const items = Array.isArray(history) ? history.map((item) => asRecord(item)).filter((item) => item !== null) : [];
       if (turn.isCompaction) {
         const item = items.findLast(({ kind, recordedAt }) => kind === 'compaction' && Date.parse(String(recordedAt)) >= turn.begunAt);
-        if (item && item['status'] !== 'inProgress') handleNotification('item/completed', { item });
+        if (item && item['status'] !== 'inProgress') takeNotice('item/completed', { item });
         return;
       }
       const turnId = activeTurnId;
@@ -791,11 +836,11 @@ export class MuseAgentDriver implements AgentDriver {
         const seen = itemRevisions.get(String(itemId));
         if (typeof item['turnId'] !== 'string' || !isInTurn(item['turnId']) || status === 'inProgress' || seen === revision) continue;
         if (seen === undefined && at < known) continue;
-        if (seen === undefined) handleNotification('item/started', { item });
-        handleNotification('item/completed', { item });
+        if (seen === undefined) takeNotice('item/started', { item });
+        takeNotice('item/completed', { item });
       }
       const lastTurn = asRecord(read?.['lastTurn']);
-      handleNotification('turn/completed', lastTurn && lastTurn['turnId'] === turnId ? lastTurn : { ...(turnId ? { turnId } : {}) });
+      takeNotice('turn/completed', lastTurn && lastTurn['turnId'] === turnId ? lastTurn : { ...(turnId ? { turnId } : {}) });
     };
 
     /** Stops a turn. One that Muse had ended before, while word of that got lost, ends the way it did then. */
@@ -1019,6 +1064,23 @@ export class MuseAgentDriver implements AgentDriver {
       }
     };
 
+    /** Notes what Muse has running and what has ended, as Muse says it and before anything is kept for later. */
+    const noteWork = (method: string, params: Record<string, unknown>): void => {
+      const sessionId = extractParamSessionId(params);
+      if (sessionId && museSessionId && sessionId !== museSessionId) return;
+      const isTurnRunning = activeTurn !== null;
+      const item = asRecord(params['item']);
+      if (method === 'turn/modelAttemptStarted') ownReplies.noteAsked();
+      else if (method === 'monitor/inboxItemAdmitted') ownReplies.noteMonitor(params, isTurnRunning);
+      else if (item?.['kind'] === 'subagent' || item?.['kind'] === 'workflow') ownReplies.noteHelper(method, item, isTurnRunning);
+      else if (item?.['kind'] === 'backgroundTerminalCompletion' && method === 'item/completed') ownReplies.noteCommandEnd(item, isTurnRunning);
+    };
+
+    const takeNotice = (method: string, params: Record<string, unknown>): void => {
+      noteWork(method, params);
+      handleNotification(method, params);
+    };
+
     const handleNotification = (method: string, params: Record<string, unknown>): void => {
       if (method === 'usage/changed') {
         const normalized = museUsageToLimits(params);
@@ -1037,6 +1099,10 @@ export class MuseAgentDriver implements AgentDriver {
           || (approvalId !== undefined && approvals.get(approvalId)?.params['subagentOrigin'] !== undefined)
         );
         if (!ofHelper) return;
+      }
+      if (held && /^(?:item|turn|session)\//.test(method)) {
+        held.push({ method, params });
+        return;
       }
       if (method === 'view/gap') {
         const gapErr = new Error('Muse left out a part of what happened in this conversation, so it has to be opened again.');
@@ -1113,8 +1179,10 @@ export class MuseAgentDriver implements AgentDriver {
       }
       const notifTurnObj = asRecord(params['turn']);
       const notifItemObj = asRecord(params['item']);
-      if (notifItemObj?.['kind'] === 'subagent' || notifItemObj?.['kind'] === 'workflow') {
-        ownReplies.noteHelper(method, notifItemObj, activeTurn !== null);
+      const leftId = words(notifItemObj?.['itemId'], notifItemObj?.['id']);
+      if (notifItemObj && leftId && left.has(leftId)) {
+        if (method === 'item/completed' || isResultReady(notifItemObj)) void endLeft(leftId, notifItemObj);
+        return;
       }
       const notifTurnId = typeof notifTurnObj?.['id'] === 'string'
         ? notifTurnObj['id']
@@ -1214,27 +1282,37 @@ export class MuseAgentDriver implements AgentDriver {
 
       if (method === 'item/delta') {
         const field = typeof params['field'] === 'string' ? params['field'] : undefined;
-        if (field && field !== 'text' && field !== 'content') return;
+        // A thought comes in parts: "summary.0", "summary.1".
+        const thoughtPart = field?.startsWith('summary') === true ? field : undefined;
+        if (field && field !== 'text' && field !== 'content' && !thoughtPart) return;
         const delta = typeof params['delta'] === 'string' ? params['delta'] : typeof params['text'] === 'string' ? params['text'] : '';
         if (delta) {
           const rawDeltaId = params['itemId'] ?? params['id'] ?? notifItemObj?.['itemId'] ?? notifItemObj?.['id'];
           const hasDeltaId = typeof rawDeltaId === 'string' && rawDeltaId.trim().length > 0;
           const deltaKey = hasDeltaId ? rawDeltaId.trim() : '__agent__';
           const trackedKind = hasDeltaId ? itemKinds.get(deltaKey) : undefined;
-          if (trackedKind === 'reasoning' || trackedKind === 'thinking') {
-            recordItemDelta(deltaKey, delta);
+          if (trackedKind === 'reasoning' || trackedKind === 'thinking' || thoughtPart) {
+            const isNewPart = thoughtPart !== undefined && thoughtParts.get(deltaKey) !== thoughtPart;
+            const shown = isNewPart && itemEmittedLen.has(deltaKey) ? `\n\n${delta}` : delta;
+            if (thoughtPart) setBoundedMap(thoughtParts, deltaKey, thoughtPart);
+            recordItemDelta(deltaKey, shown);
             const turnRef = activeTurn;
             safeInvokeCallback(() => {
-              turnRef.callbacks.onThinkingDelta?.(delta);
+              turnRef.callbacks.onThinkingDelta?.(shown);
             });
             return;
           }
           if (trackedKind !== undefined && trackedKind !== 'message' && trackedKind !== 'agentMessage') {
             return;
           }
-          recordItemDelta(deltaKey, delta);
           if (!hasDeltaId) sawUnkeyedItemDelta = true;
-          appendMuseDelta(delta, deltaKey);
+          const said = openEnds.delete(deltaKey) ? `…${delta}` : delta;
+          const isOpen = hasDeltaId && said.endsWith('…');
+          if (isOpen) openEnds.add(deltaKey);
+          const shown = isOpen ? said.slice(0, -1) : said;
+          if (!shown) return;
+          recordItemDelta(deltaKey, shown);
+          appendMuseDelta(shown, deltaKey);
         }
       } else if (method === 'item/started' || method === 'item/updated' || method === 'item/completed') {
         const item = notifItemObj ?? params;
@@ -1273,7 +1351,7 @@ export class MuseAgentDriver implements AgentDriver {
           return;
         }
         if (kind === 'reasoning' || kind === 'thinking') {
-          const text = typeof item['text'] === 'string' ? item['text'] : '';
+          const text = thoughtOf(item);
           if (text) {
             const msgKey = callId || '__reasoning__';
             const prevText = itemAgentTexts.get(msgKey) ?? '';
@@ -1295,8 +1373,9 @@ export class MuseAgentDriver implements AgentDriver {
           return;
         }
         if (kind === 'message' || kind === 'agentMessage') {
-          const text = typeof item['text'] === 'string' ? item['text'] : '';
-          if (text) {
+          const given = typeof item['text'] === 'string' ? item['text'] : '';
+          const show = (text: string): void => {
+            if (!text) return;
             const msgKey = callId || '__agent__';
             let prevText = itemAgentTexts.get(msgKey) ?? '';
             let prevLen = itemEmittedLen.get(msgKey) ?? prevText.length;
@@ -1327,47 +1406,69 @@ export class MuseAgentDriver implements AgentDriver {
                 recordItemFullText(msgKey, text);
               }
             }
+          };
+          if (method !== 'item/completed') {
+            // Of one that is cut off, its end says what it is.
+            if (item['truncated'] !== true) show(given);
+            return;
           }
+          const kept = keptOf(item);
+          if (!kept) {
+            show(messageIn(item, given));
+            return;
+          }
+          const turnRef = activeTurn;
+          const behind: MuseNotice[] = [];
+          held = behind;
+          let read: KeptRead | undefined;
+          void doneOrAborted(
+            readKept(readOutput, kept, sessionOpts.cwd).then((it) => { read = it; }),
+            AbortSignal.any([turnRef.signal, sessionAbort.signal]),
+          ).then(() => {
+            held = undefined;
+            if (activeTurn === turnRef) show(messageIn(item, given, read?.text));
+            for (const next of behind) handleNotification(next.method, next.params);
+          });
           return;
         }
-        if (kind !== 'toolCall' && kind !== 'commandExecution' && kind !== 'subagent' && kind !== 'tool') {
-          return;
-        }
+        if (!isStep(kind)) return;
+        const step = stepOf(item, kind);
         // Its list of steps arrives by itself and shows as the plan.
-        if ((item['toolName'] ?? item['tool']) === 'write_todos') return;
-        // What a helper runs isn't reported by itself.
-        if (method === 'item/started' && (kind === 'commandExecution' || kind === 'subagent' || item['commandText'] !== undefined)) {
-          shell.note(callId, { text: item['commandText'], folder: item['cwd'] });
-        }
-        if (method === 'item/started') {
-          const toolName = String(item['toolName'] ?? item['tool'] ?? item['name'] ?? kind);
-          const labelSource = item['label'] ?? item['title'] ?? item['commandText'] ?? item['objective'] ?? `Muse ${toolName}`;
-          const turnRef = activeTurn;
+        if (isPlan(step.toolName)) return;
+        const isEnd = method === 'item/completed' || isResultReady(item);
+        const known = callId ? shownSteps.get(callId) : undefined;
+        // A helper's item goes on after its result.
+        if (isResultReady(item) && known && !openSteps.has(callId)) return;
+        if (step.command) shell.note(callId, step.command);
+        const goesOnAs = kind === 'subagent' ? kind : step.toolName === 'monitor' ? 'monitor' : step.command ? 'shell' : undefined;
+        if (isEnd) openSteps.delete(callId);
+        else if (callId && goesOnAs) openSteps.set(callId, { kind: goesOnAs, label: step.label });
+        const turnRef = activeTurn;
+        // What is said at its end can be less than what was said at its beginning.
+        if (!known || (!isEnd && known.label !== step.label)) {
+          const startedAt = known?.startedAt ?? Date.now();
+          if (callId) setBoundedMap(shownSteps, callId, { label: step.label, startedAt });
           safeInvokeCallback(() => {
-            turnRef.callbacks.onToolCall({
-              callId: callId || randomUUID(),
-              toolName,
-              label: String(labelSource),
-              status: 'running',
-              startedAt: Date.now(),
-            });
-          });
-        } else if (method === 'item/completed' && callId) {
-          const failed = item['status'] === 'failed' || item['status'] === 'declined' || item['status'] === 'error' || item['isError'] === true;
-          shell.end(callId, !failed);
-          const detailRaw = item['detail'] ?? item['output'] ?? item['error'];
-          const detail = typeof detailRaw === 'string' ? firstChars(detailRaw, 200) : undefined;
-          const turnRef = activeTurn;
-          safeInvokeCallback(() => {
-            turnRef.callbacks.onToolResult(
-              callId,
-              failed ? 'error' : 'done',
-              detail,
-              failed ? (detail ?? 'Tool error') : undefined,
-              typeof detailRaw === 'string' ? { kind: 'text', text: detailRaw } : undefined,
-            );
+            turnRef.callbacks.onToolCall({ callId: callId || randomUUID(), toolName: step.toolName, label: step.label, status: 'running', startedAt });
           });
         }
+        if (!isEnd || !callId) return;
+        let read: KeptRead | undefined;
+        const showResult = (): void => {
+          const { status, detail, error, output } = resultOf(item, read);
+          safeInvokeCallback(() => { turnRef.callbacks.onToolResult(callId, status, detail, error, output); });
+        };
+        shell.end(callId, resultOf(item).status === 'done');
+        const kept = keptOf(item);
+        if (!kept) {
+          showResult();
+          return;
+        }
+        const reading = doneOrAborted(
+          readKept(readOutput, kept, sessionOpts.cwd).then((it) => { read = it; }),
+          AbortSignal.any([turnRef.signal, sessionAbort.signal]),
+        ).then(showResult).finally(() => { readings.delete(reading); });
+        readings.add(reading);
       } else if (method === 'item/toolCall') {
         const callId = String(params['callId'] ?? params['id'] ?? randomUUID());
         const toolName = String(params['toolName'] ?? params['name'] ?? 'muse_tool');
@@ -1429,10 +1530,16 @@ export class MuseAgentDriver implements AgentDriver {
           inflightApprovals.delete(key);
         }
         const turn = activeTurn;
+        const status = String(params['terminal'] ?? turnObj['terminal'] ?? params['status'] ?? turnObj['status'] ?? 'completed').toLowerCase();
+        const isStopped = status === 'interrupted' || status === 'cancelled' || status === 'aborted';
+        leaveOpenSteps(turn, isStopped);
         activeTurn = null;
         activeTurnId = undefined;
         clearTurnTracking();
-        const status = String(params['terminal'] ?? turnObj['terminal'] ?? params['status'] ?? turnObj['status'] ?? 'completed').toLowerCase();
+        const settle = (end: () => void): void => {
+          if (readings.size === 0) end();
+          else void Promise.all(readings).then(end);
+        };
         if (status === 'failed' || status === 'error') {
           const rawErr = params['error'] ?? turnObj['error'];
           const errObj = asRecord(rawErr);
@@ -1460,15 +1567,17 @@ export class MuseAgentDriver implements AgentDriver {
               }
             }
             const resetHint = resetIso ? ` (resets at ${resetIso})` : '';
-            turn.reject(new Error(`Muse quota limit reached${resetHint}: ${errText}`));
+            settle(() => { turn.reject(new Error(`Muse quota limit reached${resetHint}: ${errText}`)); });
           } else {
-            turn.reject(new Error(errText));
+            settle(() => { turn.reject(new Error(errText)); });
           }
         } else {
-          turn.resolve({
-            content: turn.output,
-            cancelled: status === 'interrupted' || status === 'cancelled' || status === 'aborted',
-            ...(turn.usage ? { usage: turn.usage } : {}),
+          settle(() => {
+            turn.resolve({
+              content: turn.output,
+              cancelled: isStopped,
+              ...(turn.usage ? { usage: turn.usage } : {}),
+            });
           });
         }
       }
@@ -1524,7 +1633,7 @@ export class MuseAgentDriver implements AgentDriver {
         if (method && (typeof id === 'number' || typeof id === 'string')) {
           handleServerRequest(id, method, asRecord(msg['params']) ?? {});
         } else if (method) {
-          handleNotification(method, asRecord(msg['params']) ?? {});
+          takeNotice(method, asRecord(msg['params']) ?? {});
         } else if (typeof id === 'number') {
           const p = pending.get(id);
           if (p) {
@@ -1575,6 +1684,10 @@ export class MuseAgentDriver implements AgentDriver {
           p.reject(new Error(`Muse CLI disconnected${suffix}`));
         }
         pending.clear();
+        shell.endAll();
+        for (const callId of left) {
+          safeInvokeCallback(() => { sessionOpts.onLateResult?.({ callId, status: 'cancelled', detail: ENDED_WITH_MUSE }); });
+        }
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
@@ -1653,6 +1766,7 @@ export class MuseAgentDriver implements AgentDriver {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
         handoffPrefix = '';
         knownTurns.reopened(sessionOpts.resumeKnown);
+        for (const callId of sessionOpts.resumeOpenCalls ?? []) lostCalls.add(callId);
       }
       museSessionId = (started ? extractParamSessionId(started) : undefined)
         ?? (resumed ? sessionOpts.resumeSessionId : undefined)
@@ -1706,17 +1820,22 @@ export class MuseAgentDriver implements AgentDriver {
       driverId: 'muse',
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !disconnected,
-      // Its helpers and workflows end with the program.
+      // What it has running ends with the program.
       hasBackgroundWork: () => ownReplies.isWaiting || (!closed && !disconnected && ownReplies.hasWork),
+      backgroundWork: () => (closed || disconnected ? [] : ownReplies.work),
       lastHeardAt: () => heardAt,
       commands: () => [COMPACT_COMMAND],
-      resumeState: () => (museSessionId ? { sessionId: museSessionId, known: knownTurns.position } : undefined),
+      resumeState: () => (museSessionId
+        ? { sessionId: museSessionId, known: knownTurns.position, openCalls: [...lostCalls, ...left] }
+        : undefined),
       readAdded: async (): Promise<AddedMessages | undefined> => {
         if (closed || disconnected || activeTurn || ownReplies.hasWork) return undefined;
         const { sessionId, cwd } = sessionOpts;
         return knownTurns.read(async (known) => {
           const read = asRecord(await request('session/read', { sessionId: museSessionId, excludeItems: false }));
-          return addedIn(read ?? {}, { sessionId, cwd, known, readAt: Date.now() });
+          const added = await addedIn(read ?? {}, { sessionId, cwd, known, readAt: Date.now(), readOutput, openCalls: [...lostCalls] });
+          for (const { callId } of added.results ?? []) lostCalls.delete(callId);
+          return added;
         });
       },
       noteAdded: (_turns, position) => { knownTurns.has(position); },
@@ -1762,6 +1881,7 @@ export class MuseAgentDriver implements AgentDriver {
             if (activeTurn !== myTurn) return;
             endUnseenTurn(turnId);
             activeTurn = null;
+            leaveOpenSteps(myTurn, true);
             clearTurnTracking();
             myTurn.resolve({ content: myTurn.output, cancelled: true, ...(myTurn.usage ? { usage: myTurn.usage } : {}) });
           }, 2_000);
@@ -1914,6 +2034,7 @@ export class MuseAgentDriver implements AgentDriver {
                   }
                   activeTurn = null;
                   activeTurnId = undefined;
+                  leaveOpenSteps(myTurn, true);
                   clearTurnTracking();
                   myTurn.resolve({ content: myTurn.output, cancelled: true });
                 }

@@ -50,8 +50,8 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
@@ -80,7 +80,6 @@ import {
   usePendingApprovals,
   usePendingSecretPrompts,
   usePermissionState,
-  useProjectList,
   useReplyNotes,
   useSessionLastUsage,
   useSessionList,
@@ -93,7 +92,7 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, putInBox, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
@@ -109,7 +108,7 @@ import {
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -182,68 +181,6 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
-
-/** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
-const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
-  message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
-
-export async function retryFailedTurn(params: {
-  readonly client: {
-    readonly call: <TResult = unknown>(
-      method: string,
-      params?: Record<string, unknown>,
-      options?: { readonly idempotencyKey: string },
-    ) => Promise<TResult>;
-    readonly loadSessionDetail: GoodVibesClient['loadSessionDetail'];
-  };
-  readonly sessionId: string;
-  readonly messages: readonly MessageRecord[];
-  readonly shouldContinue?: (() => boolean) | undefined;
-  readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
-  /** The message is out of the conversation by then, and isn't in it again. Without an error, another computer was gone to. */
-  readonly onRefused?: ((message: MessageRecord, err: unknown) => void) | undefined;
-}): Promise<boolean> {
-  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind, onRefused } = params;
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      lastUserIdx = i;
-      break;
-    }
-  }
-  const targetUser = lastUserIdx >= 0 ? messages[lastUserIdx] : undefined;
-  // The user did not write what stands for a turn the program began by itself.
-  if (!targetUser || targetUser.ownTurn) return false;
-  if (shouldContinue && !shouldContinue()) return false;
-  const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
-  await client.call('session.rewind', {
-    sessionId,
-    ...(beforeUser !== undefined ? { upToMessageId: beforeUser.id } : { clearAll: true }),
-  }, { idempotencyKey: newIdempotencyKey() });
-  const mayGoOn = (): boolean => {
-    const guard = shouldContinueAfterRewind ?? shouldContinue;
-    if (!guard || guard()) return true;
-    onRefused?.(targetUser, undefined);
-    return false;
-  };
-  try {
-    if (!mayGoOn()) return false;
-    await client.loadSessionDetail(sessionId);
-    if (!mayGoOn()) return false;
-    await client.call('turn.send', {
-      sessionId,
-      content: targetUser.content,
-      ...(targetUser.attachments && targetUser.attachments.length > 0
-        ? { attachments: targetUser.attachments }
-        : {}),
-    }, { idempotencyKey: newIdempotencyKey() });
-  } catch (err) {
-    if (!onRefused) throw err;
-    onRefused(targetUser, err);
-    return false;
-  }
-  return true;
-}
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
   readonly isStopping: boolean;
@@ -318,7 +255,6 @@ export function ChatView(props: {
 
   const storeConnection = useConnectionState(effectiveStore);
   const storeSessions = useSessionList(effectiveStore);
-  const storeProjects = useProjectList(effectiveStore);
   const storeDrivers = useDriverState(effectiveStore);
   const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
@@ -343,7 +279,6 @@ export function ChatView(props: {
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
-  const projects = stateProp ? stateProp.projects : storeProjects;
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
@@ -389,7 +324,7 @@ export function ChatView(props: {
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments, edited, setEdited, endEdited } = draft;
   const isSending = draft.sending.length > 0;
   useEffect(() => {
-    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued }, shownMessage);
   }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
@@ -451,7 +386,7 @@ export function ChatView(props: {
     bargeInSpeech,
     speakMessage,
   } = useChatVoice({ client, connection, setComposer, onNotify });
-  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive);
+  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive || branchActionInFlightRef.current || retryingTurnRef.current);
 
   useEffect(() => {
     const onToggle = (ev: Event): void => {
@@ -1207,82 +1142,43 @@ export function ChatView(props: {
     }
   };
 
-  /** A message that was to go out again and was refused stands in the box of its chat, where the reason is told too. */
-  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
-    // Once this page was left, the reason is inside
-    const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
-    putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
-      text: content,
-      files: attachments,
-      failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
-      sentAt,
-    });
-  };
+  /**
+   * Sends a message in the place of an earlier one, whose files go along. The service does all of it in one call. So whatever
+   * ends meanwhile, the page or the connection, the message is not lost between two.
+   */
+  const resend = (
+    { id: messageId, content }: Pick<MessageRecord, 'id' | 'content'>, inCopy: boolean, idempotencyKey = newIdempotencyKey(),
+  ): Promise<{ readonly session?: SessionRecord }> =>
+    callWithStepUp<{ readonly session?: SessionRecord }>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
+      .catch((err: unknown) => {
+        throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
+      });
 
-  const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
+  /** @param change what the message was changed to; without it the message goes out as it was, for another reply */
+  const resendInBranch = async (message: MessageRecord, change?: Edited): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    const editedId = list[msgIndex]?.id;
-    if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
-    // A reply that is asked for again sends the message as it was
-    const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
-    if (change?.isBusy) return;
+    if (!reqClient || !reqSessionId || branchActionInFlightRef.current || change?.isBusy) return;
     const reqHostGen = hostGenRef.current;
     const reqBranchGen = ++branchActionGenRef.current;
     const sentAt = performance.now();
-    /** Sent there, or in its message box. */
-    let isInBranch = false;
+    // When the page ends before the answer, the same change is sent once all the same
+    const sent = change && { ...change, key: change.key ?? newIdempotencyKey() };
     let isSent = false;
-    if (change) setEdited(editedId, { ...change, isBusy: true });
+    if (sent) setEdited(message.id, { ...sent, isBusy: true });
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
-      if (!known) return;
-      const original = known.find((m) => m.id === editedId);
-      const attachments = original && (await withItsFiles(reqClient, original)).attachments;
-      const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
-      const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
-      let targetBranch: SessionRecord;
-      if (prevMsg) {
-        // Non-destructive branch fork up to the message BEFORE the edited turn, preserving original branch history
-        targetBranch = await callWithStepUp<SessionRecord>('session.fork', {
-          sessionId: reqSessionId,
-          upToMessageId: prevMsg.id,
-          title: `${activeSession?.title ?? 'Chat'} (branch)`,
-        }, { idempotencyKey: newIdempotencyKey() });
-      } else {
-        // First message (index 0): create a sibling branch linked via parentSessionId so Branch Switcher & Compare see it
-        targetBranch = await callWithStepUp<SessionRecord>('session.create', {
-          projectId: activeSession?.projectId ?? projects[0]?.id ?? 'default',
-          parentSessionId: rootParentId,
-          title: `${activeSession?.title ?? 'Chat'} (branch)`,
-          driverId: activeSession?.driverId ?? defaultDriver,
-          ...(activeSession?.model ? { model: activeSession.model } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-      }
-      // Another chat that was opened meanwhile stays open. The message goes out in its own.
-      if (
-        !unmountedRef.current
-        && activeClientRef.current === reqClient
-        && hostGenRef.current === reqHostGen
-        && activeSessionIdRef.current === reqSessionId
-      ) {
-        onSelectSession(targetBranch.id, { freshlyCreated: true });
-      }
-      try {
-        await callWithStepUp('turn.send', {
-          sessionId: targetBranch.id,
-          content: newText.trim(),
-          ...(attachments?.length ? { attachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        isSent = true;
-      } catch (err) {
-        putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
-      }
-      isInBranch = true;
-      if (change) endEdited(editedId);
-      if (!isSent || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      const { session: branch } = await resend(
+        sent ? { id: message.id, content: withOtherText(message.content, sent.text.trim()) } : message,
+        true,
+        sent?.key,
+      );
+      isSent = true;
+      if (sent) endEdited(message.id, sent.text);
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      // Another chat that was opened meanwhile stays open
+      if (branch && activeSessionIdRef.current === reqSessionId) onSelectSession(branch.id, { freshlyCreated: true });
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
@@ -1294,7 +1190,7 @@ export function ChatView(props: {
         notifyRpcErr(err);
       }
     } finally {
-      if (change && !isInBranch && !hasSignedOutSince(sentAt)) setEdited(editedId, change);
+      if (sent && !isSent && !hasSignedOutSince(sentAt)) setEdited(message.id, sent);
       if (branchActionGenRef.current === reqBranchGen) {
         branchActionInFlightRef.current = false;
         if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
@@ -1304,17 +1200,21 @@ export function ChatView(props: {
     }
   };
 
+  const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
+    const message = messages[msgIndex];
+    const change = message && edited[message.id];
+    if (message && change?.text === newText && newText.trim()) await resendInBranch(message, change);
+  };
+
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId || branchActionInFlightRef.current) return;
     const replyId = messages[assistantIndex]?.id;
-    /** The user's message before the reply, or -1. */
-    const promptBefore = (list: readonly MessageRecord[]): number =>
-      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLastIndex((m) => m.role === 'user' && !m.ownTurn);
-    const known = await history.messagesWith((loaded) => promptBefore(loaded) !== -1);
-    if (!known || activeSessionIdRef.current !== activeSessionId) return;
-    const userIdx = promptBefore(known);
-    if (userIdx === -1) return;
-    await handleEditAndResend(userIdx, known[userIdx]!.content, known);
+    /** The user's message before the reply. */
+    const promptBefore = (list: readonly MessageRecord[]): MessageRecord | undefined =>
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast((m) => m.role === 'user' && !m.ownTurn);
+    const known = await history.messagesWith((loaded) => promptBefore(loaded) !== undefined);
+    const prompt = known && promptBefore(known);
+    if (prompt && activeSessionIdRef.current === activeSessionId) await resendInBranch(prompt);
   };
 
   const handleRetryFailedTurn = async (): Promise<void> => {
@@ -1323,7 +1223,6 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || retryingTurnRef.current) return;
     const reqHostGen = hostGenRef.current;
     const reqRetryGen = ++retryGenRef.current;
-    const sentAt = performance.now();
     retryingTurnRef.current = true;
     setRetryingTurn(true);
     const isSameHost = (): boolean =>
@@ -1334,22 +1233,14 @@ export function ChatView(props: {
       && isSameHost()
       && activeSessionIdRef.current === reqSessionId;
     try {
-      // Without the message before the one to send again, the whole session would be cleared.
-      const known = await history.messagesWith((loaded) => loaded.findLastIndex((m) => m.role === 'user') > 0);
-      if (!known) return;
-      const prompt = known.findLast((m) => m.role === 'user');
-      const whole = prompt && await withItsFiles(reqClient, prompt);
-      const retried = await retryFailedTurn({
-        client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
-        sessionId: reqSessionId,
-        messages: known.map((m) => (whole && m === prompt ? whole : m)),
-        shouldContinue: isStillActiveSession,
-        shouldContinueAfterRewind: isSameHost,
-        onRefused: (message, err) => putBack(reqSessionId, message, sentAt, err),
-      });
-      if (retried && isStillActiveSession()) {
+      const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
+      const prompt = known?.findLast((m) => m.role === 'user');
+      // The user did not write what stands for a turn the program began by itself.
+      if (!prompt || prompt.ownTurn || !isStillActiveSession()) return;
+      await resend(prompt, false);
+      if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
-      } else if (retried && !unmountedRef.current && isSameHost()) {
+      } else if (!unmountedRef.current && isSameHost()) {
         onNotify('Trying it again in the other chat…', 'info');
       }
     } catch (err) {
@@ -1481,10 +1372,11 @@ export function ChatView(props: {
   const handleToggleTool = useCallback((callId: string) => {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
-  const handleStartEditMsg = useCallback(({ id, content, createdAt }: MessageRecord) => {
+  const handleStartEditMsg = useCallback((message: MessageRecord) => {
+    const { id, createdAt } = message;
     // With what it was changed to while it was still in the queue
     const inQueue = editedRef.current[id];
-    setEdited(id, { ...(inQueue ?? { text: content, isUntouched: true }), isQueued: false, createdAt });
+    setEdited(id, { ...(inQueue ?? { text: shownMessage(message), isUntouched: true }), isQueued: false, createdAt });
   }, [setEdited]);
   const handleChangeEditingText = useCallback(({ id, createdAt }: MessageRecord, text: string) => {
     setEdited(id, { text, isQueued: false, createdAt });
@@ -1991,7 +1883,7 @@ export function ChatView(props: {
                 await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
-                  content: changed.trim(),
+                  content: withOtherText(item.content, changed.trim()),
                 });
                 endEdited(item.id, changed);
               } catch (err) {
@@ -2041,7 +1933,7 @@ export function ChatView(props: {
                         className="gv-btn"
                         onClick={() => {
                           pressedEditRef.current = item.id;
-                          setEdited(item.id, { text: item.content, isQueued: true, createdAt: item.createdAt, isUntouched: true });
+                          setEdited(item.id, { text: shownMessage(item), isQueued: true, createdAt: item.createdAt, isUntouched: true });
                         }}
                       >
                         Edit
@@ -2127,7 +2019,7 @@ export function ChatView(props: {
 
           {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
             <Suspense fallback={null}>
-              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} />
+              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
           )}
 

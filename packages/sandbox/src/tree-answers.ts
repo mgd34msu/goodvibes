@@ -111,7 +111,9 @@ sub is_same_place {
 # Whether its files are where it says, and the command can't change them.
 sub is_of_another {
   my ($t) = @_;
-  return 0 if $t->{made};
+  # What it says could be in its own folder.
+  return 0 if $t->{made} || $t->{is_asked};
+  local $t->{is_asked} = 1;
   my $path = place_in_text($t) // return 0;
   return leads_to($path) eq $t->{number} && !may_change($path);
 }
@@ -265,11 +267,14 @@ sub make_tree {
   my $was = umask umask_of();
   my $made = mkdir $path, $mode & 07777;
   my $error = $made ? 0 : $! + 0;
-  if ($made && !write_new("$path/commondir", "../..\n")) {
+  # Another command can put a link in its place right away.
+  my $open = $made ? open_exactly_in(tree_at($f), $id) : -1;
+  if ($made && ($open < 0 || !write_new("/proc/self/fd/$open/commondir", "../..\n"))) {
     $error = $! + 0;
-    unlink "$path/commondir";
+    unlink "/proc/self/fd/$open/commondir" if $open >= 0;
     rmdir $path;
   }
+  syscall($n{close}, $open) if $open >= 0;
   umask $was;
   return $error if $error;
   my $t = tree_in($f, $id);
@@ -287,10 +292,10 @@ sub remove_in_tree {
     if (!$t) { lstat $path or return 2; return 20 if $is_folder; return unlink($path) ? 0 : $! + 0 }
     return 21 unless $is_folder;
     return 1 if is_kept($t);
-    opendir my $all, $path or return $! + 0;
+    opendir my $all, tree_at($t) or return $! + 0;
     my @names = grep { $_ ne '.' && $_ ne '..' } readdir $all;
     return 39 if grep { !$t->{gone}{$_} } @names;
-    unlink "$path/$_" for @names;
+    unlink tree_at($t) . "/$_" for @names;
     return rmdir($path) ? 0 : $! + 0;
   }
   my $t = $f->{inside} || $f;
@@ -414,9 +419,15 @@ const isSamePlace = (path, other) => {
   return Boolean(s && o && isSame(s, o));
 };
 const isOfAnother = (t) => {
-  if (t.made) return false;
-  const path = placeInText(t);
-  return path !== null && leadsTo(path) === t.key && !mayChange(path);
+  // What it says could be in its own folder.
+  if (t.made || t.isAsked) return false;
+  t.isAsked = true;
+  try {
+    const path = placeInText(t);
+    return path !== null && leadsTo(path) === t.key && !mayChange(path);
+  } finally {
+    t.isAsked = false;
+  }
 };
 const isKept = (t) => {
   if (!isOfAnother(t)) return false;
@@ -536,10 +547,14 @@ const makeTree = (f, id, mode) => {
   const was = call("umask", umaskOf());
   let result = does("mkdir", path, mode & 0o7777) ? 0 : error;
   if (!result) {
-    const open = call("open", path + "/commondir", 0o301, 0o666);
+    // Another command can put a link in its place right away.
+    const own = openExactlyIn(treeAt(f), id);
+    const file = "/proc/self/fd/" + own + "/commondir";
+    const open = own < 0 ? -1 : call("open", file, 0o301, 0o666);
     if (open < 0 || call("write", open, Buffer.from("../..\n"), 6) !== 6) result = error;
     if (open >= 0) call("close", open);
-    if (result) { call("unlink", path + "/commondir"); call("rmdir", path); }
+    if (result) { if (own >= 0) call("unlink", file); call("rmdir", path); }
+    if (own >= 0) call("close", own);
   }
   call("umask", was);
   const t = result ? null : treeIn(f, id);
@@ -555,9 +570,9 @@ const removeInTree = (f, name, isFolder) => {
     if (!t) return lstat(path) ? (isFolder ? 20 : does("unlink", path) ? 0 : error) : 2;
     if (!isFolder) return 21;
     if (isKept(t)) return 1;
-    const names = namesIn(path);
+    const names = namesIn(treeAt(t));
     if (!names.every((one) => t.gone.has(one))) return 39;
-    for (const one of names) call("unlink", path + "/" + one);
+    for (const one of names) call("unlink", treeAt(t) + "/" + one);
     return does("rmdir", path) ? 0 : error;
   }
   if (!(name.endsWith(".lock") || name === "locked") && isKept(f.inside ?? f)) return 1;

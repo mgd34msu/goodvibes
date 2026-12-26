@@ -60,7 +60,8 @@ describe('new files of a command whose folder is the home folder', () => {
     expect([text('new/report.txt'), text('a'), text('taken.txt')]).toEqual(['report', 'a', 'mineb']);
     expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
 
-    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x']) {
+    writeFileSync(join(home, '.gitconfig'), '[core]\n\thooksPath = ~/.my-hooks\n');
+    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x', '.xprofile', 'go/bin/x', '.my-hooks/pre-commit', '.claude/settings.json']) {
       const evil = await inSession(`mkdir -p "$(dirname ~/${path})" && echo evil > ~/${path}`, 'one');
       expect([path, evil.exitCode === 0, existsSync(join(home, path))]).toEqual([path, false, false]);
     }
@@ -134,6 +135,34 @@ describe('new files of a command whose folder is the home folder', () => {
     writeFileSync(join(project, 'stop'), '');
     expect([(await running).stdout, changed]).toEqual(['', []]);
     expect(readdirSync(project).sort()).toEqual(['.git', 'keys', 'made', 'made.txt', 'npmrc', 'stop']);
+  });
+
+  test('a link to a protected folder that comes in the place of a Git folder meanwhile leads a command nowhere', async () => {
+    const bwrap = detectBubblewrapPath();
+    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
+    const git = join(home, 'project', '.git');
+    mkdirSync(join(home, 'project', 'part'));
+    Bun.spawnSync(['git', '-C', join(home, 'project'), 'init', '-q', '--template=']);
+    for (const folder of ['refs', 'objects', 'worktrees/other']) mkdirSync(join(home, '.ssh', folder), { recursive: true });
+    const closed = (): string => readdirSync(join(home, '.ssh'), { recursive: true }).sort().join();
+    const before = closed();
+    const command = [
+      'echo -n > ready', 'until [ -e go ]; do :; done', 'echo evil > "$0/authorized_keys"', 'mkdir "$0/more" "$0/worktrees/more"',
+      'cat "$0/id"', 'ln "$0/id" linked', 'mv "$0/id" "$0/other"', 'rm -f "$0/id" "$0/other"', 'rmdir "$0/worktrees/other"',
+    ].join('; ');
+    let hasEnded = false;
+    const running = runContained(['sh', '-c', command, git], {
+      cwd: join(home, 'project', 'part'), useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
+    }).finally(() => { hasEnded = true; });
+    while (!hasEnded && !existsSync(join(home, 'project', 'part', 'ready'))) await next();
+    renameSync(git, `${git}.away`);
+    // A whole path would lead nowhere where the helper of the sandbox is.
+    symlinkSync('../.ssh', git);
+    writeFileSync(join(home, 'project', 'part', 'go'), '');
+    const { stdout } = await running;
+    expect([stdout, closed(), text('.ssh/id')]).toEqual(['', before, 'key']);
+    expect(existsSync(join(home, 'project', 'part', 'linked'))).toBe(false);
   });
 
   test('files left behind by a crash are put in their place at the next start', () => {

@@ -59,18 +59,27 @@ const env = new Map(environment().map((one) => { const cut = one.indexOf("="); r
 env.delete("BUN_BE_BUN");
 // Back to the folder that the shell above has kept.
 if (!does("chdir", "/proc/self/fd/9") && !does("chdir", env.get("PWD") ?? "")) failed(env.get("PWD") ?? "cwd", true);
-for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
+const readLines = (text) => text.split("\n").filter((line) => line.includes(" ")).map((line) => {
   const cut = line.indexOf(" ");
-  if (cut < 0) continue;
-  const [kind, value] = [line.slice(0, cut), plain(line.slice(cut + 1))];
-  if (kind === "never") held.at(-1).never.set(value, true);
-  else if (kind === "later") held.at(-1).never.set(value, "later");
-  else if (kind === "unread") held.at(-1).isUnread = true;
-  else if (kind === "settings") held.at(-1).copy = { path: value, never: new Map(), isCopy: true };
-  else if (kind === "project") held.at(-1).isInProject = true;
-  else if (kind === "trees") Object.assign(held.at(-1), { inTrees: true, trees: value });
+  return [line.slice(0, cut), plain(line.slice(cut + 1))];
+});
+// What the list or GoodVibes says about a folder to look after: a new one, or something about the last one.
+const noteHeld = (kind, value) => {
+  const f = held.at(-1);
+  if (kind === "never") f.never.set(value, true);
+  else if (kind === "later") f.never.set(value, "later");
+  else if (kind === "unread") f.isUnread = true;
+  else if (kind === "settings") f.copy = { path: value, never: new Map(), isCopy: true };
+  else if (kind === "project") f.isInProject = true;
+  else if (kind === "trees") Object.assign(f, { inTrees: true, trees: value });
+  else if (kind === "asks") f.asks = value;
   else if (kind === "held") held.push({ path: value, never: new Map() });
-  else if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
+  else return false;
+  return true;
+};
+for (const [kind, value] of readLines(rest.slice(0, Number(count)).join(""))) {
+  if (noteHeld(kind, value)) continue;
+  if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
   else if (kind === "above") outer.push([value, ""]);
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
@@ -388,6 +397,10 @@ const lookAfter = (open, f) => {
   known.set(folderKey(s), f);
   folderAt.set(readlink("/proc/self/fd/" + open), f);
 };
+const beginHeld = (f) => {
+  lookAfter(openExactly(f.path), f);
+  if (f.copy && (f.copy.open = openExactly(f.copy.path)) < 0) f.copy = undefined;
+};
 // A folder that is looked after may have got another path.
 const lookWhere = () => { folderAt = new Map([...known.values()].map((f) => [readlink("/proc/self/fd/" + f.open), f])); };
 // Whether something came after the command had begun. Not every disk says when.
@@ -401,19 +414,43 @@ const adopt = (path, changed) => {
     above = above.slice(0, cut);
     const f = folderAt.get(above);
     if (!f) continue;
+    if (f.module && !f.isNew && !isInPlace(f)) { forgetModule(f.module); return adopt(path, changed); }
     if (!f.isNew) {
       const name = top.slice(cut + 1);
-      const its = f.never.has(name) ? null : idOf(top);
+      if (f.never.has(name)) return changed && f.asks !== undefined && name === "modules" ? adoptModule(f, path, changed) : undefined;
+      const its = idOf(top);
       if (!its || given.has(its.id)) return;
       if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (changed) tellTaken(f, name, changed); return; }
       if (f.inTrees) return adoptInTrees(f, path);
-      if (!isNew(its)) return;
+      if (!f.module && !isNew(its)) return;
     }
-    lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
+    lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true, module: f.module });
     return folderAt.get(path);
   }
 };
-const openIn = (dir, name) => call("openat2", Number(dir.slice(14)), name, new BigUint64Array([BigInt(0x280000 | n.nofollow), 0n, 4n]), 24);
+// The submodules of a repository. There can be thousands of them, so GoodVibes says what is closed in one when the command first
+// changes something there. The command has no rights to anything in it, so all of it is looked after from then on.
+const adoptModule = (f, path, changed) => {
+  const count = held.length;
+  for (const line of readLines(ask(f.asks, path))) noteHeld(...line);
+  const its = held.slice(count);
+  const m = its[0];
+  if (!m) return;
+  for (const one of its) { Object.assign(one, { module: m, isUnread: f.isUnread }); beginHeld(one); }
+  m.asks = f.asks;
+  if (m.open === undefined) { forgetModule(m); return; }
+  return folderAt.get(path) ?? adopt(path, changed);
+};
+const isInPlace = (f) => {
+  const [is, was] = [lstat(f.path), stat("/proc/self/fd/" + f.open)];
+  return Boolean(is && was && isSame(is, was));
+};
+// Another program has replaced it. What is known about its worktrees still needs the old ones, so they stay open.
+const forgetModule = (m) => {
+  for (const [key, f] of known) if (f.module === m) known.delete(key);
+  held.splice(0, held.length, ...held.filter(({ module }) => module !== m));
+  lookWhere();
+};
 ${BUN_TREES}
 // A folder somewhere in the one of a worktree, or that one itself.
 const adoptInTrees = (f, path) => {
@@ -427,7 +464,7 @@ const adoptInTrees = (f, path) => {
 const treeAt = (t) => "/proc/self/fd/" + t.open;
 const treePath = (t) => readlink(treeAt(t)) ?? "";
 const beginTree = (t) => {
-  const open = openIn(treeAt(t.above), t.tree);
+  const open = openExactlyIn(treeAt(t.above), t.tree);
   lookAfter(open, t);
   return open >= 0;
 };
@@ -503,7 +540,8 @@ const copyOf = ({ copy }) => {
 const settingsAt = (open, isChanged) => {
   const real = readlink("/proc/self/fd/" + open) ?? "";
   if (!isChanged && covered.has(real)) return cover;
-  const f = real.endsWith("/config") ? folderAt.get(real.slice(0, -7)) : undefined;
+  const folder = real.endsWith("/config") ? real.slice(0, -7) : undefined;
+  const f = folder && (folderAt.get(folder) ?? (isChanged ? adopt(folder, real) : undefined));
   return f?.copy && (isChanged || f.copy.isUsed) ? copyOf(f).dir + "/config" : null;
 };
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
@@ -753,7 +791,7 @@ const isOfWorktree = (path) => {
   const to = path.endsWith("/.git") ? /^gitdir: ([^\n]+)\n?$/.exec(smallText(path) ?? "")?.[1] : undefined;
   const dir = to === undefined ? null : openFolder(to.startsWith("/") ? to : path.slice(0, -4) + to);
   const [, above, id] = /^(.*)\/([^/]+)$/s.exec(dir ? readlink(dir) ?? "" : "") ?? [];
-  const f = above === undefined ? undefined : folderAt.get(above);
+  const f = above === undefined ? undefined : folderAt.get(above) ?? (/\/modules\/.*\/worktrees$/s.test(above) ? adopt(above, above) : undefined);
   return f?.trees !== undefined && wholePath(f, id, smallText(above + "/" + id + "/gitdir")) === path;
 };
 // The command can make terminals, as tmux does. It gets no rights to all that there are, so its own ones are opened here.
@@ -895,7 +933,7 @@ const makeFolder = (folder, at, mode) => {
   if (taken !== undefined) return taken;
   if (!withUmask(umask, () => does("mkdir", path, mode & 0o7777))) return error;
   // The command has no rights there, so what it makes in it is made here too.
-  const open = openIn(dir, name);
+  const open = openExactlyIn(dir, name);
   if (open < 0) return 0;
   if (f.own) claim(f, name, idOf(open).id);
   lookAfter(open, next ?? { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
@@ -1129,6 +1167,7 @@ const hasName = (name) => {
 };
 // Whether the command has all rights to what is at this path, or, without isChanged, may read it. With isQuiet, nobody asked.
 const mayUse = (whole, isChanged, isQuiet = false) => {
+  if (isChanged && held.some(({ asks, path }) => asks !== undefined && whole.startsWith(path + "/modules/"))) adopt(whole.slice(0, whole.lastIndexOf("/")), whole);
   for (let [path, cut] = [whole, 0]; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
     const [above, name, s] = [path.slice(0, cut), path.slice(cut + 1), stat(path)];
     const kind = s ? onList(s) : undefined;
@@ -1136,7 +1175,7 @@ const mayUse = (whole, isChanged, isQuiet = false) => {
     const f = folderAt.get(above);
     if (!f) continue;
     if (f.never.has(name)) return false;
-    if (f.trees !== undefined) {
+    if (f.inTrees) {
       const at = whole.lastIndexOf("/");
       const t = folderAt.get(whole.slice(0, at)) ?? adopt(whole.slice(0, at));
       return Boolean(t && !t.never.has(whole.slice(at + 1)) && !noMoreThere(t));
@@ -1211,10 +1250,7 @@ const hasSignal = (who) => {
     call("prlimit64", 0, 7, 0, most);
     most[0] = most[1];
     call("prlimit64", 0, 7, most, 0);
-    for (const f of held) {
-      lookAfter(openExactly(f.path), f);
-      if (f.copy && (f.copy.open = openExactly(f.copy.path)) < 0) f.copy = undefined;
-    }
+    held.forEach((f) => beginHeld(f));
     for (const [path, instead] of outer) { const s = stat(path); if (s) folders.set(folderKey(s), instead); }
     // Where nothing is looked after, a path needs no second look.
     const seen = [...held.map(({ path }) => path), ...outer.map(([path]) => path)];

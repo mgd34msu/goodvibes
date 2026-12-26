@@ -2,19 +2,19 @@
  * Writing a mail in the terminal: a new one, an answer, or a draft that is gone on with. What is filled in is kept
  * until the mail is sent, saved as a draft or discarded, so that Esc leads back to the mails without losing it.
  */
-import { join } from 'node:path';
 import {
   deleteDraft, filesOfMail, mailSenders, saveDraft, senderOfAccount, sendMail,
   type GoodVibesClient, type MailAccounts, type MailDraft, type MailFile, type MailHandedIn, type MailSender, type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { FilesOfMails, type MailInWork } from '@goodvibes/client-runtime/mail-files';
 import { fileSizeText } from '@goodvibes/contracts';
+import { FilePicker } from './file-picker.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import { collapseHome } from './splash.ts';
 import { sessionFolderHere, type TuiSessionState } from './tui-state.ts';
-import { asTyped, closeFiles, droppedFiles, entriesLike, entriesOf, openFiles, typedPlace, type FolderEntry } from './typed-file.ts';
+import { closeFiles, openFiles } from './typed-file.ts';
+import { mailKey } from './unsent-mails.ts';
 
 type Page = { readonly at: 'mail' | 'from' | 'add-file' };
 type Row = PagesRow<unknown>;
@@ -48,8 +48,10 @@ function unsentOf(tui: TuiSessionState): Unsent {
   return unsent;
 }
 
-/** By the machine they are written on and what they belong to. */
-const keptAs = (tui: TuiSessionState, id: string): string => `${tui.deps.getActiveHostSummary?.()?.id ?? ''} ${id}`;
+const computerOf = (tui: TuiSessionState): string => tui.deps.getActiveHostSummary?.()?.id ?? '';
+
+/** An older service doesn't say who it is. It goes by the computer it is reached as. */
+const keptAs = (tui: TuiSessionState, id: string): string => mailKey(tui.client.getState().serviceId ?? computerOf(tui), id);
 
 function inWorkOf(tui: TuiSessionState, id: string): MailInWork {
   const key = keptAs(tui, id);
@@ -67,6 +69,8 @@ export const unsentMail = (tui: TuiSessionState, id: string): UnsentMail | undef
 export async function keepTypedMails(tui: TuiSessionState, tell: (text: string) => void): Promise<void> {
   const { onTheWay, beingDeleted, files } = unsentOf(tui);
   tui.unsentMails.takeOver();
+  const { serviceId } = tui.client.getState();
+  if (serviceId !== undefined) tui.unsentMails.goOnAs(serviceId, computerOf(tui));
   const start = keptAs(tui, '');
   const typed = tui.unsentMails.keys()
     .filter((key) => key.startsWith(start) && key !== keptAs(tui, NEW_MAIL) && !onTheWay.has(key) && !beingDeleted.has(key))
@@ -94,8 +98,12 @@ class MailFormScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
   private shownText: { readonly text: string } | undefined;
   private senders: readonly MailSender[] | undefined;
-  /** The folder a file is chosen in. Its entries come a moment later. */
-  private listed: { readonly folder: string; readonly entries?: readonly FolderEntry[]; readonly problem?: string } | undefined;
+  private readonly picker = new FilePicker({
+    screen: this.screen,
+    from: () => sessionFolderHere(this.tui),
+    show: () => { if (!this.isOver()) this.renderNow(); },
+    take: (paths) => this.addFiles(paths),
+  });
   private readonly inWork: MailInWork;
   private readonly unsent: Unsent;
   /** The part of the mail that the open input line is for, and what was last typed there without Enter. */
@@ -217,24 +225,12 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   private chooseFile(): void {
-    this.listed = undefined;
     this.open({ at: 'add-file' });
-    this.look();
+    this.picker.begin();
   }
 
-  /** Lists the folder that the typed path leads into. */
   private look(): void {
-    if (this.page.at !== 'add-file') return;
-    const { folder } = typedPlace(this.screen.search, sessionFolderHere(this.tui));
-    if (folder === this.listed?.folder) return;
-    const asked = { folder };
-    this.listed = asked;
-    const show = (found: { readonly entries: readonly FolderEntry[] } | { readonly problem: string }): void => {
-      if (this.listed !== asked) return;
-      this.listed = { ...asked, ...found };
-      if (!this.isOver()) this.renderNow();
-    };
-    void entriesOf(folder).then((entries) => show({ entries }), (err: unknown) => show({ problem: err instanceof Error ? err.message : String(err) }));
+    if (this.page.at === 'add-file') this.picker.look();
   }
 
   /** What stands in an input line is part of the mail only with Enter. It is written down all the same, for when the app ends before that. */
@@ -253,10 +249,7 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   override type(text: string): void {
-    const dropped = this.page.at === 'add-file' ? droppedFiles(text) : [];
-    if (dropped.length > 1) return this.addFiles(dropped);
-    // A whole path does not go on with the one that is typed already
-    if (dropped.length === 1) this.screen.search = '';
+    if (this.page.at === 'add-file' && this.picker.drop(text)) return;
     super.type(text);
     this.look();
     this.noteTyped();
@@ -266,12 +259,6 @@ class MailFormScreen extends PagesScreen<Page> {
     super.escape();
     this.look();
     this.noteTyped();
-  }
-
-  private goInto(folder: string): void {
-    this.screen.search = asTyped(folder);
-    this.screen.selectedIndex = 0;
-    this.renderNow();
   }
 
   private addFiles(paths: readonly string[]): void {
@@ -296,7 +283,7 @@ class MailFormScreen extends PagesScreen<Page> {
   protected view(page: Page): View {
     if (page.at === 'from') return this.fromView();
     if (this.unsent.onTheWay.has(this.key)) return { title: this.title, lines: [{ text: 'On its way…' }], rows: [] };
-    if (page.at === 'add-file') return this.addFileView();
+    if (page.at === 'add-file') return this.picker.view('Add a file');
     return this.mailView();
   }
 
@@ -357,27 +344,6 @@ class MailFormScreen extends PagesScreen<Page> {
         { id: 'discard', label: mail.draftId ? 'Discard the changes' : 'Discard', isDanger: true, decides: true, run: () => this.discard() },
       ],
       written,
-    };
-  }
-
-  private addFileView(): View {
-    const { search } = this.screen;
-    const { folder, start } = typedPlace(search, sessionFolderHere(this.tui));
-    const { entries, problem } = this.listed ?? {};
-    const found = entriesLike(entries ?? [], start);
-    return {
-      title: 'Add a file',
-      lines: [
-        { text: `From ${collapseHome(folder)}. Type the path of another file or folder, such as ~/Downloads/, or drop files here.` },
-        ...(problem ? [{ text: problem, isWarning: true }] : []),
-        ...(entries && found.length === 0 ? [{ text: start ? `Nothing there begins with "${start}".` : 'There is nothing in this folder.' }] : []),
-      ],
-      search,
-      rows: found.map(({ name, isFolder }) => ({
-        id: name,
-        label: isFolder ? `${name}/` : name,
-        run: () => (isFolder ? this.goInto(join(folder, name)) : this.addFiles([join(folder, name)])),
-      })),
     };
   }
 

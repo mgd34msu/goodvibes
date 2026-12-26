@@ -38,6 +38,7 @@ import {
   normalizePanelRenderOutput,
   normalizePanelSlot,
   normalizePluginCommandName,
+  pluginIsEnding,
   timeLimit,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
@@ -943,7 +944,7 @@ export async function loadLimitedPluginInSandbox(
       if (unregistered) {
         throw new Error(`Panel "${id}" has been unregistered`);
       }
-      const raw = await vm.callVmFunction(retained, [w, h]);
+      const raw = await vm.callVmFunction(retained, [w, h], true);
       return normalizePanelRenderOutput(raw);
     };
     const panel: BridgedPluginPanel = {
@@ -966,6 +967,7 @@ export async function loadLimitedPluginInSandbox(
               return vm.callVmFunction(
                 retainedOnAction,
                 payload === undefined ? [actionId] : [actionId, payload],
+                true,
               );
             },
           }
@@ -1073,15 +1075,13 @@ export async function loadLimitedPluginInSandbox(
     emitEvent: async (eventName, payload) => {
       await dispatchLocalEvent(eventName, payload);
     },
+    hasDeactivate: deactivateHandle !== undefined,
     deactivate: async () => {
-      vm.ended.abort(new Error(`Plugin "${options.pluginId}" is unloaded.`));
-      if (deactivateHandle && !vm.isDisposed()) {
-        try {
-          await vm.callVmFunction(deactivateHandle, []);
-        } finally {
-          vm.dispose();
-        }
-      } else {
+      if (vm.isDisposed()) return;
+      vm.leaving.abort(pluginIsEnding(options.pluginId));
+      try {
+        if (deactivateHandle) await vm.callVmFunction(deactivateHandle, []);
+      } finally {
         vm.dispose();
       }
     },

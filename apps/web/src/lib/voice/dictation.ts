@@ -10,8 +10,9 @@ import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
 import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
-import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { ONE_CHANNEL, microphoneProblem, onAndroid } from './microphone-problem.ts';
 import { SentRecording, callUntilAnswered, canRecord, recordInto, untilConnected } from './recording.ts';
+import type { SpokenCommand } from './wake-runtime.ts';
 
 export interface DictationTask {
   readonly client: GoodVibesClient | null;
@@ -230,9 +231,8 @@ const EMPTY_STARTS = 5;
 const withRecognition: Way = async (task) => {
   const found: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
   if (typeof found !== 'function') return false;
-  const isAndroid = /Android/.test(navigator.userAgent);
-  // On Android a recognition ends at each pause, and what is said until the next one has begun is lost
-  if (isAndroid && await canWriteDown(task.client)) return isStopped(task);
+  const isAndroid = onAndroid();
+  if (await isBetterRecorded(task.client)) return isStopped(task);
   if (isStopped(task)) return true;
   return await new Promise<boolean>((resolve) => {
     let emptyStarts = 0;
@@ -329,13 +329,29 @@ const withRecognition: Way = async (task) => {
   });
 };
 
-async function canWriteDown(client: GoodVibesClient | null): Promise<boolean> {
+/** Whether the recognition of this browser would miss some of what is said, and a speech service can write it down. */
+export async function isBetterRecorded(client: GoodVibesClient | null): Promise<boolean> {
+  if (!onAndroid()) return false;
   try {
     const answer = await client?.call<{ readonly providers: readonly { readonly supportsStt: boolean; readonly available: boolean }[] }>('voice.providers', {});
     return answer?.providers.some(({ supportsStt, available }) => supportsStt && available) ?? false;
   } catch {
     return false;
   }
+}
+
+/** A command after the wake phrase that the recognition of the browser hears itself. */
+export function heardCommand({ done, stop, onStart, onEnd, onText, onNotice }: Omit<DictationTask, 'client'> & { readonly done: () => void }): SpokenCommand {
+  onStart();
+  return {
+    stop,
+    onText,
+    onEnd: (isHeard) => {
+      onEnd();
+      done();
+      onNotice(isHeard ? WRITTEN_DOWN : NOTHING_HEARD, isHeard ? 'success' : 'info');
+    },
+  };
 }
 
 /** This browser records, and the service writes it down. Also for a command after the wake phrase, which ends with a silence. */

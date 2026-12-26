@@ -15,8 +15,8 @@ import {
 } from '@goodvibes/contracts';
 import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { redactExportText } from '@goodvibes/redaction';
-import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { redactExportInSteps } from '@goodvibes/redaction';
+import { assertWithinWorkspace, doInSteps } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs, validateMcpResourceUri } from '@goodvibes/tools-core';
 import {
   assertPrincipalCanAccessSession,
@@ -491,8 +491,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     riskClass: 'read',
     description: 'The agents on the public list of ACP, and how each would be started',
     inputSchema: z.object({}).optional(),
-    handler: async (): Promise<{ readonly agents: readonly PublicAgent[] }> => {
-      const { accepted, rejected } = await requireExecution().acpRegistry.fetchRegistryManifest(PUBLIC_AGENTS_URL, { registerAccepted: false });
+    handler: async (_p, call): Promise<{ readonly agents: readonly PublicAgent[] }> => {
+      const { accepted, rejected } = await requireExecution().acpRegistry.fetchRegistryManifest(PUBLIC_AGENTS_URL, {
+        registerAccepted: false,
+        signal: call?.signal,
+      });
       return {
         agents: [
           ...accepted.map(({ id, displayName, description, binary, args }) => ({
@@ -525,11 +528,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       registryUrl: z.string().url().optional(),
       agentId: z.string().trim().min(1).max(64).optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const execution = requireExecution();
       if (p.registryUrl) {
         const fetched = await execution.acpRegistry.fetchRegistryManifest(p.registryUrl, {
           registerAccepted: false,
+          signal: call?.signal,
         });
         const targetId = p.agentId?.trim().toLowerCase();
         const selected = targetId
@@ -735,14 +739,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         client: resourcesOf(daemon, p.serverName, signal),
         uri: effectiveUri,
         allowedSchemes: [scheme],
-        ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
+        ...(redactionCtx ? { cleanText: (raw: string) => doInSteps(redactExportInSteps(raw, redactionCtx), signal) } : {}),
       });
-      if (!readOut.ok) {
-        if (readOut.code === 'PAYLOAD_TOO_LARGE') {
-          throw new Error('MCP App resource exceeds 2 MiB limit');
-        }
-        throw new Error(readOut.message);
-      }
+      if (!readOut.ok) throw new Error(readOut.message);
       const contents = readOut.contents;
       const query = new URLSearchParams({ uri: effectiveUri, ...(p.sessionId ? { sessionId: p.sessionId } : {}) });
       return {

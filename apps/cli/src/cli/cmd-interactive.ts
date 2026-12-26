@@ -1,4 +1,6 @@
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  approvalChoices, approvedText, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
@@ -25,6 +27,7 @@ import {
   CliMultiHostController,
   savedHostsProblem,
   type createSwitchableGoodVibesClient,
+  type RemovalByHost,
 } from '../cli-hosts.ts';
 import {
   buildSlashCommandMap,
@@ -33,9 +36,9 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import type { OpenHost } from '../host-connection.ts';
-import { sendMessage, type MessageHooks } from '../send-message.ts';
+import { sendMessage, type FileToSend, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
-import { withMentionedFiles } from '../mentioned-files.ts';
+import { withMentionedFiles, writeFilesOf } from '../mentioned-files.ts';
 import { historyProblem, loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
@@ -60,7 +63,6 @@ import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
@@ -163,6 +165,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   // The host where the chat should open may be among the saved ones.
   const problems = [parsed.sshTarget || parsed.standalone ? undefined : savedHostsProblem(dataDir), historyProblem(dataDir)];
   const startNotes = [input.startNote, ...problems.map((problem) => problem && sanitizeDisplayText(problem))].filter(Boolean);
+  let stopNotingRemovals = (): void => {};
+  /** For the window, once it is open. It may have happened before that. */
+  const onRemovedByHost = (listener: (removal: RemovalByHost) => void): void => {
+    hostController.onRemoved = listener;
+    let wasRemoved = false;
+    const look = ({ isRemoved = false }: ClientRuntimeState): void => {
+      if (isRemoved && !wasRemoved) void hostController.noteRemoval();
+      wasRemoved = isRemoved;
+    };
+    stopNotingRemovals = activeClient.subscribeState(look);
+    look(activeClient.getState());
+  };
   if (input.startOn) hostController.moveTo(input.startOn).previous.dispose();
   if (parsed.resumeSessionId || parsed.continueLast) {
     await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
@@ -507,13 +521,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
     if (trimmed.startsWith('/')) {
       const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
+      const typed = trimmed.slice(1 + (cmdName?.length ?? 0)).trim();
       const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
       if (!cmd) {
         const handledByPlugin = cmdName && !parsed.sshTarget
           ? await tryInvokePluginSlashCommand({
               client: activeClient,
               cmdName,
-              args: rest.join(' '),
+              args: typed,
               sessionId: curSid,
               cwd: folderOf(curSid),
               out: hooks.out,
@@ -530,7 +545,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
+        await cmd.run(rest, { ...hooks.buildContext(), typed, commandView: hooks.commandView });
         return;
       }
     }
@@ -538,13 +553,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     // A program takes a command only as it was typed; the shell output waits for the next message.
     const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
+    let attachments: readonly FileToSend[] = hooks.attachments ?? [];
     if (!isProgramCommand) {
-      const named = await withMentionedFiles(activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`));
-      // With `onSend`, the message shown says which files it came with.
-      if (named.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
-        hooks.out(`${attachedFilesNotice(named.attachedFiles)}\n`);
-      }
+      const named = await withMentionedFiles(
+        activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`),
+      );
       contentToSend = named.content;
+      attachments = [...attachments, ...named.attachments];
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
@@ -554,12 +569,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
       content,
-      ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
     }, {
       ...hooks.messageHooks,
       onSent: (messageId) => {
         hooks.messageHooks.onSent?.(messageId);
-        hooks.onSend?.(content, messageId);
+        // With `onSend`, the message shown says which files it came with.
+        if (hooks.onSend) hooks.onSend(content, messageId);
+        else writeFilesOf(activeClient, curSid, messageId, hooks.out, Boolean(parsed.quiet));
       },
       onFailed: (err) => {
         // They go with the message when that is sent again.
@@ -723,6 +740,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           state.activeSessionId = nextSid;
         }
       }),
+      onRemovedByHost,
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
     if (noteAfterExit) out(noteAfterExit);
@@ -742,6 +760,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       isDumbTerm: process.env['TERM'] === 'dumb',
       state,
       hostController,
+      onRemovedByHost,
       switchInteractiveHost,
       getEffectiveTheme,
       executeSharedInteractiveLine,
@@ -760,6 +779,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       onOpen: followDefaultHost,
     });
   } finally {
+    stopNotingRemovals();
     if (leaving) await answerSoon(leaving.client, leaving.isOver);
     usageMachines.disconnect();
     hostController.dispose();

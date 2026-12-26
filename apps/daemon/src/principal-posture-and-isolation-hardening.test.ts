@@ -334,7 +334,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       ],
     };
 
-    const sanitizedSnap = sanitizeSnapshotForPrincipal(fakeSnap, wsAdmin);
+    const sanitizedSnap = await sanitizeSnapshotForPrincipal(fakeSnap, wsAdmin);
     expect(sanitizedSnap.projects.map((p) => p.id)).toEqual(['proj_a']);
     expect(sanitizedSnap.projects[0]?.path).toBe('[workspace]/alpha');
     expect(sanitizedSnap.sessions.map((s) => s.id)).toEqual(['sess_a']);
@@ -1272,7 +1272,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
         powerManager: null,
         activeBrowserHandle: null,
         activePaymentsHandle: null,
-        recordings: null,
+        voice: null,
         mailFiles: null,
         areSshCommandsRunning: false,
         currentJudgmentPort: undefined,

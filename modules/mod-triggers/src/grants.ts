@@ -47,6 +47,8 @@ export interface GrantExecutionResult {
 const GRANT_REVISION_RE = /^grant-revision-v1:[0-9a-f]{32}$/;
 const MAX_GRANT_ARGS = 128;
 const MAX_ARG_BYTES = 8192;
+/** Of a longer output the beginning and the end are kept. */
+const MAX_OUTPUT_BYTES = 256 * 1024;
 
 const SHELL_INTERPRETER_BASENAMES = new Set([
   'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'csh', 'tcsh', 'mksh',
@@ -914,7 +916,7 @@ export function verifyActionGrant(
   pinnedAction?: TriggerApprovedAction,
 ): GrantVerification {
   if (!grant) {
-    return { ok: false, reason: 'Action grant is not registered; refusing to fire' };
+    return { ok: false, reason: 'This command was taken back' };
   }
   if (!GRANT_REVISION_RE.test(grant.digest)) {
     return { ok: false, reason: `Action grant "${grant.id}" has an invalid revision digest` };
@@ -935,16 +937,17 @@ export function verifyActionGrant(
     return { ok: false, reason: `Action grant "${grant.id}" content digest mismatch (tampered on disk); refusing to fire` };
   }
   if (grant.digest !== pinnedDigest) {
-    return { ok: false, reason: `Trigger pin does not match current revision of action grant "${grant.id}"` };
+    return { ok: false, reason: `The command "${grant.id}" was changed since this trigger was given it` };
   }
   if (pinnedAction !== undefined) {
     if (!validApprovedAction(pinnedAction) || !sameAction(grant, pinnedAction)) {
-      return { ok: false, reason: `Action grant "${grant.id}" no longer matches trigger's independently pinned action` };
+      return { ok: false, reason: `The command "${grant.id}" is another one than you confirmed for this trigger` };
     }
   }
   return { ok: true, grant };
 }
 
+/** Runs the command of a trigger to its end. Only `signal` ends it before. */
 export async function executeActionGrant(
   grant: TriggerActionGrant | undefined,
   pinnedDigest: string,
@@ -952,7 +955,6 @@ export async function executeActionGrant(
     readonly pinnedAction?: TriggerApprovedAction | undefined;
     readonly requirePinnedAction?: boolean | undefined;
     readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
-    readonly timeoutMs?: number | undefined;
     readonly defaultCwd?: string | (() => string | undefined) | undefined;
     readonly signal?: AbortSignal | undefined;
     readonly useBubblewrap?: boolean | undefined;
@@ -968,7 +970,7 @@ export async function executeActionGrant(
       exitCode: -1,
       stdout: '',
       stderr: '',
-      error: 'Trigger is missing a valid independently pinned action record; refusing to fire',
+      error: 'It is not stored which command you confirmed for this trigger',
     };
   }
   const verified = verifyActionGrant(grant, pinnedDigest, options?.pinnedAction);
@@ -998,11 +1000,9 @@ export async function executeActionGrant(
       exitCode: -1,
       stdout: '',
       stderr: '',
-      error: `Blocked by never-run policy: ${blockedReason}`,
+      error: `This command never runs: ${blockedReason}`,
     };
   }
-  const rawTimeout = options?.timeoutMs ?? 30_000;
-  const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(1_000, Math.min(rawTimeout, 120_000)) : 30_000;
   let res: Awaited<ReturnType<typeof runContained>>;
   try {
     res = await runContained([g.command, ...g.args], {
@@ -1012,7 +1012,7 @@ export async function executeActionGrant(
       boundary: options?.boundary ?? 'required',
       sessionFolder: options?.sessionFolder,
       ...(options?.isolateNetwork ? { isolateNetwork: true } : {}),
-      timeoutMs,
+      longOutput: { shown: MAX_OUTPUT_BYTES },
       ...(options?.signal ? { signal: options.signal } : {}),
     });
   } catch (err) {
@@ -1029,15 +1029,11 @@ export async function executeActionGrant(
     throw err;
   }
   return {
-    ok: res.exitCode === 0 && !res.timedOut && !res.aborted,
+    ok: res.exitCode === 0 && !res.aborted,
     refused: false,
     exitCode: res.exitCode,
     stdout: res.stdout,
     stderr: [res.stderr, ...(res.newFileNotes ?? [])].filter(Boolean).join('\n'),
-    ...(res.aborted
-      ? { error: 'Action grant aborted' }
-      : res.timedOut
-        ? { error: 'Action grant timed out' }
-        : {}),
+    ...(res.aborted ? { error: 'The command was stopped' } : {}),
   };
 }

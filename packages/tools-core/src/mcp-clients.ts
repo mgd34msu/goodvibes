@@ -74,10 +74,8 @@ import {
 import {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
-  DEFAULT_MAX_MCP_RESOURCE_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_MCP_RESOURCE_BYTES,
   MCP_APPS_EXTENSION,
   mcpToolCallers,
   parseMcpReadResourceResult,
@@ -98,10 +96,8 @@ import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 export {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
-  DEFAULT_MAX_MCP_RESOURCE_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_MCP_RESOURCE_BYTES,
   parseMcpReadResourceResult,
   ResourceTooLargeError,
   validateMcpResourceUri,
@@ -1151,7 +1147,10 @@ export class McpStdioPluginClient extends McpClientBase {
         if (told) return told.then(closeInput);
         closeInput();
         const left = await endWholeProgram(
-          { id, pid, processesAbove, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          {
+            id, pid, processesAbove, startedAt, exited, isAllSignalled: sandboxedWithBwrap,
+            signal: (signal) => signalCommand({ proc, sandboxedWithBwrap, processesAbove }, signal),
+          },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);

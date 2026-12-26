@@ -710,12 +710,10 @@ describe('CodeIndexStore, embeddings, and sqlite-vec-loader hardening', () => {
 
         releaseGate();
         const report = await buildPromise;
+        // The build begins again with the provider that was chosen meanwhile, and none of the other's vectors stay.
         expect(report.aborted).toBe(false);
-        expect(report.embeddingSpace).toBe('slow16:m16:16');
-        expect((await store.status()).storedEmbeddingSpace).toBe('slow16:m16:16');
-
-        // Switch back to provider16 and confirm search succeeds without dimension mismatch
-        reg.setActive('slow16');
+        expect(report.embeddingSpace).toBe('fast8:m8:8');
+        expect((await store.status()).storedEmbeddingSpace).toBe('fast8:m8:8');
         const searchRes = await store.search('alpha');
         expect(searchRes.retrieval).toBe('semantic');
         expect(searchRes.hits.length).toBeGreaterThan(0);

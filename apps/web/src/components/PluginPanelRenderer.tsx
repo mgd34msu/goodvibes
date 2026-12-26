@@ -2,7 +2,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
-import { hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
+import { makePageSafe } from '../lib/safe-page.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -441,19 +441,6 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
   });
 
-  const showHtml = (raw: string, styleSheet: string | undefined): void => {
-    const shown = shownHtml.current;
-    if (shown?.raw === raw && shown.styleSheet === styleSheet && shown.remade === remade) return;
-    const doc = hardenSandboxedSrcDocHtml(raw, {
-      allowForms: false,
-      allowInlineScripts: true,
-      navigationRevokeToken: createNavigationRevokeToken(),
-      styleSheet,
-    });
-    shownHtml.current = { raw, styleSheet, remade };
-    setAuthHtmlDoc(doc);
-  };
-
   useEffect(() => {
     if (!hasUiHtml || !client) {
       shownHtml.current = null;
@@ -468,27 +455,20 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
 
     const fetchText = async (address: string): Promise<string> => {
-      if (!isRelayTransport) {
-        const resp = await fromService(fetch(address, {
-          method: 'GET',
-          headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
-          ...(abort ? { signal: abort.signal } : {}),
-        }), abort?.signal);
-        const text = await fromService(resp.text(), abort?.signal);
-        if (!resp.ok) throw refusal(resp.status, text);
-        return text;
-      }
-      const tunnel = client.getRelayTunnel?.();
-      if (!tunnel || !tunnel.isConnected) throw new NotReachedError();
-      const resp = await tunnel.request({
+      const tunnel = isRelayTransport ? client.getRelayTunnel?.() : undefined;
+      if (isRelayTransport && !tunnel?.isConnected) throw new NotReachedError();
+      const init: RequestInit = {
         method: 'GET',
-        path: address,
-        headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
-      });
-      const text = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
-      if (resp.status < 200 || resp.status >= 300) throw refusal(resp.status, text);
+        headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
+        ...(abort ? { signal: abort.signal } : {}),
+      };
+      const resp = await fromService(tunnel ? tunnel.fetch(address, init) : fetch(address, init), abort?.signal);
+      const text = await fromService(resp.text(), abort?.signal);
+      if (!resp.ok) throw refusal(resp.status, text);
       return text;
     };
+
+    const isWanted = (): boolean => hostGuard.isCurrent(req) && !abort?.signal.aborted;
 
     const loadHtml = async (): Promise<void> => {
       try {
@@ -502,14 +482,23 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           fetchText(sheetAddress === undefined ? address : `${address}?part=page`),
           sheetAddress === undefined ? undefined : fetchSheet(sheetAddress),
         ]);
-        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
+        if (!isWanted()) return;
         keptSheet.current = sheetAddress === undefined || styleSheet === undefined ? null : { address: sheetAddress, text: styleSheet };
-        showHtml(rawHtml, styleSheet);
+        const shown = shownHtml.current;
+        if (shown?.raw === rawHtml && shown.styleSheet === styleSheet && shown.remade === remade) return;
+        const doc = await makePageSafe(rawHtml, {
+          allowForms: false,
+          allowInlineScripts: true,
+          navigationRevokeToken: createNavigationRevokeToken(),
+          styleSheet,
+        }, abort?.signal);
+        if (!isWanted()) return;
+        shownHtml.current = { raw: rawHtml, styleSheet, remade };
+        setAuthHtmlDoc(doc);
       } catch (err) {
-        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
-        setAuthHtmlError(err instanceof Error ? err.message : String(err));
+        if (isWanted()) setAuthHtmlError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (hostGuard.isCurrent(req) && !abort?.signal.aborted) setAuthHtmlLoading(false);
+        if (isWanted()) setAuthHtmlLoading(false);
       }
     };
 

@@ -843,7 +843,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (!call || live.daemonStopped || sink.isClosed()) return mcpElicitationHandler(req);
     const sess = sink.getSession(call.sessionId);
     const fromChannel = engine.getSessionOverrides(call.sessionId)?.turnInputParty?.party === 'other';
-    if (!sess || sess.driverId === 'native' || fromChannel) return mcpElicitationHandler(req);
+    // Another program can be chosen while this one still answers.
+    const driverId = activeDriverSessions.get(call.sessionId)?.session.driverId ?? sess?.driverId;
+    if (!sess || !driverId || driverId === 'native' || fromChannel) return mcpElicitationHandler(req);
 
     const mode = req.rawParams['mode'];
     const prompt: McpPrompt = {
@@ -862,7 +864,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       toolName: mcpElicitationGateToolName(req.serverName),
       riskClass: 'admin',
       summary: req.message.replace(/\s+/g, ' ').trim() || `${req.serverName} asks for approval`,
-      askedBy: `${programAsking(sess.driverId)} · ${req.serverName}`,
+      askedBy: `${programAsking(driverId)} · ${req.serverName}`,
       scopes: ['once'],
       signal: call.signal,
     });

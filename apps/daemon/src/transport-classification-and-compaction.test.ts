@@ -10,9 +10,10 @@ import {
 } from '@goodvibes/client-runtime';
 import type { EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import type { NativeAgentDriver } from '@goodvibes/driver-native';
+import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { mcpOAuthSecretKey } from '@goodvibes/tools-core';
+import { addSummary, packLeft } from './conversation-summary.ts';
 import { createBrowserSecretResolver } from './opt-in-catalog.ts';
 import { startDaemon } from './server.ts';
 
@@ -146,9 +147,6 @@ describe('regressions', () => {
       dbPath: join(dataDir, 'goodvibes.db'),
     });
     try {
-      const nativeDriver = daemon.drivers.get('native') as NativeAgentDriver | undefined;
-      expect(nativeDriver).toBeDefined();
-
       const customSecret = 'gv_r11_vault_secret_alpha_994411';
       const setSecRes = await callRpc(daemon.url, daemon.token, 'secrets.set', {
         key: 'R11_COMPACTION_TEST_SECRET',
@@ -159,15 +157,17 @@ describe('regressions', () => {
       const proj = daemon.engine.upsertProject({ name: 'R11Comp', path: wsDir });
       const sess = daemon.engine.createSession({ projectId: proj.id, title: 'R11 Compaction Restore' });
 
-      // Seed existing post-compaction messages (including thinking) into EventSink
+      // The messages version 4.3.0 stored for a summary (including thinking)
       const now = Date.now();
+      const staleUser = `cmp_${now}_0`;
+      const staleReply = `cmp_${now}_1`;
       daemon.sink.commit([
         {
           sessionId: sess.id,
           event: {
             type: 'message.upserted',
             message: {
-              id: 'stale_user_1',
+              id: staleUser,
               sessionId: sess.id,
               role: 'user',
               content: 'stale post-compaction message',
@@ -182,7 +182,7 @@ describe('regressions', () => {
           event: {
             type: 'message.upserted',
             message: {
-              id: 'stale_asst_1',
+              id: staleReply,
               sessionId: sess.id,
               role: 'assistant',
               content: 'stale assistant summary',
@@ -201,30 +201,29 @@ describe('regressions', () => {
       const detailBefore = daemon.sink.getSessionDetail(sess.id);
       expect(detailBefore).toBeDefined();
       clientState = applySessionDetail(clientState, detailBefore!);
-      expect(clientState.messagesBySession[sess.id]?.map((m) => m.id)).toEqual(['stale_user_1', 'stale_asst_1']);
-      expect(clientState.thinkingByMessage['stale_asst_1']).toBe('stale thinking trace');
+      expect(clientState.messagesBySession[sess.id]?.map((m) => m.id)).toEqual([staleUser, staleReply]);
+      expect(clientState.thinkingByMessage[staleReply]).toBe('stale thinking trace');
 
-      // Save pre-compaction snapshot containing secrets in BOTH message content and tool output detail
-      const snap = nativeDriver!.compactionSnapshots.save({
+      // What was there before holds secrets in BOTH message content and tool output detail
+      const before: CompactableMessage[] = [
+        { role: 'user', content: `Please inspect token=${customSecret}` },
+        {
+          role: 'assistant',
+          content: `Checking secret=${customSecret} via tool`,
+          toolCalls: [{ id: 'tc_r11_1', name: 'read_file', arguments: JSON.stringify({ path: 'config.txt' }) }],
+        },
+        { role: 'tool', toolCallId: 'tc_r11_1', content: `file contents: api=${customSecret}` },
+      ];
+      const snap = describeSummary({
         sessionId: sess.id,
         timestamp: now + 10,
         trigger: 'manual',
         strategy: 'autocompact',
-        messagesBefore: 3,
         messagesAfter: 2,
         tokensBeforeEstimate: 500,
         tokensAfterEstimate: 120,
-        before: [
-          { role: 'user', content: `Please inspect token=${customSecret}` },
-          {
-            role: 'assistant',
-            content: `Checking secret=${customSecret} via tool`,
-            toolCalls: [{ id: 'tc_r11_1', name: 'read_file', arguments: JSON.stringify({ path: 'config.txt' }) }],
-          },
-          { role: 'tool', toolCallId: 'tc_r11_1', content: `file contents: api=${customSecret}` },
-        ],
-        lineage: { originalTask: 'Inspect config', entries: [] },
-      });
+      }, before);
+      addSummary(daemon.sink, snap, packLeft({ model: before }));
 
       const captured: EventEnvelope[] = [];
       const unsub = daemon.sink.subscribe((env) => {
@@ -274,7 +273,7 @@ describe('regressions', () => {
         `restored_${snap.snapshotId}_0`,
         `restored_${snap.snapshotId}_1`,
       ]);
-      expect(clientState.thinkingByMessage['stale_asst_1']).toBeUndefined();
+      expect(clientState.thinkingByMessage[staleReply]).toBeUndefined();
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

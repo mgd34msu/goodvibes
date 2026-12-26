@@ -920,6 +920,7 @@ export function handleInlineInterpreter(
         for (const redir of inputRedirects) {
           const op = stripRedirectFdPrefix(redir.operator);
           if (op === '<' || op === '<>') {
+            ctx.isAboutScripts = true;
             if (!readScripts) {
               noteUnread(`${label} reads code from redirected file "${redir.target.value}"`);
             } else {

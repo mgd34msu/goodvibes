@@ -1,12 +1,17 @@
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
+import { sentParts } from '@goodvibes/contracts/message-files';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
-import { readSentPrompt } from './tui-helpers.ts';
+
+export interface FileToSend extends AttachmentRecord {
+  /** For one that is read from the disk while it goes out: the bytes from one place up to another, in Base64. */
+  readonly read?: ((from: number, to: number) => Promise<string>) | undefined;
+}
 
 export interface OutgoingMessage {
   readonly sessionId: string;
   readonly content: string;
-  readonly attachments?: readonly AttachmentRecord[] | undefined;
+  readonly attachments?: readonly FileToSend[] | undefined;
 }
 
 /** A message that got no answer, so that nobody here knows whether it is in the conversation. */
@@ -77,8 +82,8 @@ function outboxOf(client: Sender, sessionId: string): Outbox {
 
 /** What the person has sent in a conversation, with what waits in its queue, or undefined when it isn't loaded. */
 function sentMessages(client: Sender, sessionId: string): readonly { readonly id: string; readonly content: string }[] | undefined {
-  const { loadedSessions, messagesBySession, queuedBySession } = client.getState();
-  if (!loadedSessions?.[sessionId]) return undefined;
+  const { loadedSessions, behindSessions, messagesBySession, queuedBySession } = client.getState();
+  if (!loadedSessions?.[sessionId] || behindSessions?.[sessionId]) return undefined;
   return [...(messagesBySession[sessionId] ?? []).filter(({ role }) => role === 'user'), ...(queuedBySession[sessionId] ?? [])];
 }
 
@@ -86,7 +91,7 @@ function sentMessages(client: Sender, sessionId: string): readonly { readonly id
 function arrivedAs(client: Sender, sessionId: string, { text, before }: UnansweredMessage): string | undefined {
   if (!before) return undefined;
   return sentMessages(client, sessionId)
-    ?.find(({ id, content }) => !before.includes(id) && readSentPrompt(content).text === text)?.id;
+    ?.find(({ id, content }) => !before.includes(id) && sentParts(content).text === text)?.id;
 }
 
 /** Goes on with a message that got no answer before the app was closed. */
@@ -128,22 +133,22 @@ async function sendFiles(
   { sessionId, attachments = [] }: OutgoingMessage,
   onFiles: MessageHooks['onFiles'],
 ): Promise<readonly AttachmentRecord[]> {
-  const inMessage: AttachmentRecord[] = [];
-  for (const file of attachments) if (standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  const inMessage: FileToSend[] = [];
+  for (const file of attachments) if (!file.read && standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
   const large = attachments.filter((file) => !inMessage.includes(file));
   if (large.length === 0) return attachments;
   const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
   const stopper = new AbortController();
   const signal = AbortSignal.any([stopper.signal, outboxesOf(client).giveUp.signal]);
   const totalBytes = large.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);
-  const sent = new Map<AttachmentRecord, AttachmentRecord>();
+  const sent = new Map<FileToSend, AttachmentRecord>();
   let before = 0;
   const onBytes = (bytes: number): void => onFiles?.({ sentBytes: before + bytes, totalBytes, stop: () => stopper.abort() });
   try {
     onBytes(0);
     for (const file of large) {
-      const bytes = Buffer.from(file.dataBase64 ?? '', 'base64');
-      const read = async (from: number, to: number): Promise<string> => bytes.toString('base64', from, to);
+      const bytes = file.read ? undefined : Buffer.from(file.dataBase64 ?? '', 'base64');
+      const read = file.read ?? (async (from: number, to: number): Promise<string> => bytes?.toString('base64', from, to) ?? '');
       sent.set(file, await sendLargeFile(client, sessionId, { ...file, read }, { onBytes, signal }));
       before += file.sizeBytes;
     }
@@ -164,7 +169,7 @@ async function send(
 ): Promise<string> {
   const { sessionId } = withFiles;
   const message = withFiles.attachments ? { ...withFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withFiles;
-  const text = readSentPrompt(message.content).text.trim();
+  const text = sentParts(message.content).text.trim();
   const there = sentMessages(client, sessionId);
   outbox.notShown = outbox.notShown.filter((id) => !there?.some((shown) => shown.id === id));
   // The same text once more is a message of its own when the one before has arrived meanwhile.
@@ -173,7 +178,7 @@ async function send(
   const sent: UnansweredMessage = again ?? {
     key: newIdempotencyKey(),
     text,
-    before: there && [...there.filter(({ content }) => readSentPrompt(content).text === text).map(({ id }) => id), ...outbox.notShown],
+    before: there && [...there.filter(({ content }) => sentParts(content).text === text).map(({ id }) => id), ...outbox.notShown],
   };
   await onBegun?.(sent);
   try {

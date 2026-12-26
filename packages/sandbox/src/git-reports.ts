@@ -4,7 +4,8 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { startForAfterEnd } from './backends.ts';
 import { GIT_THAT_STAYS } from './git-files.ts';
-import { askGitIn, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
+import { gitSettings } from './git-identity.ts';
+import { askGitForBytes, askGitIn, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
 import { writeStepsLibrary } from './git-steps.ts';
 import { makePipe } from './held-folder.ts';
 import { STEP_MS } from './pace.ts';
@@ -237,10 +238,10 @@ function remoteBranchOf(settings: Settings, ref: string): readonly [remote: stri
   return found.length === 1 ? found[0] ?? null : null;
 }
 
-function track(settings: Settings, branch: string, [remote, merge]: readonly [string, string]): void {
+function track(place: Place, settings: Settings, branch: string, [remote, merge]: readonly [string, string]): void {
   settings.set(`branch.${branch}.remote`, [remote]);
   settings.set(`branch.${branch}.merge`, [merge]);
-  const rebases = settings.get('branch.autosetuprebase')?.at(-1);
+  const rebases = settings.get('branch.autosetuprebase')?.at(-1) ?? place.ofPerson('branch.autosetuprebase');
   if (rebases === 'always' || rebases === (remote === '.' ? 'local' : 'remote')) settings.set(`branch.${branch}.rebase`, ['true']);
 }
 
@@ -250,6 +251,17 @@ class Place {
 
   ask(...args: readonly string[]): string {
     return askGitIn(this.own, ...args)?.trimEnd() ?? '';
+  }
+
+  /** What the person has set for all repositories, or for this one under a condition. */
+  ofPerson(key: string): string | undefined {
+    try {
+      const answer = askGitForBytes(this.own, { GIT_CONFIG_GLOBAL: gitSettings().withoutFilters }, 'config', '-z', '--get', key);
+      return answer === null ? undefined : Buffer.from(answer).toString().replace(/\0$/, '');
+    } catch {
+      // Git can't read their settings. The command has seen that too.
+      return undefined;
+    }
   }
 
   current(): string {
@@ -318,7 +330,7 @@ function wishOf(report: Report, place: Place): Wish | undefined {
         return isRefused && full && branch ? {
           edit: (settings) => {
             const found = remoteBranchOf(settings, full);
-            if (found) track(settings, branch, found);
+            if (found) track(place, settings, branch, found);
           },
         } : undefined;
       }
@@ -359,14 +371,15 @@ function wishOf(report: Report, place: Place): Wish | undefined {
       return {
         edit: (settings) => {
           const last = (key: string): string | undefined => settings.get(key)?.at(-1) ?? undefined;
-          const remote = rest[0] ?? options.get('repo') ?? last(`branch.${current}.pushremote`) ?? last('remote.pushdefault') ?? last(`branch.${current}.remote`) ?? 'origin';
+          const remote = rest[0] ?? options.get('repo') ?? last(`branch.${current}.pushremote`) ?? last('remote.pushdefault') ?? place.ofPerson('remote.pushdefault')
+            ?? last(`branch.${current}.remote`) ?? 'origin';
           for (const [branch, target] of pairs) {
             // Of several branches, the remote may have refused one.
             if (pairs.length > 1) {
               const commits = place.ask('rev-parse', `refs/heads/${branch}`, `refs/remotes/${remote}/${target}`).split('\n');
               if (commits.length !== 2 || commits[0] !== commits[1]) continue;
             }
-            track(settings, branch, [remote, `refs/heads/${target}`]);
+            track(place, settings, branch, [remote, `refs/heads/${target}`]);
           }
         },
       };
@@ -379,7 +392,7 @@ function wishOf(report: Report, place: Place): Wish | undefined {
       ]);
       const branch = place.current();
       return isRefused && options.has('set-upstream') && remote && ref && branch
-        ? { edit: (settings) => track(settings, branch, [remote, `refs/heads/${ref.replace(/^refs\/heads\//, '')}`]) }
+        ? { edit: (settings) => track(place, settings, branch,[remote, `refs/heads/${ref.replace(/^refs\/heads\//, '')}`]) }
         : undefined;
     }
     case 'config': {
@@ -415,7 +428,7 @@ function wishForNew(report: Report, place: Place, options: ReadonlyMap<string, s
       checkOut: report.isRefused && isCheckOut ? name : undefined,
       edit: (settings) => {
         const given = /^branch\.autosetupmerge(?:=(.*))?$/im.exec(report.given);
-        const auto = given ? given[1] ?? null : settings.get('branch.autosetupmerge')?.at(-1) ?? 'true';
+        const auto = given ? given[1] ?? null : settings.get('branch.autosetupmerge')?.at(-1) ?? place.ofPerson('branch.autosetupmerge') ?? 'true';
         // Where Git does it on its own, it has said that it could not.
         if (!report.isRefused && (given || settings.has('branch.autosetupmerge'))) return;
         const asked = options.get('track') ?? options.get('t');
@@ -431,7 +444,7 @@ function wishForNew(report: Report, place: Place, options: ReadonlyMap<string, s
         const found = remoteBranchOf(settings, start);
         if (!found || (how !== 'always' && (found[0] === '.' || (how !== 'simple' && !isTrue(how))))) return;
         if (how === 'simple' && found[1] !== `refs/heads/${name}`) return;
-        track(settings, name, found);
+        track(place, settings, name, found);
       },
     };
   }

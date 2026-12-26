@@ -84,6 +84,8 @@ export interface EmailTransportOptions {
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly warmSecrets?: (() => Promise<void>) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
+  /** The server that a saved password was saved for. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -105,7 +107,7 @@ export interface EmailTransportOptions {
   /** Reads the text in an Office file; `undefined` when it is another kind of file. Fails with the reason when it can't be read. */
   readonly officeText?: ((filename: string, bytes: Uint8Array, signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
-  readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
+  readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion, signal?: AbortSignal) => Promise<object>) | undefined;
   /** Gives a viewer one page of a picture as PNG or JPEG. */
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */

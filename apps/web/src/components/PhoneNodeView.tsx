@@ -34,27 +34,37 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
   };
   const isOff = reading?.isOff === true;
   const mayPair = !isOff && reading?.isRefused !== true;
+  // This computer's own browser can be lent without the way in for other devices.
+  const agent = (
+    <AgentOnDevice
+      client={client}
+      call={call}
+      isConnected={isConnected}
+      changes={changes}
+      executor={executor ?? getSharedPhoneNodeExecutor(client)}
+      deviceId={deviceId}
+      deviceName={devices.find(({ id }) => id === deviceId)?.name}
+      isPrimaryHost={isPrimaryHost}
+      onNotify={onNotify}
+    />
+  );
   return (
     <div className="gv-dest-stack">
       <ThisDevice onNotify={onNotify} />
       {isOff ? (
-        <SwitchedOff client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={tellError}>
-          Reaching this computer from other devices is switched off, and phones need it.
-        </SwitchedOff>
+        <>
+          <SwitchedOff client={client} call={call} moduleId="mod-remote-access" onOn={() => load({ isByPerson: true })} onError={tellError}>
+            Reaching this computer from other devices is switched off, and phones need it.
+          </SwitchedOff>
+          {agent}
+        </>
       ) : (
         <>
           <div className="gv-dest-grid">
             <DeviceNotifications client={client} deviceId={deviceId} choice={list.isOnlyOwn ? [] : devices} onDevice={choose} onNotify={onNotify} />
             {mayPair && <PairDevice client={client} call={call} onNotify={onNotify} />}
           </div>
-          <AgentOnDevice
-            client={client}
-            executor={executor ?? getSharedPhoneNodeExecutor(client)}
-            deviceId={deviceId}
-            deviceName={devices.find(({ id }) => id === deviceId)?.name}
-            isPrimaryHost={isPrimaryHost}
-            onNotify={onNotify}
-          />
+          {agent}
           {mayPair && <PairedDevices client={client} call={call} list={list} onNotify={onNotify} />}
         </>
       )}

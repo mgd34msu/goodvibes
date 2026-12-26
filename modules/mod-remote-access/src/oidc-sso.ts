@@ -6,10 +6,12 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafeServiceDestination,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -63,6 +65,8 @@ export interface OidcDiscoveryDocument {
   readonly tokenEndpoint: string;
   readonly jwksUri: string;
   readonly userinfoEndpoint?: string | undefined;
+  /** In which ways it takes the client secret; missing when it doesn't say. */
+  readonly secretWays?: readonly string[] | undefined;
 }
 
 export interface OidcJwksKey {
@@ -141,20 +145,42 @@ function computePkceS256Challenge(verifier: string): string {
   return createHash('sha256').update(verifier, 'ascii').digest('base64url');
 }
 
-function decodeBase64UrlJson(segment: string, label: string): Record<string, unknown> {
-  if (!/^[A-Za-z0-9_-]+$/.test(segment)) {
-    throw new Error(`Invalid base64url encoding in OIDC ${label}`);
-  }
+const NOT_UNDERSTOOD = 'GoodVibes does not understand the answer of the sign-in service.';
+
+function fieldsOf(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(NOT_UNDERSTOOD);
+  return value as Record<string, unknown>;
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
   } catch {
-    throw new Error(`Malformed JSON in OIDC ${label}`);
+    throw new Error(NOT_UNDERSTOOD);
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`OIDC ${label} must be a JSON object`);
-  }
-  return parsed as Record<string, unknown>;
+  return fieldsOf(parsed);
+}
+
+/** Why the sign-in service refuses, in its own words and as the code of the standard for it. */
+interface TokenRefusal {
+  readonly status: number;
+  readonly code?: string | undefined;
+  readonly words?: string | undefined;
+}
+
+interface TokenAnswer {
+  readonly body?: Record<string, unknown> | undefined;
+  readonly refusal?: TokenRefusal | undefined;
+}
+
+async function readTokenAnswer(resp: Response): Promise<TokenAnswer> {
+  const reading = readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'answer of the sign-in service').then(fieldsOf);
+  const body = await (resp.ok ? reading : reading.catch(() => undefined));
+  const code = asOptionalString(body?.['error']);
+  // Some services refuse with HTTP 200.
+  if (resp.ok && code === undefined) return { body };
+  return { refusal: { status: resp.status, code, words: asOptionalString(body?.['error_description']) ?? code } };
 }
 
 function asOptionalString(value: unknown): string | undefined {
@@ -256,7 +282,7 @@ export class OidcSsoService {
 
   configureClientSecret(secret: string): void {
     if (!this.secrets) {
-      throw new Error('OIDC secret store is not configured');
+      throw new Error('There is no place here in which the client secret can be kept.');
     }
     const trimmed = secret.trim();
     if (!trimmed || /[\r\n\0]/.test(trimmed)) {
@@ -330,12 +356,12 @@ export class OidcSsoService {
     },
   ): Promise<Response> {
     const dest = await this.resolvePinnedEndpoint(rawUrl, label);
-    const resp = await this.requestFn(dest.url, dest.addresses, {
+    const resp = await requestUntilSilent('The sign-in service', (signal) => this.requestFn(dest.url, dest.addresses, {
       method: init.method,
       headers: init.headers,
       ...(init.body !== undefined ? { body: init.body } : {}),
-      signal: AbortSignal.timeout(15_000),
-    });
+      signal,
+    }));
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`The ${label} leads on to another one (HTTP ${resp.status}). Enter the one it really has.`);
@@ -394,12 +420,14 @@ export class OidcSsoService {
       this.assertAllowedEndpointScheme(userinfoEndpoint, 'address of the account at the sign-in service');
     }
 
+    const secretWays = obj['token_endpoint_auth_methods_supported'];
     const doc: OidcDiscoveryDocument = {
       issuer,
       authorizationEndpoint,
       tokenEndpoint,
       jwksUri,
       ...(userinfoEndpoint ? { userinfoEndpoint } : {}),
+      ...(Array.isArray(secretWays) ? { secretWays: extractStringList(secretWays) } : {}),
     };
     this.cachedDiscovery = { doc, expiresAt: now + DISCOVERY_CACHE_TTL_MS };
     return doc;
@@ -501,7 +529,7 @@ export class OidcSsoService {
     const now = this.nowFn();
     const trimmed = state.trim();
     if (!trimmed) {
-      throw new Error('OIDC callback state is required');
+      throw new Error(NOT_UNDERSTOOD);
     }
     const tx = this.transactions.get(trimmed);
     // Delete immediately (single-use) even if expired
@@ -559,27 +587,19 @@ export class OidcSsoService {
     },
   ): OidcVerifiedIdentity {
     const parts = idToken.trim().split('.');
-    if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
-      throw new Error('OIDC ID token must be a compact 3-part JWS');
-    }
     const [headerB64, payloadB64, sigB64] = parts;
-    const header = decodeBase64UrlJson(headerB64, 'JWS header');
+    if (parts.length !== 3 || !headerB64 || !payloadB64 || parts.some((part) => !/^[A-Za-z0-9_-]*$/.test(part))) {
+      throw new Error(NOT_UNDERSTOOD);
+    }
+    const header = decodeBase64UrlJson(headerB64);
     const rawAlg = typeof header['alg'] === 'string' ? header['alg'].trim() : '';
-    if (!rawAlg || rawAlg.toLowerCase() === 'none') {
-      throw new Error('OIDC ID token rejected: algorithm "none" is forbidden');
-    }
-    if (/^hs/i.test(rawAlg)) {
-      throw new Error(`OIDC ID token rejected: symmetric algorithm "${rawAlg}" is forbidden`);
-    }
-    if (!ALLOWED_JWT_ALGS.has(rawAlg)) {
-      throw new Error(`OIDC ID token rejected: unsupported JWS algorithm "${rawAlg}"`);
+    if (!sigB64 || !ALLOWED_JWT_ALGS.has(rawAlg)) {
+      const how = !sigB64 || !rawAlg || rawAlg.toLowerCase() === 'none' ? 'does not sign its answer' : `signs its answer in the way "${rawAlg}", which can't be checked here`;
+      throw new Error(`The sign-in service ${how}. Set RS256, PS256 or ES256 for this client there.`);
     }
     const alg = rawAlg as 'RS256' | 'ES256' | 'PS256';
     const kid = asOptionalString(header['kid']);
 
-    if (!/^[A-Za-z0-9_-]+$/.test(sigB64)) {
-      throw new Error('OIDC ID token signature is not valid base64url');
-    }
     const signatureBuf = Buffer.from(sigB64, 'base64url');
     const signingInputBuf = Buffer.from(`${headerB64}.${payloadB64}`, 'ascii');
 
@@ -595,16 +615,16 @@ export class OidcSsoService {
     }
     const verifiedSig = candidateKeys.some((k) => verifyJwsSignatureWithKey(alg, signingInputBuf, signatureBuf, k));
     if (!verifiedSig) {
-      throw new Error('OIDC ID token signature verification failed');
+      throw new Error('The signature on the answer of the sign-in service is not right.');
     }
 
-    const claims = decodeBase64UrlJson(payloadB64, 'JWS payload');
+    const claims = decodeBase64UrlJson(payloadB64);
     const nowSec = Math.floor(this.nowFn() / 1000);
     const skew = Math.max(0, Math.min(300, Math.floor(this.config.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS)));
 
     const iss = asOptionalString(claims['iss']);
     if (!iss || iss.replace(/\/+$/, '') !== input.expectedIssuer.replace(/\/+$/, '')) {
-      throw new Error(`OIDC ID token issuer mismatch: expected "${input.expectedIssuer}", got "${iss ?? ''}"`);
+      throw new Error(iss ? `The answer comes from ${iss}, and not from the sign-in service at ${input.expectedIssuer}.` : NOT_UNDERSTOOD);
     }
 
     const clientId = this.config.clientId.trim();
@@ -614,42 +634,27 @@ export class OidcSsoService {
       : Array.isArray(rawAud) && rawAud.every((v): v is string => typeof v === 'string')
         ? rawAud
         : [];
-    if (!audList.includes(clientId)) {
-      throw new Error('OIDC ID token audience does not include clientId');
-    }
-    if (audList.length > 1) {
-      const azp = asOptionalString(claims['azp']);
-      if (azp !== clientId) {
-        throw new Error('OIDC ID token azp claim must match clientId for multi-audience tokens');
-      }
+    // For several clients at once, it names the one it is for
+    if (!audList.includes(clientId) || (audList.length > 1 && asOptionalString(claims['azp']) !== clientId)) {
+      throw new Error('The answer of the sign-in service is for another client. Check the client ID.');
     }
 
-    const exp = claims['exp'];
-    if (typeof exp !== 'number' || !Number.isFinite(exp)) {
-      throw new Error('OIDC ID token is missing numeric exp claim');
+    const { exp, nbf = 0 } = claims;
+    if (typeof exp !== 'number' || !Number.isFinite(exp) || typeof nbf !== 'number' || !Number.isFinite(nbf)) {
+      throw new Error(NOT_UNDERSTOOD);
     }
-    if (nowSec >= exp + skew) {
-      throw new Error('OIDC ID token has expired');
-    }
-
-    const nbf = claims['nbf'];
-    if (nbf !== undefined) {
-      if (typeof nbf !== 'number' || !Number.isFinite(nbf)) {
-        throw new Error('OIDC ID token has invalid nbf claim');
-      }
-      if (nowSec + skew < nbf) {
-        throw new Error('OIDC ID token is not yet valid (nbf)');
-      }
+    if (nowSec >= exp + skew || nowSec + skew < nbf) {
+      throw new Error(`By the clock of this computer, the answer of the sign-in service ${nowSec + skew < nbf ? 'is not good yet' : 'has expired'}. Check whether the clock is right, and begin the sign-in again.`);
     }
 
     const nonce = asOptionalString(claims['nonce']);
     if (!nonce || !constantTimeEqualUtf8(nonce, input.expectedNonce)) {
-      throw new Error('OIDC ID token nonce mismatch');
+      throw new Error('The answer of the sign-in service belongs to another sign-in. Begin it again.');
     }
 
     const sub = asOptionalString(claims['sub']);
     if (!sub) {
-      throw new Error('OIDC ID token is missing sub claim');
+      throw new Error('The sign-in service did not say who signed in.');
     }
 
     const emailVerified = claims['email_verified'] === true;
@@ -693,51 +698,63 @@ export class OidcSsoService {
     };
   }
 
+  /**
+   * The client secret goes in the header, as the standard has it, or in the form where a service only takes it there. Some
+   * services take it in the one way that is set for the client, and don't say that beforehand.
+   */
+  private async askForTokens({ tokenEndpoint, secretWays: ways }: OidcDiscoveryDocument, form: Readonly<Record<string, string>>): Promise<TokenAnswer> {
+    const ask = async (body: Readonly<Record<string, string>>, header: Readonly<Record<string, string>> = {}): Promise<TokenAnswer> =>
+      readTokenAnswer(await this.sendPinnedRequest(tokenEndpoint, 'address at which the sign-in is completed', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', ...header },
+        body: new URLSearchParams(body).toString(),
+      }));
+    const name = this.config.clientId.trim();
+    const secret = this.secrets?.get(OIDC_CLIENT_SECRET_KEY)?.trim();
+    if (!secret) return ask({ ...form, client_id: name });
+    const withSecret = { ...form, client_id: name, client_secret: secret };
+    const takesForm = ways?.includes('client_secret_post');
+    const takesHeader = ways?.includes('client_secret_basic');
+    if (takesHeader || !takesForm) {
+      const pair = Buffer.from(`${encodeURIComponent(name)}:${encodeURIComponent(secret)}`).toString('base64');
+      const { body, refusal } = await ask(form, { authorization: `Basic ${pair}` });
+      const isAboutClient = refusal?.status === 401 || refusal?.code === 'invalid_client';
+      // One that doesn't look at the header can also say that the form lacks something.
+      if (!(isAboutClient || refusal?.code === 'invalid_request') || (takesHeader && !takesForm)) return { body, refusal };
+      const inForm = await ask(withSecret);
+      return inForm.refusal && !isAboutClient ? { refusal } : inForm;
+    }
+    return ask(withSecret);
+  }
+
   async completeAuthorization(input: {
     readonly code: string;
     readonly state: string;
   }): Promise<OidcVerifiedIdentity> {
     const code = input.code.trim();
     if (!code) {
-      throw new Error('OIDC authorization code is required');
+      throw new Error(NOT_UNDERSTOOD);
     }
     // Single-use transaction consumption BEFORE any network I/O
     const tx = this.consumeTransaction(input.state);
     const discovery = await this.discoverConfiguration();
 
-    const form = new URLSearchParams();
-    form.set('grant_type', 'authorization_code');
-    form.set('code', code);
-    form.set('redirect_uri', tx.redirectUri);
-    form.set('client_id', this.config.clientId.trim());
-    form.set('code_verifier', tx.codeVerifier);
-
-    const clientSecret = this.secrets?.get(OIDC_CLIENT_SECRET_KEY)?.trim();
-    if (clientSecret) {
-      form.set('client_secret', clientSecret);
-    }
-
     let tokenBody: Record<string, unknown>;
     try {
-      const resp = await this.sendPinnedRequest(discovery.tokenEndpoint, 'address at which the sign-in is completed', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          accept: 'application/json',
-        },
-        body: form.toString(),
+      const { body, refusal } = await this.askForTokens(discovery, {
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: tx.redirectUri,
+        code_verifier: tx.codeVerifier,
       });
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(resp.status === 400 || resp.status === 401
-          ? `The sign-in service refused to complete the sign-in (HTTP ${resp.status}). Check the client ID, its secret and the address the sign-in leads back to.`
-          : `The sign-in service could not complete the sign-in (HTTP ${resp.status}).`);
+      if (refusal) {
+        const { status, words } = refusal;
+        const why = words === undefined ? ` (HTTP ${status})` : `: ${firstChars(words, 300).replace(/\.$/, '')}`;
+        throw new Error(status === 429 || status >= 500
+          ? `The sign-in service could not complete the sign-in${why}.`
+          : `The sign-in service refused to complete the sign-in${why}. Check the client ID, its secret and the address the sign-in leads back to.`);
       }
-      const parsed = await readBoundedJsonStrict(resp, MAX_TOKEN_RESPONSE_BYTES, 'answer of the sign-in service');
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('GoodVibes does not understand the answer of the sign-in service.');
-      }
-      tokenBody = parsed as Record<string, unknown>;
+      tokenBody = fieldsOf(body);
     } catch (err) {
       throw new Error(this.scrubError(err, code));
     }

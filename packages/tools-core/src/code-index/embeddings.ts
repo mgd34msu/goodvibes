@@ -1,10 +1,11 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   Pace,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStream,
+  requestFromService,
   resolveSafeServiceDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
@@ -16,8 +17,23 @@ import { firstChars, foldSearchText, unrefTimer } from '@goodvibes/contracts';
  * lifted from `main@0793f5bee:platform/state/memory-embeddings.ts`.
  */
 
-export const EMBEDDING_REQUEST_TIMEOUT_MS = 30_000;
-const RATE_LIMIT_ATTEMPTS = 4;
+/** So often a request is made that fails without a reason that would hold the next time too. */
+const TRIES = 4;
+/** Who waits for the answer to a search waits no longer than this for a provider that wants a break. */
+export const SHORT_BREAK_MS = 5_000;
+/** When a provider doesn't say how long, the breaks double up to this. */
+const LONGEST_OWN_BREAK_MS = 60_000;
+/** A longer break goes by the clock, also when the computer sleeps meanwhile. */
+const LOOKED_AT_CLOCK_MS = 30_000;
+/** A provider that is this quick can take twice as many texts before it counts as silent. */
+const QUICK_MS = SILENCE_MS / 4;
+
+/** The provider was asked too often, or has too much to do. */
+export interface EmbeddingBreak {
+  readonly until: number;
+  /** In a sentence without its full stop. */
+  readonly why: string;
+}
 
 export interface EmbeddingProvider {
   readonly id: string;
@@ -25,7 +41,11 @@ export interface EmbeddingProvider {
   readonly dimensions: number;
   /** True for real semantic neural embedding models; false for deterministic lexical hash fallback. */
   readonly semanticRetrievalAvailable: boolean;
-  embedBatch(texts: readonly string[], signal?: AbortSignal): Promise<readonly (readonly number[])[]>;
+  /**
+   * `onBreak` is for work that has time: when the provider wants a break, it waits as long as that says, however often. It
+   * is told of each break, and without one when that is over. Without it, a long break is an error.
+   */
+  embedBatch(texts: readonly string[], signal?: AbortSignal, onBreak?: (pause: EmbeddingBreak | undefined) => void): Promise<readonly (readonly number[])[]>;
 }
 
 export function embeddingSpaceKey(provider: Pick<EmbeddingProvider, 'id' | 'model' | 'dimensions'>): string {
@@ -153,8 +173,76 @@ export interface HttpEmbeddingProviderConfig {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
-/** An answer that would be the same if it was asked for again. */
-class EmbeddingAnswerError extends Error {}
+/** An answer that would be the same if it was asked for again. `mayBeTooMuch`: for fewer texts it could be another one. */
+class EmbeddingAnswerError extends Error {
+  constructor(message: string, readonly mayBeTooMuch = false) {
+    super(message);
+  }
+}
+
+/** The provider takes no more for now. `waitMs`: how long, when it says so. */
+class EmbeddingBreakError extends Error {
+  constructor(message: string, readonly waitMs: number | undefined) {
+    super(message);
+  }
+}
+
+/** What an answer says that is no vector: the sentence for people, when there is one. */
+function messageIn(said: string): string {
+  try {
+    const parsed: unknown = JSON.parse(said);
+    if (!parsed || typeof parsed !== 'object') return said;
+    const { error, message } = parsed as { readonly error?: unknown; readonly message?: unknown };
+    const inError: unknown = error && typeof error === 'object' ? (error as { readonly message?: unknown }).message : error;
+    return [inError, message].find((one): one is string => typeof one === 'string' && one !== '') ?? said;
+  } catch {
+    return said;
+  }
+}
+
+/** How long a provider says to wait: in its headers, or as Gemini and OpenAI do in what they say. */
+function breakIn(headers: Headers, said: string): number | undefined {
+  const inMs = Number(headers.get('retry-after-ms'));
+  if (inMs > 0) return inMs;
+  const after = headers.get('retry-after')?.trim() ?? '';
+  const inHeader = /^\d{1,9}(?:\.\d+)?$/.test(after) ? Number(after) * 1_000 : Date.parse(after) - Date.now();
+  if (inHeader > 0) return inHeader;
+  const delay = Number(/"retryDelay"\s*:\s*"(\d{1,9}(?:\.\d+)?)s"/.exec(said)?.[1]);
+  if (delay > 0) return delay * 1_000;
+  const [, hours = 0, minutes = 0, count = 0, unit] = /\b(?:try again|retry) in (?:(\d{1,4})h)?(?:(\d{1,6})m(?!s))?(?:(\d{1,9}(?:\.\d+)?)(ms|s)\b)?/i.exec(said) ?? [];
+  const inWords = (Number(hours) * 60 + Number(minutes)) * 60_000 + Number(count) * (unit?.toLowerCase() === 'ms' ? 1 : 1_000);
+  return inWords > 0 ? inWords : undefined;
+}
+
+/** A provider that isn't paid says 429 too. That doesn't pass by itself. */
+const UNPAID = /insufficient_quota|billing|out of credits|credit balance|payment required/i;
+
+/** With the day when that is not today. */
+function clockText(time: number): string {
+  const at = new Date(time);
+  return at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString([], { timeStyle: 'medium' }) : at.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+export const breakText = ({ until, why }: EmbeddingBreak): string => `The embedding provider takes no more until ${clockText(until)}: ${why}.`;
+
+/** Fails when it is stopped. */
+async function waitUntil(until: number, signal: AbortSignal | undefined): Promise<void> {
+  signal?.throwIfAborted();
+  for (let left = until - Date.now(); left > 0; left = until - Date.now()) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timer = setTimeout(resolve, Math.min(left, LOOKED_AT_CLOCK_MS));
+    unrefTimer(timer);
+    const stop = (): void => resolve();
+    signal?.addEventListener('abort', stop, { once: true });
+    try {
+      await promise;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    }
+    signal?.throwIfAborted();
+  }
+}
 
 function assertFiniteNumberVector(raw: unknown, label: string): number[] {
   if (!Array.isArray(raw) || raw.length === 0) {
@@ -183,9 +271,54 @@ function projectToDimensions(vec: readonly number[], dims: number): number[] {
   return normalizeVector(out, dims);
 }
 
+/** The vectors in an answer, in the order of the texts. */
+function vectorsIn(id: HttpEmbeddingProviderConfig['id'], answer: unknown, count: number): readonly number[][] {
+  if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
+    throw new EmbeddingAnswerError('Embedding response invalid: top-level JSON value must be an object');
+  }
+  const json = answer as Record<string, unknown>;
+  let rawVectors: number[][] = [];
+  if (id === 'ollama') {
+    if (!Array.isArray(json['embeddings'])) {
+      throw new EmbeddingAnswerError('Embedding response invalid: missing Ollama embeddings array');
+    }
+    rawVectors = json['embeddings'].map((entry, idx) =>
+      assertFiniteNumberVector(entry, `embeddings[${idx}]`),
+    );
+  } else if (id === 'gemini') {
+    if (!Array.isArray(json['embeddings'])) {
+      throw new EmbeddingAnswerError('Embedding response invalid: missing Gemini embeddings array');
+    }
+    rawVectors = json['embeddings'].map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new EmbeddingAnswerError(`Embedding response invalid: embeddings[${idx}] must be an object`);
+      }
+      return assertFiniteNumberVector((entry as Record<string, unknown>)['values'], `embeddings[${idx}].values`);
+    });
+  } else if (Array.isArray(json['data'])) {
+    const indexed = json['data'].map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new EmbeddingAnswerError(`Embedding response invalid: data[${idx}] must be an object`);
+      }
+      const obj = entry as Record<string, unknown>;
+      const rawIndex = obj['index'];
+      const order = typeof rawIndex === 'number' && Number.isFinite(rawIndex) ? rawIndex : idx;
+      return { order, embedding: assertFiniteNumberVector(obj['embedding'], `data[${idx}].embedding`) };
+    });
+    indexed.sort((a, b) => a.order - b.order);
+    rawVectors = indexed.map((item) => item.embedding);
+  } else {
+    throw new EmbeddingAnswerError('Embedding response invalid: missing data/embeddings array');
+  }
+  if (rawVectors.length !== count) {
+    throw new EmbeddingAnswerError(`Embedding response count mismatch: expected ${count}, got ${rawVectors.length}`);
+  }
+  return rawVectors;
+}
+
 /**
  * Create an SSRF-hardened HTTP batch embedding provider (OpenAI, OpenAI-compatible/LM Studio,
- * Gemini, Mistral, or Ollama) with 30s timeout and bounded 429 retry handling.
+ * Gemini, Mistral, or Ollama). A request may take as long as something still comes.
  */
 export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): EmbeddingProvider {
   const dims = cfg.dimensions ?? CODE_VECTOR_DIMS;
@@ -195,169 +328,120 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
   const fetcher = cfg.fetchImpl ?? fetch;
   const cleanBase = cfg.baseUrl.replace(/\/+$/, '');
 
-  return {
-    id: cfg.id,
-    model: cfg.model,
-    dimensions: dims,
-    semanticRetrievalAvailable: true,
-    async embedBatch(texts, signal) {
-      if (texts.length === 0) return [];
-      const endpoint =
-        cfg.id === 'ollama'
-          ? `${cleanBase}/api/embed`
-          : cfg.id === 'gemini'
-            ? `${cleanBase}/v1beta/models/${encodeURIComponent(cfg.model)}:batchEmbedContents`
-            : `${cleanBase}/embeddings`;
+  /** A provider on a slow computer says nothing for a long time while it makes the vectors of many texts. */
+  let mostInTime = Infinity;
 
-      const useRealTransport = fetcher === fetch;
-      const dest = await resolveSafeServiceDestination(
-        endpoint,
-        'embedding provider URL',
-        {
-          ...(cfg.dnsLookupFn
-            ? { dnsLookupFn: cfg.dnsLookupFn }
-            : !useRealTransport
-              ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
-              : {}),
-          signal,
-        },
-      );
+  const embedBatch: EmbeddingProvider['embedBatch'] = async (texts, signal, onBreak) => {
+    if (texts.length === 0) return [];
+    const inPieces = async (size: number): Promise<readonly (readonly number[])[]> => {
+      const vectors: (readonly number[])[] = [];
+      for (let from = 0; from < texts.length; from += size) vectors.push(...await embedBatch(texts.slice(from, from + size), signal, onBreak));
+      return vectors;
+    };
+    if (texts.length > mostInTime) return inPieces(mostInTime);
+    const endpoint =
+      cfg.id === 'ollama'
+        ? `${cleanBase}/api/embed`
+        : cfg.id === 'gemini'
+          ? `${cleanBase}/v1beta/models/${encodeURIComponent(cfg.model)}:batchEmbedContents`
+          : `${cleanBase}/embeddings`;
 
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (cfg.apiKey) {
-        if (cfg.id === 'gemini') headers['x-goog-api-key'] = cfg.apiKey;
-        else headers['Authorization'] = `Bearer ${cfg.apiKey}`;
-      }
+    const resolveAddress = (): ReturnType<typeof resolveSafeServiceDestination> => resolveSafeServiceDestination(endpoint, 'embedding provider URL', {
+      ...(cfg.dnsLookupFn
+        ? { dnsLookupFn: cfg.dnsLookupFn }
+        : fetcher !== fetch
+          ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
+          : {}),
+      signal,
+    });
 
-      const body =
-        cfg.id === 'ollama'
-          ? JSON.stringify({ model: cfg.model, input: texts })
-          : cfg.id === 'gemini'
-            ? JSON.stringify({
-                requests: texts.map((t) => ({
-                  model: `models/${cfg.model}`,
-                  content: { parts: [{ text: t }] },
-                  outputDimensionality: dims,
-                })),
-              })
-            : JSON.stringify({
-                model: cfg.model,
-                input: texts,
-                ...(cfg.id === 'openai' ? { dimensions: dims } : {}),
-              });
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.apiKey) {
+      if (cfg.id === 'gemini') headers['x-goog-api-key'] = cfg.apiKey;
+      else headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+    }
 
-      let lastErr: Error | undefined;
-      for (let attempt = 0; attempt < RATE_LIMIT_ATTEMPTS; attempt += 1) {
-        if (signal?.aborted) {
-          throw new Error('Embedding request aborted');
-        }
-        const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(new Error('Embedding request timed out')), EMBEDDING_REQUEST_TIMEOUT_MS);
-        if (typeof timer.unref === 'function') timer.unref();
-        const onOuterAbort = (): void => ac.abort(signal?.reason);
-        signal?.addEventListener('abort', onOuterAbort, { once: true });
-        let retryable = false;
-        let retryAfterMs = 0;
-        try {
-          const res = useRealTransport
-            ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal: ac.signal })
-            : await fetcher(dest.url.toString(), { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
-          if (res.status >= 300 && res.status < 400) {
-            await res.body?.cancel().catch(() => {});
-            throw new EmbeddingAnswerError(`Embedding HTTP ${res.status}: refused redirect`);
-          }
-          if ((res.status === 429 || res.status >= 500) && attempt + 1 < RATE_LIMIT_ATTEMPTS) {
-            await res.body?.cancel().catch(() => {});
-            retryable = true;
-            const ra = Number(res.headers.get('retry-after'));
-            retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(5_000, ra * 1_000) : Math.min(2_000, 100 * 2 ** attempt);
-            lastErr = new Error(`Embedding provider transient HTTP ${res.status}`);
-          } else if (!res.ok) {
-            const errBody = await readBoundedTextStream(res, 4096).catch(async () => {
-              await res.body?.cancel().catch(() => {});
-              return { text: '', truncated: false };
+    const body =
+      cfg.id === 'ollama'
+        ? JSON.stringify({ model: cfg.model, input: texts })
+        : cfg.id === 'gemini'
+          ? JSON.stringify({
+              requests: texts.map((t) => ({
+                model: `models/${cfg.model}`,
+                content: { parts: [{ text: t }] },
+                outputDimensionality: dims,
+              })),
+            })
+          : JSON.stringify({
+              model: cfg.model,
+              input: texts,
+              ...(cfg.id === 'openai' ? { dimensions: dims } : {}),
             });
-            const safeErr = firstChars(redactLocalText(errBody.text, cfg.apiKey ? [cfg.apiKey] : undefined), 240);
-            throw new EmbeddingAnswerError(`Embedding HTTP ${res.status}: ${safeErr}`);
-          } else {
-            const parsed = await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response');
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              throw new EmbeddingAnswerError('Embedding response invalid: top-level JSON value must be an object');
-            }
-            const json = parsed as Record<string, unknown>;
-            let rawVectors: number[][] = [];
-            if (cfg.id === 'ollama') {
-              if (!Array.isArray(json['embeddings'])) {
-                throw new EmbeddingAnswerError('Embedding response invalid: missing Ollama embeddings array');
-              }
-              rawVectors = json['embeddings'].map((entry, idx) =>
-                assertFiniteNumberVector(entry, `embeddings[${idx}]`),
-              );
-            } else if (cfg.id === 'gemini') {
-              if (!Array.isArray(json['embeddings'])) {
-                throw new EmbeddingAnswerError('Embedding response invalid: missing Gemini embeddings array');
-              }
-              rawVectors = json['embeddings'].map((entry, idx) => {
-                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                  throw new EmbeddingAnswerError(`Embedding response invalid: embeddings[${idx}] must be an object`);
-                }
-                return assertFiniteNumberVector((entry as Record<string, unknown>)['values'], `embeddings[${idx}].values`);
-              });
-            } else if (Array.isArray(json['data'])) {
-              const indexed = json['data'].map((entry, idx) => {
-                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                  throw new EmbeddingAnswerError(`Embedding response invalid: data[${idx}] must be an object`);
-                }
-                const obj = entry as Record<string, unknown>;
-                const rawIndex = obj['index'];
-                const order = typeof rawIndex === 'number' && Number.isFinite(rawIndex) ? rawIndex : idx;
-                return { order, embedding: assertFiniteNumberVector(obj['embedding'], `data[${idx}].embedding`) };
-              });
-              indexed.sort((a, b) => a.order - b.order);
-              rawVectors = indexed.map((item) => item.embedding);
-            } else {
-              throw new EmbeddingAnswerError('Embedding response invalid: missing data/embeddings array');
-            }
-            if (rawVectors.length !== texts.length) {
-              throw new EmbeddingAnswerError(`Embedding response count mismatch: expected ${texts.length}, got ${rawVectors.length}`);
-            }
-            return rawVectors.map((v) => projectToDimensions(v, dims));
-          }
-        } catch (err) {
-          const error = err instanceof Error ? err : new Error(String(err));
-          lastErr = error;
-          if (error instanceof EmbeddingAnswerError || signal?.aborted) throw error;
-          retryable = attempt + 1 < RATE_LIMIT_ATTEMPTS;
-          retryAfterMs = Math.min(2_000, 100 * 2 ** attempt);
-        } finally {
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', onOuterAbort);
-        }
-        if (retryable && retryAfterMs > 0) {
-          if (signal?.aborted) throw new Error('Embedding request aborted');
-          await new Promise<void>((resolveWait) => {
-            const onWaitAbort = (): void => {
-              clearTimeout(wt);
-              resolveWait();
-            };
-            const wt = setTimeout(() => {
-              signal?.removeEventListener('abort', onWaitAbort);
-              resolveWait();
-            }, retryAfterMs);
-            unrefTimer(wt);
-            signal?.addEventListener('abort', onWaitAbort, { once: true });
-          });
-          if (signal?.aborted) throw new Error('Embedding request aborted');
-        }
+
+    const ask = async ({ url, addresses }: Awaited<ReturnType<typeof resolveAddress>>): Promise<readonly number[][]> => {
+      const res = await requestFromService(`The provider ${cfg.id}`, url, { method: 'POST', headers, body, addresses, fetchImpl: fetcher, stop: signal });
+      const { status } = res;
+      if (status >= 300 && status < 400) {
+        await res.body?.cancel().catch(() => {});
+        throw new EmbeddingAnswerError(`Embedding HTTP ${status}: refused redirect`);
       }
-      throw lastErr ?? new Error('Embedding batch request failed');
-    },
+      if (res.ok) return vectorsIn(cfg.id, await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response'), texts.length);
+      const { text } = await readBoundedTextStream(res, 16 * 1024).catch(async () => {
+        await res.body?.cancel().catch(() => {});
+        return { text: '' };
+      });
+      const said = redactLocalText(messageIn(text), cfg.apiKey ? [cfg.apiKey] : undefined).replace(/\s+/g, ' ').trim();
+      const why = said ? `Embedding HTTP ${status}: ${firstChars(said, 240).replace(/\.$/, '')}` : `Embedding HTTP ${status}`;
+      const waitMs = breakIn(res.headers, text);
+      const isUnpaid = status === 429 && waitMs === undefined && UNPAID.test(text);
+      // 503 and 529: it has too much to do.
+      if (!isUnpaid && ([429, 503, 529].includes(status) || (status >= 500 && waitMs !== undefined))) throw new EmbeddingBreakError(why, waitMs);
+      if (status >= 500 || status === 408) throw new Error(why);
+      throw new EmbeddingAnswerError(why, status === 400 || status === 413 || status === 422);
+    };
+
+    let address = await resolveAddress();
+    let [failures, breaks] = [0, 0];
+    for (;;) {
+      const askedAt = Date.now();
+      try {
+        const vectors = (await ask(address)).map((vector) => projectToDimensions(vector, dims));
+        if (texts.length >= mostInTime && Date.now() - askedAt < QUICK_MS) mostInTime *= 2;
+        return vectors;
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (err instanceof EmbeddingBreakError) {
+          breaks += 1;
+          const waitMs = err.waitMs ?? Math.min(LONGEST_OWN_BREAK_MS, (onBreak ? 500 : 50) * 2 ** breaks);
+          const until = Date.now() + waitMs;
+          if (!onBreak && waitMs > SHORT_BREAK_MS) throw new Error(`${err.message}. It takes no more until ${clockText(until)}`);
+          if (!onBreak && breaks === TRIES) throw err;
+          onBreak?.({ until, why: err.message });
+          try {
+            await waitUntil(until, signal);
+          } finally {
+            onBreak?.(undefined);
+          }
+          address = await resolveAddress();
+          continue;
+        }
+        const isSilent = err instanceof Error && err.name === 'TimeoutError';
+        const half = Math.ceil(texts.length / 2);
+        if (isSilent) mostInTime = Math.min(mostInTime, half);
+        if (texts.length > 1 && (isSilent || (err instanceof EmbeddingAnswerError && err.mayBeTooMuch))) return inPieces(half);
+        failures += 1;
+        if (isSilent || err instanceof EmbeddingAnswerError || failures === TRIES) throw err;
+        await waitUntil(Date.now() + 50 * 2 ** failures, signal);
+      }
+    }
   };
+  return { id: cfg.id, model: cfg.model, dimensions: dims, semanticRetrievalAvailable: true, embedBatch };
 }
 
 export class EmbeddingProviderRegistry {
   private readonly providers = new Map<string, EmbeddingProvider>();
   private activeId: string;
+  private use = new AbortController();
 
   constructor(defaultProvider: EmbeddingProvider = HASHED_EMBEDDING_PROVIDER) {
     this.providers.set(defaultProvider.id, defaultProvider);
@@ -365,17 +449,32 @@ export class EmbeddingProviderRegistry {
   }
 
   register(provider: EmbeddingProvider, makeActive = false): void {
+    const former = this.getActive();
     this.providers.set(provider.id, provider);
     if (makeActive) this.activeId = provider.id;
+    this.endUseOf(former);
   }
 
   setActive(id: string): void {
     if (!this.providers.has(id)) throw new Error(`Unknown embedding provider "${id}"`);
+    const former = this.getActive();
     this.activeId = id;
+    this.endUseOf(former);
   }
 
   getActive(): EmbeddingProvider {
     return this.providers.get(this.activeId) ?? HASHED_EMBEDDING_PROVIDER;
+  }
+
+  /** Aborted when another provider takes the place of the active one, or the same with another key or address. */
+  get inUse(): AbortSignal {
+    return this.use.signal;
+  }
+
+  private endUseOf(former: EmbeddingProvider): void {
+    if (this.getActive() === former) return;
+    this.use.abort();
+    this.use = new AbortController();
   }
 
   list(): EmbeddingProvider[] {

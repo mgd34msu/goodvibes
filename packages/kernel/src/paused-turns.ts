@@ -8,6 +8,8 @@ export const GO_ON_AFTER_PAUSE =
 export interface PausedTurn {
   readonly turnId: string;
   readonly explicitOwnerTurn: boolean;
+  /** No person had asked for it. Not known of one that was paused up to version 4.4.0. */
+  readonly beganByItself?: boolean | undefined;
   /** The message in the queue it goes on with, sent into the session while it was paused. */
   readonly instructionId?: string | undefined;
 }

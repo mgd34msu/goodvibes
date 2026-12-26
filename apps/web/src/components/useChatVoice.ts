@@ -254,8 +254,9 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const phrases = wakePhrase.trim()
       ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
       : DEFAULT_WAKE_PHRASES;
-    // A command follows its phrase at once, so what records it is there before the phrase is
-    void Promise.all([loadPart(() => import('../lib/voice/wake-runtime.ts')), loadDictation()]).then(([{ WakeWordController }, { dictateFrom }]) => {
+    // A command follows its phrase at once, so what takes it is there before the phrase is
+    void Promise.all([loadPart(() => import('../lib/voice/wake-runtime.ts')), loadDictation()]).then(async ([{ WakeWordController }, { dictateFrom, heardCommand, isBetterRecorded }]) => {
+      const isRecorded = await isBetterRecorded(client);
       if (disposed) return;
       const ctrl = new WakeWordController({
         phrases,
@@ -265,12 +266,8 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           setWakeState(next);
           setWakeDetail(detail);
         },
-        onTranscript: (text) => {
-          if (disposed) return;
-          setComposerRef.current((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
-          onNotify('What you said is in your message now', 'success');
-        },
-        takeCommand: async (stream, onRecorded) => {
+        onCommand: () => (disposed || recordingRef.current ? undefined : heardCommand(beginRecording('command'))),
+        takeCommand: !isRecorded ? undefined : async (stream, onRecorded) => {
           if (disposed || recordingRef.current) {
             for (const track of stream.getTracks()) track.stop();
             return;
@@ -291,7 +288,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       disposed = true;
       activeCtrl?.stop();
     };
-  }, [wakeEnabled, wakePhrase, language, client, connection, onNotify, isDictating]);
+  }, [wakeEnabled, wakePhrase, language, client, connection, isDictating]);
 
   useEffect(() => {
     stopBrowserVoiceResources();

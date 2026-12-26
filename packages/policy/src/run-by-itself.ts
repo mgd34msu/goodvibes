@@ -1,9 +1,10 @@
 import { delimiter, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { foldCase, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { foldCase, START_FILES, START_FOLDERS } from '@goodvibes/sandbox';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
+import { remembered } from './shell-ast/remembered.ts';
 import { expandShellBraces, shellGlobMatches } from './shell-ast/tokenizer.ts';
-import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
  * `run-by-itself.ts` lifted from `main@0793f5bee:packages/engine/platform/src/platform/gate/run-by-itself.ts`:
@@ -17,40 +18,14 @@ import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 /** File names that run automatically on shell/OS startup or load agent hooks/MCP configs. */
 const NAMES: ReadonlySet<string> = new Set([
-  // Shell start-up files and a folder's environment (direnv).
-  '.envrc',
-  '.direnvrc',
-  '.bashrc',
-  '.bash_profile',
-  '.bash_login',
-  '.bash_logout',
-  '.bash_aliases',
-  '.profile',
-  '.zshrc',
-  '.zprofile',
-  '.zshenv',
-  '.zlogin',
-  '.zlogout',
-  '.kshrc',
-  '.mkshrc',
-  '.cshrc',
-  '.tcshrc',
-  '.login',
-  '.logout',
+  // Shell and desktop start-up files, a folder's environment (direnv) and Git's settings: closed to commands as well.
+  ...START_FILES,
   'config.fish',
-  '.inputrc',
-  '.xprofile',
-  '.xinitrc',
-  '.xsession',
-  '.xsessionrc',
-  '.pam_environment',
   // Agent hook / MCP configs loaded automatically.
   'hooks.json',
   'mcp.json',
   '.mcp.json',
   'claude_desktop_config.json',
-  // Git config files (core.fsmonitor / core.hooksPath / core.sshCommand auto-execute on git status).
-  '.gitconfig',
   // System timers.
   'crontab',
   'anacrontab',
@@ -61,21 +36,14 @@ const ENDINGS: readonly string[] = ['.pth'];
 
 /** Folders (as path segments) whose files run automatically on OS/git/GoodVibes startup. */
 const FOLDERS: readonly (readonly string[])[] = [
+  ...START_FOLDERS.map((folder) => folder.split('/')),
+  // Git config files (core.fsmonitor / core.hooksPath / core.sshCommand auto-execute on git status).
   ['.git', 'hooks'],
   ['.git', 'config'],
-  ['.config', 'git', 'config'],
   ['etc', 'gitconfig'],
   ['.husky'],
   ['.githooks'],
   ['.ssh'],
-  ['.config', 'direnv'],
-  ['.config', 'fish'],
-  ['.config', 'autostart'],
-  ['.config', 'systemd'],
-  ['.config', 'environment.d'],
-  ['.config', 'plasma-workspace', 'env'],
-  ['.local', 'share', 'systemd'],
-  ['Library', 'LaunchAgents'],
   ['Library', 'LaunchDaemons'],
   ['etc', 'cron.d'],
   ['etc', 'cron.hourly'],
@@ -242,7 +210,7 @@ export function pathRunsByItself(
   if (FOLDERS_LOWER.some((run) => containsRun(inProject, run))) return true;
   const normal = `/${segments.join('/')}`;
   return searchPath.some((folder) => {
-    const at = `/${segmentsOf(folder).map(foldCase).join('/')}`;
+    const at = remembered('compared as', folder, () => `/${segmentsOf(folder).map(foldCase).join('/')}`);
     return at !== '/' && (normal === at || (normal.startsWith(`${at}/`) && !normal.slice(at.length + 1).includes('/')));
   });
 }
@@ -317,18 +285,17 @@ export function writesRunByItself(
   isDirectoryTree = false,
   ownFolders: readonly string[] = [],
 ): string | undefined {
-  const baseFolders = searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder));
-  const folders = [
+  const folders = remembered('folders of', searchPath.join(delimiter), () => [
     ...new Set(
-      baseFolders.flatMap((folder) => {
+      searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder)).flatMap((folder) => {
         try {
-          return [folder, resolvePathThroughSymlinks(folder)];
+          return [folder, realPathOf(folder)];
         } catch {
           return [folder];
         }
       }),
     ),
-  ];
+  ]);
 
   const matchesPath = (candidate: string): boolean =>
     pathRunsByItself(candidate, folders, ownFolders)
@@ -389,7 +356,7 @@ export function writesRunByItself(
       try {
         const followed = resolvePathFollowSymlinks(rawBase, rawUnresolved);
         if (followed !== given && matchesPath(followed)) return raw;
-        const real = resolvePathThroughSymlinks(given);
+        const real = realPathOf(given);
         if (real !== given && real !== followed && matchesPath(real)) return raw;
       } catch {
         // keep lexical check

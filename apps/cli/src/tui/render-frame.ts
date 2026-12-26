@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
+import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
@@ -10,7 +10,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -154,7 +154,7 @@ export function getContextInspectorData(s: TuiSessionState): {
   const cur = getActiveSession(s);
   const messages = msgs.map((m) => ({
     role: m.role,
-    label: firstChars(m.content.replace(/\s+/g, ' '), 72) || '(empty)',
+    label: firstChars(shownMessage(m).replace(/\s+/g, ' '), 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
   if (cur.driverId === 'native') {
@@ -617,6 +617,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: shownSessions(wm),
+      hasHandoverRow: hasHandoverRow(wm),
       count: sessionsCount(wm),
       isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,

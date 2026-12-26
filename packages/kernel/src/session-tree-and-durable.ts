@@ -1,27 +1,30 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type {
-  AcpAgentRecord,
-  AttachmentRecord,
-  BranchSummaryRecord,
-  CheckpointRecord,
-  CodemodeJournalEntry,
-  CodemodeRunRecord,
-  CodemodeRunStatus,
-  DriverId,
-  FleetNodeRecord,
-  MessagePart,
-  MessageRecord,
-  SessionEvent,
-  SessionRecord,
-  SessionWorkspaceRoot,
-  ToolActivitySummary,
-  TurnSignalRecord,
-  TurnSuspensionRecord,
-  TurnSuspensionStatus,
-  TurnUsage,
+import {
+  failureInWords,
+  firstChars,
+  sentParts,
+  type AcpAgentRecord,
+  type AttachmentRecord,
+  type BranchSummaryRecord,
+  type CheckpointRecord,
+  type CodemodeJournalEntry,
+  type CodemodeRunRecord,
+  type CodemodeRunStatus,
+  type DriverId,
+  type FleetNodeRecord,
+  type MessagePart,
+  type MessageRecord,
+  type SessionEvent,
+  type SessionRecord,
+  type SessionWorkspaceRoot,
+  type ToolActivitySummary,
+  type TurnSignalRecord,
+  type TurnSuspensionRecord,
+  type TurnSuspensionStatus,
+  type TurnUsage,
 } from '@goodvibes/contracts';
-import { failureInWords, firstChars } from '@goodvibes/contracts';
+import { deleteChatSummaries } from './chat-summaries.ts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
@@ -776,14 +779,18 @@ function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTre
 
 /** With `previewChars` a message comes with the beginning of its text and without its tools, thoughts and files. */
 export function getSessionTreeInDb(db: Database, sessionId: string, previewChars?: number): SessionMessageTree {
+  const contentOf = db.query<{ content: string }, [string]>('SELECT content FROM messages WHERE id = ?');
   const rows = previewChars === undefined
     ? db.query<RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
-    : db.query<RawMessageRowWithTree, [number, string]>(`
-      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at
+    : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at,
+        role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
-    `).all(previewChars, sessionId);
+    `).all(previewChars, sessionId).map((row) => (row.has_more
+      ? { ...row, content: firstChars(sentParts(contentOf.get(row.id)?.content ?? row.content).text, previewChars) }
+      : row));
   const allMessages = rows.map(rowToMessageWithTree);
 
   const sessRow = db.query<{ active_leaf_id: string | null }, [string]>(
@@ -999,6 +1006,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
   deleteModelConversation(db, sessionId);
   deleteNotes(db, sessionId);
+  deleteChatSummaries(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,42 +1134,52 @@ export interface SessionTreeAndDurableBridge {
   ) => void;
 }
 
+/** What takes everything after a message out of a session once it is committed, with null all of it. */
+export function rewindEntryWithBridge(
+  bridge: SessionTreeAndDurableBridge,
+  sessionId: string,
+  upToMessageId: string | null,
+): { readonly sessionId: string; readonly event: Extract<SessionEvent, { readonly type: 'session.rewound' }> } {
+  bridge.flushStreamingDeltas();
+  const sess = bridge.getSession(sessionId);
+  if (!sess) throw new Error(`Session not found: ${sessionId}`);
+  if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+  if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
+  let removedCount: number;
+  let activeLeafId: string | undefined;
+  if (upToMessageId !== null) {
+    const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
+    if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
+    removedCount = target.idsToDelete.length;
+    if (target.hasTreeState) activeLeafId = upToMessageId;
+  } else {
+    removedCount = bridge.db.query<{ c: number }, [string]>(
+      'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
+    ).get(sessionId)?.c ?? 0;
+  }
+  bridge.purgeSessionDeltaTracking(sessionId);
+  return {
+    sessionId,
+    event: {
+      type: 'session.rewound',
+      sessionId,
+      ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
+      removedCount,
+      ...(activeLeafId ? { activeLeafId } : {}),
+    },
+  };
+}
+
 export function rewindSessionMessagesWithBridge(
   bridge: SessionTreeAndDurableBridge,
   sessionId: string,
   upToMessageId: string | null,
 ): number {
-  bridge.flushStreamingDeltas();
   let removedCount = 0;
   bridge.commitAtomic(() => {
-    const sess = bridge.getSession(sessionId);
-    if (!sess) throw new Error(`Session not found: ${sessionId}`);
-    if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
-    if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
-    let activeLeafId: string | undefined;
-    if (upToMessageId !== null) {
-      const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
-      if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
-      removedCount = target.idsToDelete.length;
-      if (target.hasTreeState) activeLeafId = upToMessageId;
-    } else {
-      removedCount = bridge.db.query<{ c: number }, [string]>(
-        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
-      ).get(sessionId)?.c ?? 0;
-    }
-    bridge.purgeSessionDeltaTracking(sessionId);
-    return {
-      events: [{
-        sessionId,
-        event: {
-          type: 'session.rewound',
-          sessionId,
-          ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
-          removedCount,
-          ...(activeLeafId ? { activeLeafId } : {}),
-        },
-      }],
-    };
+    const entry = rewindEntryWithBridge(bridge, sessionId, upToMessageId);
+    ({ removedCount } = entry.event);
+    return { events: [entry] };
   });
   return removedCount;
 }

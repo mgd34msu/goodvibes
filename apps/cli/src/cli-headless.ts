@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -22,6 +22,7 @@ import {
 } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endSignals } from '@goodvibes/sandbox/program-end';
@@ -156,11 +157,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
     }
     const binding = bindingRes.binding;
-    let existing: NativeIntakeJournalRecord | undefined;
+    let cutOff: readonly NativeIntakeJournalRecord[];
     try {
-      existing = intakeJournal.get(binding);
+      cutOff = intakeJournal.cutOff(binding);
     } catch (err) {
-      if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
+      if (err instanceof NativeIntakeJournalError && err.code === 'mismatch') {
         let didReset = false;
         try {
           didReset = intakeJournal.resetCorruptJournal();
@@ -194,9 +195,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         ),
       };
     }
+    const [existing] = cutOff;
     if (!existing) {
       return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
+    const left = cutOff.length - 1;
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
     } catch (err) {
@@ -208,9 +211,9 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       };
     }
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId, runsLeft: left })}\n`);
     } else {
-      out('The run that was cut off is forgotten.\n');
+      out(`The run that was cut off is forgotten.${left > 0 ? ` ${left} more of this folder ${left === 1 ? 'is' : 'are'} kept: goodvibes run --intake-status` : ''}\n`);
     }
     return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
   }
@@ -230,7 +233,8 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       resolvedIntakeBinding = bindingRes.binding;
       let existing: NativeIntakeJournalRecord | undefined;
       try {
-        existing = intakeJournal.get(resolvedIntakeBinding);
+        const cutOff = intakeJournal.cutOff(resolvedIntakeBinding);
+        existing = (parsed.intakeRetry ? cutOff.find((record) => record.state === 'captured') : undefined) ?? cutOff[0];
       } catch (err) {
         return {
           kind: 'exit',
@@ -413,9 +417,9 @@ export async function reconcileHeadlessIntakeResume(input: {
           (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
         );
       } else {
-        const matchedUserIdx = [...msgs].reverse().findIndex(
-          (m) => m.role === 'user' && m.content.trim() === resumedIntakeRecord!.command.text.trim(),
-        );
+        // The files that it names came into it at the service.
+        const asked = shownMessage({ content: resumedIntakeRecord.command.text }).trim();
+        const matchedUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user' && shownMessage(m).trim() === asked);
         if (matchedUserIdx >= 0) {
           const absUserIdx = msgs.length - 1 - matchedUserIdx;
           for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
@@ -685,8 +689,7 @@ export async function executeHeadlessRun(
   isolatedDaemon?: boolean | undefined,
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
-  // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
-  // allow best-effort fallback strictly for read-only filesystem errno codes (`EROFS`, `EACCES`, `EPERM`).
+  // A run whose message can't be kept doesn't start, unless the folder can only be read.
   let intakeRecord: NativeIntakeJournalRecord | undefined;
   if (intakeMeta) {
     try {
@@ -712,7 +715,10 @@ export async function executeHeadlessRun(
       );
     } catch (err) {
       if (!isReadOnlyFilesystemError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const why = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof NativeIntakeJournalError && err.code === 'mismatch'
+          ? `The run has not begun, since what was kept of the runs that were cut off can't be read: ${why}\nTo remove it: goodvibes run --intake-cancel`
+          : why;
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
         } else {
@@ -1563,7 +1569,13 @@ export async function executeHeadlessRun(
       }
     }
 
-    const sendPromise = client.call<{ queued: boolean; messageId: string; turnId?: string }>('turn.send', {
+    const sendPromise = client.call<{
+      queued: boolean;
+      messageId: string;
+      turnId?: string;
+      /** Files the prompt names that went along in part or not at all. Missing from a service up to 4.4.0. */
+      filesNotWhole?: readonly NamedInMessage[];
+    }>('turn.send', {
       sessionId,
       content: parsed.prompt!,
     }, { idempotencyKey: newIdempotencyKey() });
@@ -1574,6 +1586,7 @@ export async function executeHeadlessRun(
         if (res.turnId) targetTurnId = res.turnId;
         else if (res.queued) queuedMessageId = res.messageId;
         promoteIntakeRecord(res);
+        if (res.filesNotWhole) errOut(`${filesNotice(res.filesNotWhole)}\n`);
         sendResolved = true;
         if (isTargetTurnActive()) {
           for (const childEnv of bufferedChildEnvelopes) {

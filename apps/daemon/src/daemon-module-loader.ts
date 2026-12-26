@@ -446,7 +446,6 @@ export function populateOptInCatalog(deps: {
   readonly subscribeSetting: (key: string, cb: (newValue: unknown) => void) => () => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
-  readonly clearTriggerSlots: () => void;
 }): void {
   const {
     daemonCtx,
@@ -505,7 +504,6 @@ export function populateOptInCatalog(deps: {
     subscribeSetting,
     releaseDelegatedChild,
     deleteSessionProvenance,
-    clearTriggerSlots,
   } = deps;
 
   /** The run of a workflow whose step a session works on. */
@@ -596,6 +594,7 @@ export function populateOptInCatalog(deps: {
       channelReplies,
       cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
@@ -757,7 +756,7 @@ export function populateOptInCatalog(deps: {
       // Also for a device that may only chat: it dictates, and reads this list
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
     },
-    onRecordingsReady: (recordings) => { live.recordings = recordings; },
+    onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });
@@ -926,6 +925,7 @@ export function populateOptInCatalog(deps: {
       auth.disconnectWsDevice(deviceId, authKind);
       auth.disconnectSseDevice(deviceId, authKind);
       if (authKind !== 'peer') {
+        if (daemonCtx.lentDevices.takeBack(deviceId)) daemonCtx.deviceRequests.takenBack(deviceId);
         auth.severRevokedRelayPipes('device-revoked');
         authoritySync.syncClusterDevices(deviceId);
       }
@@ -960,10 +960,7 @@ export function populateOptInCatalog(deps: {
         ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
       };
     },
-    onTriggersReady: (eng) => {
-      clearTriggerSlots();
-      live.triggersEngine = eng;
-    },
+    onTriggersReady: (eng) => { live.triggersEngine = eng; },
     onCiWatchReady: (svc) => { live.ciWatchService = svc; },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
@@ -1074,6 +1071,8 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
     whenStarted: () => daemonCtx.whenToolsReady([]),
+    isServiceStarting: () => !daemonCtx.cutOffWork.hasStarted,
+    isEnding: () => live.daemonStopped,
     onSecretChanged: (listener) => {
       live.secretListeners.add(listener);
       return () => live.secretListeners.delete(listener);
@@ -1090,10 +1089,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: lines.join(' '),
-        data: {
-          kind: 'occasion-due',
-          occasionIds: due.map((o) => o.id),
-        },
+        data: { kind: 'occasion-due' },
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1285,7 +1281,7 @@ export async function registerCoreAndBuiltinModules(deps: {
           rawVcsGitModule.setup({
             ...ctx,
             registerRpc: (reg) => {
-              const sanitizeGitResult = <T>(res: T): T =>
+              const sanitizeGitResult = <T>(res: T): Promise<T> =>
                 sanitizeGitRpcOutputForPrincipal(
                   reg.method,
                   res,

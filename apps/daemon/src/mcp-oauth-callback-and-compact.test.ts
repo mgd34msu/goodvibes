@@ -304,7 +304,10 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
       expect(compactedMsgs.length).toBeLessThan(12);
       expect(compactedMsgs.some((m) => m.content.includes(`[Compaction Focus]: ${focusPrompt}`))).toBe(true);
 
-      // Snapshot is listed and restores the full original 12-message transcript
+      // Written after the summary
+      daemon.sink.appendMessage({ id: 'since', sessionId: sess.id, role: 'user', content: 'And one more thing', deliveryState: 'sent' });
+
+      // Snapshot is listed and restores the full original 12-message transcript, and what was written since stays
       const snapsRes = await callRpc<{
         readonly snapshots: readonly { readonly snapshotId: string; readonly messagesBefore: number }[];
       }>(daemon.url, daemon.token, 'compaction.snapshots', { sessionId: sess.id });
@@ -318,7 +321,8 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
         { sessionId: sess.id, snapshotRef: cmpRes.result!.snapshotId! },
       );
       expect(restoreRes.ok).toBe(true);
-      expect(daemon.sink.listMessages(sess.id).length).toBe(12);
+      expect(daemon.sink.listMessages(sess.id).length).toBe(13);
+      expect(daemon.sink.listMessages(sess.id).at(-1)?.id).toBe('since');
 
       // An ACP agent without a command for it: the transcript is shortened, and keeps [Compaction Focus]
       const fallbackSess = daemon.engine.createSession({

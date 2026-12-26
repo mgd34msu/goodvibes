@@ -1,10 +1,9 @@
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
+import { NAMED_FILE, sentParts, splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { removeTreeSync, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import type { EarlierPrompt, LongPrompt } from '../prompt-history.ts';
-import { readSentPrompt } from '../tui-helpers.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -264,8 +263,10 @@ export function foldDraft(text: string): ComposerDraft {
  * A message that was sent, to be written again: with its pictures and other files, and with the output of commands that went
  * along. The files that an @ in it names are read again when it goes out.
  */
-export function draftOfSent({ content, attachments }: { readonly content: string; readonly attachments: readonly AttachmentRecord[] }): ComposerDraft {
-  const { text: typed, outputs } = readSentPrompt(content);
+export function draftOfSent({ content, attachments: sent }: { readonly content: string; readonly attachments: readonly AttachmentRecord[] }): ComposerDraft {
+  const { text: typed, outputs: ran } = sentParts(content);
+  const outputs = ran.map(({ block }) => block).join('\n\n');
+  const attachments = sent.filter(({ id }) => !id.startsWith(NAMED_FILE));
   // A pasted picture has its place in the text, in the order they were sent.
   const isLong = typed.length > MAX_SHOWN_CHARS;
   const inText = isLong ? [] : [...new Set(typed.match(FILE_TOKENS))].slice(0, attachments.length);

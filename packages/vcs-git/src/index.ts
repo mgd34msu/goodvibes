@@ -58,6 +58,7 @@ export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
+export { mergeWorktreeBranch } from './merging.ts';
 export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
@@ -886,7 +887,7 @@ export async function listGitBranches(cwd: string, containment?: VcsContainmentO
 }
 
 /** A branch, a tag, or a commit, or one before them such as `main~2`. */
-function assertSafeGitRef(ref: string, label: string): string {
+export function assertSafeGitRef(ref: string, label: string): string {
   const trimmed = assertSafeGitArg(ref, label);
   const name = trimmed.replace(/[~^][~^\d]*$/, '');
   if (name !== 'HEAD' && name !== '@' && !isBranchName(name)) throw new Error(`Invalid git ${label}: "${ref}"`);
@@ -894,7 +895,7 @@ function assertSafeGitRef(ref: string, label: string): string {
 }
 
 /** The branch of the folder, if it is on one. Git's own short name for it begins with `heads/` when a tag is named the same. */
-async function readBranch(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
+export async function readBranch(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
   const askGit = async (): Promise<string | undefined> => {
     const res = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
     return res.ok ? res.stdout.trim() : undefined;
@@ -1324,252 +1325,6 @@ export async function diffWorktree(
     changedFiles: [...new Set([...tracked.map(nameText), ...untrackedFiles])],
     truncated: changes.isCut,
   };
-}
-
-async function resolveFallbackCommitIdentityEnv(cwd: string, containment?: VcsContainmentOptions): Promise<Record<string, string> | undefined> {
-  const c = pickContainment(containment);
-  const [nameRes, emailRes] = await Promise.all([
-    git(cwd, ['config', '--get', 'user.name'], c),
-    git(cwd, ['config', '--get', 'user.email'], c),
-  ]);
-  const env: Record<string, string> = {};
-  if (!nameRes.ok || !nameRes.stdout.trim()) {
-    env['GIT_AUTHOR_NAME'] = process.env['GIT_AUTHOR_NAME'] || 'GoodVibes';
-    env['GIT_COMMITTER_NAME'] = process.env['GIT_COMMITTER_NAME'] || 'GoodVibes';
-  }
-  if (!emailRes.ok || !emailRes.stdout.trim()) {
-    env['GIT_AUTHOR_EMAIL'] = process.env['GIT_AUTHOR_EMAIL'] || 'goodvibes@goodvibes.local';
-    env['GIT_COMMITTER_EMAIL'] = process.env['GIT_COMMITTER_EMAIL'] || 'goodvibes@goodvibes.local';
-  }
-  return Object.keys(env).length > 0 ? env : undefined;
-}
-
-async function collectUnmergedConflictFiles(cwd: string, c: VcsContainmentOptions): Promise<readonly string[]> {
-  const names = await listAllGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '--diff-filter=U', '-z'], c);
-  return [...new Set(names.map(nameText))];
-}
-
-/** Git leaves the text for a commit behind that will not be made. */
-function removeSquashMsgIfPresent(cwd: string): void {
-  try {
-    const { gitDir } = discoverRepoLayout(cwd);
-    if (gitDir === undefined) return;
-    const folder = openFolder(gitDir);
-    try {
-      folder.remove('SQUASH_MSG');
-    } finally {
-      folder.close();
-    }
-  } catch {
-    // There is none, or it stays. It is only a proposal.
-  }
-}
-
-async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasVerifiedClean: boolean, containment?: VcsContainmentOptions): Promise<void> {
-  const c = pickContainment(containment);
-  // Where Git can't tell, there may be some
-  const hasConflicts = (): Promise<boolean> => collectUnmergedConflictFiles(cwd, c).then((files) => files.length > 0, () => true);
-  removeSquashMsgIfPresent(cwd);
-  const mergeHeadRes = await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
-  if (mergeHeadRes.ok) {
-    const abortRes = await git(cwd, ['merge', '--abort'], c);
-    if (abortRes.ok && !(await hasConflicts())) return;
-  }
-  // Never run destructive resets over a repository whose working tree/index was not verified clean before merge!
-  if (!repoWasVerifiedClean) {
-    return;
-  }
-  const [headNowRes, unstagedClean, stagedClean, hadConflicts] = await Promise.all([
-    git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], c),
-    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--quiet'], c),
-    git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c),
-    hasConflicts(),
-  ]);
-  const stillHasMergeHeadBefore = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
-  if (
-    !stillHasMergeHeadBefore
-    && !hadConflicts
-    && unstagedClean.ok
-    && stagedClean.ok
-    && headNowRes.ok
-    && headNowRes.stdout.trim() === headBefore
-  ) {
-    return;
-  }
-  const resetMergeRes = await git(cwd, ['reset', '--merge', headBefore], c);
-  const stillHasMergeHead = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
-  if (!resetMergeRes.ok || stillHasMergeHead || await hasConflicts()) {
-    await git(cwd, ['reset', '--hard', headBefore], c);
-  }
-  removeSquashMsgIfPresent(cwd);
-}
-
-/**
- * Gets ready to undo a merge should it fail. When a filter of the repository fails halfway, Git cannot put the files
- * back that go through it, so in a repository with filters of its own they are kept as they are first.
- */
-async function prepareMergeCleanup(repoRoot: string, headBefore: string, c: VcsContainmentOptions): Promise<() => Promise<void>> {
-  const withFilters: string[] = [];
-  buildHardenedGitArgs(repoRoot, [], {
-    submodules: [],
-    onRepository: ({ layout, repoFilters }) => {
-      if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
-    },
-  });
-  const top = withFilters[0];
-  let before: CheckpointRecord | undefined;
-  if (top !== undefined) {
-    before = await createHiddenCheckpoint({ ...c, cwd: top, sessionId: 'merge', turnNumber: 0 }).catch(() => undefined);
-    if (before?.refName) await git(repoRoot, ['update-ref', '-d', before.refName], c);
-  }
-  return async () => {
-    await cleanupFailedMergeState(repoRoot, headBefore, true, c);
-    if (top === undefined || !before) return;
-    const left = await git(repoRoot, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
-    if (left.ok && !left.stdout) return;
-    await restoreHiddenCheckpoint({
-      ...c, cwd: top, checkpoint: before, cleanUntracked: false, skipSafetyCheckpoint: true,
-    });
-  };
-}
-
-/**
- * Safely merge a worktree branch into `repoRoot`. Requires a clean tracked working tree/index
- * in `repoRoot` so uncommitted or staged user work can never be wiped by merge cleanup or
- * accidentally folded into a squash commit.
- */
-export async function mergeWorktreeBranch(
-  repoRoot: string,
-  branchName: string,
-  opts?: MergeWorktreeBranchOptions,
-): Promise<MergeWorktreeBranchResult> {
-  const c = pickContainment(opts);
-  const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
-  const safeBranch = assertSafeGitRef(branchName, 'branchName');
-  const strategy = opts?.strategy ?? 'merge';
-  if (strategy !== 'ff-only' && strategy !== 'merge' && strategy !== 'squash') {
-    throw new Error(`Invalid merge strategy: "${String(strategy)}"`);
-  }
-
-  const headBeforeRes = await git(safeRepoRoot, ['rev-parse', '--verify', 'HEAD'], c);
-  if (!headBeforeRes.ok || !headBeforeRes.stdout.trim()) {
-    return {
-      ok: false,
-      conflictFiles: [],
-      error: `Repository has no valid HEAD commit: ${headBeforeRes.stderr.trim() || headBeforeRes.stdout.trim()}`,
-    };
-  }
-  const headBefore = headBeforeRes.stdout.trim();
-
-  // Fail closed if repoRoot already has an in-progress merge or uncommitted/staged tracked changes.
-  const existingMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
-  if (existingMergeHead.ok) {
-    return {
-      ok: false,
-      conflictFiles: await collectUnmergedConflictFiles(safeRepoRoot, c).catch(() => []), // The error says enough
-      error: 'Refused to merge into repository with an in-progress merge (MERGE_HEAD present).',
-    };
-  }
-  const dirtyStatusRes = await git(safeRepoRoot, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
-  if (!dirtyStatusRes.ok) {
-    return {
-      ok: false,
-      conflictFiles: [],
-      error: `Failed to verify clean repository state before merge: ${dirtyStatusRes.stderr.trim()}`,
-    };
-  }
-  if (dirtyStatusRes.stdout.length > 0) {
-    return {
-      ok: false,
-      conflictFiles: [],
-      error: 'Refused to merge into dirty repository root: commit, stash, or discard staged/unstaged changes first.',
-    };
-  }
-
-  // By its short name, Git would take a tag that is named the same.
-  let toMerge = `refs/heads/${safeBranch}`;
-  let branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
-  if (!branchCheckRes.ok) {
-    toMerge = safeBranch;
-    branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
-  }
-  if (!branchCheckRes.ok) {
-    return {
-      ok: false,
-      conflictFiles: [],
-      error: `Branch "${safeBranch}" not found: ${branchCheckRes.stderr.trim() || branchCheckRes.stdout.trim()}`,
-    };
-  }
-
-  const currentBranch = await readBranch(safeRepoRoot, c);
-  const branchMergeOptOverride: string[] = currentBranch && !currentBranch.includes('=') ? ['-c', `branch.${currentBranch}.mergeOptions=`] : [];
-
-  const identityEnv = await resolveFallbackCommitIdentityEnv(safeRepoRoot, c);
-  const execOpts: GitExecOptions = { ...c, ...(identityEnv ? { env: identityEnv } : {}) };
-  const cleanup = await prepareMergeCleanup(safeRepoRoot, headBefore, c);
-  /** Undoes a merge that Git gave up. */
-  const giveUp = async (error: string): Promise<MergeWorktreeBranchResult> => {
-    const conflicts = await collectUnmergedConflictFiles(safeRepoRoot, c)
-      .catch((err: unknown) => `The files in conflict could not be listed: ${err instanceof Error ? err.message : String(err)}`);
-    await cleanup();
-    return typeof conflicts === 'string'
-      ? { ok: false, conflictFiles: [], error: `${error}\n${conflicts}` }
-      : { ok: false, conflictFiles: conflicts, error };
-  };
-
-  if (strategy === 'ff-only') {
-    const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', toMerge], execOpts);
-    if (res.ok) {
-      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
-      return { ok: true, mergedCommit: headAfter.stdout.trim() };
-    }
-    return giveUp((res.stderr || res.stdout).trim() || `Fast-forward merge of "${safeBranch}" failed`);
-  }
-
-  if (strategy === 'merge') {
-    const customMsg = opts?.commitMessage?.trim();
-    const mergeArgs = customMsg
-      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, toMerge]
-      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', toMerge];
-    const res = await git(safeRepoRoot, mergeArgs, execOpts);
-    if (res.ok) {
-      const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
-      if (lingeringMergeHead.ok) {
-        await cleanup();
-        return {
-          ok: false,
-          conflictFiles: [],
-          error: `Merge of "${safeBranch}" did not finalize cleanly (MERGE_HEAD still present)`,
-        };
-      }
-      const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
-      return { ok: true, mergedCommit: headAfter.stdout.trim() };
-    }
-    return giveUp((res.stderr || res.stdout).trim() || `Merge of "${safeBranch}" failed`);
-  }
-
-  // strategy === 'squash'
-  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', toMerge], execOpts);
-  if (!squashRes.ok) return giveUp((squashRes.stderr || squashRes.stdout).trim() || `Squash merge of "${safeBranch}" failed`);
-
-  const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c);
-  if (stagedQuiet.ok) {
-    removeSquashMsgIfPresent(safeRepoRoot);
-    return { ok: true, mergedCommit: headBefore };
-  }
-
-  const commitMsg = opts?.commitMessage?.trim() || `Squash merge branch '${safeBranch}'`;
-  const commitRes = await git(safeRepoRoot, ['commit', '--no-gpg-sign', '-m', commitMsg], execOpts);
-  if (!commitRes.ok) {
-    await cleanup();
-    return {
-      ok: false,
-      conflictFiles: [],
-      error: (commitRes.stderr || commitRes.stdout).trim() || `Squash commit for "${safeBranch}" failed`,
-    };
-  }
-  const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
-  return { ok: true, mergedCommit: headAfter.stdout.trim() };
 }
 
 /**

@@ -438,29 +438,31 @@ export interface SessionProvenanceTracker {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly activeTriggerSlotSessions: Set<string>;
   readonly deleteSessionProvenance: (sessionId: string) => void;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
-  readonly tryAcquireTriggerSlotForSession: (sessionId: string) => boolean;
-  readonly registerTransferredTriggerSlot: (sessionId: string, releaseSlot: () => void) => void;
-  readonly releaseTriggerSlotForSession: (sessionId: string) => void;
-  readonly clearTriggerSlots: () => void;
+  /** Whether a schedule, a trigger, a workflow or an agent began the session, and not a person, here or in a channel. */
+  readonly worksByItself: (sessionId: string) => boolean;
+  /** Settles when the reply that a trigger began in this session has ended. */
+  readonly whenTriggerReplyEnded: (sessionId: string) => Promise<void>;
+  readonly triggerReplyEnded: (sessionId: string) => void;
 }
 
 export function createSessionProvenanceTracker(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly isCutOffByPause: (sessionId: string) => boolean;
+  /** Whether somebody else writes in it, through a channel. */
+  readonly hasOtherParty: (sessionId: string) => boolean;
 }): SessionProvenanceTracker {
-  const { sink, live, isCutOffByPause } = deps;
+  const { sink, live, isCutOffByPause, hasOtherParty } = deps;
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
-  const activeTriggerSlotSessions = new Set<string>();
-  const activeTriggerSlotReleases = new Map<string, () => void>();
+  /** What is to be told when a reply that a trigger began has ended, by its session. */
+  const triggerReplies = new Map<string, () => void>();
 
   // Durably persist trigger-origin provenance, delegated-child status, and delegation depth
   // across daemon restarts so unattended policy profiles, trigger re-entry guards, and
@@ -577,62 +579,26 @@ export function createSessionProvenanceTracker(deps: {
     return false;
   };
 
-  const tryAcquireTriggerSlotForSession = (sessionId: string): boolean => {
-    const trigEngine = live.triggersEngine;
-    if (!trigEngine || trigEngine.isDisposed()) return false;
-    if (!trigEngine.tryAcquireTriggerRunSlot()) return false;
-    let released = false;
-    const release = (): void => {
-      if (released) return;
-      released = true;
-      if (trigEngine.isDisposed()) return;
-      try {
-        trigEngine.releaseTriggerRunSlot();
-      } catch {
-        // ignore if triggers engine disposed
-      }
-    };
-    activeTriggerSlotSessions.add(sessionId);
-    activeTriggerSlotReleases.set(sessionId, release);
-    return true;
-  };
+  const whenTriggerReplyEnded = (sessionId: string): Promise<void> => new Promise((ended) => { triggerReplies.set(sessionId, ended); });
 
-  const registerTransferredTriggerSlot = (sessionId: string, releaseSlot: () => void): void => {
-    activeTriggerSlotSessions.add(sessionId);
-    activeTriggerSlotReleases.set(sessionId, releaseSlot);
-  };
-
-  const releaseTriggerSlotForSession = (sessionId: string): void => {
-    activeTriggerSlotSessions.delete(sessionId);
-    const release = activeTriggerSlotReleases.get(sessionId);
-    if (!release) return;
-    activeTriggerSlotReleases.delete(sessionId);
-    try {
-      release();
-    } catch {
-      // ignore if triggers engine disposed
-    }
-  };
-
-  const clearTriggerSlots = (): void => {
-    activeTriggerSlotSessions.clear();
-    activeTriggerSlotReleases.clear();
+  const triggerReplyEnded = (sessionId: string): void => {
+    const ended = triggerReplies.get(sessionId);
+    triggerReplies.delete(sessionId);
+    ended?.();
   };
 
   return {
     delegatedChildSessions,
     delegationDepth,
     triggerOriginSessions,
-    activeTriggerSlotSessions,
     deleteSessionProvenance,
     markDelegatedChild,
     releaseDelegatedChild,
     markTriggerOrigin,
     isTriggerOrigin,
-    tryAcquireTriggerSlotForSession,
-    registerTransferredTriggerSlot,
-    releaseTriggerSlotForSession,
-    clearTriggerSlots,
+    worksByItself: (sessionId) => delegationDepth.has(sessionId) || (isTriggerOrigin(sessionId) && !hasOtherParty(sessionId)),
+    whenTriggerReplyEnded,
+    triggerReplyEnded,
   };
 }
 
@@ -787,7 +753,6 @@ export function createDaemonDrivers(deps: {
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
       permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
-      compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
       ownPrices: () => ownPrices(sink),

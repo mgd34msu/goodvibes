@@ -1,4 +1,4 @@
-import { Suspense, memo, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AppWindow,
   Brain,
@@ -14,12 +14,14 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, MessageRecord, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, FileInMessage, MessageRecord, OutputInMessage, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
+import { sentParts } from '@goodvibes/contracts/message-files';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
+import { inOrder, wordsOf } from '../lib/reply-order.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -149,6 +151,40 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   );
 });
 
+/** What the commands that were typed with `!` in the terminal before a message have put out. It went to the agent with it. */
+function CommandOutputs({ outputs }: { readonly outputs: readonly OutputInMessage[] }) {
+  return outputs.map(({ command, exit, output }, i) => (
+    <details key={i} style={{ marginTop: 6 }}>
+      <summary className="gv-muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}>
+        Output of !{command}{exit !== '0' && ` (${/^-?\d+$/.test(exit) ? 'exit ' : ''}${exit})`}
+      </summary>
+      <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto', overflowWrap: 'anywhere' }}>{output || 'It put out nothing.'}</pre>
+    </details>
+  ));
+}
+
+/** The files that are named in a message with an `@`: those whose text went along, and why others didn't. Attached ones stand above it. */
+function NamedFiles({ files }: { readonly files: readonly FileInMessage[] }) {
+  const isAlong = ({ isAttached, missing }: FileInMessage): boolean => !isAttached && missing === undefined;
+  if (files.every(({ isAttached }) => isAttached)) return null;
+  return (
+    <div className="gv-dest-stack" style={{ marginTop: 6, gap: 6, maxHeight: 200, overflowY: 'auto', overflowWrap: 'anywhere' }}>
+      {files.some(isAlong) && (
+        <div className="gv-row-wrap">
+          {files.filter(isAlong).map(({ name, isCut }, i) => (
+            <span key={i} className="gv-pill" style={{ whiteSpace: 'normal' }}>
+              <Paperclip size={11} style={{ flex: 'none' }} /> {name}{isCut && ' (only its beginning)'}
+            </span>
+          ))}
+        </div>
+      )}
+      {files.map(({ name, missing }, i) => missing !== undefined && (
+        <div key={i} className="gv-muted" style={{ fontSize: 'var(--text-xs)' }}>Not attached: {name} ({missing})</div>
+      ))}
+    </div>
+  );
+}
+
 export interface MessageRowProps {
   readonly message: MessageRecord;
   readonly index: number;
@@ -192,7 +228,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     message: m,
     index: idx,
     totalCount,
-    displayContent,
+    displayContent: content,
     thinkingText,
     isThinkingExpanded,
     expandedTools,
@@ -227,6 +263,13 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     readonly name: string;
     readonly attachment: AttachmentRecord;
   } | null>(null);
+  const { text: displayContent, files: namedFiles, outputs } = useMemo(
+    () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
+    [m.role, content],
+  );
+  const isStreaming = m.deliveryState === 'streaming';
+  const items = useMemo(() => (m.role === 'user' ? [] : inOrder(m, content)), [m, content]);
+  const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
   const actionButtons = (
     <div className="gv-msg-actions">
@@ -235,7 +278,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         className="gv-icon-btn"
         title="Copy message"
         onClick={() => {
-          void safeCopyText(displayContent).then((ok) => {
+          void safeCopyText(words()).then((ok) => {
             onNotify(
               ok ? 'Copied' : "The browser doesn't let this page copy. Select the text and copy it yourself.",
               ok ? 'info' : 'error',
@@ -283,13 +326,13 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       >
         <RotateCcw size={13} />
       </button>
-      {m.role === 'assistant' && displayContent && (
+      {m.role === 'assistant' && items.some(({ kind }) => kind === 'text') && (
         <button
           type="button"
           className="gv-icon-btn"
           title="Read aloud"
           aria-label="Read aloud"
-          onClick={() => onSpeak(displayContent)}
+          onClick={() => onSpeak(words())}
         >
           <Volume2 size={13} />
         </button>
@@ -375,18 +418,29 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         </div>
       )}
 
-      {(m.tools ?? []).map((t) => (
-        <ToolCallCard
-          key={t.callId}
-          tool={t}
-          expanded={Boolean(expandedTools[t.callId])}
-          onToggle={onToggleTool}
-          client={client}
-          sessionId={m.sessionId}
-          turnId={m.turnId}
-          onNotify={onNotify}
-        />
-      ))}
+      {items.map((item) => {
+        if (item.kind === 'call') {
+          return (
+            <ToolCallCard
+              key={item.key}
+              tool={item.tool}
+              expanded={Boolean(expandedTools[item.key])}
+              onToggle={onToggleTool}
+              client={client}
+              sessionId={m.sessionId}
+              turnId={m.turnId}
+              onNotify={onNotify}
+            />
+          );
+        }
+        const isWritten = isStreaming && item === items.at(-1);
+        return (
+          <div key={item.key} className="gv-markdown">
+            <MarkdownMessage content={item.text} streaming={isWritten} />
+            {isWritten && <span className="gv-streaming-cursor" />}
+          </div>
+        );
+      })}
 
       {editingText !== undefined ? (
         <div className="gv-dest-stack" style={{ marginTop: 6 }}>
@@ -412,11 +466,14 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             </button>
           </div>
         </div>
-      ) : (displayContent.trim().length > 0 || m.deliveryState === 'streaming' || m.role === 'user') ? (
+      ) : m.role === 'user' ? (
         <div className="gv-markdown">
-          <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
-          {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+          <MarkdownMessage content={displayContent} />
+          <NamedFiles files={namedFiles} />
+          <CommandOutputs outputs={outputs} />
         </div>
+      ) : isStreaming && items.at(-1)?.kind !== 'text' ? (
+        <div className="gv-markdown"><span className="gv-streaming-cursor" /></div>
       ) : null}
 
       {m.role === 'assistant' && m.deliveryState === 'sent' && (

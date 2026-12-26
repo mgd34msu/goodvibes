@@ -72,6 +72,8 @@ const HOLDS_LOGS = 'it only holds logs';
 const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   ['cache', FETCHED_AGAIN],
   [CODE_INDEXES, MADE_AGAIN],
+  // Where the browsers of this computer keep their data.
+  ['browser-folders', MADE_AGAIN],
   ['backups', 'a backup does not hold other ones'],
   ['plugin-logs', HOLDS_LOGS],
   ['logs', HOLDS_LOGS],

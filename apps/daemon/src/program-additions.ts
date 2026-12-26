@@ -74,6 +74,7 @@ export class ProgramAdditions {
       const { session, seenThrough } = entry;
       if (!session.readAdded || !seenThrough || !isFree()) return;
       const answer = await session.readAdded(signal);
+      this.endCalls(sessionId, answer?.results);
       if (!answer || (answer.messages.length === 0 && isSamePlace(answer.position, session.resumeState?.()?.known))) return;
       const added = await this.asRecords(sessionId, session.driverId, answer);
       if (!isFree() || activeDriverSessions.get(sessionId) !== entry) return;
@@ -109,17 +110,24 @@ export class ProgramAdditions {
       const isSame = conversations.get(sessionId, program)?.lastMessageId === left.lastMessageId;
       const lastMessageId = isFree() && isSame ? this.put(sessionId, left.lastMessageId, added) : undefined;
       if (lastMessageId === undefined) return;
+      this.endCalls(sessionId, answer.results);
+      const openCalls = resume.openCalls?.filter((id) => !answer.results?.some(({ callId }) => callId === id));
       const { turnEnds: _ends, ...kept } = left;
       // A program that cannot go back begins anew after a rewind.
       const turns = driver.capabilities.rollback ? withAdded(resume.turns ?? [], added.turns, (turn) => turn) : resume.turns;
       conversations.set(sessionId, program, {
         ...kept,
-        resume: { ...resume, turns, known: answer.position },
+        resume: { ...resume, turns, known: answer.position, openCalls },
         lastMessageId,
       }, added.turnEnds);
     } finally {
       this.reading.delete(sessionId);
     }
+  }
+
+  /** Calls the program went on with after a reply the session shows already. */
+  private endCalls(sessionId: string, results: AddedMessages['results']): void {
+    for (const { callId, status, ...rest } of results ?? []) this.daemon.engine.emitLateToolResult(sessionId, callId, status, rest);
   }
 
   /** The id of the last message the program has now; undefined when the session does not show the one it had last. */

@@ -11,7 +11,6 @@ import {
   DriverIdSchema,
   failureInWords,
   foldedSearchTerms,
-  firstChars,
   foldSearchText,
   HandoffSecurityStateSchema,
   PDF_QUESTION,
@@ -22,18 +21,17 @@ import {
   RefusedError,
   ReplyMarksSchema,
   sameValues,
+  sentParts,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
   withFilesUpTo,
   withValue,
   type AttachmentRecord,
   type DriverId,
-  type MessageRecord,
   type ModuleContext,
   type PermissionMode,
   type SessionEvent,
   type SessionRecord,
-  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { answerAboutPdf } from '@goodvibes/documents/pdf';
 import {
@@ -49,15 +47,17 @@ import {
   CompactionQualityError,
   compactConversationHistory,
   createContextEdit,
+  describeSummary,
   estimateConversationTokens,
   NothingToCompactError,
+  withoutStopped,
   type CompactableMessage,
+  type CompactionSnapshot,
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportInSteps, redactValue } from '@goodvibes/redaction';
+import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
-import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -90,23 +90,28 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
+import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
-import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
+import { cleanValue } from './clean-messages.ts';
+import { NOT_KEPT, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
+import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
+/** Up to here nobody has to look for the model that would be chosen. */
+const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
@@ -172,19 +177,50 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
   const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
+  /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
+  const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<MessageToSend> => {
+    const message = { content, attachments };
+    const caller = requestPrincipalStorage.getStore();
+    const overrides = engine.getSessionOverrides(session.id);
+    const isByOther = isPeerPrincipal(caller) || isRestrictedDevicePrincipal(caller) || caller?.sessionId !== undefined
+      || overrides?.turnInputParty?.party === 'other';
+    const isOwnAgent = session.driverId === 'native';
+    // A program takes one of its own commands only as it was typed.
+    if (isByOther || (!isOwnAgent && programCommand(content))) return message;
+    const folder = resolveSessionCwd(session.id);
+    if (!folder || !existsSync(folder)) return message;
+
+    const mode = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const mayRead = async (name: string): Promise<boolean> => {
+      const request = {
+        sessionId: session.id,
+        workspaceRoot: folder,
+        riskClass: 'read' as const,
+        summary: `Expand @${name} mention in prompt`,
+        targetPaths: [name, assertWithinWorkspace(folder, name)],
+        rawInput: { path: name },
+        goodvibesHomes: [dataDir],
+        mode,
+        ...(overrides?.turnInputParty ? { turnInputParty: overrides.turnInputParty } : {}),
+      };
+      for (const toolName of ['read', 'read_file']) {
+        if ((await policy.evaluate({ ...request, toolName })).action !== 'allow') return false;
+      }
+      return true;
+    };
+    const roomFor = async (bytes: number): Promise<number> => {
+      if (!isOwnAgent) return roomForTexts(modelChoices.contextWindowOf(session));
+      const model = sessionOrDefaultModel(sink, session)
+        ?? (bytes > ALWAYS_FITS_BYTES ? await nativeDriver?.automaticModel().catch(() => undefined) : undefined);
+      return roomForTexts(windowOf(model));
+    };
+    const attach: MentionedFilesOptions['attach'] = (file, path, others) => attachFromDisk(dataDir, session.id, file, path, others);
+    return withMentionedFiles(message, { folder, mayRead, roomFor, attach, isOwnAgent });
+  };
+
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
     await nativeDriver?.evictSession(sessionId).catch(() => {});
-  };
-
-  const extractValidAttachments = (raw: readonly unknown[] | undefined): AttachmentRecord[] | undefined => {
-    if (!raw || raw.length === 0) return undefined;
-    const valid: AttachmentRecord[] = [];
-    for (const item of raw) {
-      const parsed = AttachmentRecordSchema.safeParse(item);
-      if (parsed.success) valid.push(parsed.data);
-    }
-    return valid.length > 0 ? valid : undefined;
   };
 
   const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
@@ -351,7 +387,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             }
           : null;
         const caller = requestPrincipalStorage.getStore();
-        return { ok: true, overrides: cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
+        return { ok: true, overrides: await cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
       });
       if (evictedDriver) {
         await evictedDriver.session.stop().catch(() => {});
@@ -491,16 +527,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
         throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
       }
-      // An outside program ends its reply as it began it; another program or model starts with the next message.
-      const atWork = activeDriverSessions.get(p.sessionId)?.session.driverId ?? existing.driverId;
-      if (
-        (p.worktreePath !== undefined
-          || (atWork === 'native' && (p.driverId !== undefined || p.model !== undefined || p.acpAgentId !== undefined)))
-        && (existing.status !== 'idle' || Boolean(existing.activeTurnId))
-      ) {
-        throw new Error(
-          `Cannot mutate worktreePath, driverId, model, or acpAgentId while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
-        );
+      // A reply ends as it began; another program or model starts with the next message.
+      const isAnswering = existing.status !== 'idle' || Boolean(existing.activeTurnId);
+      if (p.worktreePath !== undefined && isAnswering) {
+        throw new Error('This chat works in its folder right now. Choose another one when the reply is over.');
       }
       if (p.driverId !== undefined) {
         assertDriverAllowedByManagedPolicy(p.driverId);
@@ -543,7 +573,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
-        (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        !isAnswering
+        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
@@ -580,7 +611,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
         if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
         const exportCtx = buildExportRedactionContext();
-        return findCleanedChats(sink, search, (text) => cleanRpcOutputForPrincipal(text, caller, exportCtx), call?.signal);
+        return findCleanedChats(sink, search, (text) => cleanValue(text, exportCtx), call?.signal);
       }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
@@ -593,7 +624,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
-        const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
+        const redacted = await cleanRpcOutputForPrincipal(scopedResults, caller, exportCtx);
         const tokens = foldedSearchTerms(p.query);
         if (tokens.length === 0) return redacted;
         const matchesAllTokens = (text: string): boolean => holdsEveryTerm(foldSearchText(text), tokens);
@@ -611,6 +642,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
+  /** Copies a session up to a message, with null none of them. */
+  const forkSession = async (source: SessionRecord, copy: { readonly title?: string | undefined; readonly upToMessageId?: string | null | undefined }): Promise<SessionRecord> => {
+    const tellWarnings = await runPreSessionHooks({
+      projectId: source.projectId,
+      title: copy.title ?? `${source.title} (fork)`,
+      cwd: resolveSessionCwd(source.id),
+      driverId: source.driverId,
+      ...(source.model !== undefined ? { model: source.model } : {}),
+      source: 'fork',
+    });
+    const forked = engine.forkSession(source.id, copy);
+    // At once, before anything can happen in the copy.
+    exposure.inherit(source.id, forked.id);
+    policy.taintLedger.inherit(source.id, forked.id);
+    if (isTriggerOrigin(source.id)) {
+      markTriggerOrigin(forked.id, source.id);
+    }
+    daemon.narrowSessionCeiling(forked.id, source.id, linkSessionLimit(live.peerLinksStore, requestPrincipalStorage.getStore()));
+    await linkSeenFiles(dataDir, source.id, forked.id);
+    tellWarnings(forked.id);
+    return forked;
+  };
+
   ctx.registerRpc({
     method: 'session.fork',
     riskClass: 'write',
@@ -624,31 +678,52 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw new Error(`Session not found: ${p.sessionId}`);
-      const tellWarnings = await runPreSessionHooks({
-        projectId: source.projectId,
-        title: p.title ?? `${source.title} (fork)`,
-        cwd: resolveSessionCwd(p.sessionId),
-        driverId: source.driverId,
-        ...(source.model !== undefined ? { model: source.model } : {}),
-        source: 'fork',
-      });
-      const forked = engine.forkSession(p.sessionId, {
-        ...(p.title !== undefined ? { title: p.title } : {}),
-        ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
-      });
-      // At once, before anything can happen in the copy.
-      exposure.inherit(p.sessionId, forked.id);
-      policy.taintLedger.inherit(p.sessionId, forked.id);
-      if (isTriggerOrigin(p.sessionId)) {
-        markTriggerOrigin(forked.id, p.sessionId);
-      }
-      const caller = requestPrincipalStorage.getStore();
-      daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
-      await linkSeenFiles(dataDir, p.sessionId, forked.id);
-      tellWarnings(forked.id);
-      return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
+      const forked = await forkSession(source, p);
+      return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     }),
   });
+
+  /**
+   * Makes a session ready to lose everything after a message, with null all of it, which the caller then does without a wait.
+   * Gives what became of the files that were to be restored.
+   */
+  const readyToRewind = async (
+    { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
+  ) => {
+    const caller = requestPrincipalStorage.getStore();
+    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
+      throw new Error('Forbidden: restoring workspace checkpoints with a rewind requires owner or admin authorization');
+    }
+    const targetSession = sink.getSession(sessionId);
+    if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
+    if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
+      throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+    }
+    const priorMsgs = sink.listMessages(sessionId);
+    const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
+    if (upToMessageId !== null && anchorIdx < 0) {
+      throw new Error(`Message not found in session ${sessionId}: ${upToMessageId}`);
+    }
+    // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
+    const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
+    const restored = restoreWorkspace && firstRemovedTurnId
+      ? await daemon.execution?.restoreTurnCheckpoints({ sessionId, firstRemovedTurnId })
+      : undefined;
+    // What a program or the agent still has of the conversation is not what stands there from now on
+    await daemon.execution?.onSessionRewind(sessionId);
+    await evictCachedDriver(sessionId);
+    if (live.daemonStopped || sink.isClosed()) {
+      throw new Error('Daemon is shutting down');
+    }
+    const liveSess = sink.getSession(sessionId);
+    if (!liveSess) {
+      throw new Error(`Session "${sessionId}" was deleted during rewind`);
+    }
+    if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+      throw new Error(`Cannot commit rewind for session "${sessionId}": status changed to "${liveSess.status}"`);
+    }
+    return restored;
+  };
 
   ctx.registerRpc({
     method: 'session.rewind',
@@ -665,56 +740,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     ),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
-      const caller = requestPrincipalStorage.getStore();
-      if (p.restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
-        throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
-      }
-      const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
-        throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
-      }
-      const priorMsgs = sink.listMessages(p.sessionId);
-      let firstRemovedTurnId: string | undefined;
-      let expectedRemovedCount = 0;
-      if (p.clearAll === true) {
-        firstRemovedTurnId = priorMsgs.find((m) => m.turnId)?.turnId;
-        expectedRemovedCount = priorMsgs.length;
-      } else {
-        const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
-        if (anchorIdx < 0) {
-          throw new Error(`Message not found in session ${p.sessionId}: ${p.upToMessageId}`);
-        }
-        // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
-        const removedSlice = priorMsgs.slice(anchorIdx + 1);
-        firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
-        expectedRemovedCount = removedSlice.length;
-      }
-      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
-        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
-        : undefined;
-      if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
-      }
-      const liveSess = sink.getSession(p.sessionId);
-      if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
-      }
-      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-        throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
-      }
-      const removed = sink.rewindSessionMessages(
-        p.sessionId,
-        p.clearAll === true ? null : p.upToMessageId!,
-      );
-      await daemon.execution?.onSessionRewind(p.sessionId);
-      await evictCachedDriver(p.sessionId);
-      return {
-        ok: true,
-        removedMessages: removed,
-        workspaceRestored: false,
-        ...restored,
-      };
+      const { sessionId, upToMessageId = null, restoreWorkspace } = p;
+      const restored = await readyToRewind({ sessionId, upToMessageId, restoreWorkspace });
+      return { ok: true, removedMessages: sink.rewindSessionMessages(sessionId, upToMessageId), workspaceRestored: false, ...restored };
     }),
   });
 
@@ -1036,9 +1064,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'read',
     description: 'Say how large the pages of a PDF attached to a message are, or draw one of them, or fetch the words on some with their places',
     inputSchema: attachmentInput.extend(PDF_QUESTION),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertSessionScope(p.sessionId);
-      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p);
+      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p, call?.signal);
     },
   });
 
@@ -1053,7 +1081,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const runs = sink.getAgentRuns(p.sessionId, p.agentIds);
-      return { agents: sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
+      return { agents: await sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });
 
@@ -1081,6 +1109,31 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return storedFiles(dataDir, p.sessionId, p.attachments, !isRestrictedDevicePrincipal(caller) && caller?.sessionId === undefined);
   };
 
+  /**
+   * Refuses a message that can't be sent, and makes the others ready. What it gives then sends it without a wait: there or in a
+   * copy of the session, and with `after` in the place of all that comes after that message.
+   */
+  const readyToSend = async (
+    session: SessionRecord,
+    message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
+  ) => {
+    if (!message.content.trim()) throw new Error('Message content cannot be empty');
+    await assertSessionTurnDriverAllowed(session, message.content);
+    const files = await filesOf({ sessionId: session.id, attachments: message.attachments });
+    reclampSessionCeilingForLiveGlobal(sink, engine, policy, session.id);
+    const { content, attachments } = await withFilesNamed(session, message.content, files);
+    // For who sends it without seeing the message afterwards, as `goodvibes run` does.
+    const filesNotWhole = sentParts(content).files
+      .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
+    return (sessionId: string, after?: string | null) => {
+      offerToPurchase(sessionId, message.content);
+      const paused = pausedFleetSessions.has(sessionId);
+      if (!paused) fleet.clearSessionTerminated(sessionId);
+      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, { attachments, explicitOwnerTurn: true, after }));
+      return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
+    };
+  };
+
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
@@ -1097,86 +1150,44 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-      if (!p.content.trim()) throw new Error('Message content cannot be empty');
-      await assertSessionTurnDriverAllowed(targetSession, p.content);
-      const attachments = await filesOf(p);
+      return (await readyToSend(targetSession, p))(p.sessionId);
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.resend',
+    riskClass: 'write',
+    description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
+      + 'or with inCopy they stay and the message goes out in a copy of the session that ends before it. Without attachments it takes the files of the earlier one along',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      content: z.string().min(1),
+      attachments: z.array(AttachmentRecordSchema).optional(),
+      inCopy: z.boolean().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = isPeerPrincipal(caller);
-      const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
-      const isContinuationCaller = caller?.sessionId !== undefined;
-      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      let effectiveContent = p.content;
-      const sessionOv = engine.getSessionOverrides(p.sessionId);
-      const skipAtFileExpansion =
-        isPeerCaller
-        || isNonAdminCaller
-        || isContinuationCaller
-        || sessionOv?.turnInputParty?.party === 'other';
-      if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
-        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
-        const sessionCwd = targetSession.worktreePath ?? proj?.path;
-        if (sessionCwd && existsSync(sessionCwd)) {
-          const effectiveMode = policy.clampPermissionMode(
-            sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-          );
-          const candidateRe = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
-          const seenCandidates = new Set<string>();
-          const allowedAtPaths = new Set<string>();
-          let match: RegExpExecArray | null;
-          while ((match = candidateRe.exec(p.content)) !== null && seenCandidates.size < 32) {
-            const rawRel = match[1]!;
-            if (seenCandidates.has(rawRel)) continue;
-            seenCandidates.add(rawRel);
-            let containedFull: string;
-            try {
-              containedFull = assertWithinWorkspace(sessionCwd, rawRel);
-            } catch {
-              continue;
-            }
-            const evalInput = {
-              sessionId: p.sessionId,
-              workspaceRoot: sessionCwd,
-              riskClass: 'read' as const,
-              summary: `Expand @${rawRel} mention in prompt`,
-              targetPaths: [rawRel, containedFull],
-              rawInput: { path: rawRel },
-              goodvibesHomes: [dataDir],
-              mode: effectiveMode,
-              ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
-            };
-            const readDecision = await policy.evaluate({
-              ...evalInput,
-              toolName: 'read',
-            });
-            if (readDecision.action === 'allow') {
-              const legacyReadFileDecision = await policy.evaluate({
-                ...evalInput,
-                toolName: 'read_file',
-              });
-              if (legacyReadFileDecision.action === 'allow') {
-                allowedAtPaths.add(rawRel);
-              }
-            }
-          }
-          if (allowedAtPaths.size > 0) {
-            effectiveContent = expandWorkspaceAtFileMentions(
-              p.content,
-              sessionCwd,
-              64 * 1024,
-              8,
-              (relPath) => allowedAtPaths.has(relPath),
-            ).expanded;
-          }
-        }
+      if (p.inCopy && caller?.sessionId !== undefined) {
+        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot copy it`);
       }
-      offerToPurchase(p.sessionId, p.content);
-      const paused = pausedFleetSessions.has(p.sessionId);
-      if (!paused) fleet.clearSessionTerminated(p.sessionId);
-      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
-        attachments,
-        explicitOwnerTurn: true,
-      }));
-      return paused ? { ...sent, paused } : sent;
+      const session = sink.getSession(p.sessionId);
+      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      const messages = sink.listMessages(p.sessionId);
+      const at = messages.findIndex(({ id }) => id === p.messageId);
+      const earlier = messages[at];
+      if (!earlier) throw new Error('That message is not in this chat any more');
+      const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
+      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[at - 1];
+      const upToMessageId = before?.id ?? null;
+      const send = await readyToSend(session, { content: p.content, attachments: p.attachments ?? earlier.attachments });
+      if (p.inCopy) {
+        const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
+        return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
+      }
+      await readyToRewind({ sessionId: p.sessionId, upToMessageId });
+      return send(p.sessionId, upToMessageId);
     }),
   });
 
@@ -1219,7 +1230,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
-      const attachments = await filesOf(p);
+      const files = await filesOf(p);
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
@@ -1229,16 +1240,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
-          ...(attachments ? { attachments } : {}),
+          ...(files ? { attachments: files } : {}),
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
+      const { content, attachments } = await withFilesNamed(session, p.content, files);
+      assertNotStopped();
       // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
       if (session.status === 'running' && ds?.session.steer) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
-          prompt: p.content,
+          prompt: content,
         });
         assertNotStopped();
         if (!preSteerHook.allowed) {
@@ -1247,7 +1260,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const hookedContent = preSteerHook.prompt;
         const ofReply = getActiveTurnSignal(p.sessionId);
         // Without the reply it was meant for, it becomes a message of its own, which is made ready anew.
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], ofReply).catch((err: unknown) => {
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments, ofReply).catch((err: unknown) => {
           if (!ofReply?.aborted) throw err;
           return undefined;
         });
@@ -1292,7 +1305,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
             role: 'user',
             content: hookedContent,
-            ...(attachments?.length ? { attachments } : {}),
+            ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
             driverId: freshSess.driverId,
             deliveryState: 'sent',
             createdAt: now,
@@ -1318,11 +1331,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
         assertNotStopped();
         fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
         return { steeredInPlace: false, ...res };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
      // After it, because it may have ended the reply that waited for the answer.
@@ -1342,9 +1355,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
-      const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
-      if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-      engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
+      const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
+      if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
+      const { attachments: before = [] } = item;
+      const { content, attachments } = await withFilesNamed(targetSession, p.content, before);
+      const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
+      // Its turn can have come meanwhile.
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(`Queued message not found: ${p.itemId}`);
       return { ok: true };
     }),
   });
@@ -1704,9 +1722,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(sessionOrDefaultModel(sink, sess)));
+      const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
+      const sourceMsgs = withoutStopped(
+        await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
+        effectiveModel ?? '',
+      );
       const maxChars = p.maxChars ?? 16_000;
-      const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
       const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
       const resolvedEdits = (pendingContextEdits.get(p.sessionId) ?? []).flatMap((edit): ContextEditEntry[] => {
@@ -1720,18 +1741,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const focusText = p.focus?.trim() || undefined;
       const focusNote = focusText ? `[Compaction Focus]: ${focusText}` : undefined;
       let compacted: CompactableMessage[] = projected;
-      let snapshotId: string | undefined;
+      let made: CompactionSnapshot | undefined;
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const effectiveModel = sessionOrDefaultModel(sink, sess) ?? await nativeDriver.automaticModel();
         const targetWindow = p.maxChars !== undefined
           ? Math.max(2_048, Math.floor(p.maxChars / 4))
           : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
           contextWindow: targetWindow,
-          snapshotStore: nativeDriver.compactionSnapshots,
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
@@ -1782,7 +1801,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               : {}),
           });
           compacted = outcome.messages;
-          snapshotId = outcome.snapshot?.snapshotId;
+          made = outcome.snapshot;
           strategyUsed = outcome.strategy;
           if (focusNote) {
             focusApplied = true;
@@ -1818,24 +1837,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       if (didCompact) {
-        if (nativeDriver && !snapshotId) {
-          const snap = nativeDriver.compactionSnapshots.save({
-            sessionId: p.sessionId,
-            timestamp: now,
-            trigger: 'manual',
-            strategy: 'autocompact',
-            messagesBefore: sourceMsgs.length,
-            messagesAfter: compacted.length,
-            tokensBeforeEstimate: projectedTokens,
-            tokensAfterEstimate: compactedTokens,
-            before: sourceMsgs,
-            lineage: {
-              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
-              entries: [],
-            },
-          });
-          snapshotId = snap.snapshotId;
-        }
+        made ??= describeSummary({
+          sessionId: p.sessionId,
+          timestamp: Date.now(),
+          trigger: 'manual',
+          strategy: 'autocompact',
+          messagesAfter: compacted.length,
+          tokensBeforeEstimate: projectedTokens,
+          tokensAfterEstimate: compactedTokens,
+        }, sourceMsgs);
+        const { snapshotId } = made;
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon is shutting down');
         }
@@ -1856,8 +1867,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ) {
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
-        if (snapshotId) nativeDriver?.compactionSnapshots.keepTranscript(snapshotId, packTranscript(sink, p.sessionId));
-        storeSummary(sink, dataDir, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
+        storeSummary(sink, dataDir, made, stored, compacted);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1869,7 +1879,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               trigger: 'manual',
               messagesBefore: sourceMsgs.length,
               messagesAfter: compacted.length,
-              ...(snapshotId ? { snapshotId } : {}),
+              snapshotId,
             },
             eventPath: 'post:compact:manual',
             signal: daemon.daemonShutdownAbort.signal,
@@ -1883,7 +1893,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           trigger: 'manual',
           messagesBefore: sourceMsgs.length,
           messagesAfter: compacted.length,
-          ...(snapshotId ? { snapshotId } : {}),
+          snapshotId,
         }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
@@ -1892,7 +1902,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messagesAfter: didCompact ? compacted.length : sourceMsgs.length,
         compacted: didCompact,
         strategy: strategyUsed,
-        ...(snapshotId ? { snapshotId } : {}),
+        ...(made ? { snapshotId: made.snapshotId } : {}),
       };
     }),
   });
@@ -2364,7 +2374,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         assertSessionScope(p.sessionId);
       }
       const effectiveSessionId = p?.sessionId ?? caller?.sessionId;
-      const rawSnapshots = (nativeDriver?.compactionSnapshots.list(effectiveSessionId) ?? []).filter((s) => {
+      await daemon.formerSummaries.takeOver();
+      const rawSnapshots = summariesOf(sink, effectiveSessionId).filter((s) => {
         if (!caller || (caller.kind === 'owner' && !caller.sessionId)) return true;
         const sess = sink.getSession(s.sessionId);
         return Boolean(sess && isPrincipalAllowedSession(caller, sess));
@@ -2397,158 +2408,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
-      if (!nativeDriver) throw new Error('Native driver is not active');
+      await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
       }
-      const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
-      if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
+      const all = summariesOf(sink, p.sessionId);
+      const snap = summaryCalled(p.snapshotRef, all);
+      if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessageCount = undoSummary(sink, p.sessionId, snap, nativeDriver.compactionSnapshots.list(p.sessionId));
-      if (restoredMessageCount !== undefined) {
-        await evictCachedDriver(p.sessionId);
-        return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredMessageCount };
-      }
-      // Of a summary made by version 4.3.0 or older only what the model had before is there.
-      const prevMessages = sink.listMessages(p.sessionId);
-      const existingToolsByCallId = new Map<string, ToolActivitySummary>();
-      for (const prevMsg of prevMessages) {
-        for (const t of prevMsg.tools ?? []) {
-          existingToolsByCallId.set(t.callId, t);
-        }
-      }
-      const resolveRestoredToolStatus = (
-        callId: string,
-        isToolError: boolean,
-        text: string | undefined,
-      ): 'done' | 'error' | 'cancelled' => {
-        const existingStatus = existingToolsByCallId.get(callId)?.status;
-        if (isToolError) {
-          if (
-            existingStatus === 'cancelled'
-            || (text !== undefined && /^(?:Error:\s*)?(?:Denied:|Turn aborted(?:\b|$))/i.test(text.trim()))
-          ) {
-            return 'cancelled';
-          }
-          return 'error';
-        }
-        if (existingStatus === 'cancelled' || existingStatus === 'error') {
-          return existingStatus;
-        }
-        return 'done';
-      };
-      const now = Date.now();
-      let restoredCount = 0;
-      // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (including `isError`)
-      // AND preserve standalone/unmatched `role: 'tool'` messages instead of silently dropping them.
-      const toolResultsByCallId = new Map<
-        string,
-        { readonly content: string; readonly isError: boolean; readonly toolName?: string | undefined }
-      >();
-      const matchedToolCallIds = new Set<string>();
-      for (const m of snap.before) {
-        if (m.role === 'tool' && m.toolCallId) {
-          toolResultsByCallId.set(m.toolCallId, {
-            content: m.content,
-            isError: Boolean(m.isError),
-            ...(m.toolName ? { toolName: m.toolName } : {}),
-          });
-        }
-      }
-      for (const m of snap.before) {
-        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-          for (const tc of m.toolCalls) {
-            matchedToolCallIds.add(tc.id);
-          }
-        }
-      }
-      const restoredMessages: MessageRecord[] = [];
-      for (const m of snap.before) {
-        if (m.role === 'system') continue;
-        if (m.role === 'tool') {
-          if (m.toolCallId && matchedToolCallIds.has(m.toolCallId)) {
-            // Already folded cleanly into the owning assistant message's `tools[]` summary
-            continue;
-          }
-          // Standalone `role: 'tool'` message with no matching assistant `toolCalls`: preserve it!
-          const ts = now + restoredCount;
-          const callId = m.toolCallId ?? `tool_${restoredCount}`;
-          const restoredStatus = resolveRestoredToolStatus(callId, Boolean(m.isError), m.content);
-          const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
-          restoredMessages.push({
-            id: `restored_${snap.snapshotId}_${restoredCount}`,
-            sessionId: p.sessionId,
-            role: 'system',
-            content: m.content,
-            deliveryState: 'sent',
-            tools: [{
-              callId,
-              toolName: m.toolName ?? 'tool_result',
-              status: restoredStatus,
-              label: m.toolName || `Tool result (${callId})`,
-              ...(storeAsError
-                ? { error: firstChars(m.content, 2000) }
-                : { detail: firstChars(m.content, 2000) }),
-              startedAt: ts,
-              finishedAt: ts,
-            }],
-            createdAt: ts,
-            updatedAt: ts,
-          });
-          restoredCount += 1;
-          continue;
-        }
-        const ts = now + restoredCount;
-        const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
-          ? m.toolCalls.map((tc) => {
-              const out = toolResultsByCallId.get(tc.id);
-              const text = out ? firstChars(out.content, 2000) : undefined;
-              const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), text);
-              const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
-              return {
-                callId: tc.id,
-                toolName: tc.name,
-                status: restoredStatus,
-                label: existingToolsByCallId.get(tc.id)?.label ?? tc.name,
-                ...(text !== undefined
-                  ? (storeAsError ? { error: text } : { detail: text })
-                  : {}),
-                startedAt: ts,
-                finishedAt: ts,
-              };
-            })
-          : undefined;
-        const preservedAttachments = extractValidAttachments(m.attachments);
-        restoredMessages.push({
-          id: `restored_${snap.snapshotId}_${restoredCount}`,
-          sessionId: p.sessionId,
-          role: m.role,
-          content: m.content,
-          deliveryState: 'sent',
-          ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
-          ...(toolsList ? { tools: toolsList } : {}),
-          createdAt: ts,
-          updatedAt: ts,
-        });
-        restoredCount += 1;
-      }
-      if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
-      }
-      const liveSess = sink.getSession(p.sessionId);
-      if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during compaction restore`);
-      }
-      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
-        throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
-      }
-      const closing = idleDriverSessions.closeOf(p.sessionId);
-      storeRestored(sink, dataDir, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
-      await closing;
-      await nativeDriver.evictSession(p.sessionId).catch(() => {});
-      return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
+      const restoredMessages = undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
+      await evictCachedDriver(p.sessionId);
+      return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),
   });
 }

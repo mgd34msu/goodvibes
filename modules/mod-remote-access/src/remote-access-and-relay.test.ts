@@ -2484,7 +2484,7 @@ describe('mod-remote-access', () => {
       client.close();
     }
 
-    // 2. [P2-3] RelayTunnelClient buffered stream ceiling fails closed when !stream.onData
+    // 2. An answer that comes in pieces, wanted whole or piece by piece
     {
       const server = new RelayServer();
       const { identity } = await generateRelayIdentity();
@@ -2514,10 +2514,11 @@ describe('mod-remote-access', () => {
       });
       await client.connect();
 
-      // Without onData: 128 bytes exceeds 100-byte ceiling -> rejects fail-closed!
-      await expect(client.request({ method: 'GET', path: '/big-stream' })).rejects.toThrow(/exceeded 100 bytes/i);
+      // Whoever wants the answer whole gets all of it, however much that is
+      const whole = await client.request({ method: 'GET', path: '/big-stream' });
+      expect(new TextDecoder().decode(whole.body)).toBe('A'.repeat(64) + 'B'.repeat(64) + 'C'.repeat(64));
 
-      // With onData: chunks stream through directly with 0 buffered bytes, succeeding even past 100 bytes!
+      // With onData the pieces go straight on and none is kept
       let streamedBytes = 0;
       const streamedResp = await client.request({
         method: 'GET',

@@ -519,6 +519,7 @@ export function App() {
 
   const {
     clientStore,
+    machines,
     poolEnvironments,
     poolRef,
     clientOfMachine,
@@ -578,7 +579,6 @@ export function App() {
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
-  const resyncEpoch = useClientStore(clientStore, (s) => s.resyncEpoch ?? 0);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
   const togglePin = (id: string): void => {
@@ -969,7 +969,7 @@ export function App() {
       return () => { cancelled = true; };
     }
     return undefined;
-  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection, resyncEpoch]);
+  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId),
@@ -1355,9 +1355,11 @@ export function App() {
   }, [callWithStepUp, newProjectPath, notify]);
 
   /** The computers this app knows and can ask. */
-  const machinesOfPool = () => poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-    const machine = clientOfMachine(environmentId);
-    return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+  const machinesToAsk = () => machines.flatMap(({ machineId, connections, environmentId, label, connected }) => {
+    const client = clientOfMachine(environmentId);
+    return client
+      ? [{ id: machineId, formerIds: connections, name: label ?? environmentId, client, connection: environmentId, isReachable: connected }]
+      : [];
   });
 
   const handleCommitRename = useCallback(async (sessionId: string): Promise<void> => {
@@ -1614,7 +1616,7 @@ export function App() {
             theme={theme}
             onSelectTheme={handleSelectTheme}
             onToggleNeonTheme={toggleNeonTheme}
-            poolEnvironments={poolEnvironments}
+            poolEnvironments={machines}
             activeEnvId={activeEnvId}
             onSwitchPoolEnvironment={handleSwitchPoolEnvironment}
             onOpenSettingsTab={openSettingsTab}
@@ -1777,9 +1779,10 @@ export function App() {
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                    usageMachines={machinesOfPool()}
-                    onOpenConversation={(id, environmentId) => {
-                      if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                    usageMachines={machinesToAsk()}
+                    onOpenConversation={(id, chosen) => {
+                      const environmentId = machines.find(({ machineId }) => machineId === chosen)?.environmentId;
+                      if (environmentId !== undefined && environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
                       setActiveSessionId(id);
                       navigate('chat');
                     }}
@@ -1830,9 +1833,9 @@ export function App() {
                     initialTab={placesInitialTab}
                     phoneExecutor={activePhoneExecutor}
                     connections={{
-                      poolEnvironments,
+                      poolEnvironments: machines,
                       activeEnvironmentId: activeEnvId,
-                      others: machinesOfPool().filter(({ id, isReachable }) => isReachable && id !== activeEnvId),
+                      others: machinesToAsk().filter(({ connection, isReachable }) => isReachable && connection !== activeEnvId),
                       onSelectEnvironment: handleSwitchPoolEnvironment,
                       onDisconnectEnvironment: handleDisconnectPoolEnvironment,
                     }}

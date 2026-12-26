@@ -139,18 +139,6 @@ describe('Accessible mode, Headless Intake Recovery & --omit-accumulated', () =>
       expect(rec.state).toBe('captured');
       expect(journal.inspectStatus(binding)).toMatchObject({ status: 'pending', nextStep: 'retry', notSent: true });
 
-      // Duplicate insert on same binding fails CAS with conflict
-      expect(() =>
-        journal.save(
-          binding,
-          {
-            command: { requestId: 'req-2', inputId: 'inp-2', text: 'Other' },
-            state: 'captured',
-          },
-          null,
-        ),
-      ).toThrow(NativeIntakeJournalError);
-
       // Transition to processing -> inspectStatus recommends resume
       journal.save(binding, { command: rec.command, state: 'processing', stage: 'deciding' }, 'req-1');
       expect(journal.inspectStatus(binding)).toMatchObject({ status: 'unknown', nextStep: 'resume' });
@@ -260,17 +248,18 @@ describe('Accessible mode, Headless Intake Recovery & --omit-accumulated', () =>
       });
       expect(badRetryCode).toBe(2);
 
-      // 4. Starting a brand-new run while an in-flight intake exists surfaces CAS conflict as exit 3 (`native-unknown`)!
-      const conflictOut: string[] = [];
-      const conflictCode = await runCli({
+      // 4. A run that was cut off doesn't keep the next one in the same folder from its work, and stays kept
+      const nextOut: string[] = [];
+      const nextCode = await runCli({
         argv: ['run', 'concurrent prompt', '--standalone', '--output', 'json'],
         cwd: wsDir,
-        stdout: (s) => conflictOut.push(s),
+        stdout: (s) => nextOut.push(s),
         stderr: () => {},
         standaloneDaemonOptions: { dataDir, port: 0, customDrivers: [createEchoStubDriver()] },
       });
-      expect(conflictCode).toBe(3);
-      expect(JSON.parse(conflictOut.join(''))['stopReason']).toBe('native-unknown');
+      expect(nextCode).toBe(0);
+      expect(JSON.parse(nextOut.join(''))['content']).toBe('echo:concurrent prompt');
+      expect(journal.cutOff(binding).map((record) => record.command.requestId)).toEqual(['req-inflight']);
 
       // 5. --intake-cancel clears the in-flight record cleanly
       const cancelCode = await runCli({

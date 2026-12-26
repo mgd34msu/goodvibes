@@ -1,6 +1,6 @@
 /** Everything that can be set for an outside program. */
 import { useEffect, useState, type ReactNode } from 'react';
-import { ACCOUNT_RESET_NOTE, changeProgramAccount, resetProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { ACCOUNT_RESET_NOTE, accountSavedLine, changeProgramAccount, resetProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AccountChange, DriverId, ProgramAccountSettings } from '@goodvibes/contracts/programs';
 import { draftAfter, draftChange, draftProblems, EMPTY_DRAFT, type AccountDraft } from '../lib/account-draft.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -77,33 +77,35 @@ export function ProgramAccountPage(props: {
   // What is installed says nothing about a program at a path of its own.
   const setup = account.fields['path'] ? undefined : setups.of(account.driverId);
 
-  const attempt = async (work: () => Promise<unknown>): Promise<boolean> => {
+  /** Undefined when it failed. */
+  const attempt = async <T,>(work: () => Promise<T>): Promise<T | undefined> => {
     setSaving(true);
     try {
-      await work();
-      return true;
+      return await work();
     } catch (err) {
       if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
-      return false;
+      return undefined;
     } finally {
       setSaving(false);
     }
   };
-  const send = (sent: AccountChange): Promise<boolean> => attempt(async () => {
-    await changeProgramAccount(call, account, sent);
+  const send = (sent: AccountChange): Promise<ProgramAccountSettings | undefined> => attempt(async () => {
+    const changed = await changeProgramAccount(call, account, sent);
     await read();
+    return changed;
   });
   const save = async (): Promise<void> => {
-    if (change && await send(change)) {
-      setDraft((now) => draftAfter(now, draft));
-      onNotify(`Saved. It counts from the next message with ${change.name ?? account.name}.`, 'success');
-    }
+    const changed = change && await send(change);
+    if (!changed) return;
+    setDraft((now) => draftAfter(now, draft));
+    onNotify(accountSavedLine(changed), changed.isOn && changed.problem ? 'info' : 'success');
   };
   const reset = async (): Promise<void> => {
     setAsks(undefined);
     const isDone = await attempt(async () => {
       await resetProgramAccount(call, account);
       await read();
+      return true;
     });
     if (!isDone) return;
     onNotify(`${account.name} is back at its defaults.`, 'success');
@@ -177,7 +179,7 @@ export function ProgramAccountPage(props: {
       )}
       {account.isOn && (
         <div className="gv-card">
-          <ProgramAccountModels client={client} account={account} onChange={(models) => send({ models })} />
+          <ProgramAccountModels client={client} account={account} onChange={async (models) => await send({ models }) !== undefined} />
         </div>
       )}
       <div className="gv-row">

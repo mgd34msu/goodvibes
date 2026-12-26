@@ -22,10 +22,10 @@ import {
   DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
   HTTP_METHOD_TOKEN_RE,
   MAX_RELAY_HANDSHAKE_FRAME_BYTES,
-  MAX_TUNNEL_FRAGMENTS,
   MIN_TUNNEL_FRAGMENT_CHARGE_BYTES,
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
+  RELAY_IN_PIECES_HEADER,
   RELAY_PROTOCOL_VERSION,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
@@ -135,10 +135,8 @@ interface PendingTunnelRequest {
   readonly stream?: RelayTunnelStreamCallbacks | undefined;
   streamStatus?: number | undefined;
   streamHeaders?: Readonly<Record<string, string>> | undefined;
+  /** What has come of an answer that is wanted whole. */
   readonly streamChunks: Uint8Array[];
-  streamBufferedBytes: number;
-  streamChargedBytes: number;
-  streamChunkCount: number;
   overflowDropped: number;
 }
 
@@ -190,6 +188,16 @@ function createFetchResponse(
     return new Response(null, { status, headers });
   }
   return new Response(body, { status, headers });
+}
+
+/** GoodVibes 4.4.0 and older send an answer in one message of the relay, and say in numbers when it doesn't fit. */
+function tooLargeInPlainWords(body: Uint8Array): Uint8Array {
+  if (body.byteLength > 1_000 || !/"code":"(?:RELAY_)?RESPONSE_TOO_LARGE"/.test(new TextDecoder().decode(body))) return body;
+  return textEncoder.encode(JSON.stringify({
+    ok: false,
+    code: 'RESPONSE_TOO_LARGE',
+    message: 'This is too large to come over a relay from GoodVibes 4.4.0 or older. Update GoodVibes on that computer.',
+  }));
 }
 
 async function extractBodyBytes(body?: BodyInit | null, signal?: AbortSignal | null): Promise<Uint8Array | undefined> {
@@ -547,6 +555,7 @@ export class RelayTunnelSession {
       headers[RELAY_CODE_HEADER] = this.options.relayCode;
       validateTunnelHeaders(headers);
     }
+    headers[RELAY_IN_PIECES_HEADER] = '1';
     const msg: RelayTunnelMessage = {
       kind: 'request',
       id,
@@ -564,9 +573,6 @@ export class RelayTunnelSession {
         reject,
         ...(input.stream ? { stream: input.stream } : {}),
         streamChunks: [],
-        streamBufferedBytes: 0,
-        streamChargedBytes: 0,
-        streamChunkCount: 0,
         overflowDropped: 0,
       });
     });
@@ -1105,7 +1111,7 @@ export class RelayTunnelSession {
         pending.reject(new Error('Malformed base64url response body in tunnel frame'));
         return;
       }
-      pending.resolve({ status: inner.status, headers: inner.headers, body });
+      pending.resolve({ status: inner.status, headers: inner.headers, body: inner.status === 502 ? tooLargeInPlainWords(body) : body });
       return;
     }
     if (inner.kind === 'stream-open') {
@@ -1131,35 +1137,8 @@ export class RelayTunnelSession {
       }
       if (pending.stream?.onData) {
         try { pending.stream.onData(chunk); } catch { /* observer error */ }
-      } else {
-        const maxChunks = Math.max(
-          64,
-          Math.min(MAX_TUNNEL_FRAGMENTS, Math.ceil(this.maxBufferedStreamBytes / MIN_TUNNEL_FRAGMENT_CHARGE_BYTES)),
-        );
-        const charge = chunk.byteLength === 0
-          ? Math.min(MIN_TUNNEL_FRAGMENT_CHARGE_BYTES, this.maxBufferedStreamBytes)
-          : chunk.byteLength;
-        if (
-          pending.streamChunkCount + 1 > maxChunks
-          || pending.streamBufferedBytes + chunk.byteLength > this.maxBufferedStreamBytes
-          || pending.streamChargedBytes + charge > this.maxBufferedStreamBytes
-        ) {
-          this.pendingRequests.delete(inner.id);
-          pending.streamChunks.length = 0;
-          pending.streamBufferedBytes = 0;
-          pending.streamChargedBytes = 0;
-          pending.streamChunkCount = 0;
-          void this.sendTunnelMessage(inner.id, { kind: 'request-cancel', id: inner.id }).catch(() => {});
-          try { pending.stream?.onClose?.('stream-buffer-limit-exceeded'); } catch { /* observer error */ }
-          pending.reject(new Error(`Buffered tunnel stream exceeded ${this.maxBufferedStreamBytes} bytes`));
-          return;
-        }
-        pending.streamChunkCount += 1;
-        pending.streamBufferedBytes += chunk.byteLength;
-        pending.streamChargedBytes += charge;
-        if (chunk.byteLength > 0) {
-          pending.streamChunks.push(chunk);
-        }
+      } else if (chunk.byteLength > 0) {
+        pending.streamChunks.push(chunk);
       }
       return;
     }

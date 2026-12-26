@@ -1,23 +1,17 @@
-/** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it for all its tabs. */
+/** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
-import { storedIn } from './kept-drafts.ts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { MAILS } from './kept-names.ts';
+import { forgetText, hearWindows, keepText, keptIn, keptText, ownCopy, tellWindows } from './own-copies.ts';
+import { alsoForgotten } from './safe-browser.ts';
 
-const PREFIX = 'gv_unsent_mail:';
+/** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */
+const kept = new Map<string, string>();
+/** What was changed here. Of the others the newest text is read each time. */
+const typed = new Set<string>();
 
-interface OnThisPage {
-  readonly mail: UnsentMail;
-  /** What this page has last read or written in the storage of the browser. */
-  readonly stored: string | undefined;
-  /** False where the browser didn't store it. What is typed then stays as long as the page. */
-  readonly isStored: boolean;
-}
+const storageKey = (hostId: string, id: string): string => `${MAILS}${hostId}:${id}`;
 
-const onThisPage = new Map<string, OnThisPage>();
-
-const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:${id}`;
-
-function parse(stored: string | null): UnsentMail | undefined {
+function parse(stored: string): UnsentMail | undefined {
   if (!stored) return undefined;
   try {
     const mail = JSON.parse(stored) as UnsentMail;
@@ -27,42 +21,51 @@ function parse(stored: string | null): UnsentMail | undefined {
   }
 }
 
+const textOf = (key: string): string => kept.get(key) ?? keptText(key) ?? '';
+
 /** `id` is that of the answered mail or of the draft; a new mail has one of its own. */
 export function unsentMail(hostId: string, id: string): UnsentMail | undefined {
   const key = storageKey(hostId, id);
-  const stored = safeGetLocalStorage(key);
-  const own = onThisPage.get(key);
-  if (own && (stored !== null || !own.isStored)) return own.mail;
-  // Without it in the storage, another tab has sent, saved or discarded it
-  onThisPage.delete(key);
-  const mail = parse(stored);
-  if (stored && mail) onThisPage.set(key, { mail, stored, isStored: true });
-  return mail;
+  if (!typed.has(key)) kept.set(key, keptText(key) ?? '');
+  return parse(textOf(key));
+}
+
+/** The ids of the mails that were typed in this window, and with `isAll` of those of other windows too, also of closed ones. */
+export function unsentMailIds(hostId: string, isAll: boolean): readonly string[] {
+  const prefix = storageKey(hostId, '');
+  const here = [...typed].flatMap((key) => (key.startsWith(prefix) ? [key.slice(prefix.length)] : []));
+  return [...new Set([...here, ...keptIn(prefix).filter((id) => isAll || ownCopy(prefix + id) !== null)])];
 }
 
 export function keepUnsentMail(hostId: string, id: string, mail: UnsentMail): void {
   const key = storageKey(hostId, id);
+  const was = textOf(key);
   const text = JSON.stringify(mail);
-  const isStored = safeSetLocalStorage(key, text);
-  onThisPage.set(key, { mail, stored: isStored ? text : onThisPage.get(key)?.stored, isStored });
+  typed.add(key);
+  kept.set(key, text);
+  keepText(key, text, was);
 }
 
-/** What another tab has typed there in the meantime stays. */
+function drop(key: string): void {
+  typed.delete(key);
+  kept.delete(key);
+}
+
+/** It was sent, kept as a draft or discarded. */
 export function forgetUnsentMail(hostId: string, id: string): void {
   const key = storageKey(hostId, id);
-  if (safeGetLocalStorage(key) === onThisPage.get(key)?.stored) safeRemoveLocalStorage(key);
-  onThisPage.delete(key);
+  const was = textOf(key);
+  drop(key);
+  keepText(key, '', was);
+  tellWindows(key, was);
 }
 
-/** The ids of those that this page has, and with `isAll` of those that other tabs have, or had before they were closed. */
-export function unsentMailIds(hostId: string, isAll: boolean): readonly string[] {
-  const prefix = storageKey(hostId, '');
-  if (isAll) for (const id of storedIn(prefix)) unsentMail(hostId, id);
-  return [...onThisPage.keys()].filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-}
+hearWindows(MAILS, (key, done) => {
+  if (textOf(key) !== done) return;
+  drop(key);
+  forgetText(key);
+});
 
-/** For a sign-out. */
-export function forgetAllUnsentMails(): void {
-  onThisPage.clear();
-  for (const id of storedIn(PREFIX)) safeRemoveLocalStorage(`${PREFIX}${id}`);
-}
+alsoForgotten((isForgotten) => {
+  for (const key of kept.keys()) if (isForgotten(key)) drop(key);
+});

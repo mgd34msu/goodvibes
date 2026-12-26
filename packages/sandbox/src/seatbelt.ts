@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
@@ -10,7 +10,6 @@ import {
   browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
-  collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
   isPathAtOrInside,
   isPathEqual,
@@ -25,8 +24,8 @@ import {
   pathEntryLstat,
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
-  SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { runLaterPlaces } from './run-later.ts';
 import type { KnownWorktree } from './worktree-check.ts';
 
 export function escapeSbplString(value: string): string {
@@ -261,7 +260,7 @@ export function buildSeatbeltRules(
     ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
     ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
   ].map((e) => e.path);
-  const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
+  const runLater = runLaterPlaces(realHome, 'macos', extra?.extraRwBinds);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     // RubyGems puts everything into `~/.gem` as soon as that is there, and no longer where it has it so far. So that one can't
@@ -270,8 +269,8 @@ export function buildSeatbeltRules(
     ...relocatedEnvTargets,
   ];
   const writeOnlyDeniedTargets = [
-    ...homeRoots.flatMap((h) => SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(h, s))),
-    ...relocatedWriteDeniedTargets,
+    ...runLater.map(({ path }) => path),
+    ...(lexicalHome === realHome ? [] : runLater.flatMap(({ path }) => (isPathStrictlyInside(path, realHome) ? [join(lexicalHome, relative(realHome, path))] : []))),
   ];
   const deniedHomeTargets = [
     ...productHomeTargets,
@@ -588,6 +587,10 @@ export function buildSeatbeltRules(
   const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot), 'file-write*', knownOnDisk);
   productHomeDenyWriteRules.push(...inAnySpellingToo(emittedProductTargets));
   otherDenyWriteRules.push(...inAnySpellingToo([...emittedOtherTargets, ...emittedWriteOnlyTargets]));
+  const closedOtherwise = [...emittedProductTargets, ...emittedOtherTargets, ...roWriteDenyTargets];
+  const openInClosed = runLater.flatMap(({ open }) => open).flatMap((path) => macPathVariants(realOf(path)))
+    .filter((path) => isStrictlyInsideWritableAllowRoot(path) && !closedOtherwise.some((place) => isPathAtOrInside(path, place, true) || isPathAtOrInside(place, path, true)))
+    .map(escapeSbplString);
   const extraRoDenyWriteRules: string[] = [];
   for (const target of roWriteDenyTargets) {
     if (isProtectedCoverRoot(target, true)) continue;
@@ -726,6 +729,7 @@ export function buildSeatbeltRules(
       `(when (defined? 'file-write-acl) (deny file-write-acl (subpath "${p}")))`,
     ]),
     ...otherDenyWriteRules,
+    ...openInClosed.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',
     '(allow system-socket (socket-domain AF_UNIX))',

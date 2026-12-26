@@ -1,4 +1,5 @@
 /** Recordings of browsers: Opus in a WebM file. Some speech services only take the same sound in an Ogg file. */
+import { LONGEST_PART_MS, PART_MAY_END_MS } from '@goodvibes/contracts/recordings';
 
 const [TRACK, TRACK_NUMBER, CODEC, CODEC_PRIVATE, SAMPLING_FREQUENCY, SIMPLE_BLOCK, BLOCK] = [0xae, 0xd7, 0x86, 0x63a2, 0xb5, 0xa3, 0xa1];
 /** Segment, tracks, audio, cluster and block group. What is in them is read one after the other. */
@@ -99,7 +100,7 @@ const piecesOf = (packet: Uint8Array): number => Math.floor(packet.length / 255)
  * The same packets in an Ogg file, as RFC 7845 describes it. Its head says mono and 16,000 Hz, which is what speech
  * services ask for: whoever plays Opus gets any packet in any rate, and with as many channels, as they want.
  */
-export function oggOpus({ preSkip, packets }: WebmSound): Buffer<ArrayBuffer> {
+export function oggOpus({ preSkip, packets }: Pick<WebmSound, 'preSkip' | 'packets'>): Buffer<ArrayBuffer> {
   const pages: Buffer[] = [];
   const add = (content: readonly Uint8Array[], samples: number, kind: number): void => {
     const table = content.flatMap((packet) => [...Array<number>(piecesOf(packet) - 1).fill(255), packet.length % 255]);
@@ -148,4 +149,62 @@ export function oggOpus({ preSkip, packets }: WebmSound): Buffer<ArrayBuffer> {
   }
   add(waiting, samples, 4);
   return Buffer.concat(pages);
+}
+
+/** Takes an Ogg file with one Opus sound apart, as chat services bring voice messages. Undefined when it is something else. */
+function readOggOpus(file: Buffer): Pick<WebmSound, 'preSkip' | 'packets'> | undefined {
+  const packets: Buffer[] = [];
+  let begun: Buffer[] = [];
+  let sound: number | undefined;
+  for (let at = 0; at + 27 <= file.length;) {
+    if (file.toString('latin1', at, at + 4) !== PAGE) return undefined;
+    sound ??= file.readUInt32LE(at + 14);
+    if (sound !== file.readUInt32LE(at + 14)) return undefined;
+    const table = file.subarray(at + 27, at + 27 + file[at + 26]!);
+    at += 27 + table.length;
+    for (const length of table) {
+      begun.push(file.subarray(at, at + length));
+      at += length;
+      if (length === PAGE_PIECES) continue;
+      packets.push(begun.length === 1 ? begun[0]! : Buffer.concat(begun));
+      begun = [];
+    }
+  }
+  const [head, , ...rest] = packets;
+  // The byte after the number of channels, the gain and the rates is 0 for mono and stereo
+  if (!head || head.length < 19 || head.toString('latin1', 0, 8) !== 'OpusHead' || head[18] !== 0 || rest.length === 0) return undefined;
+  return { preSkip: head.readUInt16LE(10), packets: rest };
+}
+
+/** A quiet place is so long. */
+const QUIET_PACKETS = 10;
+
+/**
+ * An Ogg file with a long Opus sound in several ones, because some speech services take no more than a minute at once.
+ * Undefined when it is short or something else. A part ends where the least is said: there the packets are smallest.
+ */
+export function oggOpusParts(file: Buffer): readonly Buffer<ArrayBuffer>[] | undefined {
+  const sound = readOggOpus(file);
+  if (!sound) return undefined;
+  const { preSkip, packets } = sound;
+  const lengths = packets.map(samplesOf);
+  const parts: Buffer<ArrayBuffer>[] = [];
+  const [mayEnd, longest] = [PART_MAY_END_MS, LONGEST_PART_MS].map((ms) => ms * (RATE / 1000)) as [number, number];
+  for (let from = 0; from < packets.length;) {
+    let end = from;
+    let quietest = Infinity;
+    let size = 0;
+    let to = from;
+    for (let samples = 0; to < packets.length && samples + lengths[to]! <= longest; to += 1) {
+      samples += lengths[to]!;
+      size += packets[to]!.length - (to - from >= QUIET_PACKETS ? packets[to - QUIET_PACKETS]!.length : 0);
+      if (samples < mayEnd || size >= quietest) continue;
+      quietest = size;
+      end = to + 1 - QUIET_PACKETS / 2;
+    }
+    if (to === packets.length) end = to;
+    parts.push(oggOpus({ preSkip: from === 0 ? preSkip : 0, packets: packets.slice(from, Math.max(end, from + 1)) }));
+    from = Math.max(end, from + 1);
+  }
+  return parts.length > 1 ? parts : undefined;
 }

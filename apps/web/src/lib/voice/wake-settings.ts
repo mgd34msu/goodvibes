@@ -7,6 +7,8 @@ export type WakeRuntimeState =
   | 'armed'
   | 'capturing'
   | 'transcribing'
+  /** Something is in the way that may pass. It goes on trying. */
+  | 'waiting'
   | 'error';
 
 export const WAKE_STORAGE_KEY = 'gv_wake_word_enabled';

@@ -3,7 +3,6 @@ import { isMarkedText, markOfText } from '@goodvibes/contracts/texts-once';
 import {
   applySessionDetail,
   applySessionEvent,
-  deleteOwnRecordEntry,
   getOwn,
   recordMessageCursors,
   setOwnRecordEntry,
@@ -99,18 +98,17 @@ export const isAboutMessagesOf = (sessionId: string, { sessionId: of, event }: E
   of === sessionId || (event.type === 'session.created' && event.session.parentSessionId === sessionId);
 
 /**
- * A session that is loaded for the first time, as it was after the event `detail.cursor`, with what has become of its
- * messages since. `events` are those that came while it was loaded: they had no message here to go to.
+ * A session that is loaded for the first time, or for the first time after a gap in the events: as it was after the event
+ * `detail.cursor`, with what has become of it since. `events` are those that came while it was loaded.
  */
 export function applyFirstDetail(
   state: ClientRuntimeState,
   detail: SessionDetailSnapshot,
   events: readonly EventEnvelope[],
 ): { readonly state: ClientRuntimeState; readonly lacking: readonly LackingReply[] } {
-  const without = { ...state, messagesBySession: deleteOwnRecordEntry(state.messagesBySession, detail.session.id) };
-  const loaded = applySessionDetail(without, detail);
+  const loaded = applySessionDetail(state, detail, true);
   // It was deleted meanwhile, or shows another branch.
-  if (loaded === without) return { state, lacking: [] };
+  if (loaded === state) return { state, lacking: [] };
   const lacking = new Map<string, LackingReply>();
   let now = loaded;
   for (const one of events) {
@@ -119,9 +117,15 @@ export function applyFirstDetail(
     now = applySessionEvent(now, envelope.event, envelope.seq === 0, envelope.seq || undefined, envelope.ts);
     if (reply) lacking.set(reply.messageId, reply);
   }
-  const { messagesBySession, thinkingByMessage, messageCursorById, needsResync, resyncSessionIds } = now;
+  // The rest has had these events already
+  const { messagesBySession, olderMessagesBySession, queuedBySession, checkpointsBySession, notesBySession } = now;
+  const { thinkingByMessage, messageCursorById, needsResync, resyncSessionIds } = now;
   return {
-    state: { ...loaded, messagesBySession, thinkingByMessage, messageCursorById, needsResync, resyncSessionIds },
+    state: {
+      ...loaded,
+      messagesBySession, olderMessagesBySession, queuedBySession, checkpointsBySession, notesBySession,
+      thinkingByMessage, messageCursorById, needsResync, resyncSessionIds,
+    },
     lacking: [...lacking.values()],
   };
 }

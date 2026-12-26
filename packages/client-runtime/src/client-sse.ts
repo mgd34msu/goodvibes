@@ -1,4 +1,5 @@
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
+import { removalIn } from './device-removed.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   hasBrowserWindow,
@@ -27,10 +28,11 @@ function buildSseUrl(ctx: ClientTransportContext): string {
 const AWAY_STATUS: ReadonlySet<number> = new Set([502, 503, 504]);
 
 /** Why there is no stream. While GoodVibes gets ready to start, it says itself what it is doing. */
-async function whyNoStream(res: Response): Promise<Error> {
+async function whyNoStream(ctx: ClientTransportContext, connectGen: number, res: Response): Promise<Error> {
   if (!AWAY_STATUS.has(res.status)) {
-    await res.body?.cancel().catch(() => {});
-    return new Error(`SSE connection failed (${res.status})`);
+    const removal = await removalIn(res);
+    if (removal) ctx.endAsRemoved(removal, connectGen);
+    return removal ?? new Error(`SSE connection failed (${res.status})`);
   }
   const said: unknown = await res.json().catch(() => undefined);
   const isStarting = typeof said === 'object' && said !== null && 'code' in said && said.code === 'STARTING';
@@ -55,6 +57,7 @@ export async function dialSseRoute(
   if (signal.aborted) {
     throw new Error('Aborted');
   }
+  const { connectGen } = ctx;
   const base = deriveHttpBaseUrl(route.url, route.httpBaseUrl);
   if (!base) {
     throw new Error('SSE route is missing HTTP base URL');
@@ -91,7 +94,7 @@ export async function dialSseRoute(
       throw new Error('Aborted');
     }
     if (!res.ok || !res.body) {
-      const why = await whyNoStream(res);
+      const why = await whyNoStream(ctx, connectGen, res);
       abort.abort();
       throw why;
     }
@@ -171,7 +174,7 @@ export async function connectSse(
       throw new Error('SSE connection aborted');
     }
     if (!res.ok || !res.body) {
-      const why = await whyNoStream(res);
+      const why = await whyNoStream(ctx, startGen, res);
       try { abort.abort(); } catch { /* ignore */ }
       throw why;
     }

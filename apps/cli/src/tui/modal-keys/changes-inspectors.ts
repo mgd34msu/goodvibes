@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -28,7 +28,7 @@ import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { askToDeleteWorkflow } from '../workflow-screen.ts';
+import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
 import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
@@ -863,29 +863,7 @@ export function handleInspectorModalKey(
     } else if (focused.template) {
       fillInTemplate(tui, actions, wm, focused.template);
     } else if (wm.resourceKind === 'workflows') {
-      const wfOpKey = `wf:run:${focused.id}`;
-      if (isModalInFlight(wm, wfOpKey)) return;
-      const spendAgain = tui.onePress.spend();
-      setModalInFlight(wm, wfOpKey, true);
-      wm.statusNotice = `Starting workflow "${focused.label}"…`;
-      actions.renderNow();
-      void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
-        .then((run) => {
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started: ${stateWords(run.status)}`}`);
-            actions.renderNow();
-          }
-        })
-        .catch((err) => {
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = failure(err, `"${focused.label}" could not be started`);
-            actions.renderNow();
-          }
-        })
-        .finally(() => {
-          spendAgain();
-          setModalInFlight(wm, wfOpKey, false);
-        });
+      openWorkflow(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'skills') {
       void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, project: focused.project, allowUnapproved: true })
         .then((res) => {

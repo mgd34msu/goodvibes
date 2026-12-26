@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
+import { addressNotSaved, cantBeRead, fileText, firstChars, unrefTimer, whyNotSent, type FoundFile, type PdfQuestion } from '@goodvibes/contracts';
 import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
@@ -835,6 +835,10 @@ export class EmailService {
         if (env[hostKey]?.trim()) throw new Error(addressNotSaved(passKey, hostKey));
         return null;
       }
+      const problem = whyNotSent(
+        passKey, { value: vaultPass.value, isSaved: true }, { value: vaultHost.value, isSaved: true }, { env, savedFor: this.transport?.serverOfToken },
+      );
+      if (problem !== undefined) throw new Error(problem);
       const vaultUser = await this.lookupVaultDetailedAsync(userKey);
       const foundUser = vaultUser.present ? vaultUser : await this.lookupEnvDetailedAsync(userKey);
       if (foundUser.present && !foundUser.value) throw new Error(cantBeRead(userKey));
@@ -1375,10 +1379,10 @@ export class EmailService {
   }
 
   /** What the viewer in the web app asks about a PDF that came with a mail. */
-  async aboutPdf(attachmentId: string, question: PdfQuestion): Promise<object> {
+  async aboutPdf(attachmentId: string, question: PdfQuestion, signal?: AbortSignal): Promise<object> {
     const row = this.attachmentRow(attachmentId);
     if (!this.transport?.pdfAnswer) throw new Error('The pages of a PDF cannot be drawn here.');
-    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row, Infinity), question);
+    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row, Infinity, signal), question, signal);
   }
 
   /** One page of a picture that came with a mail, for a browser that does not show its kind. */

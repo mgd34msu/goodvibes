@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -16,7 +16,6 @@ import {
   createPythonPtcTool,
   createRequestUserSecretTool,
   dereferenceSecretRefArgs,
-  expandWorkspaceAtFileMentions,
   InMemoryCodemodeJournal,
   McpHttpClient,
   McpStdioPluginClient,
@@ -56,10 +55,10 @@ afterEach(() => {
 });
 
 // ===========================================================================
-// 1. Multi-Repo Tool Execution, @path, Code-Index Fan-Out & Multi-Repo MCP
+// 1. Multi-Repo Tool Execution, Code-Index Fan-Out & Multi-Repo MCP
 // ===========================================================================
 
-describe('Multi-repo tool execution, @path, code-index fan-out & MCP binding', () => {
+describe('Multi-repo tool execution, code-index fan-out & MCP binding', () => {
   test('read/write/edit/multi_edit/undo_edit/glob/grep/repo_map enforce multi-repo boundaries and read-only roots', async () => {
     const primary = makeTempDir('gv-p6-repo-a-');
     const attachedRw = makeTempDir('gv-p6-repo-b-');
@@ -175,32 +174,6 @@ describe('Multi-repo tool execution, @path, code-index fan-out & MCP binding', (
     const execRes = await execTool.execute({ command: 'pwd', cwd: attachedRw }, ctx);
     expect(execRes.ok).toBe(true);
     expect(execRes.output).toContain(attachedRw);
-  });
-
-  test('expandWorkspaceAtFileMentions fans out across primary + attached roots and blocks symlinks/escapes', () => {
-    const primary = makeTempDir('gv-p6-at-a-');
-    const attached = makeTempDir('gv-p6-at-b-');
-    const outside = makeTempDir('gv-p6-at-out-');
-    const secretMarker = 'gv-test-at-secret-998811';
-
-    writeFileSync(join(primary, 'main.txt'), `hello from primary ${secretMarker}\n`, 'utf8');
-    writeFileSync(join(attached, 'shared.txt'), 'hello from attached repo\n', 'utf8');
-    writeFileSync(join(outside, 'leak.txt'), 'outside content\n', 'utf8');
-    symlinkSync(join(outside, 'leak.txt'), join(attached, 'link.txt'));
-
-    const res = expandWorkspaceAtFileMentions(
-      'Compare @main.txt and @shared.txt and @link.txt and @../outside.txt',
-      primary,
-      64 * 1024,
-      8,
-      undefined,
-      [attached],
-    );
-    expect(res.attachedFiles).toEqual(['main.txt', 'shared.txt']);
-    expect(res.expanded).toContain(`hello from primary ${secretMarker}`);
-    expect(res.expanded).toContain('hello from attached repo');
-    expect(res.expanded).not.toContain('outside content');
-    expect(res.warnings.some((w) => w.includes('@link.txt'))).toBe(true);
   });
 
   test('code-index fan-out searches and merges hits across primary + attached workspace roots', async () => {
@@ -677,7 +650,7 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
       expect(res.contents[0]!.text).toContain(secretVal);
 
       // Size cap enforced fail-closed
-      await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/exceeded maximum/i);
+      await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/too large/);
 
       // Disallowed / dangerous URI schemes & traversal rejected BEFORE network call
       await expect(client.readResource('file:///etc/passwd')).rejects.toThrow(/forbidden/i);

@@ -23,7 +23,7 @@ import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { ReadApart } from '@goodvibes/kernel';
 import type { BrowserController } from '@goodvibes/mod-browser';
-import type { ChannelManager } from '@goodvibes/mod-channels';
+import type { ChannelInboundMessage, ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
 import type { GitLabForgeService } from '@goodvibes/forge-gitlab';
 import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, FailureVerdict, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
@@ -51,7 +51,7 @@ import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { Recordings } from '@goodvibes/mod-voice';
+import type { VoiceService } from '@goodvibes/mod-voice';
 import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
 import type {
   WorkflowEngine,
@@ -563,7 +563,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHookRun?: HookRunWatcher | undefined;
   /** What was dictated and is kept, each time that changes. */
   readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
-  readonly onRecordingsReady?: ((recordings: Recordings) => void) | undefined;
+  readonly onVoiceReady?: ((voice: VoiceService) => void) | undefined;
   /** Each time a command on an SSH host begins, ends or goes from their list. */
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
@@ -605,15 +605,12 @@ export function createDefaultOptInCatalog(deps: {
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
-  readonly onPromptTrigger?: ((
-    outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
-    context: import('@goodvibes/mod-triggers').PromptTriggerDispatchContext,
-  ) => Promise<void> | void) | undefined;
+  readonly onPromptTrigger?: ((chat: import('@goodvibes/mod-triggers').TriggeredChat) => Promise<void> | void) | undefined;
   readonly onConsolidationReceipt?: ((receipt: import('@goodvibes/mod-memory').MemoryConsolidationReceipt, formatted: string) => void) | undefined;
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
-  readonly onChannelInbound?: ((msg: { readonly id?: string | undefined; readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
+  readonly onChannelInbound?: ((msg: ChannelInboundMessage, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
   readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   readonly isMessageInSession?: ((messageId: string) => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
@@ -642,6 +639,10 @@ export function createDefaultOptInCatalog(deps: {
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
   readonly whenStarted?: (() => Promise<void>) | undefined;
+  /** False for a module that the user turns on later. */
+  readonly isServiceStarting?: (() => boolean) | undefined;
+  /** GoodVibes ends, so that a module is not turned off but goes on after the next start. */
+  readonly isEnding?: (() => boolean) | undefined;
   readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
@@ -979,6 +980,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isServiceStarting: deps.isServiceStarting,
         isOn: areSchedulesAndWatchersOn,
         ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });
@@ -1004,8 +1006,10 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         commandFolder: deps.commandFolder,
-        ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
+        onPromptTrigger: deps.onPromptTrigger,
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
+        whenStarted: deps.whenStarted,
+        isEnding: deps.isEnding,
       });
     }),
     entry('mod-ci-watch', async () => {
@@ -1284,7 +1288,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
         ...(dataDir ? {
-          pdfAnswer: (attachmentId, fetchFile, question) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question)),
+          pdfAnswer: (attachmentId, fetchFile, question, signal) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question, signal)),
           pictureAnswer: (attachmentId, fetchFile, page) => mailPictureToShow(dataDir, attachmentId, fetchFile, page),
           onFilesGone: (attachmentIds) => {
             void removeMailFiles(dataDir, attachmentIds).catch((err: unknown) => {
@@ -1297,6 +1301,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         warmSecrets: warmExternalSecrets,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1325,6 +1330,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1356,8 +1362,9 @@ export function createDefaultOptInCatalog(deps: {
             onChange: deps.onRecordings,
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
           },
+          deps.serverOfToken,
         );
-        deps.onRecordingsReady?.(service.recordings);
+        deps.onVoiceReady?.(service);
         return service;
       }));
     }),
@@ -1390,6 +1397,7 @@ export function createDefaultOptInCatalog(deps: {
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
+          serverOfToken: deps.serverOfToken,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),
@@ -1944,7 +1952,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('secrets-1password', async () => {
       const { createOnePasswordModule, OnePasswordService } = await import('@goodvibes/secrets-1password');
       const inner = createOnePasswordModule(
-        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
+        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys, serverOfToken: deps.serverOfToken }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
       );
       return {

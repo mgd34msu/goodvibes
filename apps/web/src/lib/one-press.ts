@@ -3,7 +3,8 @@
  * just come to stand under it, such as the next question after one was answered.
  */
 import { APPROVAL_HOTKEY_GRACE_MS } from './approval-hotkey-guard.ts';
-import { controlOf, isForAnother, watchPlaces } from './click-place.ts';
+import { controlOf, FIELD, isForAnother, watchPlaces } from './click-place.ts';
+import { NOTICES_ID } from './modal-portal.ts';
 
 let movedAt = -Infinity;
 let pressedIn: EventTarget | null = null;
@@ -20,6 +21,29 @@ export const isSecondClick = (): boolean => isDoubled;
 function countPress(isSecondHalf: boolean): void {
   isDoubled = isSecondHalf;
   if (!isSecondHalf) presses += 1;
+}
+
+/** What is done in one window says nothing about what another one is at, such as the question for a passkey. */
+const WINDOW = `[role="dialog"], [role="alertdialog"], #${NOTICES_ID}`;
+/** For each window, and for the page itself, the control that was pressed last there and how often something was typed or chosen. */
+const changes = new WeakMap<Element, { pressed?: Element; count: number }>();
+
+function changesAt(target: EventTarget | null): { pressed?: Element; count: number } {
+  const place = (target instanceof Element ? target.closest(WINDOW) : null) ?? document.body;
+  const known = changes.get(place) ?? { count: 0 };
+  changes.set(place, known);
+  return known;
+}
+
+/** Goes up whenever something is typed or chosen in the window of `target`, or another button is pressed there. */
+export const changeNumber = (target: EventTarget | null): number => changesAt(target).count;
+
+function noteChoice(control: Element | null): void {
+  if (!control || control.matches(FIELD)) return;
+  const at = changesAt(control);
+  if (at.pressed === control) return;
+  at.pressed = control;
+  at.count += 1;
 }
 
 /** Whether the last key was one that ends what is typed into a field. */
@@ -56,15 +80,15 @@ let clicked: Element | null = null;
 /** The second half of a double click belongs to what was clicked first, not to what has come under the pointer since: another button, or a question that a click beside it would close. */
 function onClick(event: MouseEvent): void {
   countPress(event.detail > 1);
-  // A key on a button, or a label for its checkbox, makes a click as well: those have no number.
-  if (event.detail === 0) return;
   const control = controlOf(event.target);
-  if ((control && isForAnother(event)) || (event.detail > 1 && control !== clicked)) {
+  // A key on a button, or a label for its checkbox, makes a click as well: those have no number.
+  if (event.detail > 0 && ((control && isForAnother(event)) || (event.detail > 1 && control !== clicked))) {
     event.preventDefault();
     event.stopImmediatePropagation();
-  } else if (event.detail === 1) {
-    clicked = control;
+    return;
   }
+  if (event.detail === 1) clicked = control;
+  noteChoice(control);
 }
 
 /** To be called before anything else listens for keys and clicks. */
@@ -72,6 +96,7 @@ export function onePress(): void {
   watchPlaces();
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('click', onClick, true);
+  window.addEventListener('input', ({ target }) => { changesAt(target).count += 1; }, true);
   // The space bar presses a button when it is let go.
   window.addEventListener('keyup', (event) => {
     if (event.key === ' ' && isTaken) event.preventDefault();

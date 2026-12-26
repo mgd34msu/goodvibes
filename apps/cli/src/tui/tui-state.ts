@@ -1400,13 +1400,41 @@ function serviceOf(s: TuiSessionState, sessionId: string, text: string): string 
 const writtenIn = (s: TuiSessionState, sessionId: string): ComposerDraft =>
   (sessionId === s.activeSessionId ? s.composer.getDraft() : s.drafts.get(sessionId)) ?? NOTHING_WRITTEN;
 
+/** `/steer` at the beginning would take in the messages after it as well. */
+function asOneDraft(drafts: readonly ComposerDraft[]): ComposerDraft {
+  const isOne = drafts.filter(({ text }) => text.trim()).length < 2;
+  return joinDrafts(isOne ? drafts : drafts.map((one) => ({ ...one, text: one.text.replace(STEER, '') })));
+}
+
+/**
+ * A message could not be sent: it is being written again, with those entered behind it in the same chat, so that none of
+ * them goes out before it, and in front of what is being written there now. Returns the lines of all of them.
+ */
+export function takeBackEntered(s: TuiSessionState, line: EnteredLine, draft: ComposerDraft): readonly EnteredLine[] {
+  const { sessionId } = line;
+  const at = s.entered.findIndex((message) => message.line === line);
+  const behind = at < 0 ? [] : s.entered.slice(at + 1).filter((message) => message.sessionId === sessionId);
+  const lines = [line, ...behind.map((message) => message.line)];
+  const written = writtenIn(s, sessionId);
+  const all = asOneDraft([draft, ...behind.map((message) => message.draft), written]);
+  // The cursor stays where it is in what is being written.
+  const next = written.text.trim() ? { ...all, cursor: Math.max(0, all.text.length - written.text.length + written.cursor) } : all;
+  s.entered = s.entered.filter((message) => !lines.includes(message.line));
+  if (sessionId === s.activeSessionId) {
+    s.composer.setDraft(next);
+    // It is no answer to the question that is open.
+    if (s.asked) s.asked.wasWriting = true;
+  } else {
+    keepDraft(s, sessionId, next);
+  }
+  noteUnsent(s);
+  return lines;
+}
+
 /** What a session holds that is not in its conversation: the messages in `entered` and what is being written, as one text. */
 function unsentOf(s: TuiSessionState, sessionId: string, entered: readonly EnteredMessage[]): UnsentText {
   const own = entered.filter((message) => message.sessionId === sessionId);
-  const drafts = [...own.map(({ draft }) => draft), writtenIn(s, sessionId)].map((draft) => withoutSecret(s, draft));
-  // `/steer` at the beginning would take in the messages after it as well.
-  const isOne = drafts.filter(({ text }) => text.trim()).length < 2;
-  const draft = joinDrafts(isOne ? drafts : drafts.map((one) => ({ ...one, text: one.text.replace(STEER, '') })));
+  const draft = asOneDraft([...own.map((message) => message.draft), writtenIn(s, sessionId)].map((one) => withoutSecret(s, one)));
   const unanswered = [...unansweredMessages(s.client, sessionId), ...own.flatMap((message) => message.unanswered ?? [])];
   return {
     draft,

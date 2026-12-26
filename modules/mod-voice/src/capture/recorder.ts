@@ -11,6 +11,7 @@ import {
 } from './noise-suppression.ts';
 import { Loudness, SILENCE_RMS } from './recordings.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { diagnoseRecorderFailure, NO_RECORDER, type RecorderFailureDiagnosis } from '@goodvibes/contracts/recorder-failure';
 
 export type RecorderBackendKind = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
 
@@ -19,11 +20,6 @@ export interface RecorderCommandSpec {
   readonly command: readonly string[];
   readonly sampleRate: number;
   readonly channels: 1;
-}
-
-export interface RecorderFailureDiagnosis {
-  readonly cause: 'sound_system_missing' | 'device_missing' | 'permission_denied' | 'device_busy' | 'backend_missing' | 'unknown';
-  readonly summary: string;
 }
 
 const BACKEND_ORDER: readonly RecorderBackendKind[] = ['pw-record', 'parecord', 'arecord', 'ffmpeg', 'sox'];
@@ -179,38 +175,12 @@ export function discoverRecorderBackends(whichFn: (bin: string) => string | null
   return out;
 }
 
-const NO_RECORDER = 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.';
-
 /** The program did not even start, so it has no words of its own that tell why. */
 function whyNotStarted(program: RecorderBackendKind, err: unknown, others: readonly RecorderBackendKind[]): string {
   const isMissing = err instanceof Error && 'code' in err && err.code === 'ENOENT';
   if (!isMissing) return `${program} could not be started: ${err instanceof Error ? err.message : String(err)}`;
   if (others.length === 0) return NO_RECORDER;
   return `${program} could not be started, because it is not on this computer. These are: ${others.join(', ')}.`;
-}
-
-/** Tells from what the program that records has written why there is no sound. */
-export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosis {
-  const lower = stderr.toLowerCase();
-  // These programs don't write this themselves. It is how a program that is missing is told, which has "no such file" in it too
-  if (lower.includes('enoent')) return { cause: 'backend_missing', summary: NO_RECORDER };
-  // As in a container, or when GoodVibes runs without a desktop
-  if (/pw_context_connect|pa_context_connect|connection failure|connection refused|host is down/.test(lower)) {
-    return { cause: 'sound_system_missing', summary: 'GoodVibes can\'t reach the sound system of this computer' };
-  }
-  // A microphone that isn't there is a file or a node to some of these programs
-  if (/no such (?:device|file|entity)|no target node|node not found|cannot find card|no audio|cannot open audio/.test(lower)) {
-    return { cause: 'device_missing', summary: 'No microphone was found' };
-  }
-  if (lower.includes('not found')) return { cause: 'backend_missing', summary: NO_RECORDER };
-  if (/permission denied|eacces|not authorized|microphone access/.test(lower)) {
-    return { cause: 'permission_denied', summary: 'The system doesn\'t let GoodVibes use the microphone' };
-  }
-  if (/device or resource busy|ebusy|already in use/.test(lower)) {
-    return { cause: 'device_busy', summary: 'Another program has the microphone' };
-  }
-  const said = stderr.trim().split('\n').at(-1);
-  return { cause: 'unknown', summary: `The microphone could not be recorded${said ? `: ${said}` : ''}` };
 }
 
 export interface PushToTalkResult {

@@ -21,7 +21,7 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
-import { endCommand, endLeftGroup, hasFinished, markForCommand, signalCommand, startMarked } from './ending-commands.ts';
+import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { listenForPushes } from './git-pushes.ts';
@@ -32,6 +32,7 @@ import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
+import { hasFinished, markForCommand, signalCommand, startMarked } from './started-program.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -304,7 +305,7 @@ export async function runContained(
       isDetached: true,
       resourceLimits: options.resourceLimits,
     });
-    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
+    const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
     hearPushes = listenForPushes(wrapped, options.pushesOf, env);
 
@@ -327,7 +328,7 @@ export async function runContained(
     const terminateProcess = (): void => {
       if (isEnding) return;
       isEnding = true;
-      endCommand(proc, { sandboxedWithBwrap, mark, onForced: () => readerKillController.abort() });
+      endCommand({ proc, sandboxedWithBwrap, processesAbove, mark }, () => readerKillController.abort());
     };
 
     onAbort = (): void => {
@@ -683,7 +684,8 @@ export function spawnContainedProcess(
       },
     };
     liveContainedProcessCheck.set(handle, isProcExited);
-    endersOfLeftGroups.set(handle, (graceIsOver) => endLeftGroup({ pid: proc.pid, mark, hasEnded: isProcExited }, graceIsOver));
+    const { sandboxedWithBwrap, processesAbove } = wrapped;
+    endersOfLeftGroups.set(handle, (graceIsOver) => endLeftGroup({ proc, sandboxedWithBwrap, processesAbove, mark }, graceIsOver));
     return handle;
   } catch (err) {
     release?.();
@@ -800,7 +802,8 @@ export async function stopChildGracefully(
 
   const signalChild = (sig: NodeJS.Signals): void => {
     if (isExited()) return;
-    if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    // What was started here signals its group itself. Being told twice, many programs drop everything.
+    if (checkSyncExited === undefined && process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
       try { process.kill(-child.pid, sig); } catch { /* ignore if not pgid leader */ }
     }
     try { child.kill(sig); } catch { /* ignore */ }

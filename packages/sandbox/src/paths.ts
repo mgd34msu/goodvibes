@@ -144,6 +144,26 @@ export function isCaseInsensitivePlatform(): boolean {
   return process.platform === 'darwin' || process.platform === 'win32';
 }
 
+/** Signs that can't be seen. Older disks of a Mac leave them out of a name. */
+const UNSEEN = '\\u200c-\\u200f\\u202a-\\u202e\\u206a-\\u206f\\ufeff';
+/** Those, and what the disk of a Mac takes for plain letters: `ß` for `ss`, `ſ` for `s`, the sign for kelvin for `k`, `ﬁ` for `fi`. */
+const FOR_LETTERS = new RegExp(`[${UNSEEN}\\u00df\\u017f\\u1e9e\\u212a\\ufb00-\\ufb06]`, 'g');
+const ASCII = /^[\x00-\x7f]*$/;
+
+const withoutUnseen = (text: string): string => text.replace(new RegExp(`[${UNSEEN}]`, 'g'), '');
+/** Some letters only have the same small ones once they were made large. */
+const inSmallLetters = (text: string): string => withoutUnseen(text).toLowerCase().toUpperCase().toLowerCase();
+
+/** A path as it is compared by a disk that takes `A` and `a` for the same, and an `é` whether it is one sign or two. */
+const inOneSpelling = (path: string): string => (ASCII.test(path) ? path.toLowerCase() : inSmallLetters(path.normalize('NFD')));
+
+/** In lower case, and where the disk may take more letters for the same, all of these in one spelling. */
+export const foldCase = (text: string): string => (isCaseInsensitivePlatform() ? inOneSpelling(text) : text.toLowerCase());
+
+/** A text in which names of files are looked for: with the plain letters for which the disk may take other signs. */
+export const inPlainLetters = (text: string): string =>
+  (!isCaseInsensitivePlatform() || ASCII.test(text) ? text : text.replace(FOR_LETTERS, (sign) => inSmallLetters(sign)));
+
 function stripTrailingSeparators(p: string): string {
   if (p.length <= 1 || !(p.endsWith('/') || p.endsWith('\\'))) return p;
   if (/^[a-zA-Z]:[\\/]+$/.test(p)) {
@@ -154,7 +174,7 @@ function stripTrailingSeparators(p: string): string {
 
 export function normalizePathForCompare(p: string, caseInsensitive = isCaseInsensitivePlatform()): string {
   const norm = stripTrailingSeparators(p);
-  return caseInsensitive ? norm.toLowerCase() : norm;
+  return caseInsensitive ? inOneSpelling(norm) : norm;
 }
 
 export function isPathEqual(a: string, b: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {

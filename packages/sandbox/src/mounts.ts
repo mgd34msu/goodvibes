@@ -1,6 +1,6 @@
 import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
-import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
+import { BUN_HELPER, BUN_START, HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
 
 /** One thing a command sees in its sandbox. */
 export interface Mount {
@@ -363,9 +363,22 @@ export function helperList(
   return { text: first + rest, watching: Buffer.byteLength(first) };
 }
 
+/**
+ * Told by PWR that GoodVibes ends, it doesn't end with the command but waits until the rest in the sandbox has ended too.
+ * The helper in Perl hears that itself. In Bun, it would be another thread that gets the signal and forgets it.
+ */
+const SHELL_HOLDS = `# ${HELPER}
+waits=
+trap : HUP INT QUIT TERM
+trap 'waits=1' PWR
+"$@"
+code=$?
+[ -z "$waits" ] || kill -s STOP $$
+exit "$code"`;
+
 /** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
 export const helperArgs = (
-  { args }: MountHelper,
+  { args, language }: MountHelper,
   { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
   argv: readonly string[],
 ): string[] => {
@@ -374,6 +387,6 @@ export const helperArgs = (
     ...args.before,
     `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
     ...(!isMaking ? args.after.moving : watched.some(({ standIn }) => standIn) ? args.after.linking : args.after.making),
-    ...argv,
+    ...(language === 'bun' ? ['/bin/sh', '-c', SHELL_HOLDS, 'sh'] : []), ...argv,
   ];
 };

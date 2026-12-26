@@ -13,7 +13,7 @@ import {
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -309,7 +309,7 @@ export class AzureDevOpsForgeService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('Azure DevOps', resp.status));
+        throw new ServiceRefusedError('Azure DevOps', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
       return readPage ? readPage(json, baseUrl) : json as T;

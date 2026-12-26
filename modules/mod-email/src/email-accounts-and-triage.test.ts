@@ -2147,7 +2147,7 @@ describe('mod-email', () => {
           body: 'hi',
           dnsLookupFn: async () => [{ address: '127.0.0.1' }],
         }),
-      ).rejects.toThrow(/STARTTLS/i);
+      ).rejects.toThrow('offers no encryption');
       expect(smtpAcceptedConnection).toBe(true);
 
       // Direct proof of createPinnedMailLookup returning ONLY the pre-validated IP for both single and { all: true } lookups

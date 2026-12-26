@@ -29,8 +29,11 @@ const UNANSWERED_STOP_MS = 10 * 60_000;
 const KEPT_STOP_MS = 7 * 24 * 60 * 60_000;
 /** Begins what an agent's message says while the link is off, and goes again when the link is back. */
 const LINK_IS_OFF = '[The link to the other machines is off.';
-/** Ends what an agent's message says while its machine is lost. */
+/** Begins and ends what an agent's message says while its machine is lost. */
+const LOST = '[Remote worker "';
 const MAY_GO_ON = 'It may still be working on it.]';
+/** Ends it when its machine was removed from the linked ones. */
+const NOT_LINKED = 'is not linked with this machine any more, so what the agent does there does not arrive here.]';
 /** The ids of what the agent has written, and of what the user has written to it from the fleet. */
 const FROM_AGENT = 'rmsg_';
 const TO_AGENT = 'rsteer_';
@@ -240,7 +243,7 @@ export class JobsElsewhere {
       nodeId: lease.workerNodeId,
       fencingEpoch: lease.fencingEpoch,
       messageId: written?.id ?? newAgentMessageId(),
-      text: earlier + (written ? this.withoutNotice(written.content, lease.workerNodeId) : ''),
+      text: earlier + (written ? withoutNotice(written.content) : ''),
       startsAt: earlier.length,
       replies: earlierReplies.length + 1,
       isWrittenTo: all.findLastIndex((message) => message.id.startsWith(TO_AGENT)) > all.findLastIndex((message) => message.id === written?.id),
@@ -253,12 +256,6 @@ export class JobsElsewhere {
     if (written && written.content !== agent.text.slice(agent.startsAt)) this.write(agent, agent.text, 'streaming');
     if (!isBeside) daemon.markDelegatedChild(session.id, daemon.delegationDepth.get(session.id) ?? 1);
     return agent;
-  }
-
-  /** What the agent wrote itself. */
-  private withoutNotice(content: string, nodeId: string): string {
-    const linkIsOff = content.lastIndexOf(LINK_IS_OFF);
-    return (linkIsOff < 0 ? content : content.slice(0, linkIsOff)).replace(this.lostNotice(nodeId), '').trimEnd();
   }
 
   /** Shows an agent of this machine as working on another one. */
@@ -404,6 +401,7 @@ export class JobsElsewhere {
   }
 
   private lostReason(nodeId: string, what: string): string {
+    if (this.isRemoved(nodeId)) return `${this.labelOf(nodeId)} is not linked with this machine any more. It worked on ${what}, which may be done there in part or in full, so it was not run again.`;
     return `${this.labelOf(nodeId)} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
   }
 
@@ -449,17 +447,18 @@ export class JobsElsewhere {
   sweep(): readonly string[] {
     this.noticeOwnAbsence();
     if (this.isClosing()) return [];
-    for (const agent of this.agents.values()) {
+    for (const agent of [...this.agents.values()]) {
+      if (this.isRemoved(agent.nodeId)) this.leases.giveUp(agent.jobId);
       // What is paused, or is to be paused or resumed once its machine is back, is not given up meanwhile.
-      if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
+      else if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
     }
     const now = this.daemon.clockNow();
-    for (const step of this.steps.values()) this.waitForStep(step, now);
+    for (const step of [...this.steps.values()]) this.waitForStep(step, now);
     const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
     const toTell = new Set([...this.agents.values()].filter((agent) => agent.wanted).map((agent) => agent.nodeId));
     for (const lease of this.leases.listPendingStops(this.me)) {
       const since = this.unansweredSince.get(lease.jobId);
-      const isOver = this.svc.group.isMemberRevoked(lease.workerNodeId)
+      const isOver = this.isRemoved(lease.workerNodeId)
         || now - lease.updatedAt > KEPT_STOP_MS
         || (since !== undefined && now - since > UNANSWERED_STOP_MS);
       if (isOver) {
@@ -477,11 +476,21 @@ export class JobsElsewhere {
   /** A step goes on when its machine is back, so it is not given up before that. */
   private waitForStep(step: StepElsewhere, now: number): void {
     const { jobId, workerNodeId } = step.lease;
-    if (!this.svc.isPeerReachableOnMesh(workerNodeId) && !this.svc.group.isMemberRevoked(workerNodeId)) {
+    if (this.isRemoved(workerNodeId)) {
+      this.leases.giveUp(jobId);
+      return;
+    }
+    if (!this.svc.isPeerReachableOnMesh(workerNodeId)) {
       step.heardAt = now;
       step.context.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
     }
     if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
+  }
+
+  /** That machine is not one of the linked ones any more, or this one has left them. */
+  private isRemoved(nodeId: string): boolean {
+    const { group } = this.svc;
+    return group.isMemberRevoked(nodeId) || group.isMemberRevoked(this.me) || !group.getStatus().inGroup;
   }
 
   /** Shows for every agent and step what its machine still has to do. */
@@ -711,7 +720,10 @@ export class JobsElsewhere {
   }
 
   private lostNotice(nodeId: string): string {
-    return `[Remote worker "${this.labelOf(nodeId)}" disconnected before completing the delegated task. ${MAY_GO_ON}`;
+    const label = this.labelOf(nodeId);
+    return this.isRemoved(nodeId)
+      ? `[${label} ${NOT_LINKED}`
+      : `${LOST}${label}" disconnected before completing the delegated task. ${MAY_GO_ON}`;
   }
 
   private current(of: { readonly jobId: string; readonly fencingEpoch: number }): AgentElsewhere | undefined {
@@ -866,6 +878,14 @@ export class JobsElsewhere {
       event: { type: 'session.updated', session: { ...session, activeTurnId: null, status: 'idle', updatedAt: daemon.clockNow() } },
     }]);
   }
+}
+
+/** What the agent wrote itself. Its machine may have been renamed since it was lost. */
+function withoutNotice(content: string): string {
+  const linkIsOff = content.lastIndexOf(LINK_IS_OFF);
+  const written = (linkIsOff < 0 ? content : content.slice(0, linkIsOff)).trimEnd();
+  const begin = written.endsWith(MAY_GO_ON) ? LOST : written.endsWith(NOT_LINKED) ? '[' : undefined;
+  return begin ? written.slice(0, Math.max(0, written.lastIndexOf(begin))).trimEnd() : written;
 }
 
 /** The last line that is written to its end, or what there is of the first. */

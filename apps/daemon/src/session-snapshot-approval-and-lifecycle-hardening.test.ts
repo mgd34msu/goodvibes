@@ -424,7 +424,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const currentHome = homedir();
     let currentUser = '';
     try { currentUser = userInfo().username; } catch { /* ignore */ }
-    const directSanitized = sanitizeSnapshotForPrincipal(
+    const directSanitized = await sanitizeSnapshotForPrincipal(
       {
         ...ownerSnap.result!,
         projects: [{ ...ownerSnap.result!.projects[0]!, path: join(currentHome, 'secret-repo') }],

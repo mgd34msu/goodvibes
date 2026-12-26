@@ -1283,7 +1283,7 @@ export async function registerCoreAndBuiltinModules(deps: {
           rawVcsGitModule.setup({
             ...ctx,
             registerRpc: (reg) => {
-              const sanitizeGitResult = <T>(res: T): T =>
+              const sanitizeGitResult = <T>(res: T): Promise<T> =>
                 sanitizeGitRpcOutputForPrincipal(
                   reg.method,
                   res,

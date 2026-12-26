@@ -89,7 +89,7 @@ export class Unanswered {
   /** To be asked every `lookEveryMs`, with the processor time of the program. */
   isUnanswered(processorMs: number): boolean {
     const now = performance.now();
-    // As above: nobody knows what came meanwhile.
+    // The computer slept, or this program was held. Nobody knows what came meanwhile.
     const isLate = now - this.lastLook > 2 * this.lookEveryMs;
     this.lastLook = now;
     const turns = turnsOf(this.pid);

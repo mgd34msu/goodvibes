@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import {
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
@@ -390,21 +391,22 @@ export function wrapContainedCommand(
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
       // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
       // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
-      // $HOME, another user's home, or any sensitive subpath or its ancestors (parity with main:sandbox/backend.ts).
+      // $HOME, another home folder as a whole, or any sensitive subpath or its ancestors.
       const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
       const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
       const isBlockedAutoBindDir = (dir: string): boolean => {
         for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
           if (dir === blocked) return true;
           // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
-          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER sibling dirs or other users' homes.
+          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER what lies beside it there.
           if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
             return true;
           }
           if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            if (!realHome || dir === realHome || escapesRelative(relative(realHome, dir))) {
-              return true;
-            }
+            const isOutside = blocked === '/home' || blocked === '/Users'
+              ? isClosedInOtherHome(dir, realHome)
+              : !realHome || escapesRelative(relative(realHome, dir));
+            if (dir === realHome || isOutside) return true;
           }
         }
         return false;
@@ -438,12 +440,8 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
-          if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
-            return true;
-          }
-        }
+        const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+        if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
         if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
           return true;
         }
@@ -569,9 +567,7 @@ export function wrapContainedCommand(
         ) {
           return false;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || escapesRelative(relative(realHome, norm))) return false;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return false;
         if (
           FORBIDDEN_SYSTEM_ROOTS.has(norm)
           || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
@@ -897,9 +893,7 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return true;
         if (!isInOneOf(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
         if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;

@@ -11,6 +11,7 @@ import { LinkedComputers } from './LinkedComputers.tsx';
 import { MachineGroup, type OtherMachine } from './MachineGroup.tsx';
 import { OnePassword } from './OnePassword.tsx';
 import { ReadAloud } from './ReadAloud.tsx';
+import { Tab } from './Tab.tsx';
 import { TailscaleAccess } from './TailscaleAccess.tsx';
 
 const CloudflareOperatorPanel = lazy(() =>
@@ -53,27 +54,27 @@ export function InfraView({ state, connections, ...part }: ScreenPart & {
           </button>
         ))}
       </div>
-      {page === 'machines' && (
+      <Tab id="machines" shown={page}>
         <div className="gv-dest-grid">
           <ConnectedHosts hosts={poolEnvironments} currentId={activeEnvironmentId} onSwitch={onSelectEnvironment} onDisconnect={onDisconnectEnvironment} />
           <MachineGroup {...part} others={others} changes={state.listChanges?.['machines']} />
         </div>
-      )}
-      {page === 'ssh' && (
+      </Tab>
+      <Tab id="ssh" shown={page}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
           <SshPage {...part} />
         </Suspense>
-      )}
-      {page === 'links' && <LinkedComputers {...part} />}
-      {page === 'tailscale' && <TailscaleAccess {...part} />}
-      {page === 'cloudflare' && (
+      </Tab>
+      <Tab id="links" shown={page}><LinkedComputers {...part} /></Tab>
+      <Tab id="tailscale" shown={page}><TailscaleAccess {...part} /></Tab>
+      <Tab id="cloudflare" shown={page}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
           <CloudflareOperatorPanel {...part} />
         </Suspense>
-      )}
-      {page === 'browser' && <BrowserPages {...part} />}
-      {page === 'voice' && <ReadAloud {...part} />}
-      {page === 'onepassword' && <OnePassword {...part} />}
+      </Tab>
+      <Tab id="browser" shown={page}><BrowserPages {...part} /></Tab>
+      <Tab id="voice" shown={page}><ReadAloud {...part} /></Tab>
+      <Tab id="onepassword" shown={page}><OnePassword {...part} /></Tab>
     </div>
   );
 }

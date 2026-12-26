@@ -7,6 +7,7 @@ import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -359,23 +360,15 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   // Confirmations (trusted elevation, uninstall, revoke, unload all)
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(null);
 
-  const mountedRef = useRef(true);
   const hostGenRef = useRef(0);
+  const mountedRef = useIsThere(() => { hostGenRef.current += 1; });
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
 
   const isCurrentHost = (reqClient: GoodVibesClient, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
+  useOnChange([client], () => {
     hostGenRef.current += 1;
     setStatusData(null);
     setBundles([]);
@@ -386,7 +379,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setConfirmAction(null);
     setError(null);
     setBusyKey(null);
-  }, [client]);
+  });
 
   const notifyRpcErr = useCallback((err: unknown): void => {
     if (!isStepUpCancelledError(err)) {

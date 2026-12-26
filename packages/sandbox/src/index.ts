@@ -197,6 +197,7 @@ export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+export { isGitDir } from './git-dir.ts';
 export { folderOfGitFolder, gitFoldersToShow, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
 export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
@@ -212,7 +213,7 @@ export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { gitIgnoreFolder, gitSettings, withoutHook, withoutPersonalHooks, type GitSettings } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
-export { doAtOnce, doInSteps, Pace, rest, STEP_MS } from './pace.ts';
+export { doAtOnce, doInSteps, Pace, rest, sortedInSteps, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';

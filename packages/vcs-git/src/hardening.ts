@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants as fsConstants, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { freeMemory, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { freeMemory, isGitDir, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
 import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */
@@ -530,11 +530,11 @@ function resolveGitCommonDir(gitDir: string): string | null {
   if (commonDirContent === null) return null;
   const commonRel = parseStrictGitPointerPath(commonDirContent, undefined, 'commondir file', commonDirPath);
   const commonDir = resolvePathPosixStrict(gitDir, commonRel, 'commondir target', {
-    allowMissingLeaf: false,
+    allowMissingLeaf: true,
     rejectSymlinkLeaf: true,
   });
   if (commonDir === null) {
-    throw new GitHardeningError(`Missing commondir target "${commonRel}" in "${gitDir}"`);
+    throw new GitHardeningError(`Git can't use "${gitDir}": the Git folder of its repository, "${resolve(gitDir, commonRel)}", is not there.`);
   }
   assertExistingRealDir(commonDir, 'commondir target');
   return commonDir;
@@ -722,6 +722,29 @@ export interface DiscoveredRepoLayout {
   readonly worktreeRoot?: string | undefined;
 }
 
+/**
+ * The Git folder that the `.git` file in `top` leads to. Git ends at such a file as well when it leads to nothing, as after the
+ * repository of a worktree was moved, but says only "(null)".
+ */
+function followGitFile(top: string, size: number): { readonly gitDir: string; readonly commonDir: string | undefined } {
+  const unusable = (why: string): GitHardeningError => new GitHardeningError(`Git can't be used in "${top}": ${why}`);
+  const dotGit = join(top, '.git');
+  let raw = '';
+  try {
+    if (size <= MAX_GITFILE_BYTES) raw = readFileSync(dotGit, 'latin1');
+  } catch {
+    throw unusable('its .git file can\'t be read.');
+  }
+  if (!/^gitdir: [^\r\n\0]/.test(raw)) throw unusable('its .git file doesn\'t say where its Git folder is.');
+  const content = readBoundedRegularTextFile(dotGit, MAX_GITFILE_BYTES, '.git file', false) ?? '';
+  const target = parseStrictGitPointerPath(content, 'gitdir: ', '.git file', dotGit);
+  const gitDir = resolvePathPosixStrict(top, target, 'gitdir target', { allowMissingLeaf: true, rejectSymlinkLeaf: true });
+  if (gitDir === null) throw unusable(`its .git file leads to "${resolve(top, target)}", which is not there.`);
+  const common = isSearchableEntry(gitDir) && inspectGitDirEntry(gitDir) === 'dir' ? resolveGitCommonDir(gitDir) : null;
+  if (!isGitDir(gitDir)) throw unusable(`its .git file leads to "${gitDir}", which is not a Git folder that can be used.`);
+  return { gitDir, commonDir: common ?? undefined };
+}
+
 export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   let startDir = resolve(repoRoot);
   try {
@@ -762,7 +785,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     if (st !== null) {
       if (st.isSymbolicLink()) {
         // Git passes over a link to nothing.
-        if (existsSync(dotGit)) throw new GitHardeningError(`Refusing symlinked .git entry at "${dotGit}"`);
+        if (existsSync(dotGit)) throw new GitHardeningError(`Git can't be used in "${cur}": its .git is a link to another place, and GoodVibes doesn't follow one.`);
       } else if (st.isDirectory()) {
         // Always inspect commondir + config files on `.git/` directories, and only terminate
         // the upward walk when `.git/` is a genuine Git directory (preventing empty/decoy `.git/`
@@ -781,20 +804,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
           };
         }
       } else if (st.isFile()) {
-        const content = readBoundedRegularTextFile(dotGit, MAX_GITFILE_BYTES, '.git file', false);
-        if (content === null) {
-          throw new GitHardeningError(`Unreadable .git file at "${dotGit}"`);
-        }
-        const rawTarget = parseStrictGitPointerPath(content, 'gitdir: ', '.git file', dotGit);
-        const gitDir = resolvePathPosixStrict(cur, rawTarget, 'gitdir target', {
-          allowMissingLeaf: false,
-          rejectSymlinkLeaf: true,
-        });
-        if (gitDir === null) {
-          throw new GitHardeningError(`Missing gitdir target "${rawTarget}" in "${dotGit}"`);
-        }
-        assertExistingRealDir(gitDir, 'gitdir target');
-        const commonDir = resolveGitCommonDir(gitDir) ?? undefined;
+        const { gitDir, commonDir } = followGitFile(cur, st.size);
         collect(gitDir);
         return {
           configFiles: [...collected],

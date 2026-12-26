@@ -1,4 +1,4 @@
-import type { Database } from 'bun:sqlite';
+import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
@@ -16,6 +16,7 @@ import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandb
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { ReadEventsSinceResult } from './events-since.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
+import { rowsInText } from './table-reads.ts';
 import type { TornText } from './torn-texts.ts';
 import { matchOfWord, type NextWord } from './word-index.ts';
 
@@ -81,6 +82,7 @@ export type ReadWorkerRequest =
       readonly sessionId: string;
       readonly part: SessionPart | undefined;
     }
+  | { readonly kind: 'rows'; readonly id: number; readonly dbPath: string; readonly sql: string; readonly params: readonly SQLQueryBindings[] }
   | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck' | 'tornTexts'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
@@ -123,6 +125,7 @@ export type ReadWorkerResponse =
       readonly ok: true;
       readonly result: SessionDetailSnapshot | undefined;
     }
+  | { readonly kind: 'rows'; readonly id: number; readonly ok: true; readonly text: string }
   | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
   | {
       readonly kind: 'quickCheck';
@@ -476,6 +479,13 @@ export class SqliteReadWorkerClient {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
     return resp.result;
+  }
+
+  /** The rows of texts and numbers that a query finds. */
+  async rows<Row>(sql: string, params: readonly SQLQueryBindings[], signal?: AbortSignal): Promise<Iterable<Row>> {
+    const resp = await this.dispatch((id) => ({ kind: 'rows', id, dbPath: this.dbPath, sql, params }), signal);
+    if (resp.kind !== 'rows') throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    return rowsInText<Row>(resp.text);
   }
 
   /** Has the disk write what is in the log. */

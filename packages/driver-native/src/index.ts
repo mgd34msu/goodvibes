@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { firstChars, noKeyYet, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -20,7 +20,7 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, SIGN_IN_PROVIDERS, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -159,6 +159,7 @@ export {
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
   REASONING_BUDGET_TOKENS,
+  SIGN_IN_PROVIDERS,
   SUBSCRIPTION_PROVIDERS,
   type BuiltinProviderSpec,
   type ProviderProtocol,
@@ -1083,12 +1084,9 @@ export class NativeAgentDriver implements AgentDriver {
         const noKeyError = (ep: NativeProviderEndpoint, model: string): Error => {
           const customProviders = this.loadCustomProviders();
           const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
-          const spec = BUILTIN_PROVIDER_MAP.get(id) ?? customProviders.find((p) => p.id.toLowerCase() === id);
-          const kindDefaultEnv = ep.kind === 'anthropic' ? 'ANTHROPIC_API_KEY' : ep.kind === 'google' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY';
-          const missingKey = spec?.apiKeyEnv ?? kindDefaultEnv;
-          return new Error(
-            `${spec?.displayName ?? ep.kind} credentials not configured for "${model}". Set ${missingKey} via Settings → Providers or \`goodvibes secrets set ${missingKey} <value>\` (or switch to a local ollama/* model or an authenticated CLI harness).`,
-          );
+          // Without a provider in its name, the kind is the ID of the provider: `claude-sonnet-4-6` is asked at Anthropic.
+          const spec = BUILTIN_PROVIDER_MAP.get(id || ep.kind) ?? customProviders.find((p) => p.id.toLowerCase() === id);
+          return new Error(noKeyYet(spec?.displayName ?? id, model, SIGN_IN_PROVIDERS.has(id)));
         };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;

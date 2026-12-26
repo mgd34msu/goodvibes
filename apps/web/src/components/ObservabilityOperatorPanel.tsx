@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { useReadings } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { DecisionChecks } from './DecisionChecks.tsx';
 import { MeasurementsSent, type SendingStatus } from './MeasurementsSent.tsx';
@@ -30,8 +31,8 @@ export function ObservabilityOperatorPanel({ client, connected, sessions, onNoti
   const readSending = (): void => void read('sending', 'observe.otlp.status', {}, setSending);
   useEffect(() => {
     if (connected) readSending();
-    return () => setSending(undefined);
   }, [client, connected, turn]);
+  useOnChange([client], () => setSending(undefined));
 
   const all = { client, isConnected: connected, call: callWithStepUp, onNotify };
   return (

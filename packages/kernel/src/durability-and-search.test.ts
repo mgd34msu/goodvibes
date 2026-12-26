@@ -11,6 +11,7 @@ import {
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   SessionEngine,
+  TableReads,
   type OutboxRow,
 } from './index.ts';
 
@@ -699,6 +700,30 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
         sink.close();
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a module gets the same rows from its table whether it is small and read here or large and read in a thread', async () => {
+    const dir = createTempDir('goodvibes-table-reads-');
+    const sink = new EventSink(join(dir, 'state.db'));
+    try {
+      sink.db.exec('CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT, size REAL)');
+      const reads = new TableReads(sink.db, 'notes', (sql, params, signal) => sink.readApart(sql, params, signal));
+      const add = sink.db.query(`
+        WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+        INSERT INTO notes SELECT i, 'line ' || i || char(10) || '"ü日' || printf('%.*c', i % 300, 'x'), nullif(i % 3, 0) / 2.0 FROM n`);
+      const sql = 'SELECT * FROM notes WHERE id > ? ORDER BY id DESC';
+      for (const [from, to] of [[1, 100], [101, 6_000]] as const) {
+        add.run(from, to);
+        expect([...await reads.rows(sql, [2])]).toEqual(sink.db.query(sql).all(2));
+        expect([...await reads.rows(sql, [to])]).toEqual([]);
+        expect(sink.isReadWorkerRunning()).toBe(to > 100);
+      }
+      expect(await reads.rows('SELECT * FROM nowhere', []).catch(String)).toContain('nowhere');
+      expect(await reads.rows(sql, [2], AbortSignal.abort()).catch(String)).toContain('AbortError');
+    } finally {
+      await sink.closeAsync();
       rmSync(dir, { recursive: true, force: true });
     }
   });

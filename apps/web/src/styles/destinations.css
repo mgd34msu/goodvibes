@@ -9,7 +9,11 @@
   gap: 20px;
 }
 
-.gv-dest-root > * {
+/* What stands on a tab is laid out as if it stood on the page itself */
+.gv-tab-content { display: contents; }
+
+.gv-dest-root > *,
+.gv-dest-root > .gv-tab-content > * {
   width: 100%;
   max-width: 1080px;
   margin-left: auto;

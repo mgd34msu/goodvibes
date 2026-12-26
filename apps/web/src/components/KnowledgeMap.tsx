@@ -3,6 +3,7 @@ import { Code2, Network } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
@@ -280,12 +281,12 @@ export function KnowledgeMap(props: {
   // The first ring is in the middle
   const { width } = useMemo(() => layOut(nodes.length), [nodes.length]);
   const hasRings = nodes.length > FEW_ENTRIES;
-  useEffect(() => {
+  useOnChange([width, showRawJson], () => {
     const frame = frameRef.current;
     if (!frame) return;
     frame.scrollLeft = (frame.scrollWidth - frame.clientWidth) / 2;
     frame.scrollTop = (frame.scrollHeight - frame.clientHeight) / 2;
-  }, [width, showRawJson]);
+  });
 
   const svgUri = useMemo(
     () => (nodes.length > 0 ? buildKnowledgeSvgDataUri(nodes, edges, selectedId, palette) : ''),

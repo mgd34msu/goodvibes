@@ -1,5 +1,5 @@
 /** What a failed reply is about, and what can be done about it: the same in every app. */
-import { firstChars, readableErrorBody } from '@goodvibes/contracts';
+import { firstChars, readableErrorBody, saysNoKeyYet } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn } from '@goodvibes/contracts/programs';
 
@@ -50,14 +50,15 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
-  if (endedForSignIn(text)) {
+  const hasNoKey = saysNoKeyYet(text);
+  if (hasNoKey || endedForSignIn(text)) {
     return {
       category: 'auth',
       title: 'Sign-in needed',
       guidance: text,
       rawDetail: text,
       canRetry: true,
-      canSwitchModel: false,
+      canSwitchModel: hasNoKey,
       canSignIn: true,
     };
   }

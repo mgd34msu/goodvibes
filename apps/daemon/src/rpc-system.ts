@@ -349,7 +349,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       wait: z.boolean().optional(),
     }),
     handler: ({ cwd, query = '', limit = 120, offset = 0, wait = false }, call) =>
-      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call.signal),
+      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call?.signal),
   });
 
   ctx.registerRpc({

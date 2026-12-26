@@ -53,6 +53,8 @@ const PUSH_TITLE_CHARS = 120;
 const PUSH_BODY_CHARS = 180;
 /** How much of a text is read for that. */
 const PUSH_READ_CHARS = 4_000;
+/** What the history of a trigger says about an event. All of it stands in its chat. */
+const TRIGGER_ABOUT_CHARS = 300;
 
 export interface DaemonChannelBridge {
   /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
@@ -701,7 +703,13 @@ export function createDaemonChannelBridge(deps: {
       } catch {
         eventProject = undefined;
       }
-      live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, { source: { projectId: eventProject?.id } }).catch(() => {});
+      const what = ev.type === 'turn.failed'
+        ? ev.error
+        : ev.type === 'approval.requested' ? ev.approval.summary : ev.type === 'checkpoint.created' ? ev.checkpoint.label : undefined;
+      const about = [sourceSession && `in "${sourceSession.title}"`, what].filter(Boolean).join(', ');
+      live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, {
+        source: { projectId: eventProject?.id, about: about ? firstChars(about, TRIGGER_ABOUT_CHARS) : undefined },
+      }).catch(() => {});
     }
   };
 
@@ -915,7 +923,7 @@ export function createDaemonChannelBridge(deps: {
         currentHash: ch.currentHash,
       });
       live.triggersEngine.evaluateAndExecute('watcher.changed', payload, undefined, {
-        source: { projectId: eventProject?.id, watcher: { id: ch.watcherId, path: resolvedChangePath } },
+        source: { projectId: eventProject?.id, about: resolvedChangePath, watcher: { id: ch.watcherId, path: resolvedChangePath } },
       }).catch(() => {});
     }
   };

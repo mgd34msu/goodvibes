@@ -135,27 +135,18 @@ function rotr32(x: number, n: number): number {
   return ((x >>> n) | (x << (32 - n))) >>> 0;
 }
 
-export function sha256Bytes(data: Uint8Array | string): Uint8Array {
-  const input = typeof data === 'string' ? textEncoder.encode(data) : data;
-  const bitLen = BigInt(input.byteLength) * 8n;
-  const paddedLen = Math.ceil((input.byteLength + 9) / 64) * 64;
-  const buf = new Uint8Array(paddedLen);
-  buf.set(input, 0);
-  buf[input.byteLength] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setBigUint64(paddedLen - 8, bitLen, false);
+/** What a hash begins with. */
+export const sha256Start = (): Uint32Array => new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
 
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
+/** Takes in the next piece, whose length is a multiple of 64. */
+export function sha256Take(state: Uint32Array, piece: Uint8Array): void {
+  const view = new DataView(piece.buffer, piece.byteOffset, piece.byteLength);
+  let [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = state;
 
   const w = new Uint32Array(64);
-  for (let offset = 0; offset < paddedLen; offset += 64) {
+  for (let offset = 0; offset < piece.byteLength; offset += 64) {
     for (let i = 0; i < 16; i += 1) {
       w[i] = view.getUint32(offset + i * 4, false);
     }
@@ -203,18 +194,29 @@ export function sha256Bytes(data: Uint8Array | string): Uint8Array {
     h6 = (h6 + g) >>> 0;
     h7 = (h7 + h) >>> 0;
   }
+  state.set([h0, h1, h2, h3, h4, h5, h6, h7]);
+}
+
+/** Takes in the rest, of any length, and gives the hash of all `total` bytes. */
+export function sha256End(state: Uint32Array, rest: Uint8Array, total: number): Uint8Array {
+  const whole = rest.byteLength - (rest.byteLength % 64);
+  sha256Take(state, rest.subarray(0, whole));
+  const last = rest.subarray(whole);
+  const end = new Uint8Array(last.byteLength < 56 ? 64 : 128);
+  end.set(last);
+  end[last.byteLength] = 0x80;
+  new DataView(end.buffer).setBigUint64(end.byteLength - 8, BigInt(total) * 8n);
+  sha256Take(state, end);
 
   const out = new Uint8Array(32);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, h0, false);
-  outView.setUint32(4, h1, false);
-  outView.setUint32(8, h2, false);
-  outView.setUint32(12, h3, false);
-  outView.setUint32(16, h4, false);
-  outView.setUint32(20, h5, false);
-  outView.setUint32(24, h6, false);
-  outView.setUint32(28, h7, false);
+  const view = new DataView(out.buffer);
+  state.forEach((word, i) => view.setUint32(i * 4, word));
   return out;
+}
+
+export function sha256Bytes(data: Uint8Array | string): Uint8Array {
+  const input = typeof data === 'string' ? textEncoder.encode(data) : data;
+  return sha256End(sha256Start(), input, input.byteLength);
 }
 
 // ─── Self-Certifying Rendezvous IDs & SAS Verification Codes ─────────────────

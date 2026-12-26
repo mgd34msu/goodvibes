@@ -1578,7 +1578,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
         root.render(<PlacesView client={client} state={EMPTY_STATE} initialTab="schedules" onNotify={noop} />);
         await flushMicrotasks();
       });
-      expect(doc.body.querySelector('input[aria-label="Toggle schedule Daily Standup"]')).not.toBeNull();
+      expect(doc.body.querySelector('input[aria-label="Daily Standup is on"]')).not.toBeNull();
 
       // LibraryView skill preview close button aria-label
       await act(async () => {

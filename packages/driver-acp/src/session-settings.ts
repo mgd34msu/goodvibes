@@ -27,8 +27,7 @@ import { AcpRequestError, asRecord } from './protocol.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const MAX_OPTIONS = 16;
-const MAX_CHOICES = 64;
+/** How much of a name is shown. */
 const MAX_NAME_CHARS = 256;
 const MAX_DESCRIPTION_CHARS = 1_024;
 /** Ids that mean something of their own in GoodVibes, whatever the agent calls its options. */
@@ -88,11 +87,8 @@ function describe(name: unknown, fallback: string, description: unknown): { read
   };
 }
 
-function toChoices(choices: readonly Choice[], current: unknown, fromLevel?: (id: string) => AutonomyLevel | undefined): readonly ModelChoice[] {
-  const usable = choices.filter(({ value }) => value.length <= MAX_NAME_CHARS);
-  const shown = usable.slice(0, MAX_CHOICES);
-  const inForce = usable.slice(MAX_CHOICES).find(({ value }) => value === current);
-  return [...shown, ...(inForce ? [inForce] : [])].map(({ value, name, description }) => {
+function toChoices(choices: readonly Choice[], fromLevel?: (id: string) => AutonomyLevel | undefined): readonly ModelChoice[] {
+  return choices.map(({ value, name, description }) => {
     const level = fromLevel?.(value);
     return { id: value, ...describe(name, value || 'None', description), ...(level ? { fromLevel: level } : {}) };
   });
@@ -342,7 +338,7 @@ export class AcpSessionSettings {
     const mode = listed.find((option) => option['category'] === 'mode' && Array.isArray(option['options']));
     const options = listed.flatMap((entry): AgentOption[] => {
       const { id: configId, category, currentValue } = entry;
-      if (typeof configId !== 'string' || !configId || configId.length > MAX_NAME_CHARS) return [];
+      if (typeof configId !== 'string' || !configId) return [];
       if (entry === model || category === 'model' || category === 'collaboration_mode') return [];
       if (this.input.autoMode !== undefined && entry !== thinking) return [];
       const id = entry === thinking ? THINKING_OPTION : entry === mode ? MODE_OPTION : OWN_IDS.has(configId) ? `agent:${configId}` : configId;
@@ -353,10 +349,10 @@ export class AcpSessionSettings {
       }
       if (!Array.isArray(entry['options'])) return [];
       const current = typeof currentValue === 'string' ? currentValue : undefined;
-      const choices = toChoices(selectChoices(entry), current, entry === mode ? this.levelOfMode : undefined);
+      const choices = toChoices(selectChoices(entry), entry === mode ? this.levelOfMode : undefined);
       return choices.length > 0 ? [{ configId, current, option: { ...names, kind: 'choice', choices, ...this.byItself(id, current) } }] : [];
     });
-    return [...options, ...(mode ? [] : this.sessionModes(options))].slice(0, MAX_OPTIONS);
+    return [...options, ...(mode ? [] : this.sessionModes(options))];
   }
 
   /** The modes of an agent that has no option for them. */
@@ -375,7 +371,7 @@ export class AcpSessionSettings {
     return [{
       configId: undefined,
       current,
-      option: { id: MODE_OPTION, name: 'Mode', kind: 'choice', choices: toChoices(available, current, this.levelOfMode) },
+      option: { id: MODE_OPTION, name: 'Mode', kind: 'choice', choices: toChoices(available, this.levelOfMode) },
     }];
   }
 

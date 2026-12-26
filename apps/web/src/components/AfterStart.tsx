@@ -6,6 +6,7 @@ import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
 import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { NewVersion } from './NewVersion.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
 function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
@@ -47,11 +48,12 @@ function Ending({ store }: { readonly store: ClientStore }) {
   return line === undefined ? null : <div className="gv-toast info" role="status"><span>{line}</span></div>;
 }
 
-export function AfterStart({ client, computer, store, onNotify }: {
+export function AfterStart({ client, computer, store, isConnected, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** The computer that is on screen. */
   readonly computer: string;
   readonly store: ClientStore;
+  readonly isConnected: boolean;
   readonly onNotify: Notify;
 }) {
   useBegunUpdate(client, onNotify);
@@ -60,6 +62,7 @@ export function AfterStart({ client, computer, store, onNotify }: {
     <>
       <Ending store={store} />
       <WaitingCalls store={store} onNotify={onNotify} />
+      <NewVersion store={store} isConnected={isConnected} />
     </>
   );
 }

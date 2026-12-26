@@ -81,18 +81,28 @@ const smallFile = (path: string): string | null => {
 };
 
 /** Whether each worktree of a repository has settings of its own as well, in a file `config.worktree`. */
-const hasSeparateSettings = (project: string): boolean =>
+export const hasSeparateSettings = (project: string): boolean =>
   /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readFileSync(join(project, 'config'), 'utf8'));
 
-/** A setting of the section `core` of a Git folder. Git moves the first two to `config.worktree` when it starts to use that file. */
-export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath'): string | null {
-  const separate = join(own, 'config.worktree');
+/**
+ * A setting of the section `core` of a Git folder. Git moves the first two to `config.worktree` when it starts to use that file.
+ * `worktree` is the folder in there of a linked worktree that it is about.
+ */
+export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath', worktree = own): string | null {
+  const separate = join(worktree, 'config.worktree');
   for (const file of [...(hasSeparateSettings(own) && existsSync(separate) ? [separate] : []), join(own, 'config')]) {
-    const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(file, 'utf8'))?.[1] ?? '';
-    const value = new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'im').exec(core)?.[1];
+    const sections = readFileSync(file, 'utf8').matchAll(/^[ \t]*\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/gim);
+    // The last one counts.
+    const value = [...sections].flatMap(([, core = '']) => [...core.matchAll(new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'gim'))]).at(-1)?.[1];
     if (value) return value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1');
   }
   return null;
+}
+
+/** Where a repository says that its hooks are, for the worktree with its top folder here. Null if it doesn't say so. */
+export function hooksPathOf(own: string, top: string): string | null {
+  const found = hasSeparateSettings(own) ? repositoryAt(top, () => false) : undefined;
+  return coreSetting(own, 'hookspath', found?.project === own ? found.own : own);
 }
 
 /** The folder whose files a submodule's Git folder keeps, as its settings say. */

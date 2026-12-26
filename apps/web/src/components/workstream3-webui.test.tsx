@@ -4,6 +4,7 @@ import {
   createInitialClientState,
   relayBase64UrlEncode,
 } from '@goodvibes/client-runtime';
+import { HOOK_RUNNERS } from '@goodvibes/contracts';
 import { AutomationView } from './AutomationView.tsx';
 import { PersonalView } from './PersonalView.tsx';
 import { registerPasskey } from '../lib/register-passkey.ts';
@@ -92,9 +93,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
       <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
     );
     expect(hooksHtml).toContain('How it decides');
-    expect(hooksHtml).toContain('Rule (pattern)');
-    expect(hooksHtml).toContain('Command');
-    expect(hooksHtml).toContain('HTTP');
+    for (const runner of Object.values(HOOK_RUNNERS)) expect(hooksHtml).toContain(runner);
 
     const triggersHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="triggers" onNotify={noop} />,

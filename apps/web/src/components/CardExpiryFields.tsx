@@ -27,7 +27,7 @@ export function CardExpiryFields(props: {
   if (value.expYear > 0 && !years.includes(value.expYear)) years.unshift(value.expYear);
   return (
     <>
-      <div className="gv-row">
+      <div className="gv-row" data-secret>
         <select
           className="gv-input"
           aria-label={`Expiry month of ${cardName}`}

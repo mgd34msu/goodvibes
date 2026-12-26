@@ -752,6 +752,11 @@ export function ConnectionGate(props: {
   const doing = useServiceStart(!isDesktop && isOwnService && props.connection !== 'connected', () => {
     void props.client?.resume?.().catch(() => {});
   });
+  const recoveryLog = (bootDiagnostics?.tailLines ?? []).join('\n');
+  // The newest lines say what has happened. It stays where the user has scrolled to until there are more.
+  const toLogEnd = useCallback((log: HTMLPreElement | null): void => {
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [recoveryLog]);
 
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
@@ -844,7 +849,10 @@ export function ConnectionGate(props: {
   const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
   const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
-  const isUpdated = isUpdating(props.client);
+  const address = validateDaemonWsUrl(route?.url || wsUrl);
+  // Then the update has failed for good, and the end of the log says why.
+  const isServiceGone = isDesktop && bootDiagnostics !== null && !bootDiagnostics.daemonAlive && !waiting && address.ok && address.isLoopback;
+  const isUpdated = isUpdating(props.client) && !isServiceGone;
   const showDesktopBootRecovery = isDesktop && bootDiagnostics !== null && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'
@@ -854,7 +862,6 @@ export function ConnectionGate(props: {
   );
   // The line above says it already when nothing more is known.
   const recoveryError = bootDiagnostics?.lastError ?? (props.lastError === NOT_REACHED ? undefined : props.lastError);
-  const recoveryTailLines = bootDiagnostics?.tailLines ?? [];
 
   return (
     <div className="gv-conn-banner">
@@ -1179,9 +1186,9 @@ export function ConnectionGate(props: {
           </div>
           {recoveryError && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
           {bootDiagnostics?.logPath && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>Log: {bootDiagnostics.logPath}</div>}
-          {recoveryTailLines.length > 0 ? (
-            <pre className="gv-mono" data-testid="desktop-boot-log-tail" style={{ margin: 0, padding: '8px 10px', maxHeight: 150, overflow: 'auto', fontSize: 11, lineHeight: 1.45, borderRadius: 6, background: 'rgba(0, 0, 0, 0.25)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-              {recoveryTailLines.join('\n')}
+          {recoveryLog ? (
+            <pre ref={toLogEnd} className="gv-mono" data-testid="desktop-boot-log-tail" style={{ margin: 0, padding: '8px 10px', maxHeight: 150, overflow: 'auto', fontSize: 11, lineHeight: 1.45, borderRadius: 6, background: 'rgba(0, 0, 0, 0.25)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+              {recoveryLog}
             </pre>
           ) : (
             <div className="gv-muted" style={{ fontSize: 12 }}>The log is empty.</div>

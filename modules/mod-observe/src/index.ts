@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, platform, release, userInfo } from 'node:os';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  cantBeRead, defineModule, firstChars, hasLineBreak, isAtServerOf, KEEPS_NO_KEYS, type GoodVibesModule, type KeyPlaces,
+} from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -37,6 +39,7 @@ import {
   generateTraceId,
   normalizeSpanId,
   normalizeTraceId,
+  OTLP_HEADER_KEY,
   OtlpExporter,
   sanitizeTelemetryAttributes,
   type ObserveSpanRecord,
@@ -70,6 +73,13 @@ export interface ObserveServiceOptions {
   readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
   readonly getOtlpAuthHeader?: (() => string | undefined | Promise<string | undefined>) | undefined;
   readonly getOtlpAuthHeaderAsync?: (() => Promise<string | undefined>) | undefined;
+  /** Where the Authorization header is kept, with the address it is for. */
+  readonly secretStore?: (KeyPlaces & {
+    getAsync(key: string): Promise<string | undefined>;
+    set(key: string, value: string, isFor?: string): void;
+    delete(key: string): boolean;
+    has?(key: string): boolean;
+  }) | undefined;
   readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
 }
@@ -126,6 +136,7 @@ export class ObserveService {
   private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly getDecisionLog?: (() => DecisionLog | undefined) | undefined;
   private readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
+  private readonly secretStore: ObserveServiceOptions['secretStore'];
   readonly otlp: OtlpExporter;
   private readonly ledger: UsageLedger;
   private disposed = false;
@@ -156,14 +167,17 @@ export class ObserveService {
       allowBaselineChecksumAdoption: true,
     });
 
+    this.secretStore = opts.secretStore;
     const savedOtlp = this.loadOtlpConfig();
+    // GoodVibes up to 4.4 sent the header to whatever address was entered: it is for the one that is entered now.
+    this.noteHeaderIsFor(savedOtlp?.endpoint);
+    const getAuthHeaderAsync = (goesTo: string): Promise<string | undefined> => this.headerFor(goesTo, opts);
     let exporter: OtlpExporter;
     try {
       exporter = new OtlpExporter({
         config: savedOtlp,
         fetchImpl: opts.fetchImpl,
-        getAuthHeader: opts.getOtlpAuthHeader,
-        getAuthHeaderAsync: opts.getOtlpAuthHeaderAsync,
+        getAuthHeaderAsync,
         getExtraSecrets: opts.getExtraSecrets,
       });
     } catch {
@@ -175,8 +189,7 @@ export class ObserveService {
           endpoint: '',
         },
         fetchImpl: opts.fetchImpl,
-        getAuthHeader: opts.getOtlpAuthHeader,
-        getAuthHeaderAsync: opts.getOtlpAuthHeaderAsync,
+        getAuthHeaderAsync,
         getExtraSecrets: opts.getExtraSecrets,
       });
     }
@@ -190,6 +203,24 @@ export class ObserveService {
       this.volumeSettings = savedVol;
     }
     this.syncVolumeMonitor(true);
+  }
+
+  private noteHeaderIsFor(address: string | undefined): void {
+    this.secretStore?.noteFor?.({ [OTLP_HEADER_KEY]: address || undefined });
+  }
+
+  /** What is saved comes before what stands where GoodVibes was started, also when it can't be read. */
+  private async headerFor(
+    goesTo: string,
+    { getOtlpAuthHeader, getOtlpAuthHeaderAsync }: ObserveServiceOptions,
+  ): Promise<string | undefined> {
+    const store = this.secretStore;
+    if (!store?.has?.(OTLP_HEADER_KEY)) return getOtlpAuthHeaderAsync ? getOtlpAuthHeaderAsync() : getOtlpAuthHeader?.();
+    const isFor = store.savedFor?.(OTLP_HEADER_KEY);
+    if (isFor && !isAtServerOf(goesTo, isFor)) return undefined;
+    const saved = await store.getAsync(OTLP_HEADER_KEY);
+    if (saved === undefined) throw new Error(cantBeRead(OTLP_HEADER_KEY));
+    return saved;
   }
 
   private loadOtlpConfig(): Partial<OtlpConfig> | undefined {
@@ -429,25 +460,39 @@ export class ObserveService {
     }));
   }
 
-  configureOtlp(patch: OtlpConfigPatch): OtlpConfig {
+  /** `authorization` is the header for the address in `patch`; `null` removes the saved one. */
+  configureOtlp({ authorization, ...patch }: OtlpConfigPatch & { readonly authorization?: string | null | undefined }): OtlpConfig {
     if (this.disposed) {
       throw new Error('ObserveService is disposed');
     }
+    if (authorization !== undefined && !this.secretStore) throw new Error(KEEPS_NO_KEYS);
+    if (authorization && /[\r\n\0]/.test(authorization)) throw new Error(hasLineBreak(OTLP_HEADER_KEY));
     const prev = this.otlp.getConfig();
     const next = this.otlp.configure(patch);
-    this.db.query(`
-      INSERT OR REPLACE INTO mod_observe_otlp_config
-      (id, enabled, endpoint, service_name, export_interval_ms, timeout_ms, max_queue_size, max_retries)
-      VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      next.enabled ? 1 : 0,
-      next.endpoint,
-      next.serviceName,
-      next.exportIntervalMs,
-      next.timeoutMs,
-      next.maxQueueSize,
-      next.maxRetries,
-    );
+    try {
+      this.db.transaction(() => {
+        this.db.query(`
+          INSERT OR REPLACE INTO mod_observe_otlp_config
+          (id, enabled, endpoint, service_name, export_interval_ms, timeout_ms, max_queue_size, max_retries)
+          VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          next.enabled ? 1 : 0,
+          next.endpoint,
+          next.serviceName,
+          next.exportIntervalMs,
+          next.timeoutMs,
+          next.maxQueueSize,
+          next.maxRetries,
+        );
+        if (authorization) this.secretStore?.set(OTLP_HEADER_KEY, authorization, next.endpoint || undefined);
+        else if (authorization === null) this.secretStore?.delete(OTLP_HEADER_KEY);
+        // One that was entered by its name under Keys and Passwords is for the address that stood here then.
+        else this.noteHeaderIsFor(prev.endpoint || next.endpoint);
+      })();
+    } catch (err) {
+      this.otlp.configure(prev);
+      throw err;
+    }
     if (!next.enabled || !next.endpoint) {
       this.otlp.stop();
     } else if (prev.endpoint !== next.endpoint) {
@@ -463,15 +508,19 @@ export class ObserveService {
   }
 
   getOtlpStatus(): OtlpStatusSnapshot {
-    return this.otlp.status();
+    const status = this.otlp.status();
+    const headerIsFor = this.secretStore?.has?.(OTLP_HEADER_KEY)
+      ? this.secretStore.savedFor?.(OTLP_HEADER_KEY) ?? status.endpoint
+      : undefined;
+    return { ...status, ...(headerIsFor !== undefined ? { headerIsFor } : {}) };
   }
 
   async flushOtlp(): Promise<{ readonly exported: number; readonly failed: number; readonly status: OtlpStatusSnapshot }> {
     if (this.disposed) {
-      return { exported: 0, failed: 0, status: this.otlp.status() };
+      return { exported: 0, failed: 0, status: this.getOtlpStatus() };
     }
     const res = await this.otlp.flush();
-    return { ...res, status: this.otlp.status() };
+    return { ...res, status: this.getOtlpStatus() };
   }
 
   summary(windowHours = 24): UsageSummary {
@@ -793,6 +842,8 @@ export function createObserveModule(
         inputSchema: z.object({
           enabled: z.boolean().optional(),
           endpoint: z.string().max(1024).optional(),
+          /** What the program at `endpoint` asks for, such as "Bearer …". `null` removes the saved one. */
+          authorization: z.string().trim().min(1).nullable().optional(),
           serviceName: z.string().min(1).max(128).optional(),
           exportIntervalMs: z.number().int().min(1_000).max(3_600_000).optional(),
           timeoutMs: z.number().int().min(500).max(60_000).optional(),

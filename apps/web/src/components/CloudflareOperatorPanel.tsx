@@ -1,6 +1,7 @@
 /** Reaching GoodVibes through Cloudflare, and what there is in the account at Cloudflare. */
 import { useEffect, useState } from 'react';
 import type { CloudflarePlaces, CloudflareStatus, Named } from '../lib/cloudflare.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
@@ -36,8 +37,8 @@ function Choice({ label, items, value, onChoose }: {
 export function CloudflareOperatorPanel({ client, call, isConnected, onNotify }: ScreenPart) {
   const [status, setStatus] = useState<CloudflareStatus>();
   const [places, setPlaces] = useState<CloudflarePlaces>();
-  const [chosen, setChosen] = useState<{ readonly accountId?: string; readonly zoneId?: string }>({});
-  const [tab, setTab] = useState<(typeof TABS)[number][0]>('tunnels');
+  const [chosen, setChosen] = usePlaceState<{ readonly accountId?: string; readonly zoneId?: string }>('cloudflare.chosen', {});
+  const [tab, setTab] = usePlaceState<(typeof TABS)[number][0]>('cloudflare', 'tunnels');
   const [changes, setChanges] = useState(0);
   const { readings, read, note } = useReadings(client);
   const { tellError } = useClientCalls(client, onNotify);

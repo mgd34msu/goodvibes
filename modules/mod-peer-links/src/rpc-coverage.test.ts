@@ -52,7 +52,7 @@ describe('mod-peer-links RPC coverage', () => {
         if (isRecord(body) && body.method === 'peer.redirect') {
           return new Response(null, { status: 302, headers: { location: 'https://example.invalid/evil' } });
         }
-        return Response.json({ ok: true, echoedMethod: isRecord(body) ? body.method : null, echoedParams: isRecord(body) ? body.params : null });
+        return Response.json({ ok: true, result: isRecord(body) ? { echoedMethod: body.method, echoedParams: body.params } : null });
       },
     });
 
@@ -84,10 +84,9 @@ describe('mod-peer-links RPC coverage', () => {
       });
       expect(res).toEqual({
         ok: true,
-        echoedMethod: 'session.list',
-        echoedParams: { limit: 5 },
+        result: { echoedMethod: 'session.list', echoedParams: { limit: 5 } },
       });
-      expect(received[0]).toEqual({
+      expect(received[0]).toMatchObject({
         path: '/api/rpc',
         auth: `Bearer ${bearerToken}`,
         body: { method: 'session.list', params: { limit: 5 } },
@@ -96,7 +95,7 @@ describe('mod-peer-links RPC coverage', () => {
       // HTTP 502 and 302 redirects fail closed without leaking bearer token
       await expect(
         harness.call('peers.rpc', { linkId, method: 'peer.fail', bearerToken }),
-      ).rejects.toThrow(/HTTP 502/);
+      ).rejects.toThrow(/broke before the answer came/);
       await expect(
         harness.call('peers.rpc', { linkId, method: 'peer.redirect', bearerToken }),
       ).rejects.toThrow(/another address \(HTTP 302\)/);

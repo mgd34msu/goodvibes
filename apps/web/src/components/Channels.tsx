@@ -17,6 +17,7 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -50,10 +51,10 @@ function NewChannel({ call, isOff, projects, change }: {
   readonly projects: readonly ProjectRecord[];
   readonly change: Change;
 }) {
-  const [kind, setKind] = useState('webhook');
+  const [kind, setKind] = usePlaceState('typed.channels.kind', 'webhook');
   const [label, setLabel] = useState('');
   const [target, setTarget] = useState('');
-  const [projectId, setProjectId] = useState('');
+  const [projectId, setProjectId] = usePlaceState('typed.channels.project', '');
   const about = CHANNEL_KINDS[kind];
   const isWhole = label.trim() !== '' && target.trim() !== '';
   const add = (): Promise<boolean> => change(async () => {
@@ -124,7 +125,7 @@ function ChannelRow({ channel, call, isOff, projects, typedIds, onTypeIds, chang
   const missing = missingSecretsText(channel);
   const isTelegram = kind === 'telegram' && listener !== undefined;
   /** What is being written to it, while the field is open. */
-  const [message, setMessage] = useState<string>();
+  const [message, setMessage] = usePlaceState<string | undefined>(`typed.channels.message ${id}`, undefined);
 
   const saveIds = async (): Promise<void> => {
     if (typedIds === undefined) return;
@@ -293,7 +294,7 @@ export function Channels({ client, call, isConnected, changes, projects, onNotif
   const [channels, setChannels] = useState<readonly MessagingChannel[]>([]);
   const shown = useRef(channels);
   /** Only what is being typed; the field shows what is saved otherwise. */
-  const [typedIds, setTypedIds] = useState<Readonly<Record<string, string | undefined>>>({});
+  const [typedIds, setTypedIds] = usePlaceState<Readonly<Record<string, string | undefined>>>('typed.channels.senders', {});
   const typedNow = useRef(typedIds);
   typedNow.current = typedIds;
   const [removing, setRemoving] = useState<MessagingChannel>();

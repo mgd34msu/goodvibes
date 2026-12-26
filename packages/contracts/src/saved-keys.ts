@@ -32,6 +32,7 @@ const SERVICES: readonly (readonly [string, string])[] = [
   ['MATTERMOST_', 'Mattermost'],
   ['IRC_', 'IRC'],
   ['NTFY_', 'ntfy'],
+  ['OTEL_EXPORTER_OTLP_', 'the program that takes the measurements'],
 ];
 
 const KINDS: Readonly<Record<string, string>> = {
@@ -41,6 +42,7 @@ const KINDS: Readonly<Record<string, string>> = {
   ACCESS_TOKEN: 'access token',
   BOT_TOKEN: 'token',
   API_KEY: 'key',
+  AUTH_HEADER: 'key',
   KEY: 'key',
   REGION: 'region',
   EMAIL: 'email address',

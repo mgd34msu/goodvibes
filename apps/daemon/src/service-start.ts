@@ -28,6 +28,8 @@ const BUNDLED_WATCH = '/$bunfs/root/apps/daemon/src/start-watch-worker-entry.js'
 export interface ServiceStart {
   /** It counts as failed until something else is noted. */
   readonly isNoted: boolean;
+  /** The version before was to come back, and could not. It is not tried again, and the user is not asked again, before the next start. */
+  readonly hasTriedToGoBack: boolean;
   /** For the service, once it has the data folder itself. */
   handOver(): void;
   /**
@@ -81,9 +83,9 @@ async function endAfter<T>(dataDir: string, work: (signal: AbortSignal) => Promi
   }
 }
 
-/** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. */
-async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<void> {
-  if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
+/** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. True when it could not. */
+async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<boolean> {
+  if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return false;
   let message: string | undefined;
   try {
     message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why, work) => {
@@ -95,7 +97,7 @@ async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: Hel
   } catch (err) {
     logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
-  if (message === undefined) return;
+  if (message === undefined) return true;
   console.error(`[goodvibes-daemon] ${message}`);
   lock.release();
   relaunchWhenUnwatched();
@@ -130,7 +132,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     return undefined;
   }
   const file = lifecycleFile(dataDir);
-  await goBackWhenDue(dataDir, readLifecycle(file, GOODVIBES_VERSION), lock);
+  const hasTriedToGoBack = await goBackWhenDue(dataDir, readLifecycle(file, GOODVIBES_VERSION), lock);
   let thread: Worker | undefined;
   const begin = (): boolean => {
     try {
@@ -196,5 +198,5 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       }
     }
   };
-  return { isNoted, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
+  return { isNoted, hasTriedToGoBack, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
 }

@@ -1,5 +1,5 @@
 import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
-import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
+import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
@@ -478,10 +478,10 @@ export function handleChangesModalKey(
       const unstages = isUnstaging(wm.scope, cur);
       const paths = (unstages ? cur.toUnstage : cur.toStage) ?? [cur.path];
       setModalInFlight(wm, opKey, true);
-      void tui.client.call(unstages ? 'git.unstage' : 'git.stage', { cwd: sessionFolder(tui), paths })
-        .then(async () => {
+      void tui.client.call<StageResult>(unstages ? 'git.unstage' : 'git.stage', { cwd: sessionFolder(tui), paths })
+        .then(async ({ leftOut }) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}`;
+          const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}${leftOut ? `. ${leftOut}` : ''}`;
           if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           actions.setTransientStatus(msg);
         })

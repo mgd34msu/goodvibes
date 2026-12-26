@@ -3,10 +3,19 @@
  * waits for has ended.
  */
 import { randomUUID } from 'node:crypto';
-import { MISSING_OWN_TURN_NOTE, ownTurnText, unrefTimer, type DriverId, type MessageRecord } from '@goodvibes/contracts';
-import type { DriverOwnTurn, DriverOwnTurnContent } from '@goodvibes/driver-core';
+import {
+  MAX_ATTACHMENT_BASE64_CHARS,
+  MISSING_OWN_TURN_NOTE,
+  ownTurnText,
+  unrefTimer,
+  type AttachmentRecord,
+  type DriverId,
+  type MessageRecord,
+} from '@goodvibes/contracts';
+import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
+import { keepSeenFile } from './seen-files.ts';
 import { programAsking } from './turn-driver.ts';
 
 /** Before the second and last try to make the turn. */
@@ -16,11 +25,12 @@ interface AskedTurn {
   readonly sessionId: string;
   readonly driverId: DriverId;
   readonly turn: DriverOwnTurn;
+  /** The turn answers what the user wrote in the program's own app. */
+  readonly isTyped: boolean;
 }
 
-function asRequest(messageId: string, driverId: DriverId, { reason, text }: DriverOwnTurnContent): OwnTurnRequest {
-  return { messageId, driverId, reason, content: text ?? ownTurnText(reason, programAsking(driverId)) };
-}
+/** The same for the same message of the program, so that it never stands in the conversation twice. */
+const typedMessageId = (sessionId: string, { id }: DriverTypedMessage): string => Bun.randomUUIDv5(`${sessionId} ${id}`, 'url');
 
 /** A message as an outside program reads it that was not there: the user did not say what stands for an own turn. */
 export const asHistory = (message: MessageRecord): MessageRecord => (message.ownTurn ? { ...message, role: 'system' } : message);
@@ -38,6 +48,7 @@ export class OwnTurns implements OwnTurnOwner {
     private readonly programs: ReadonlyMap<string, ActiveDriverSessionEntry>,
     private readonly isAllowed: (driverId: DriverId) => boolean,
     private readonly takeCheckpoint: (turn: { readonly sessionId: string; readonly turnId: string }) => Promise<unknown>,
+    private readonly dataDir: string,
   ) {
     engine.setOwnTurnOwner(this);
     sink.subscribe(({ event }) => {
@@ -64,9 +75,42 @@ export class OwnTurns implements OwnTurnOwner {
   }
 
   begin(sessionId: string, driverId: DriverId, turn: DriverOwnTurn): void {
-    const messageId = randomUUID();
-    this.asked.set(messageId, { sessionId, driverId, turn });
+    const typed = turn.now()?.typed;
+    const typedId = typed && typedMessageId(sessionId, typed);
+    const isTyped = typedId !== undefined && !this.sink.getMessage(typedId);
+    const messageId = isTyped ? typedId : randomUUID();
+    this.asked.set(messageId, { sessionId, driverId, turn, isTyped });
     this.start(messageId, true);
+  }
+
+  /** What the user wrote in the program's own app during a reply. Gives the id it has in the conversation. */
+  addTyped(sessionId: string, turnId: string, driverId: DriverId, typed: DriverTypedMessage): string | undefined {
+    const id = typedMessageId(sessionId, typed);
+    if (this.sink.isClosed() || !this.sink.getSession(sessionId) || this.sink.getMessage(id)) return undefined;
+    const now = Date.now();
+    this.sink.commit(this.sink.asNewestMessage({
+      id, sessionId, turnId, role: 'user', ...this.contentOf(sessionId, typed), driverId, deliveryState: 'sent', createdAt: now, updatedAt: now,
+    }));
+    return id;
+  }
+
+  private contentOf(sessionId: string, { text, files }: DriverTypedMessage): { readonly content: string; readonly attachments?: AttachmentRecord[] } {
+    if (files.length === 0) return { content: text };
+    const attachments = files.map(({ name, mimeType, dataBase64 }): AttachmentRecord => ({
+      id: randomUUID(),
+      name,
+      mimeType,
+      sizeBytes: Buffer.byteLength(dataBase64, 'base64'),
+      ...(dataBase64.length > MAX_ATTACHMENT_BASE64_CHARS
+        ? { storedAs: keepSeenFile(this.dataDir, sessionId, { mimeType, dataBase64 }) }
+        : { dataBase64 }),
+    }));
+    return { content: text || `Attached ${files.map(({ name }) => name).join(', ')}`, attachments };
+  }
+
+  private asRequest(messageId: string, { sessionId, driverId, isTyped }: AskedTurn, { reason, text, typed }: DriverOwnTurnContent): OwnTurnRequest {
+    if (isTyped && typed) return { messageId, driverId, reason, isTyped, ...this.contentOf(sessionId, typed) };
+    return { messageId, driverId, reason, content: text ?? ownTurnText(reason, programAsking(driverId)) };
   }
 
   /** The files as they were when the turn began. A program that is already at work does not wait for that. */
@@ -98,7 +142,7 @@ export class OwnTurns implements OwnTurnOwner {
     }
     const content = this.isAllowed(driverId) ? asked.turn.now() : undefined;
     if (!content) this.dropped(messageId);
-    return content && asRequest(messageId, driverId, content);
+    return content && this.asRequest(messageId, asked, content);
   }
 
   dropped(messageId: string): void {
@@ -117,7 +161,7 @@ export class OwnTurns implements OwnTurnOwner {
       return;
     }
     try {
-      const started = this.engine.startOwnTurn(sessionId, asRequest(messageId, driverId, content));
+      const started = this.engine.startOwnTurn(sessionId, this.asRequest(messageId, asked, content));
       if (!started) this.dropped(messageId);
       // Its place among the running turns may have to be waited for, but the program changes files already.
       else if (started.turnId && content.reason.isHeld) void this.checkpoint(sessionId, started.turnId);

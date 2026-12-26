@@ -743,6 +743,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       activeDriverSessions,
       (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+      dataDir,
     );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });

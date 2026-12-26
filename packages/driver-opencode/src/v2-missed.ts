@@ -50,6 +50,12 @@ export async function readNewestMessage(server: OpenCodeServer, sessionId: strin
   return (await readList(server, `${sessionPath(sessionId)}/message?order=desc&limit=1`, signal))?.[0];
 }
 
+/** The newest messages of the user, the newest first. The first servers of OpenCode 2 look for them only among the newest of all. */
+export async function readNewestOfUser(server: OpenCodeServer, sessionId: string, signal: AbortSignal): Promise<readonly Fields[]> {
+  const messages = await readList(server, `${sessionPath(sessionId)}/message?type=user&order=desc&limit=${MESSAGES_PER_PAGE}`, signal) ?? [];
+  return messages.filter(({ type }) => type === 'user');
+}
+
 /** The messages from the one with this id on, the oldest first; all without an id, none when it is not there. */
 export async function readV2MessagesFrom(
   server: OpenCodeServer,

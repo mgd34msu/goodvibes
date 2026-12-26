@@ -203,7 +203,7 @@ Each program is used with one account, and you can set how it is started. In the
 - **Settings**: Name, sign-in, limits, path of the program, launch arguments and environment variables, and what else the program has:
   - **Claude Code**: its folder (`CLAUDE_CONFIG_DIR`), and at how many tokens it shortens a conversation. Empty leaves that to Claude Code's own settings.
   - **Codex**: its folder (`CODEX_HOME`).
-  - **OpenCode**: the address and password of a server that runs already, when GoodVibes is not to start one.
+  - **OpenCode**: the address and password of a server that runs already, when GoodVibes is not to start one. What you write in OpenCode's own app into a conversation that is open in GoodVibes stands there as your message, with the answer.
   - **Antigravity**: the sign-in method, and the API key or the Google Cloud project and location it needs.
   - **ACP agents**: the command, its arguments, and the way to sign in that is tried first.
 - **When a change counts**: From the next message. A reply that is running is finished as it began.

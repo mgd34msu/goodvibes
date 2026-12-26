@@ -1002,6 +1002,8 @@ export interface WsConnectionAdapter {
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
   close?: (() => void) | undefined;
+  /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
+  readonly loadsFilesLater?: boolean | undefined;
   readonly deviceId?: string | undefined;
   /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
   readonly sessionId?: string | undefined;
@@ -1046,6 +1048,8 @@ export interface KernelWsHubMetrics {
 export class KernelWsHub {
   private readonly clients = new Set<ClientSubState>();
   private readonly serializedFrameCache = new WeakMap<EventEnvelope, string>();
+  /** The same without the files that `loadsFilesLater` clients load by themselves, for the events that differ there. */
+  private readonly lightFrameCache = new WeakMap<EventEnvelope, string>();
   private readonly unsubSink: () => void;
   private readonly unsubLiveDelta: () => void;
   private memoHits = 0;
@@ -1134,15 +1138,17 @@ export class KernelWsHub {
     this.unsubLiveDelta = this.sink.subscribeLiveDelta(liveFanout);
   }
 
-  private getSerializedEventFrame(envelope: EventEnvelope): string {
-    const cached = this.serializedFrameCache.get(envelope);
+  /** `sent` is `envelope`, or what goes out of it to a client that loads large files by itself. */
+  private getSerializedEventFrame(envelope: EventEnvelope, sent: EventEnvelope): string {
+    const frames = sent === envelope ? this.serializedFrameCache : this.lightFrameCache;
+    const cached = frames.get(envelope);
     if (cached !== undefined) {
       this.memoHits += 1;
       return cached;
     }
     this.memoMisses += 1;
-    const serialized = JSON.stringify({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) } satisfies WsServerFrame);
-    this.serializedFrameCache.set(envelope, serialized);
+    const serialized = JSON.stringify({ kind: 'event', envelope: sent } satisfies WsServerFrame);
+    frames.set(envelope, serialized);
     return serialized;
   }
 
@@ -1201,8 +1207,9 @@ export class KernelWsHub {
   }
 
   private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
-    if (!adapter.sendRaw) return adapter.send({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) });
-    const serialized = this.getSerializedEventFrame(envelope);
+    const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
+    if (!adapter.sendRaw) return adapter.send({ kind: 'event', envelope: sent });
+    const serialized = this.getSerializedEventFrame(envelope, sent);
     return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }
 

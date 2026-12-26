@@ -220,6 +220,8 @@ export async function connectCliDaemonSession(input: {
     ...(lifecycle.renewAccess ? { renewAccess: lifecycle.renewAccess } : {}),
     reconnect: isLongLivedClient,
     compact: true,
+    // `goodvibes run` hands on what comes in, with all of it
+    ...(isLongLivedClient ? { showsFiles: false } : {}),
   });
   const switchableClient = createSwitchableGoodVibesClient(rawClient);
   const activeClient = switchableClient.client;

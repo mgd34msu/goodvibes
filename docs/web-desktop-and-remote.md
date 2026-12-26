@@ -67,6 +67,8 @@ Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manife
 - **Default**: `goodvibes` opens on that host. It works in the same folder when the host has it too, and goes on with the last chat there when it hasn't. While the host can't be reached, the app opens on this computer and says why. It moves over as soon as the host answers, unless you have typed, sent, opened or chosen something by then; in that case it says that the host can be reached now. `--ssh`, `--standalone`, `goodvibes run` and the other commands stay on this computer.
 - **Remove one**: `Ctrl+D`. That also takes back the pairing on the other computer if it can be reached.
 
+The **desktop app** has a list of its own under **Hosts** in its settings, where **New Host** takes the same address and code. The list at the top of a window, the **Hosts** menu and the icon in the system tray bring the window in front to a host; the others stay where they are. The title of each window and the dot in the menus name the computer that the window is on, and say so when it isn't connected. New windows open on the default host by the same rule as the terminal app, and a window that is loaded again stays on its host. A window opened from another one opens on the same computer.
+
 ---
 
 ## Multi-Host Connection Pool (`@goodvibes/client-runtime`)

@@ -10,6 +10,7 @@ import {
   unofferedApprovalText,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   type ApprovalQuestion,
   type ApprovalRecord,
@@ -42,7 +43,7 @@ import {
   createInlineLineCompleter,
   type ParsedCliArgs,
 } from '../cli-args.ts';
-import { formatRouteTierBadge, type CliMultiHostController } from '../cli-hosts.ts';
+import type { CliMultiHostController } from '../cli-hosts.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,

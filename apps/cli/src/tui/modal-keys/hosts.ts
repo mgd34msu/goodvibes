@@ -2,6 +2,7 @@ import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
 import {
   emptyHost,
   findHostByName,
+  formatRouteTierBadge,
   HostNotPairedError,
   hostToPair,
   normalizeDaemonWsUrl,
@@ -9,7 +10,6 @@ import {
   typedHostOf,
 } from '@goodvibes/client-runtime/hosts';
 import {
-  formatRouteTierBadge,
   loadSavedHostProfiles,
   type CliHostSummary,
   type CliHostSwitchResult,

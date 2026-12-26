@@ -1,4 +1,5 @@
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
   permissionModeToAutonomyLevel,
@@ -22,7 +23,6 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
-  formatRouteTierBadge,
   type createSwitchableGoodVibesClient,
 } from '../cli-hosts.ts';
 import {

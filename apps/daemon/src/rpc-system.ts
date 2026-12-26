@@ -247,9 +247,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({
       callId: z.string().min(1).max(256),
       method: z.string().min(1).max(256),
-      waitMs: z.number().int().min(0).max(30_000).default(0),
+      waitMs: z.number().int().min(0).max(30_000).optional(),
     }),
-    handler: ({ callId, method, waitMs }) =>
+    handler: ({ callId, method, waitMs = 0 }) =>
       registry.followCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId, method, waitMs),
   });
 

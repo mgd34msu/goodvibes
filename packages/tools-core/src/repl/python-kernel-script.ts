@@ -13,15 +13,17 @@ const MOST_IN_ANSWER_CHARS = 64 * 1024;
  */
 export const PYTHON_PTC_KERNEL_BOOTSTRAP = `
 def _gv_boot():
+    import _thread
     import ast
-    import fcntl
     import json
     import math
     import os
     import select
     import signal
     import sys
+    import time
     import traceback
+    import warnings
 
     ctrl_out = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8", errors="backslashreplace")
     ctrl_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
@@ -47,25 +49,69 @@ def _gv_boot():
             except Exception:
                 pass
 
-    def _on_end(signum, frame):
+    kernel = os.getpid()
+    is_running = False
+    is_stopped = False
+
+    def _end_if_copy(exc=None):
+        # A copy of this process that a script has made with os.fork ends with the script. Only the kernel answers.
+        if os.getpid() == kernel:
+            return
+        status = 0
+        if isinstance(exc, SystemExit) and (exc.code is None or isinstance(exc.code, int)):
+            status = exc.code or 0
+        elif exc is not None:
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+            status = 1
         _flush()
+        os._exit(status & 255)
+
+    def _on_end(signum, frame):
+        if os.getpid() == kernel:
+            _flush()
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
 
-    def _on_message(signum, frame):
-        # The host has closed its end: this one was stopped, whatever the script is doing.
-        closed = select.POLLHUP | getattr(select, "POLLRDHUP", 0)
-        poll = select.poll()
-        poll.register(ctrl_in.fileno(), closed)
-        if any(events & closed for _, events in poll.poll(0)):
-            _flush()
-            os._exit(0)
+    def _stop():
+        _flush()
+        try:
+            os.write(printed_fd, printed_mark)
+        except OSError:
+            pass
+        # Now the host ends it, together with the programs that the script has started. If the host is gone, nobody does.
+        time.sleep(5)
+        os._exit(0)
+
+    def _watch_host():
+        # When the host closes its end, the script is to be stopped, whatever it is doing. A thread needs no signal for that,
+        # which a script could have taken for itself, and the copies that a script makes of this process don't have it.
+        nonlocal is_stopped
+        try:
+            if hasattr(select, "kqueue"):
+                queue = select.kqueue()
+                wanted = [select.kevent(ctrl_in.fileno(), select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)]
+                while not any(event.flags & select.KQ_EV_EOF for event in queue.control(wanted, 1)):
+                    wanted = None
+            else:
+                poll = select.poll()
+                poll.register(ctrl_in.fileno(), getattr(select, "POLLRDHUP", 0))
+                poll.poll()
+        except Exception:
+            return
+        # Between two scripts it ends by itself, and does what was to be done at the end.
+        is_stopped = True
+        if is_running:
+            _stop()
 
     _take_over()
     signal.signal(signal.SIGTERM, _on_end)
-    signal.signal(signal.SIGIO, _on_message)
-    fcntl.fcntl(ctrl_in.fileno(), fcntl.F_SETOWN, os.getpid())
-    fcntl.fcntl(ctrl_in.fileno(), fcntl.F_SETFL, fcntl.fcntl(ctrl_in.fileno(), fcntl.F_GETFL) | os.O_ASYNC)
+    try:
+        _thread.start_new_thread(_watch_host, ())
+    except RuntimeError:
+        # There is still the signal.
+        pass
+    # That thread holds nothing that a copy of the process would wait for.
+    warnings.filterwarnings("ignore", "This process .* is multi-threaded, use of fork", DeprecationWarning)
 
     init_line = ctrl_in.readline()
     if not init_line:
@@ -146,7 +192,7 @@ def _gv_boot():
         return _call_tool, _ToolsProxy(), state
 
     call_tool_fn, tools_proxy, tool_state = _make_tool_bridge(tool_prefix, ctrl_in, ctrl_out, _to_jsonable)
-    user_ns = {"__builtins__": __builtins__, "call_tool": call_tool_fn, "tools": tools_proxy}
+    user_ns = {"__builtins__": __builtins__, "__name__": "__main__", "call_tool": call_tool_fn, "tools": tools_proxy}
 
     def _send_eval(obj):
         ctrl_out.write(eval_prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
@@ -167,14 +213,17 @@ def _gv_boot():
     def _answer(code):
         # The answer, and what is too long to be in it
         try:
-            value = _to_jsonable(_run(code))
+            returned = _run(code)
+            _end_if_copy()
+            value = _to_jsonable(returned)
             if value is None:
                 return {"ok": True}, None
             text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
             if len(text) <= ${MOST_IN_ANSWER_CHARS}:
                 return {"ok": True, "result": value}, None
             return {"ok": True}, value if isinstance(value, str) else text
-        except (Exception, SystemExit) as exc:
+        except BaseException as exc:
+            _end_if_copy(exc)
             if isinstance(exc, SystemExit) and exc.code in (None, 0):
                 return {"ok": True}, None
             error = "".join(traceback.format_exception_only(type(exc), exc)).strip() or "Python execution failed"
@@ -183,6 +232,10 @@ def _gv_boot():
             return {"ok": False, "error": error[:2000] + "\\n[This is the beginning of the error. All of it is at the end of the output.]"}, error
 
     def _handle_eval(req_id, params):
+        nonlocal is_running
+        is_running = True
+        if is_stopped:
+            _stop()
         code = params.get("code", "")
         bindings = params.get("bindings")
         max_calls = params.get("maxToolCalls")
@@ -201,6 +254,7 @@ def _gv_boot():
             out.flush()
         os.write(printed_fd, printed_mark)
         _send_eval({"jsonrpc": "2.0", "id": req_id, "result": answer})
+        is_running = False
 
     _send_eval({"jsonrpc": "2.0", "method": "ready", "params": {"version": sys.version.split()[0]}})
 

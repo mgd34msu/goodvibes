@@ -51,6 +51,7 @@ import {
   RPC_RESEND_WITHIN_MS,
   withProgress,
   withToolAttachments,
+  WORKFLOW_NODE_PREFIX,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -615,8 +616,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const stuckFleet = this.listFleetNodes().filter(
-      (f) => f.status === 'running' && !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
+    const runningFleet = this.listFleetNodes().filter((f) => f.status === 'running');
+    // A workflow run that goes on says so itself. One that ended up to version 4.4.0 was left as running.
+    for (const f of runningFleet) {
+      if (f.id.startsWith(WORKFLOW_NODE_PREFIX)) eventsToCommit.push({ event: { type: 'fleet.removed', nodeId: f.id } });
+    }
+    const stuckFleet = runningFleet.filter(
+      (f) => !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
     );
     for (const f of stuckFleet) {
       eventsToCommit.push({

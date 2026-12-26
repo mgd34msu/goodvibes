@@ -1655,9 +1655,9 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** List quarantined delegated Telegram reviews, recording exposure and taint when read by a verified session. */
-  listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string, channelId?: string): DelegatedReviewRecord[] {
+  listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string, channelId?: string, limit?: number, offset?: number): DelegatedReviewRecord[] {
     const cleanSessionId = sessionId?.trim() || this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    const reviews = this.delegatedReviews.list(state, channelId);
+    const reviews = this.delegatedReviews.list(state, channelId, limit, offset);
     if (reviews.length > 0 && cleanSessionId && this.isVerifiedSession(cleanSessionId)) {
       for (const r of reviews) {
         const source = `${r.channelId}:${r.sender}`;
@@ -2971,11 +2971,17 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.dlq.list',
         riskClass: 'admin',
-        description: 'List dead-lettered failed outbound channel messages, of all channels or of one',
-        inputSchema: z.object({ status: z.enum(['queued', 'replayed', 'discarded']).optional(), channelId: z.string().min(1).optional() }).optional(),
+        description: 'List dead-lettered failed outbound channel messages, of all channels or of one, newest first, and how many there are',
+        inputSchema: z.object({
+          status: z.enum(['queued', 'replayed', 'discarded']).optional(),
+          channelId: z.string().min(1).optional(),
+          limit: z.number().int().min(1).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
+        }).optional(),
         handler: async (p) => {
           assertOwnerSession('channels.dlq.list');
-          return { items: getManager().dlq.list(p?.status, p?.channelId) };
+          const { dlq } = getManager();
+          return { items: dlq.list(p?.status, p?.channelId, p?.limit, p?.offset), total: dlq.count(p?.status, p?.channelId) };
         },
       });
       ctx.registerRpc({
@@ -3001,15 +3007,21 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.delegated.list',
         riskClass: 'admin',
-        description: 'List quarantined third-party delegated Telegram messages awaiting owner review, of all channels or of one',
+        description: 'List quarantined third-party delegated Telegram messages awaiting owner review, of all channels or of one, newest first, and how many there are',
         inputSchema: z.object({
           state: z.enum(['pending', 'approved', 'denied']).optional(),
           channelId: z.string().min(1).optional(),
           sessionId: z.string().trim().min(1).optional(),
+          limit: z.number().int().min(1).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
         }).optional(),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession('channels.delegated.list', p?.sessionId);
-          return { reviews: getManager().listDelegatedReviews(p?.state, cleanSessionId, p?.channelId) };
+          const manager = getManager();
+          return {
+            reviews: manager.listDelegatedReviews(p?.state, cleanSessionId, p?.channelId, p?.limit, p?.offset),
+            total: manager.delegatedReviews.count(p?.state, p?.channelId),
+          };
         },
       });
       ctx.registerRpc({

@@ -1345,7 +1345,13 @@ export async function handleExtendedSubcommand(input: {
       return 124;
     }
     if (act === 'runs') {
-      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', { limit: 500 }, { autoEnable: false }));
+      const runs = await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ readonly runs: ReadonlyArray<{ readonly runId: string }>; readonly total?: number }>(
+          client, 'mod-workflows', 'workflows.runs', { limit: 100, offset }, { autoEnable: false },
+        );
+        return { items: page.runs.map((run) => ({ id: run.runId, run })), total: page.total ?? page.runs.length };
+      });
+      printVal({ runs: runs.map(({ run }) => run) });
       return 0;
     }
     if (act !== undefined && act !== 'list') {

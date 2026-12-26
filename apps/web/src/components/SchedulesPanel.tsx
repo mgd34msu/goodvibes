@@ -41,8 +41,9 @@ function ScheduleHistory({ client, scheduleId, changes, onError }: {
 }) {
   const [isRead, setIsRead] = useState(false);
   const runs = usePagedList<ListedScheduleRun>(client, async (c, { limit, offset }) => {
-    const page = await c.call<{ runs: ListedScheduleRun[]; total: number }>('schedules.runs', { scheduleId, limit, offset });
-    return { items: page.runs, total: page.total };
+    // A service up to 4.4.0 gives no total
+    const { runs: items, total = items.length } = await c.call<{ runs: ListedScheduleRun[]; total?: number }>('schedules.runs', { scheduleId, limit, offset });
+    return { items, total };
   }, onError);
 
   useEffect(() => {

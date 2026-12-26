@@ -4,9 +4,16 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 
-/** More of them would stand on each other. The search finds the others. */
-const MAP_ENTRIES = 60;
+/** Entries that are read and drawn at a time, in one ring each. More of them in a ring would stand on each other. */
+const RING_ENTRIES = 60;
+const MAX_ENTRIES_PER_CALL = 1_000;
+const RING_WIDTH = 680;
+/** How much further out the next ring is. */
+const NEXT_RING = { x: 150, y: 95 };
 const TYPING_PAUSE_MS = 150;
+
+const ringsOf = (entries: number): number => Math.max(1, Math.ceil(entries / RING_ENTRIES));
+const mapWidth = (entries: number): number => RING_WIDTH + (ringsOf(entries) - 1) * 2 * NEXT_RING.x;
 
 export interface GraphNode {
   readonly id: string;
@@ -16,6 +23,7 @@ export interface GraphNode {
 }
 
 export interface GraphEdge {
+  readonly id: string;
   readonly fromId: string;
   readonly toId: string;
   readonly relation: string;
@@ -74,16 +82,19 @@ export function buildKnowledgeSvgDataUri(
   selectedId: string | null,
   palette: KnowledgeSvgPalette = readThemePalette(),
 ): string {
-  const width = 680;
-  const height = Math.max(260, Math.min(460, 220 + nodes.length * 10));
+  const ringHeight = Math.max(260, Math.min(460, 220 + nodes.length * 10));
+  const width = mapWidth(nodes.length);
+  const height = ringHeight + (ringsOf(nodes.length) - 1) * 2 * NEXT_RING.y;
   const cx = width / 2;
   const cy = height / 2;
-  const rx = Math.max(120, width * 0.36);
-  const ry = Math.max(80, height * 0.34);
 
   const positions = new Map<string, { x: number; y: number }>();
   nodes.forEach((node, idx) => {
-    const angle = (idx / Math.max(1, nodes.length)) * Math.PI * 2 - Math.PI / 2;
+    const ring = Math.floor(idx / RING_ENTRIES);
+    const inRing = Math.min(RING_ENTRIES, nodes.length - ring * RING_ENTRIES);
+    const angle = ((idx % RING_ENTRIES) / inRing) * Math.PI * 2 - Math.PI / 2;
+    const rx = RING_WIDTH * 0.36 + ring * NEXT_RING.x;
+    const ry = ringHeight * 0.34 + ring * NEXT_RING.y;
     const x = nodes.length === 1 ? cx : cx + Math.cos(angle) * rx;
     const y = nodes.length === 1 ? cy : cy + Math.sin(angle) * ry;
     positions.set(node.id, { x, y });
@@ -127,20 +138,35 @@ export function buildKnowledgeSvgDataUri(
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+interface ShownMap {
+  readonly nodes: readonly GraphNode[];
+  readonly edges: readonly GraphEdge[];
+  /** The search that `nodes` belong to, and how many entries it has found in all. */
+  readonly query: string;
+  readonly total: number;
+}
+
+const EMPTY_MAP: ShownMap = { nodes: [], edges: [], query: '', total: 0 };
+
+function withoutRepeats<T extends { readonly id: string }>(before: readonly T[], more: readonly T[]): readonly T[] {
+  return [...new Map([...before, ...more].map((item) => [item.id, item])).values()];
+}
+
 export function KnowledgeMap(props: {
   readonly client: GoodVibesClient | null;
   readonly refreshNonce: number;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, refreshNonce, onNotify } = props;
-  const [nodes, setNodes] = useState<GraphNode[]>([]);
-  const [edges, setEdges] = useState<GraphEdge[]>([]);
+  const [found, setFound] = useState(EMPTY_MAP);
+  const { nodes, edges } = found;
+  const foundRef = useRef(found);
+  foundRef.current = found;
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [searchText, setSearchText] = useState('');
   /** `searchText` after a pause in typing. */
   const [searched, setSearched] = useState('');
-  /** The search that `nodes` belong to, and how many entries it has found in all. */
-  const [found, setFound] = useState({ query: '', total: 0 });
   const [showRawJson, setShowRawJson] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -154,9 +180,7 @@ export function KnowledgeMap(props: {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
       genRef.current += 1;
-      setNodes([]);
-      setEdges([]);
-      setFound({ query: '', total: 0 });
+      setFound(EMPTY_MAP);
       setSearchText('');
       setSearched('');
       setSelectedId(null);
@@ -172,7 +196,8 @@ export function KnowledgeMap(props: {
     return () => obs.disconnect();
   }, []);
 
-  const loadGraph = useCallback(async (): Promise<void> => {
+  /** Reads the map as far as it is shown, or one ring further out. */
+  const loadGraph = useCallback(async (isMore = false): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient) return;
     const gen = ++genRef.current;
@@ -180,14 +205,26 @@ export function KnowledgeMap(props: {
     setLoadError(null);
     try {
       const query = searched.trim();
-      const res = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
-        'knowledge.graph',
-        { limit: MAP_ENTRIES, ...(query ? { query } : {}) },
-      );
-      if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
-      setNodes(res.nodes ?? []);
-      setEdges(res.edges ?? []);
-      setFound({ query, total: res.totalNodeCount });
+      const { current: before } = foundRef;
+      const isSameSearch = before.query === query;
+      let next: ShownMap = isMore && isSameSearch ? before : { ...EMPTY_MAP, query };
+      let read = next.nodes.length;
+      const wanted = isMore ? read + RING_ENTRIES : Math.max(RING_ENTRIES, isSameSearch ? before.nodes.length : 0);
+      do {
+        const page = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
+          'knowledge.graph',
+          { limit: Math.min(MAX_ENTRIES_PER_CALL, wanted - read), offset: read, ...(query ? { query } : {}) },
+        );
+        if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
+        read += page.nodes.length;
+        next = {
+          query,
+          nodes: withoutRepeats(next.nodes, page.nodes),
+          edges: withoutRepeats(next.edges, page.edges),
+          total: page.nodes.length > 0 ? page.totalNodeCount : read,
+        };
+      } while (read < Math.min(wanted, next.total));
+      setFound(next);
     } catch (err) {
       if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
       const msg = errMsg(err);
@@ -210,6 +247,15 @@ export function KnowledgeMap(props: {
     const typingPause = setTimeout(() => setSearched(searchText), TYPING_PAUSE_MS);
     return () => clearTimeout(typingPause);
   }, [searchText, searched]);
+
+  // The first ring is in the middle
+  const rings = ringsOf(nodes.length);
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    frame.scrollLeft = (frame.scrollWidth - frame.clientWidth) / 2;
+    frame.scrollTop = (frame.scrollHeight - frame.clientHeight) / 2;
+  }, [rings, showRawJson]);
 
   const svgUri = useMemo(
     () => (nodes.length > 0 ? buildKnowledgeSvgDataUri(nodes, edges, selectedId, palette) : ''),
@@ -258,13 +304,19 @@ export function KnowledgeMap(props: {
           ) : (
             <>
               {svgUri && (
-                <div className="gv-knowledge-svg-frame">
+                <div ref={frameRef} className="gv-knowledge-svg-frame" style={rings > 1 ? { maxHeight: '70vh' } : undefined}>
                   <img
                     src={svgUri}
                     alt={`Map of ${inAll} and ${edges.length} link${edges.length === 1 ? '' : 's'}`}
                     className="gv-knowledge-svg-img"
+                    style={rings > 1 ? { width: `max(100%, ${mapWidth(nodes.length)}px)`, maxWidth: 'none' } : undefined}
                   />
                 </div>
+              )}
+              {nodes.length < found.total && (
+                <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph(true)}>
+                  {loading ? 'Loading…' : `Show ${Math.min(RING_ENTRIES, found.total - nodes.length)} more`}
+                </button>
               )}
               <div className="gv-row-wrap" style={{ maxHeight: 140, overflowY: 'auto' }}>
                 {nodes.map((n) => (

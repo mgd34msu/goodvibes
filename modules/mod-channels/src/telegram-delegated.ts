@@ -130,15 +130,21 @@ export class DelegatedTelegramReviewQueue {
     this.db.query('DELETE FROM mod_channel_delegated_reviews WHERE channel_id = ?').run(channelId);
   }
 
-  /** The newest 100, of all channels or of one. */
-  list(state?: DelegatedReviewState, channelId?: string): DelegatedReviewRecord[] {
+  count(state?: DelegatedReviewState, channelId?: string): number {
+    return this.db.query<{ total: number }, [string | null, string | null]>(
+      'SELECT COUNT(*) AS total FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)',
+    ).get(state ?? null, channelId ?? null)?.total ?? 0;
+  }
+
+  /** The newest first, of all channels or of one. */
+  list(state?: DelegatedReviewState, channelId?: string, limit = 100, offset = 0): DelegatedReviewRecord[] {
     const rows = this.db.query<
       { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-      [string | null, string | null]
+      [string | null, string | null, number, number]
     >(
       `SELECT * FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)
-       ORDER BY created_at DESC LIMIT 100`,
-    ).all(state ?? null, channelId ?? null);
+       ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(state ?? null, channelId ?? null, limit, offset);
     return rows.map((r) => ({
       id: r.id,
       channelId: r.channel_id,

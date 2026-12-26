@@ -58,6 +58,7 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   if (kind === "never") held.at(-1).never.set(value, true);
   else if (kind === "later") held.at(-1).never.set(value, "later");
   else if (kind === "unread") held.at(-1).isUnread = true;
+  else if (kind === "settings") held.at(-1).copy = { path: value, never: new Map(), isCopy: true };
   else if (kind === "held") held.push({ path: value, never: new Map() });
   else if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
   else if (kind === "above") outer.push([value, ""]);
@@ -73,7 +74,6 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
     every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0) | (hasRight ? 1 << 16 : 0);
   }
   else if (kind === "set") env.set(value.slice(0, value.indexOf("=")), value.slice(value.indexOf("=") + 1));
-  else if (kind === "first") env.set("PATH", env.has("PATH") ? value + ":" + env.get("PATH") : value);
   else if (kind === "tmpdir") { for (const name of ["TMPDIR", "TEMP", "TMP"]) if (/^(\/tmp|\/private\/tmp|\/var\/tmp|)$/.test(env.get(name) ?? "")) env.set(name, value); }
   else rules.push([kind, value]);
 }
@@ -416,7 +416,21 @@ const placeIn = (folder, path) => {
   const dir = above === undefined ? null : openFolder(above);
   const s = dir ? stat(dir) : null;
   const f = s ? known.get(folderKey(s)) ?? adopt(readlink(dir), readlink(dir) + "/" + name) : undefined;
+  if (f?.copy && name === "config.lock") return { f: f.copy, name, dir: "/proc/self/fd/" + f.copy.open };
   return f ? { f, name, dir, closed: f.never.get(name) } : null;
+};
+// The settings of a repository are closed, but not which remote branch belongs to a branch, and Git keeps both in one file.
+// So the command changes a copy, as with bubblewrap, and GoodVibes saves from there what it may. Git makes a new file, which
+// then takes the place of the old one: that happens beside the copy. Once there is something in it, the command sees the copy.
+const copyOf = ({ copy }) => {
+  copy.isUsed = true;
+  seeAll();
+  return { f: copy, name: "config", dir: "/proc/self/fd/" + copy.open };
+};
+const settingsAt = (open, isChanged) => {
+  const real = readlink("/proc/self/fd/" + open) ?? "";
+  const f = real.endsWith("/config") ? folderAt.get(real.slice(0, -7)) : undefined;
+  return f?.copy && (isChanged || f.copy.isUsed) ? copyOf(f).dir + "/config" : null;
 };
 const placeOf = (folder, at) => { const path = textAt(at); return path === null ? null : placeIn(folder, path); };
 const allowed = (folder, at) => { const found = placeOf(folder, at); return found && !found.closed ? found : null; };
@@ -649,7 +663,11 @@ const openHere = (id, folder, at, flags) => {
   } else if (s.device) {
     path = terminal(open, s);
     if (!path) return;
-  } else if (!s.isFile || !placeOfOpen(open, Boolean(flags & 3))) return;
+  } else {
+    const copy = s.isFile ? settingsAt(open, flags & 3) : null;
+    if (!copy && (!s.isFile || !placeOfOpen(open, Boolean(flags & 3)))) return;
+    path = copy ?? path;
+  }
   const shown = call("openat", -100, path, flags & ~(n.nofollow | 0o100) | 0x80100, 0);
   if (shown < 0) return error;
   if (path.endsWith("/ptmx")) noteTerminal(path, shown);
@@ -684,7 +702,7 @@ const createFile = (id, folder, at, flags, mode) => {
   }
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
     const found = placeOf(folder, at);
-    if (!found) break;
+    if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
     if (found.closed) return;
     const path = found.dir + "/" + found.name;
     if (flags & 0o200 ? isThere(found) : lstat(path)) {
@@ -819,6 +837,7 @@ const remove = (folder, at, flags) => {
 
 const move = (folder, at, toFolder, toAt, flags) => {
   let [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
+  if (to?.closed && to.f.copy && to.name === "config" && !flags) to = copyOf(to.f);
   if (from?.closed || to?.closed || !from && !to) return;
   if (!from || !to) {
     // The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
@@ -836,7 +855,8 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (isItsTo === false) tellTaken(to.f, to.name);
   if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
-  if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
+  if (to.f.isCopy && !lstat(path)?.isFile) return;
+  if (to.f.own &&!claim(to.f, to.name, idOf(path)?.id)) return 5;
   if (from.f.own && flags & 2 && isItsTo && !claim(from.f, from.name, idOf(pathTo)?.id)) return 5;
   const aside = isItsTo && !flags ? putAside(pathTo) : null;
   const result = after(renameWith(path, pathTo, flags), aside);
@@ -864,7 +884,24 @@ const actMore = (number, given, how) => {
     case n.execve: return startProgram(here, given[0], 0);
     case n.execveat: return startProgram(given[0], given[1], how(4));
     case n.truncate: return shorten(given[0], given[1]);
+    case n.fchmodat: return changeMode(given[0], given[1], how(2), 0);
+    case n.fchmodat2: return changeMode(given[0], given[1], how(2), how(3));
+    case n.chmod: return changeMode(here, given[0], how(1), 0);
   }
+};
+// Landlock has no rights for this. So it is done here, where the command may write.
+const changeMode = (folder, at, mode, flags) => {
+  const text = textAt(at);
+  if (text === null) return;
+  const found = /(?:^|\/)config\.lock$/.test(text) ? placeIn(folder, text) : null;
+  let path = found?.f.isCopy ? found.dir + "/" + found.name : null;
+  if (!path) {
+    const open = refer(folder, at, flags & 0x100 ? n.nofollow : 0, text);
+    path = "/proc/self/fd/" + open;
+    if (open < 0 || stat(path)?.device) return;
+    if (!mayUse(readlink(path) ?? "", true)) return 13;
+  }
+  return does("chmod", path, mode & 0o7777) ? 0 : error;
 };
 
 const makeLink = (folder, at, toFolder, toAt, flags) => {
@@ -991,11 +1028,12 @@ const hasName = (name) => {
   return Array.from(ofSession.matchAll(new RegExp("^(\\d+) " + Buffer.from(name, "latin1").toString("hex") + "$", "mg")))
     .some(([, number]) => all.includes(" " + number + " " + name.replaceAll("\0", "@") + "\n"));
 };
-// Whether the command has all rights to what is at this path, or may read it.
-const mayUse = (path) => {
+// Whether the command has all rights to what is at this path, or, without isChanged, may read it.
+const mayUse = (path, isChanged) => {
   for (let cut; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
     const [above, name, s] = [path.slice(0, cut), path.slice(cut + 1), stat(path)];
-    if (s && onList(s)) return true;
+    const kind = s ? onList(s) : undefined;
+    if (kind) return !isChanged || kind === "rw";
     const f = folderAt.get(above);
     if (!f) continue;
     if (f.never.has(name)) return false;
@@ -1069,7 +1107,10 @@ const hasSignal = (who) => {
     call("prlimit64", 0, 7, 0, most);
     most[0] = most[1];
     call("prlimit64", 0, 7, most, 0);
-    for (const f of held) lookAfter(openExactly(f.path), f);
+    for (const f of held) {
+      lookAfter(openExactly(f.path), f);
+      if (f.copy && (f.copy.open = openExactly(f.copy.path)) < 0) f.copy = undefined;
+    }
     for (const [path, instead] of outer) { const s = stat(path); if (s) folders.set(folderKey(s), instead); }
     // Where nothing is looked after, a path needs no second look.
     const seen = [...held.map(({ path }) => path), ...outer.map(([path]) => path)];
@@ -1081,6 +1122,13 @@ const hasSignal = (who) => {
   call("close", said);
 }
 let poll = Buffer.alloc(40);
+// From now on, every file that is opened is looked at.
+const seeAll = () => {
+  if (hasNew) return;
+  hasNew = true;
+  poll.writeInt32LE(-1, 32);
+  call("close", changes);
+};
 [call("pidfd_open", command, 0), listener, above, goodvibes, hasNew ? -1 : changes].forEach((number, i) => { poll.writeInt32LE(number, 8 * i); poll.writeInt16LE(1, 8 * i + 4); });
 // Bun's other threads take the signal that a process has ended, so it is looked for ended ones twice a second.
 const wait = new BigInt64Array([0n, 500_000_000n]);
@@ -1092,7 +1140,7 @@ for (;;) {
   const count = call("ppoll", poll, 5 + waiting.length, wait, 0, 0);
   if (waiting.length) goOn();
   const [ended, asks, gone, isLeft, tells] = count > 0 ? [6, 14, 22, 30, 38].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0];
-  if (tells && !hasNew && (hasNew = somethingNew())) { poll.writeInt32LE(-1, 32); call("close", changes); }
+  if (tells && !hasNew && somethingNew()) seeAll();
   if (asks & 1) { answer(); for (const one of opened) call("close", one); opened = []; }
   else if (asks) poll.writeInt32LE(-1, 8);
   if (gone) {

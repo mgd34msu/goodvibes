@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, copyFileSync, linkSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { copyFile, link, mkdir, open, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { assertNotSymlinkOrDir, isPrivateStateDir } from './private-state-file.ts';
+import { assertNotSymlinkOrDir, isPrivateStateDir, putAsideName, type PrivateJson } from './private-state-file.ts';
 
 /** One thing done on the disk. */
 export interface Step {
@@ -133,11 +133,15 @@ export function* privateTextAside(path: string, text: string, label: string): St
   }
 }
 
-/** Writes a file that only its owner can read. Until all of it is there, the one before stays. */
-export function* privateFile(path: string, text: string, label: string): Steps {
+/**
+ * Writes a file that only its owner can read. Until all of it is there, the one before stays. `before` is what was read from
+ * that one: when it can't be read, it is kept beside the new one.
+ */
+export function* privateFile(path: string, text: string, label: string, before: PrivateJson<unknown> = {}): Steps {
   assertNotSymlinkOrDir(path, label);
   const unfinished = yield* privateTextAside(path, text, label);
   try {
+    if (before.problem !== undefined) yield giveName(path, putAsideName(path));
     yield giveName(unfinished, path);
   } catch (err) {
     yield* remove(unfinished);

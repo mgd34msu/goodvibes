@@ -283,6 +283,8 @@ export function buildCompactionModal(input: {
 // ---------------------------------------------------------------------------
 
 interface ShortcutRow {
+  /** Something is wrong with the user's own keys. It goes over all columns. */
+  readonly problem?: string | undefined;
   readonly title?: string | undefined;
   /** The name of the keys, never cut. */
   readonly key?: string | undefined;
@@ -334,10 +336,15 @@ function layOutShortcuts(cols: number, rows: number, keybindings: KeybindingsMan
   const right = [sections[1]!, sections[3]!];
   const rightX = widthOf(left) + SHORTCUT_COLUMN_GAP;
   const width = rightX + widthOf(right) + 2 * MODAL_PAD_X;
-  if (width > cols - 2) return { window, columns: [column(sections, 0, innerWidth)] };
+  const isWider = width > innerWidth + 2 * MODAL_PAD_X;
+  const columns = width > cols - 2
+    ? [column(sections, 0, innerWidth)]
+    : [column(left, 0, widthOf(left)), column(right, rightX, widthOf(right))];
+  const problems = (keybindings?.problems() ?? []).flatMap((problem) => wrapLines(sanitizeModalInput(problem), innerWidth));
+  const above: readonly ShortcutRow[] = problems.length > 0 ? [...problems.map((problem) => ({ problem })), {}] : [];
   return {
-    window: width > innerWidth + 2 * MODAL_PAD_X ? { ...window, width } : window,
-    columns: [column(left, 0, widthOf(left)), column(right, rightX, widthOf(right))],
+    window: columns.length > 1 && isWider ? { ...window, width } : window,
+    columns: columns.map((each, i) => ({ ...each, rows: [...(i === 0 ? above : above.map(() => ({}))), ...each.rows] })),
   };
 }
 
@@ -390,9 +397,10 @@ export function buildShortcutsHelpModal(input: {
 
   for (const column of columns) {
     const x = frame.l + column.x;
-    column.rows.slice(offset, offset + visibleRows).forEach(({ title, key, desc }, i) => {
+    column.rows.slice(offset, offset + visibleRows).forEach(({ problem, title, key, desc }, i) => {
       const y = frame.top + i;
       if (y > frame.bottom) return;
+      if (problem !== undefined) frame.canvas.put(x, y, problem, { fg: tokens.error, bold: true });
       if (title !== undefined) {
         frame.canvas.gradFg(x, y, '✦', tokens.brand, tokens.brandEnd);
         frame.canvas.put(x + 2, y, clipText(title.toLowerCase(), innerW - column.x - 2), { fg: tokens.accent, bold: true });

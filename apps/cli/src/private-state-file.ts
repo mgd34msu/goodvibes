@@ -54,29 +54,22 @@ export function assertNotSymlinkOrDir(filePath: string, label?: string): void {
  */
 export function readRegularPrivateFile(filePath: string): string | null {
   try {
-    const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile()) {
-      return null;
-    }
+    return textOf(filePath) ?? null;
   } catch {
     return null;
   }
+}
 
-  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-  let fd: number;
+/** `undefined` when there is no such file. Throws when it can't be read. */
+function textOf(filePath: string): string | undefined {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (!st) return undefined;
+  if (st.isSymbolicLink()) throw new Error('it is only a link to another file');
+  if (!st.isFile()) throw new Error('it is not a file');
+  const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
-    fd = openSync(filePath, openFlags);
-  } catch {
-    return null;
-  }
-
-  try {
-    if (!fstatSync(fd).isFile()) {
-      return null;
-    }
+    if (!fstatSync(fd).isFile()) throw new Error('it is not a file');
     return readFileSync(fd, 'utf8');
-  } catch {
-    return null;
   } finally {
     try {
       closeSync(fd);
@@ -84,6 +77,37 @@ export function readRegularPrivateFile(filePath: string): string | null {
       // ignore close errors
     }
   }
+}
+
+export interface PrivateJson<T> {
+  /** Not there when there is no such file either. */
+  readonly value?: T | undefined;
+  /** Why it can't be read. */
+  readonly problem?: string | undefined;
+}
+
+/** What a private JSON file holds. `take` gives nothing for what was not written by GoodVibes. */
+export function readPrivateJson<T>(filePath: string, take: (value: unknown) => T | undefined): PrivateJson<T> {
+  try {
+    const text = textOf(filePath);
+    if (text === undefined) return {};
+    const value = take(JSON.parse(text));
+    return value === undefined ? { problem: 'it is not in the form that GoodVibes writes' } : { value };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { problem: err instanceof SyntaxError ? `it is not valid JSON (${reason})` : reason };
+  }
+}
+
+/** The name under which a file that can't be read is kept when a new one takes its place. A backup holds it too. */
+export const putAsideName = (filePath: string): string => `${filePath}.corrupt.${Date.now()}`;
+
+/** What is said where the contents of such a file should be, when it can't be read. `take` as in `readPrivateJson`. */
+export function whyNotReadable(filePath: string, take: (value: unknown) => unknown): string | undefined {
+  const { problem } = readPrivateJson(filePath, take);
+  if (problem === undefined) return undefined;
+  const isFile = lstatSync(filePath, { throwIfNoEntry: false })?.isFile() ?? false;
+  return `${filePath} can't be read: ${problem}.${isFile ? ' What is saved next begins a new file, and this one is kept beside it.' : ''}`;
 }
 
 const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
@@ -120,4 +144,11 @@ export function writePrivateTextAtomic(filePath: string, content: string, label:
  */
 export function writePrivateJsonAtomic(filePath: string, serialized: string, label: string): void {
   writePrivateTextAtomic(filePath, serialized, label);
+}
+
+/** The same for a file that others may have changed by hand: what can't be read of it isn't lost. `take` as in `readPrivateJson`. */
+export function replacePrivateJson(filePath: string, serialized: string, label: string, take: (value: unknown) => unknown): void {
+  assertNotSymlinkOrDir(filePath, label);
+  if (readPrivateJson(filePath, take).problem !== undefined) renameSync(filePath, putAsideName(filePath));
+  writePrivateJsonAtomic(filePath, serialized, label);
 }

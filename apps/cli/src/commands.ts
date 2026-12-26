@@ -69,6 +69,7 @@ import {
   CliMultiHostController,
   formatCliHostList,
   loadSavedHostProfiles,
+  savedHostsProblem,
   type CliHostsListResult,
   type CliHostSwitchResult,
   type SavedHostProfile,
@@ -2372,6 +2373,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('hosts');
             return;
           }
+          const problem = ctx.dataDir === undefined ? undefined : savedHostsProblem(ctx.dataDir);
+          if (problem !== undefined) ctx.write(`${sanitizeDisplayText(problem)}\n`);
           if (ctx.listHosts) {
             const listRes = await ctx.listHosts();
             ctx.write(formatCliHostList(listRes));

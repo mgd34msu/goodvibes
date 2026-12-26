@@ -10,12 +10,12 @@ import {
   type ProjectResolver,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import { doAtOnce, doInSteps, Pace } from '@goodvibes/sandbox';
 import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
 import { MOD_TRIGGERS_MIGRATIONS } from './migrations.ts';
 import {
-  extractValue, matchesCondition, MAX_TRIGGER_PAYLOAD_CHARS, numericOf,
-  payloadForExtraction, storedObservation, toObservation, validateExtractorSpec,
-  type ExtractorSpec, type TriggerObservation, type TriggerRuleOperator, type TriggerValue,
+  EventPayload, extracting, matchesCondition, numericOf, storedObservation, toObservation, validateExtractorSpec,
+  type ExtractorSpec, type TriggerObservation, type TriggerRuleOperator,
 } from './extract.ts';
 import {
   createActionGrant,
@@ -27,6 +27,7 @@ import {
   type TriggerApprovedAction,
 } from './grants.ts';
 import {
+  shownLine,
   StreamLineProcessor,
   type StreamLineEvent,
   type StreamProcessorStats,
@@ -76,6 +77,19 @@ export interface TriggerEvaluationOutcome {
   readonly observation: TriggerObservation;
   readonly firingId: string;
   readonly grantResult?: GrantExecutionResult | undefined;
+}
+
+interface StreamOptions {
+  readonly now?: number | undefined;
+  readonly originSessionId?: string | undefined;
+  readonly executeGrants?: boolean | undefined;
+}
+
+interface StreamAnswer {
+  readonly events: readonly StreamLineEvent[];
+  readonly fired: readonly TriggerRule[];
+  readonly outcomes: readonly TriggerEvaluationOutcome[];
+  readonly stats: StreamProcessorStats;
 }
 
 export interface TriggerOriginSessionRecord {
@@ -205,6 +219,10 @@ export class TriggerEngine {
   private readonly maxConcurrentTriggerRuns: number;
   private readonly originSessionTtlMs: number;
   private activeTriggerRuns = 0;
+  /** The event that came last, once it was compared. */
+  private lastEvent: Promise<unknown> = Promise.resolve();
+  /** Thousands may come at the same moment, as from a watched folder. */
+  private readonly pace = new Pace();
   private disposed = false;
   /** Called when a trigger or a command for triggers comes, changes or goes. */
   onListChanged: (() => void) | undefined;
@@ -791,41 +809,44 @@ export class TriggerEngine {
     );
   }
 
-  private evaluateInternal(
+  /**
+   * The rules that are for an event of this type. Without `executeGrants` those with a grant are left alone, so that
+   * neither their cooldown nor their `maxPerHour` is used up and no firing is noted for something that isn't run.
+   */
+  private rulesFor(eventType: string, executeGrants: boolean): TriggerRule[] {
+    return this.listRaw().filter((rule) => rule.enabled
+      && (executeGrants || !rule.grantId)
+      && (rule.eventType === '*' || rule.eventType === eventType.trim() || rule.eventType === eventType));
+  }
+
+  /** What each rule finds in an event, by the id of the rule. */
+  private *readEvent(rules: readonly TriggerRule[], payloadText: string, now: number): Generator<void, ReadonlyMap<string, TriggerObservation>> {
+    const event = new EventPayload(payloadText);
+    const found = new Map<string, TriggerObservation>();
+    for (const { id, extractor } of rules) {
+      try {
+        found.set(id, !extractor || extractor.kind === 'raw' ? event.observation(now) : toObservation(yield* extracting(event, extractor), now));
+      } catch {
+        // There is nothing in it that this rule could look at
+      }
+      yield;
+    }
+    return found;
+  }
+
+  /** Compares what the rules have found with what they wait for. */
+  private compareEvent(
     eventType: string,
-    payloadText: string,
+    found: ReadonlyMap<string, TriggerObservation>,
     now: number,
     executeGrants: boolean,
-  ): Array<{
-    readonly rule: TriggerRule;
-    readonly observation: TriggerObservation;
-    readonly firingId: string;
-  }> {
-    if (this.disposed) return [];
+  ): TriggerEvaluationOutcome[] {
     const trimmedEventType = eventType.trim();
     const runAtomic = this.db.transaction(() => {
-      const matches: Array<{
-        readonly rule: TriggerRule;
-        readonly observation: TriggerObservation;
-        readonly firingId: string;
-      }> = [];
-      let payload: string | undefined;
-      for (const rule of this.listRaw()) {
-        if (!rule.enabled) continue;
-        // When evaluating without grant execution (e.g. `executeGrants: false`/omitted),
-        // skip grant-backed rules completely so we never consume their cooldown, maxPerHour,
-        // or last_observation_json or log false `'fired'` rows without executing the grant.
-        if (!executeGrants && rule.grantId) continue;
-        if (rule.eventType !== '*' && rule.eventType !== trimmedEventType && rule.eventType !== eventType) continue;
-
-        payload ??= payloadForExtraction(payloadText);
-        let extracted: TriggerValue;
-        try {
-          extracted = extractValue(payload, rule.extractor);
-        } catch {
-          continue;
-        }
-        const observation = toObservation(extracted, now);
+      const matches: TriggerEvaluationOutcome[] = [];
+      for (const rule of this.rulesFor(eventType, executeGrants)) {
+        const observation = found.get(rule.id);
+        if (!observation) continue;
         const stored = storedObservation(observation);
 
         const matched = matchesCondition({
@@ -868,16 +889,43 @@ export class TriggerEngine {
     return runAtomic.immediate();
   }
 
+  /** Reads and compares one event after the other, as they came. A long one is read in steps. */
+  private evaluateInTurn(eventType: string, payloadText: string, now: number, executeGrants: boolean): Promise<TriggerEvaluationOutcome[]> {
+    const turn = this.lastEvent.then(async () => {
+      if (this.disposed) return [];
+      const rules = this.rulesFor(eventType, executeGrants);
+      if (rules.length === 0) return [];
+      const found = await doInSteps(this.readEvent(rules, payloadText, now));
+      return this.disposed ? [] : this.compareEvent(eventType, found, now, executeGrants);
+    });
+    this.lastEvent = turn.catch(() => {}).then(() => {
+      if (this.pace.isDue()) return this.pace.rest();
+    });
+    return turn;
+  }
+
+  /** What an event sets off, without running anything. */
+  async evaluateInSteps(
+    eventType: string,
+    payloadText: string,
+    now = Date.now(),
+    originSessionId?: string,
+  ): Promise<TriggerEvaluationOutcome[]> {
+    if (this.disposed || (originSessionId && this.isTriggerOriginSession(originSessionId, now))) return [];
+    return this.evaluateInTurn(eventType, payloadText, now, false);
+  }
+
+  /** The same without letting anything else go on. */
   evaluateDetailed(
     eventType: string,
     payloadText: string,
     now = Date.now(),
     originSessionId?: string,
   ): TriggerEvaluationOutcome[] {
-    if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
-      return [];
-    }
-    return this.evaluateInternal(eventType, payloadText, now, false);
+    if (this.disposed || (originSessionId && this.isTriggerOriginSession(originSessionId, now))) return [];
+    const rules = this.rulesFor(eventType, false);
+    if (rules.length === 0) return [];
+    return this.compareEvent(eventType, doAtOnce(this.readEvent(rules, payloadText, now)), now, false);
   }
 
   evaluate(
@@ -901,7 +949,11 @@ export class TriggerEngine {
     if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
       return [];
     }
-    const matched = this.evaluateInternal(eventType, payloadText, now, true);
+    return this.executeGrants(await this.evaluateInTurn(eventType, payloadText, now, true), eventFolder);
+  }
+
+  /** Runs the commands of those that have one. */
+  private async executeGrants(matched: readonly TriggerEvaluationOutcome[], eventFolder?: string): Promise<TriggerEvaluationOutcome[]> {
     const outcomes: TriggerEvaluationOutcome[] = [];
     for (const m of matched) {
       if (this.disposed) break;
@@ -1005,94 +1057,37 @@ export class TriggerEngine {
     return { id, eventType: proc.eventType };
   }
 
-  pushStreamChunk(id: string, chunk: string, now = Date.now(), originSessionId?: string): {
-    readonly events: readonly StreamLineEvent[];
-    readonly fired: readonly TriggerRule[];
-    readonly outcomes: readonly TriggerEvaluationOutcome[];
-    readonly stats: StreamProcessorStats;
-  } {
-    if (this.disposed) {
-      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
-    }
-    const proc = this.streamWatchers.get(id);
-    if (!proc) throw new Error(`Stream watcher not found: ${id}`);
-    if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
-      return { events: [], fired: [], outcomes: [], stats: proc.stats() };
-    }
-    const events = proc.push(chunk, now);
-    const outcomes: TriggerEvaluationOutcome[] = [];
-    for (const ev of events) {
-      outcomes.push(...this.evaluateDetailed(ev.eventType, ev.line, ev.at, originSessionId));
-    }
-    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
+  /** Takes the next piece of a stream, and compares the lines that end in it. */
+  pushStreamChunk(id: string, chunk: string, { now = Date.now(), ...options }: StreamOptions = {}): Promise<StreamAnswer> {
+    return this.readStream(id, (proc) => doInSteps(proc.pushSteps(chunk, now)), { now, ...options });
   }
 
-  async pushStreamChunkAndExecute(id: string, chunk: string, now = Date.now(), originSessionId?: string): Promise<{
-    readonly events: readonly StreamLineEvent[];
-    readonly fired: readonly TriggerRule[];
-    readonly outcomes: readonly TriggerEvaluationOutcome[];
-    readonly stats: StreamProcessorStats;
-  }> {
-    if (this.disposed) {
-      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
-    }
-    const proc = this.streamWatchers.get(id);
-    if (!proc) throw new Error(`Stream watcher not found: ${id}`);
-    if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
-      return { events: [], fired: [], outcomes: [], stats: proc.stats() };
-    }
-    const events = proc.push(chunk, now);
-    const outcomes: TriggerEvaluationOutcome[] = [];
-    for (const ev of events) {
-      if (this.disposed) break;
-      outcomes.push(...(await this.evaluateAndExecute(ev.eventType, ev.line, ev.at, originSessionId)));
-    }
-    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
+  /** Compares what a stream has left, with `finish` also a line that has no end. */
+  flushStreamWatcher(id: string, finish = false, { now = Date.now(), ...options }: StreamOptions = {}): Promise<StreamAnswer> {
+    return this.readStream(id, (proc) => (finish ? doInSteps(proc.finishSteps(now)) : proc.flush()), { now, ...options });
   }
 
-  flushStreamWatcher(id: string, finish = false, now = Date.now(), originSessionId?: string): {
-    readonly events: readonly StreamLineEvent[];
-    readonly fired: readonly TriggerRule[];
-    readonly outcomes: readonly TriggerEvaluationOutcome[];
-    readonly stats: StreamProcessorStats;
-  } {
-    if (this.disposed) {
-      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
-    }
+  private async readStream(
+    id: string,
+    read: (proc: StreamLineProcessor) => Promise<StreamLineEvent[]> | StreamLineEvent[],
+    { now, originSessionId, executeGrants = false }: StreamOptions & { readonly now: number },
+  ): Promise<StreamAnswer> {
+    if (this.disposed) return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
     const proc = this.streamWatchers.get(id);
     if (!proc) throw new Error(`Stream watcher not found: ${id}`);
     if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
       return { events: [], fired: [], outcomes: [], stats: proc.stats() };
     }
-    const events = finish ? proc.finish(now) : proc.flush();
-    const outcomes: TriggerEvaluationOutcome[] = [];
-    for (const ev of events) {
-      outcomes.push(...this.evaluateDetailed(ev.eventType, ev.line, ev.at, originSessionId));
-    }
-    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
-  }
-
-  async flushStreamWatcherAndExecute(id: string, finish = false, now = Date.now(), originSessionId?: string): Promise<{
-    readonly events: readonly StreamLineEvent[];
-    readonly fired: readonly TriggerRule[];
-    readonly outcomes: readonly TriggerEvaluationOutcome[];
-    readonly stats: StreamProcessorStats;
-  }> {
-    if (this.disposed) {
-      return { events: [], fired: [], outcomes: [], stats: EMPTY_STREAM_STATS };
-    }
-    const proc = this.streamWatchers.get(id);
-    if (!proc) throw new Error(`Stream watcher not found: ${id}`);
-    if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
-      return { events: [], fired: [], outcomes: [], stats: proc.stats() };
-    }
-    const events = finish ? proc.finish(now) : proc.flush();
-    const outcomes: TriggerEvaluationOutcome[] = [];
-    for (const ev of events) {
-      if (this.disposed) break;
-      outcomes.push(...(await this.evaluateAndExecute(ev.eventType, ev.line, ev.at, originSessionId)));
-    }
-    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats: proc.stats() };
+    const turn = proc.lastPiece.then(async () => {
+      const events = await read(proc);
+      const matched: TriggerEvaluationOutcome[] = [];
+      for (const { eventType, line, at } of events) matched.push(...await this.evaluateInTurn(eventType, line, at, executeGrants));
+      return { events: events.map(shownLine), matched, stats: proc.stats() };
+    });
+    proc.lastPiece = turn.catch(() => {});
+    const { events, matched, stats } = await turn;
+    const outcomes = executeGrants ? await this.executeGrants(matched) : matched;
+    return { events, fired: outcomes.map((o) => o.rule), outcomes, stats };
   }
 
   removeStreamWatcher(id: string): boolean {
@@ -1333,18 +1328,15 @@ export function createTriggersModule(
         description: 'Evaluate an event against active trigger rules and optionally execute pinned action grants',
         inputSchema: z.object({
           eventType: z.string().min(1),
-          payloadText: z.string().max(MAX_TRIGGER_PAYLOAD_CHARS),
+          payloadText: z.string(),
           executeGrants: z.boolean().optional(),
           originSessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           const eng = assertActive();
-          if (p.executeGrants) {
-            const outcomes = await eng.evaluateAndExecute(p.eventType, p.payloadText, Date.now(), p.originSessionId);
-            await dispatchPromptOutcomes(eng, outcomes, gen);
-            return { fired: outcomes.map((o) => o.rule), outcomes };
-          }
-          const outcomes = eng.evaluateDetailed(p.eventType, p.payloadText, Date.now(), p.originSessionId);
+          const outcomes = await (p.executeGrants
+            ? eng.evaluateAndExecute(p.eventType, p.payloadText, Date.now(), p.originSessionId)
+            : eng.evaluateInSteps(p.eventType, p.payloadText, Date.now(), p.originSessionId));
           await dispatchPromptOutcomes(eng, outcomes, gen);
           return { fired: outcomes.map((o) => o.rule), outcomes };
         },
@@ -1425,18 +1417,13 @@ export function createTriggersModule(
         description: 'Push a text chunk into a stream watcher and evaluate matching triggers',
         inputSchema: z.object({
           id: z.string().min(1),
-          chunk: z.string().max(1_048_576),
+          chunk: z.string(),
           executeGrants: z.boolean().optional(),
           originSessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => {
+        handler: async ({ id, chunk, ...options }) => {
           const eng = assertActive();
-          if (p.executeGrants) {
-            const res = await eng.pushStreamChunkAndExecute(p.id, p.chunk, Date.now(), p.originSessionId);
-            await dispatchPromptOutcomes(eng, res.outcomes, gen);
-            return res;
-          }
-          const res = eng.pushStreamChunk(p.id, p.chunk, Date.now(), p.originSessionId);
+          const res = await eng.pushStreamChunk(id, chunk, options);
           await dispatchPromptOutcomes(eng, res.outcomes, gen);
           return res;
         },
@@ -1451,14 +1438,9 @@ export function createTriggersModule(
           executeGrants: z.boolean().optional(),
           originSessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => {
+        handler: async ({ id, finish, ...options }) => {
           const eng = assertActive();
-          if (p.executeGrants) {
-            const res = await eng.flushStreamWatcherAndExecute(p.id, p.finish ?? false, Date.now(), p.originSessionId);
-            await dispatchPromptOutcomes(eng, res.outcomes, gen);
-            return res;
-          }
-          const res = eng.flushStreamWatcher(p.id, p.finish ?? false, Date.now(), p.originSessionId);
+          const res = await eng.flushStreamWatcher(id, finish, options);
           await dispatchPromptOutcomes(eng, res.outcomes, gen);
           return res;
         },

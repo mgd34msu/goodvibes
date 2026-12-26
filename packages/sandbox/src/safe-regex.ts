@@ -6,11 +6,15 @@
  * across untrusted user-supplied patterns in triggers, stream watchers, and workflows.
  */
 
+import { doAtOnce } from './pace.ts';
+
 const MAX_PATTERN_LENGTH = 256;
 const MAX_GROUP_DEPTH = 24;
 const MAX_CAPTURE_GROUPS = 20;
 const MAX_NFA_STATES = 512;
 export const DEFAULT_SAFE_REGEX_MAX_INPUT_CHARS = 50_000;
+/** Also with as many states as a pattern can have, going through so many characters takes only a few milliseconds. */
+const CHARS_PER_STEP = 1_024;
 
 type CharMatcher = (code: number) => boolean;
 
@@ -572,7 +576,12 @@ export class SafeRegex {
   }
 
   /** Fast O(N * S) boolean match without allocating capture arrays. */
-  test(rawInput: string): boolean {
+  test(input: string): boolean {
+    return doAtOnce(this.testSteps(input));
+  }
+
+  /** The same in steps, for a long text. */
+  *testSteps(rawInput: string): Generator<void, boolean> {
     const input = this.boundInput(rawInput);
     const prog = this.prog;
     const nStates = prog.length;
@@ -606,6 +615,7 @@ export class SafeRegex {
     };
 
     for (let pos = 0; pos <= input.length; pos += 1) {
+      if (pos % CHARS_PER_STEP === CHARS_PER_STEP - 1) yield;
       gen += 1;
       // Spawn new unanchored thread at current position
       addState(current, 0, pos, gen);
@@ -639,7 +649,12 @@ export class SafeRegex {
    * returning `{ match, index, endIndex, groups }` (where `groups` are capture groups 1..N) or `null`.
    * Evaluates anchors (`^`, `$`) and word boundaries (`\b`, `\B`) against the full input string.
    */
-  execWithIndex(rawInput: string, fromIndex = 0): SafeRegexMatch | null {
+  execWithIndex(input: string, fromIndex = 0): SafeRegexMatch | null {
+    return doAtOnce(this.execSteps(input, fromIndex));
+  }
+
+  /** The same in steps, for a long text. */
+  *execSteps(rawInput: string, fromIndex = 0): Generator<void, SafeRegexMatch | null> {
     const input = this.boundInput(rawInput);
     const startPos = Math.max(0, Math.floor(fromIndex));
     if (startPos > input.length) return null;
@@ -682,6 +697,7 @@ export class SafeRegex {
     const emptySlots = new Int32Array(slotCount).fill(-1);
 
     for (let pos = startPos; pos <= input.length; pos += 1) {
+      if (pos % CHARS_PER_STEP === CHARS_PER_STEP - 1) yield;
       gen += 1;
       // Only spawn new unanchored starting threads if we have not found a match yet (leftmost-first!)
       if (bestSaved === null) {

@@ -28,6 +28,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
 /** The modules end the programs and connections they have; each of those has a time of its own to go. */
@@ -49,6 +50,8 @@ export interface DaemonCleanupRefs {
   idleMaintenanceTimer: ReturnType<typeof setInterval> | null;
   calibrationWatcher: FSWatcher | null;
   server: ReturnType<typeof Bun.serve<WsData>> | null;
+  /** Answers at the address until `server` does. */
+  startNotice: StartNotice | null;
   mcpClients: Map<string, McpClientEntry> | null;
   disposeMcpReconnectTimers: (() => Promise<void>) | null;
   universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler> | null;
@@ -82,6 +85,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     idleMaintenanceTimer: null,
     calibrationWatcher: null,
     server: null,
+    startNotice: null,
     mcpClients: null,
     disposeMcpReconnectTimers: null,
     universalHttpMcp: null,
@@ -351,6 +355,7 @@ export async function cleanupFailedStartup(deps: {
 }): Promise<void> {
   const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows, clockNow } = deps;
   live.daemonStopped = true;
+  await cleanupRefs.startNotice?.stop();
   try { cleanupRefs.server?.stop(true); cleanupRefs.server = null; } catch { /* ignore */ }
   try { daemonShutdownAbort.abort(); } catch { /* ignore */ }
   try {

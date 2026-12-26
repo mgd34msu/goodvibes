@@ -7,6 +7,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./in-thread": {
+      "types": "./src/in-thread.ts",
+      "default": "./src/in-thread.ts"
+    },
     "./program-end": {
       "types": "./src/program-end.ts",
       "default": "./src/program-end.ts"

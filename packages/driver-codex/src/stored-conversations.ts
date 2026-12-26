@@ -11,7 +11,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { Pace } from '@goodvibes/sandbox';
+import { Pace, TooLargeError } from '@goodvibes/sandbox';
 import { CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { REPORT_BEGINNING } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
@@ -74,13 +74,12 @@ export class CodexStoredConversations implements StoredConversations {
   /** Oldest first. In parts, where Codex gives them: a long thread is too much for one answer. */
   private async *turns(threadId: string): AsyncGenerator<Fields> {
     let cursor: string | undefined;
+    const size = { atOnce: TURNS_AT_ONCE };
     let itemsByTurn: ReadonlyMap<string, readonly unknown[]> | undefined;
     do {
       let page: Fields | undefined;
       try {
-        page = await this.ask('thread/turns/list', {
-          threadId, limit: TURNS_AT_ONCE, sortDirection: 'asc', itemsView: 'full', ...(cursor ? { cursor } : {}),
-        });
+        page = await this.page('thread/turns/list', { threadId, itemsView: 'full', ...(cursor ? { cursor } : {}) }, size);
       } catch (err) {
         if (cursor || !isUnknownRequest(err)) throw err;
         const whole = await this.ask('thread/read', { threadId, includeTurns: true });
@@ -99,11 +98,10 @@ export class CodexStoredConversations implements StoredConversations {
 
   private async itemsByTurn(threadId: string): Promise<ReadonlyMap<string, readonly unknown[]>> {
     const byTurn = new Map<string, unknown[]>();
+    const size = { atOnce: ITEMS_AT_ONCE };
     let cursor: string | undefined;
     do {
-      const page = await this.ask('thread/items/list', {
-        threadId, limit: ITEMS_AT_ONCE, sortDirection: 'asc', ...(cursor ? { cursor } : {}),
-      });
+      const page = await this.page('thread/items/list', { threadId, ...(cursor ? { cursor } : {}) }, size);
       for (const { turnId, item } of records(page?.['data'])) {
         const items = byTurn.get(String(turnId)) ?? [];
         items.push(item);
@@ -113,6 +111,18 @@ export class CodexStoredConversations implements StoredConversations {
       cursor = next === cursor ? undefined : next;
     } while (cursor);
     return byTurn;
+  }
+
+  /** Asks for fewer at once, from then on, when they are too large together. */
+  private async page(method: string, params: Fields, size: { atOnce: number }): Promise<Fields | undefined> {
+    while (true) {
+      try {
+        return await this.ask(method, { ...params, limit: size.atOnce, sortDirection: 'asc' });
+      } catch (err) {
+        if (!(err instanceof TooLargeError) || size.atOnce === 1) throw err;
+        size.atOnce = Math.ceil(size.atOnce / 4);
+      }
+    }
   }
 
   private async ask(method: string, params: Fields): Promise<Fields | undefined> {

@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections, loadDecisionModel } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -61,7 +61,8 @@ import {
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
-import { failureText } from '../waiting-note.ts';
+import type { CommandView } from '../typed-command.ts';
+import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
@@ -70,6 +71,8 @@ import { followHooks } from './hook-screen.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
+import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
+import type { EnteredLine, LineKind } from './entered-lines.ts';
 import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
@@ -109,7 +112,8 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
-import { doneNotice, failedNotice } from './modals/notice.ts';
+import { answered, doneNotice, failedNotice } from './modals/notice.ts';
+import type { DecisionModelState } from './modals/settings.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
@@ -124,7 +128,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, NO_SIGN_IN_PROVIDER, readSignInProvider, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from './setting-switches.ts';
+import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -134,7 +138,9 @@ import {
   keepSessionView,
   restoreSessionView,
   setReplyDetails,
+  showEndedCommand,
   showNote,
+  showRunningCommand,
   dropArrivedDrafts,
   dropSentPrompt,
   showSentPrompt,
@@ -183,6 +189,9 @@ export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
 
 const AUTOMATIC_LANGUAGE = 'Automatic';
+
+/** How often what a running command writes is drawn at most. */
+const COMMAND_REFRESH_MS = 100;
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
@@ -259,14 +268,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const refreshAutonomyFallback = (): void => {
     const hostGen = tui.hostGen;
-    void tui.client.call<{ fallbackActive?: boolean }>('autonomy.get', {})
+    void tui.client.call<DecisionModelState>('autonomy.get', {})
       .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const next = Boolean(res?.fallbackActive);
-        if (next !== tui.autonomyFallbackActive) {
-          tui.autonomyFallbackActive = next;
-          renderNow();
-        }
+        tui.decisionModel = res ?? {};
+        renderNow();
       })
       .catch(() => {});
   };
@@ -303,7 +309,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.spinnerInterval = null;
     }
     // The line about what takes long counts the seconds
-    if (!tui.client.getState().waitingCalls || running || tui.closed) {
+    const isCounting = tui.client.getState().waitingCalls !== undefined || tui.typedCommands.has(tui.activeSessionId);
+    if (!isCounting || running || tui.closed) {
       clearInterval(waitingInterval);
       waitingInterval = undefined;
     } else if (!waitingInterval) {
@@ -741,9 +748,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       });
   };
 
+  /** Why the providers could not be loaded the last time. */
+  let providersProblem: string | undefined;
+
   const loadProvidersForModal = async (): Promise<ProviderModalEntry[]> => {
-    const [provRes, catRes, connections] = await Promise.all([
-      tui.client.call<{
+    const [listed, catRes, connections] = await Promise.all([
+      answered('The providers', tui.client.call<{
         providers: Array<{
           id: string;
           displayName?: string;
@@ -758,7 +768,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           isConnection?: boolean;
           defaultModels?: readonly string[];
         }>;
-      }>('providers.list', { waitForPlugins: false }).catch(() => ({ providers: [] })),
+      }>('providers.list', { waitForPlugins: false })),
       tui.client.call<RpcModelCatalogResponse>('models.catalog', { waitForPlugins: false }).catch(() => null),
       // A host of an older version has none, and through the relay they are not told.
       loadConnections((method, params) => tui.client.call(method, params)).catch(() => undefined),
@@ -780,7 +790,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modelCount: counts.get(connection.id.toLowerCase()) ?? 0,
       })),
     ];
-    const entries: ProviderModalEntry[] = provRes.providers.filter((p) => !hasConnections || !p.isConnection).map((p) => {
+    const entries: ProviderModalEntry[] = (listed.answer?.providers ?? []).filter((p) => !hasConnections || !p.isConnection).map((p) => {
       const subKind: SubscriptionAuthKind | undefined =
         p.id === 'openai-codex'
           ? 'openai-codex'
@@ -803,8 +813,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modelCount: counts.get(p.id.toLowerCase()) ?? defaultModels.length,
       };
     });
+    providersProblem = listed.problem;
     const screen = tui.activeWorkspaceModal;
-    if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
+    if (screen?.kind === 'providers') {
+      screen.problem = listed.problem;
+      // What is there stays when it can't be read again.
+      if (listed.problem) return screen.providers;
+      showProgramAccounts(tui, actions, screen);
+    }
     return [...own, ...entries, ...knownProgramAccounts(tui)];
   };
 
@@ -1025,6 +1041,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'import',
   ]);
 
+  /** Asks for what a screen shows, and keeps why one of the answers is missing: by its setting or its row. */
+  const reader = () => {
+    const notRead = new Map<string, string>();
+    const ask = <T>(row: string, asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
+      notRead.set(row, `This could not be loaded: ${(err instanceof Error ? err.message : String(err)).replace(/[.\s]+$/, '')}.`);
+      return undefined;
+    });
+    return {
+      notRead,
+      ask,
+      stored: (key: string) => ask(key, tui.client.call<{ value?: unknown }>('settings.get', { key })),
+    };
+  };
+
   const openWorkspaceModal = async (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions): Promise<void> => {
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
@@ -1061,23 +1091,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
 
     if (kind === 'autonomy') {
-      const res = await tui.client.call<{
-        configuredLevel?: AutonomyLevel;
-        effectiveLevel?: AutonomyLevel;
-        decisionModelAvailable?: boolean;
-        fallbackActive?: boolean;
-        fallbackReason?: string;
-      }>('autonomy.get', {}).catch(() => null);
+      const res = await tui.client.call<DecisionModelState & { configuredLevel?: AutonomyLevel }>('autonomy.get', {}).catch(() => null);
       if (isStaleOpen()) return;
       const curLvl = res?.configuredLevel ?? getCurrentAutonomyLevel(tui);
-      tui.autonomyFallbackActive = Boolean(res?.fallbackActive);
+      tui.decisionModel = res ?? {};
       tui.activeWorkspaceModal = {
         kind: 'autonomy',
         selectedIndex: Math.max(0, AUTONOMY_LEVELS.indexOf(curLvl)),
         confirmingYolo: false,
-        decisionModelAvailable: res?.decisionModelAvailable,
-        fallbackActive: res?.fallbackActive,
-        fallbackReason: res?.fallbackReason,
       };
       syncSpinner();
       renderNow();
@@ -1135,11 +1156,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'import') { openImportScreen(tui, actions, opts?.initialTab); return; }
 
     if (kind === 'modules') {
-      const modRes = await tui.client.call<{
+      const { answer, problem } = await answered('The modules', tui.client.call<{
         modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean }>;
-      }>('modules.list', {}).catch(() => ({ modules: [] }));
+      }>('modules.list', {}));
       if (isStaleOpen()) return;
-      const modules: ModuleModalEntry[] = (modRes.modules ?? [])
+      const modules: ModuleModalEntry[] = (answer?.modules ?? [])
         .filter((m) => !m.builtIn)
         .map((m) => ({
           id: m.id,
@@ -1151,6 +1172,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.activeWorkspaceModal = {
         kind: 'modules',
         modules,
+        problem,
         query: '',
         selectedIndex: 0,
       };
@@ -1175,6 +1197,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'settings') {
       const cur = getActiveSession(tui);
+      const { notRead, ask, stored } = reader();
       const [
         effortRes,
         compactRes,
@@ -1182,7 +1205,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         sandboxRes,
         automationRes,
         cloudflareRes,
-        signInProvider,
+        signInRes,
         showThinkingRes,
         showUsageRes,
         modRes,
@@ -1192,37 +1215,37 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         programSwitches,
         historyRes,
         languageRes,
+        decisionModel,
       ] = await Promise.all([
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'safety.sandbox' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: SCHEDULES_AND_WATCHERS.key }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null),
-        readSignInProvider(tui.client),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
-        tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
-        tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
+        stored('model.reasoningEffort'),
+        stored('context.autoCompactThreshold'),
+        stored('agent.maxToolRounds'),
+        stored('safety.sandbox'),
+        stored(SCHEDULES_AND_WATCHERS.key),
+        stored('remote.cloudflareHostname'),
+        stored(SIGN_IN_SETTING),
+        stored('display.showThinking'),
+        stored('display.showUsage'),
+        ask('open:modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {})),
+        tui.client.call<DecisionModelState>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
-        tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
-        Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
-          const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
-          return {
-            id: `toggle:${option.key}`,
-            category: 'Models',
-            label: USAGE_SWITCHES.includes(option) ? `Usage History: ${option.label}` : option.label,
-            description: option.description,
-            kind: 'toggle',
-            settingKey: option.key,
-            value: isSwitchOn(option, stored?.value) ? 'on' : 'off',
-          };
-        })),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null),
+        ask('open:mcp', tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {})),
+        Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => ({
+          id: `toggle:${option.key}`,
+          category: 'Models',
+          label: USAGE_SWITCHES.includes(option) ? `Usage History: ${option.label}` : option.label,
+          description: option.description,
+          kind: 'toggle',
+          settingKey: option.key,
+          value: isSwitchOn(option, (await stored(option.key))?.value) ? 'on' : 'off',
+        }))),
+        stored(HISTORY_AS_TEXT.key),
+        ask('open:speech-language', tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING })),
+        ask(DECISION_MODEL_ENTRY, loadDecisionModel((method, params) => tui.client.call(method, params))),
       ]);
       if (isStaleOpen()) return;
-      tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
+      const signInProvider = signInProviderIn(signInRes);
+      tui.decisionModel = autonomyRes ?? {};
       const optInMods = modRes?.modules?.filter((m) => !m.builtIn);
       const enabledModCount = optInMods?.filter((m) => m.enabled).length;
       const mcpServerCount = mcpRes?.servers?.length;
@@ -1271,6 +1294,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: curAutonomy,
           choices: [...AUTONOMY_LEVELS],
         },
+        decisionModelEntry(decisionModel),
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
@@ -1556,13 +1580,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const settings: Extract<ActiveWorkspaceModal, { kind: 'settings' }> = {
         kind: 'settings',
         sessionId: openSessionId,
-        entries,
+        entries: entries.map((entry) => {
+          const problem = notRead.get(entry.id)
+            ?? (entry.settingKey === undefined ? undefined : notRead.get(moduleBehind(entry.settingKey) ? 'open:modules' : entry.settingKey));
+          if (problem === undefined) return entry;
+          // What opens a screen still does.
+          if (entry.kind === 'action') return { ...entry, value: 'not loaded' };
+          return { ...entry, kind: 'info', value: 'not loaded', description: `${problem} Press Enter to load it again.`, isNotRead: true };
+        }),
         query: '',
         selectedIndex: 0,
         topicIndex: 0,
         focusRegion: 'rows',
         providers: providersRes?.providers,
-        decisionModelAvailable: autonomyRes?.decisionModelAvailable,
         mcpServerCount,
         modulesEnabled: enabledModCount,
         modulesTotal: optInMods?.length,
@@ -1581,7 +1611,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'compaction') {
-      const snapRes = await tui.client.call<{
+      const { answer, problem } = await answered('The snapshots', tui.client.call<{
         snapshots?: Array<{
           snapshotId: string;
           timestamp: number;
@@ -1591,9 +1621,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           tokensBeforeEstimate: number;
           tokensAfterEstimate: number;
         }>;
-      }>('compaction.snapshots', { sessionId: openSessionId }).catch(() => ({ snapshots: [] }));
+      }>('compaction.snapshots', { sessionId: openSessionId }));
       if (isStaleOpen()) return;
-      const fetched: CompactionHistoryEntry[] = (snapRes.snapshots ?? []).map((s) => {
+      const fetched: CompactionHistoryEntry[] = (answer?.snapshots ?? []).map((s) => {
         const d = new Date(s.timestamp);
         return {
           snapshotId: s.snapshotId,
@@ -1606,7 +1636,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         };
       });
       const entries = fetched.length > 0 ? fetched : [...tui.compactionHistory];
-      tui.activeWorkspaceModal = { kind: 'compaction', sessionId: openSessionId, entries, selectedIndex: 0 };
+      tui.activeWorkspaceModal = { kind: 'compaction', sessionId: openSessionId, entries, problem, selectedIndex: 0 };
       renderNow();
       return;
     }
@@ -1708,6 +1738,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const nextProvModal: Extract<ActiveWorkspaceModal, { kind: 'providers' }> = {
         kind: 'providers',
         providers,
+        problem: providersProblem,
         query: initialQuery,
         filter: initialFilter,
         selectedIndex: 0,
@@ -1751,12 +1782,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'drivers') {
-      const res = await tui.client.call<{
-        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
-      }>('drivers.status', {}).catch(() => ({ drivers: [] }));
+      const { answer, problem } = await answered('The programs', tui.client.call<{
+        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; models?: readonly string[] }>;
+      }>('drivers.status', {}));
       if (isStaleOpen()) return;
       const curDriver = getActiveSession(tui).driverId;
-      const entries: DriverModalEntry[] = res.drivers.map((d) => ({
+      const entries: DriverModalEntry[] = (answer?.drivers ?? []).map((d) => ({
         ...d,
         displayName: d.displayName ?? d.id,
         active: d.id === curDriver,
@@ -1766,6 +1797,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         kind: 'drivers',
         sessionId: openSessionId,
         drivers: entries,
+        problem,
         selectedIndex: activeIdx,
       };
       renderNow();
@@ -1774,10 +1806,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'permissions') {
-      const [rulesRes, nrRes, expRes] = await Promise.all([
-        tui.client.call<{ rules: PermissionRuleEntry[] }>('permissions.rules.list', {}).catch(() => ({ rules: [] })),
-        tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: [] })),
-        tui.client.call<{ exposures: ExposureEntry[] }>('exposure.list', { sessionId: openSessionId }).catch(() => ({ exposures: [] })),
+      const [rules, neverRun, exposures] = await Promise.all([
+        answered('The rules', tui.client.call<{ rules: PermissionRuleEntry[] }>('permissions.rules.list', {})),
+        answered('The patterns', tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {})),
+        answered('The list', tui.client.call<{ exposures: ExposureEntry[] }>('exposure.list', { sessionId: openSessionId })),
       ]);
       if (isStaleOpen()) return;
       const initTab: PermissionsTab =
@@ -1786,9 +1818,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         kind: 'permissions',
         sessionId: openSessionId,
         tab: initTab,
-        rules: rulesRes.rules ?? [],
-        neverRun: nrRes.patterns ?? [],
-        exposures: expRes.exposures ?? [],
+        rules: rules.answer?.rules ?? [],
+        neverRun: neverRun.answer?.patterns ?? [],
+        exposures: exposures.answer?.exposures ?? [],
+        problems: { rules: rules.problem, 'never-run': neverRun.problem, exposure: exposures.problem },
         selectedIndex: 0,
         addingNeverRun: false,
         neverRunDraft: '',
@@ -1832,22 +1865,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     // `setup` (Onboarding Wizard across all 11 ONBOARDING_TOPICS backed by real daemon settings)
     const cur = getActiveSession(tui);
-    const readBoolSetting = async (key: string, fallback: boolean): Promise<boolean> => {
-      const res = await tui.client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: undefined }));
-      return res.value !== undefined && res.value !== null ? Boolean(res.value) : fallback;
-    };
+    const { notRead, ask, stored } = reader();
+    const readBoolSetting = async (key: string, fallback: boolean): Promise<boolean> => Boolean((await stored(key))?.value ?? fallback);
     const isOn = (settingKey: string): boolean => isModuleSwitchOn(settingKey, setupModulesRes?.modules);
-    const readStringSetting = async (key: string, fallback: string): Promise<string> => {
-      const res = await tui.client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: undefined }));
-      return res.value !== undefined && res.value !== null ? String(res.value) : fallback;
-    };
+    const readStringSetting = async (key: string, fallback: string): Promise<string> => String((await stored(key))?.value ?? fallback);
     const [
       sandboxEnabled,
       reasoningEffort,
       cloudflareDomain,
       automationEnabled,
       setupModulesRes,
-      signInProvider,
+      signInRes,
       advancedCompactPct,
       advancedMaxToolRounds,
     ] = await Promise.all([
@@ -1855,10 +1883,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       readStringSetting('model.reasoningEffort', 'medium'),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
-      tui.client
-        .call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})
-        .catch(() => null),
-      readSignInProvider(tui.client),
+      ask('modules', tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})),
+      stored(SIGN_IN_SETTING),
       readStringSetting('context.autoCompactThreshold', '80'),
       readStringSetting('agent.maxToolRounds', '200'),
     ]);
@@ -1871,7 +1897,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'theme', label: 'Terminal Theme', kind: 'text', description: 'TUI color theme or auto/system (Space/Enter to cycle)', value: tui.themeId },
       ],
       'sign-in': [
-        { id: SIGN_IN_SETTING, label: 'Default Auth Provider', kind: 'text', description: 'Provider /login signs in to when given no name (Space/Enter to cycle)', value: signInProvider ?? NO_SIGN_IN_PROVIDER },
+        { id: SIGN_IN_SETTING, label: 'Default Auth Provider', kind: 'text', description: 'Provider /login signs in to when given no name (Space/Enter to cycle)', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },
       ],
       'chat-apps': [
         { id: 'channels.enabled', label: 'Enable Chat App Bridges', kind: 'checklist', description: 'Allow Telegram/Discord/Slack/WhatsApp/ntfy/Home Assistant channel bridges', value: isOn('channels.enabled') },
@@ -1904,6 +1930,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'agent.maxToolRounds', label: 'Max Tool Rounds (0 = unlimited)', kind: 'text', description: 'Max sequential tool-call rounds per turn (0 = unlimited, 1..1000)', value: advancedMaxToolRounds },
       ],
     };
+    for (const fields of Object.values(fieldsByTopic)) {
+      for (const [at, field] of fields.entries()) {
+        const problem = notRead.get(moduleBehind(field.id) ? 'modules' : field.id);
+        if (problem) fields[at] = { ...field, description: `${problem} It stays as it is unless you change it here.` };
+      }
+    }
     const setup: Extract<ActiveWorkspaceModal, { kind: 'setup' }> = {
       kind: 'setup',
       sessionId: openSessionId,
@@ -2030,11 +2062,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const prevAutonomy = tui.explicitAutonomyOverride;
     const prevMode = tui.activeModeOverride;
     try {
-      const setRes = await tui.client.call<{
-        level?: string;
-        permissionMode?: PermissionMode;
-        fallbackActive?: boolean;
-      }>('autonomy.set', { level: nextLvl });
+      const setRes = await tui.client.call<DecisionModelState & { level?: string; permissionMode?: PermissionMode }>('autonomy.set', { level: nextLvl });
       if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== seq) return;
       const appliedLvl = (setRes?.level ? parseAutonomyLevel(setRes.level) : null) ?? nextLvl;
       const appliedMode = setRes?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
@@ -2057,7 +2085,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.explicitAutonomyOverride = appliedLvl;
       deps.onAutonomyLevelChanged?.(appliedLvl);
       if (setRes && typeof setRes.fallbackActive === 'boolean') {
-        tui.autonomyFallbackActive = setRes.fallbackActive;
+        tui.decisionModel = setRes;
       } else {
         refreshAutonomyFallback();
       }
@@ -2079,17 +2107,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  const ioHooks = {
-    out: (s: string) => {
-      showNote(tui, s);
-      renderNow();
-    },
-    errOut: (s: string) => {
-      showNote(tui, s, true);
-      renderNow();
-    },
-    messageHooks: { onFailed: (err: unknown) => messageHooksFor().onFailed(err) },
-    getSessionId: () => tui.activeSessionId,
+  const screenHooks = {
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
@@ -2141,7 +2159,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       rebuildTranscriptLines(tui);
       renderNow();
     },
-    getModeOverride: () => tui.activeModeOverride,
     setModeOverride: (m: PermissionMode | undefined) => {
       tui.activeModeOverride = m;
       tui.explicitAutonomyOverride = m ? permissionModeToAutonomyLevel(m) : undefined;
@@ -2254,6 +2271,75 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     exitTui: () => {
       tui.finishLoop?.();
     },
+  };
+
+  /** A line for the chat on screen. */
+  const newLine = (): EnteredLine => ({ sessionId: tui.activeSessionId, modeOverride: tui.activeModeOverride });
+
+  /** Shows a command typed with `!` in the chat it was entered in, while it runs and when it has ended. */
+  const commandViewFor = (line: EnteredLine, hasBegun: () => void): CommandView => {
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let waitMs = COMMAND_REFRESH_MS;
+    const show = (): void => {
+      refresh = undefined;
+      if (tui.closed || line.sessionId !== tui.activeSessionId) return;
+      const from = performance.now();
+      showRunningCommand(tui);
+      // What takes longer to draw is drawn less often.
+      waitMs = Math.max(COMMAND_REFRESH_MS, 10 * (performance.now() - from));
+      scheduleRender('frame');
+    };
+    return {
+      onStart: (running) => {
+        tui.typedCommands.set(line.sessionId, running);
+        if (tui.closed) running.stop();
+        hasBegun();
+        show();
+        syncSpinner();
+      },
+      onOutput: () => { refresh ??= setTimeout(show, waitMs); },
+      onEnd: (running, note) => {
+        clearTimeout(refresh);
+        tui.typedCommands.delete(line.sessionId);
+        showEndedCommand(tui, line.sessionId, running, note);
+        if (tui.closed) return;
+        syncSpinner();
+        renderNow();
+      },
+    };
+  };
+
+  /** What a line does to the screen and to its chat, which need not be the one on screen when its turn comes. */
+  const hooksFor = (line: EnteredLine, hasBegun = (): void => {}): Parameters<FullScreenTuiDeps['executeLine']>[1] => {
+    const isOnScreen = (): boolean => line.sessionId === tui.activeSessionId;
+    const write = (text: string, isError: boolean): void => {
+      showNote(tui, text, isError, undefined, line.sessionId);
+      renderNow();
+    };
+    return {
+      ...screenHooks,
+      out: (s) => write(s, false),
+      errOut: (s) => write(s, true),
+      messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      commandView: commandViewFor(line, hasBegun),
+      getSessionId: () => line.sessionId,
+      setSessionId: (id) => {
+        tui.lines.moveTo(line, id);
+        screenHooks.setSessionId(id);
+      },
+      getModeOverride: () => (isOnScreen() ? tui.activeModeOverride : line.modeOverride),
+      setModeOverride: (mode) => {
+        line.modeOverride = mode;
+        if (isOnScreen()) screenHooks.setModeOverride(mode);
+      },
+      setAutonomyLevel: (level, mode) => screenHooks.setAutonomyLevel(level, isOnScreen() ? mode : undefined),
+      clearTranscript: () => { if (isOnScreen()) screenHooks.clearTranscript(); },
+    };
+  };
+
+  const executeSlashLine = (text: string): Promise<void> => {
+    const line = newLine();
+    return tui.lines.add(line, () => deps.executeLine(text, hooksFor(line)));
   };
 
   const openBlockActionsModal = async (): Promise<void> => {
@@ -2458,8 +2544,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.composer.setValue(`/${cmdName} `);
         renderNow();
       } else {
-        void tui.lines
-          .add(() => deps.executeLine(`/${cmdName}`, ioHooks))
+        void executeSlashLine(`/${cmdName}`)
           .catch((err) => {
             if (tui.closed) return;
             showNote(tui, failureText(err), true);
@@ -2557,15 +2642,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
-  /** What happens when a message written in the session on screen can't be sent. */
-  const messageHooksFor = (draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
-    const sessionId = tui.activeSessionId;
+  /** What happens when a message can't be sent. */
+  const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
     return {
       onFiles: (files) => {
-        tui.sentFiles = files && { sessionId, files };
+        tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
+        const { sessionId } = line;
         if (draft) putBackDraft(sessionId, draft, sent);
         if (tui.closed) return;
         if (err instanceof SendingStoppedError) {
@@ -2671,16 +2756,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
+    const line = newLine();
     if (isVimQuitShortcut(trimmed)) {
       const targetLine = trimmed === ':wq' ? ':wq' : '/quit';
+      // A command that still runs can change the files that `:wq` commits.
       void tui.lines
-        .add(() => deps.executeLine(targetLine, ioHooks))
+        .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            showNote(tui, `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+            const reason = `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
+            showNote(tui, reason, true, undefined, line.sessionId);
             renderNow();
           } else {
-            ioHooks.exitTui();
+            screenHooks.exitTui();
           }
         });
       return;
@@ -2690,14 +2778,24 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
-    const sending = !trimmed.startsWith('/') && !trimmed.startsWith('!') ? showSending(trimmed) : undefined;
+    const isShellCommand = trimmed.startsWith('!');
+    const sending = !trimmed.startsWith('/') && !isShellCommand ? showSending(trimmed) : undefined;
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
-    const isMessage = sending !== undefined || command === 'steer' || (command !== undefined && !tui.slashMap.has(command));
-    const messageHooks = messageHooksFor(isMessage ? draft : undefined, sending?.sent);
+    const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
+    const messageHooks = messageHooksFor(line, isMessage || isShellCommand || command === 'steer' ? draft : undefined, sending?.sent);
+    const kindOf = (): LineKind => {
+      if (isShellCommand) return 'command';
+      const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
+      return isMessage && !isAnswer ? 'after-commands' : 'at-once';
+    };
     renderNow();
     void tui.lines
-      .add(() => deps.executeLine(trimmed, { ...ioHooks, ...(sending ? { onSend: sending.onSend } : {}), messageHooks }, images))
+      .add(line, (hasBegun) => deps.executeLine(trimmed, {
+        ...hooksFor(line, hasBegun),
+        ...(sending ? { onSend: sending.onSend } : {}),
+        messageHooks,
+      }, images), kindOf)
       .catch(messageHooks.onFailed);
   };
 
@@ -2785,9 +2883,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     refreshGitDirty,
     refreshAutonomyFallback,
     resyncActiveSession,
-    setThemeId: ioHooks.setThemeId,
-    setSessionId: ioHooks.setSessionId,
-    executeSlashLine: (line: string) => deps.executeLine(line, ioHooks),
+    setThemeId: screenHooks.setThemeId,
+    setSessionId: screenHooks.setSessionId,
+    executeSlashLine,
     runWithSuspendedTty: suspendTtyForChild,
     completeComposerToken,
     submitPromptText,
@@ -2841,6 +2939,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow) refreshDecisionModel(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -3009,15 +3108,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     // Hydrate daemon's authoritative 6-level autonomy state (`off..yolo`, distinguishing `medium` vs `high`) + fallback posture
     const startupHostGen = tui.hostGen;
-    void tui.client.call<{ level?: string; fallbackActive?: boolean }>('autonomy.get', {})
+    void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', {})
       .then((res) => {
         if (tui.closed || tui.hostGen !== startupHostGen) return;
-        let dirty = false;
-        const nextFallback = Boolean(res?.fallbackActive);
-        if (nextFallback !== tui.autonomyFallbackActive) {
-          tui.autonomyFallbackActive = nextFallback;
-          dirty = true;
-        }
+        let dirty = Boolean(res?.fallbackActive);
+        tui.decisionModel = res ?? {};
         if (tui.explicitAutonomyOverride === undefined) {
           const parsed = res?.level ? parseAutonomyLevel(res.level) : null;
           if (parsed && !tui.sawSettingsUpdate) {
@@ -3053,35 +3148,37 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (deps.initialPrompt?.trim()) {
       const promptText = deps.initialPrompt.trim();
-      const targetSid = tui.activeSessionId;
+      const line = newLine();
+      const { sessionId } = line;
+      const { errOut } = hooksFor(line);
       const cleanHist = redactCommandLineForHistory(promptText, tui.slashMap);
       tui.liveHistory.unshift(cleanHist);
       if (tui.liveHistory.length > 500) tui.liveHistory.length = 500;
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
-      const { onFailed } = messageHooksFor({ text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
+      const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
       // `:wq` git commits, or accidental `y`/`a`/`w`/`n` approval resolution).
       void tui.lines
-        .add(async () => {
+        .add(line, async () => {
           if (tui.closed) return;
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
             if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              ioHooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
             }
           } else {
             const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
             for (const w of expanded.warnings) {
-              ioHooks.errOut(`${stripAllAnsi(w)}\n`);
+              errOut(`${stripAllAnsi(w)}\n`);
             }
             contentToSend = expanded.expanded;
           }
           onSend(contentToSend);
-          await sendMessage(tui.client, 'turn.send', { sessionId: targetSid, content: contentToSend }, {
+          await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
             onSent: (messageId) => onSend(contentToSend, messageId),
             onFailed,
           });
@@ -3132,9 +3229,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.compositor.leave();
     keepSessionView(tui);
     try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
+    tui.lines.close();
+    for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
+    await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
     keepSessionView(tui);
   });
 }

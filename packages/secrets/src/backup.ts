@@ -7,10 +7,12 @@ import type { CredentialScopeClass } from '@goodvibes/policy';
 import {
   commitHomeReplacement,
   dropHomeReplacement,
+  endThread,
   endWithout,
   finishHomeReplacement,
   freeSpaceIn,
   prepareHomeReplacement,
+  startThread,
 } from '@goodvibes/sandbox';
 import {
   assertNotSymlinkIfExists,
@@ -230,11 +232,11 @@ function inThread<Name extends DatabaseJobName>(
 ): Promise<ReturnType<DatabaseJobs[Name]>> {
   return new Promise((done, failed) => {
     if (signal?.aborted) return failed(signal.reason);
-    const worker = new Worker(workerFile(), { type: 'module' });
+    const worker = startThread(workerFile());
     endWithout(worker);
     const end = (tell: () => void): void => {
       signal?.removeEventListener('abort', stop);
-      worker.terminate();
+      endThread(worker);
       tell();
     };
     const stop = (): void => end(() => failed(signal?.reason));

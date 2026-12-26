@@ -915,7 +915,8 @@ interface PendingTransfer {
   readonly epoch: number;
   readonly totalChunks: number;
   readonly sha256: string;
-  readonly createdAt: number;
+  /** When the last piece of it arrived. */
+  heardAt: number;
   readonly chunks: Map<number, Buffer>;
   bytesBuffered: number;
 }
@@ -972,7 +973,7 @@ export class ConfigSnapshotTransfers {
 
   private pruneExpired(now: number): void {
     for (const [key, t] of this.pending.entries()) {
-      if (now - t.createdAt > SNAPSHOT_TRANSFER_TTL_MS || now < t.createdAt) {
+      if (now - t.heardAt > SNAPSHOT_TRANSFER_TTL_MS || now < t.heardAt) {
         this.totalBytesBuffered -= t.bytesBuffered;
         this.pending.delete(key);
         this.recordRetired(key, t.senderId, now);
@@ -1129,7 +1130,7 @@ export class ConfigSnapshotTransfers {
         epoch: chunk.epoch,
         totalChunks: chunk.totalChunks,
         sha256: chunk.sha256,
-        createdAt: now,
+        heardAt: now,
         chunks: new Map(),
         bytesBuffered: 0,
       };
@@ -1138,6 +1139,7 @@ export class ConfigSnapshotTransfers {
       this.retire(key, chunk.senderId, now);
       return { status: 'rejected', reason: 'Inconsistent snapshot transfer metadata; transfer retired' };
     }
+    state.heardAt = now;
 
     const prev = state.chunks.get(chunk.index);
     if (prev) {

@@ -24,6 +24,7 @@ import {
   newIdempotencyKey,
   readUpdate,
   versionLine,
+  withNewestVersion,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -40,6 +41,7 @@ import {
   type KeyHold,
   type PermissionMode,
   type ProgramModels,
+  type ProgramSetup,
   type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
@@ -358,6 +360,8 @@ export async function handleDoctorCommand(input: {
     return 0;
   }
 
+  // Now, with the look at where it runs: the check of a large database takes a while.
+  const holder = discovery ? null : homeHolder(dataDir);
   const containmentCaps = detectContainmentCapabilities();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
@@ -476,12 +480,11 @@ export async function handleDoctorCommand(input: {
     const acpPresetSummary = acpPresets
       .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
       .join(', ');
-    const holder = discovery ? null : homeHolder(dataDir);
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
@@ -634,9 +637,15 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'status' && sub !== 'list') {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list|models <program>|install <program>|update <program>]`, parsed.output, out, errOut);
     }
+    const newestKnown = async (): Promise<readonly ProgramSetup[]> => {
+      const read = await loadProgramSetups(call);
+      if (parsed.output !== 'json' && read.some(({ isLooking }) => isLooking)) errOut('Looking for newer versions…\n');
+      const known = await Promise.all(read.map((setup) => withNewestVersion(call, setup)));
+      return known.filter((setup) => setup !== undefined);
+    };
     const [res, setups] = await Promise.all([
-      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
-      loadProgramSetups(call).catch(() => []),
+      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {}),
+      newestKnown().catch(() => []),
     ]);
     const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
     const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
@@ -644,7 +653,7 @@ export async function handleDaemonManagementCommand(input: {
     for (const d of res.drivers) {
       const setup = setups.find(({ driverId }) => driverId === d.id);
       const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}\n`);
     }
     if (acpPresets.length > 0) {
       out('\nACP Presets:\n');

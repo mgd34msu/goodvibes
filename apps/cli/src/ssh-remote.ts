@@ -1,3 +1,4 @@
+import { NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
   spawnContainedProcess,
@@ -32,7 +33,6 @@ export { parseSshTarget, SAFE_SSH_HOST_RE, SAFE_SSH_USER_RE, type ParsedSshTarge
  * Lifted from `main@0793f5bee:platform/runtime/remote/ssh-*.ts`.
  */
 
-export const MAX_SSH_STDOUT_BUFFER_BYTES = 32 * 1024 * 1024;
 export const MAX_SSH_STDERR_CAPTURE_BYTES = 8 * 1024;
 export const DEFAULT_SSH_EXEC_MAX_OUTPUT_BYTES = 256 * 1024;
 
@@ -1141,6 +1141,11 @@ export type SshToolMethod =
   | 'mcp_send'
   | 'mcp_close';
 
+interface PendingCall {
+  readonly resolve: (answer: unknown) => void;
+  readonly reject: (error: Error) => void;
+}
+
 /**
  * Local-policy-gated SSH JSON-RPC 2.0 remote tool transport.
  * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin.
@@ -1148,7 +1153,7 @@ export type SshToolMethod =
 export class SshToolShimClient {
   private proc?: ContainedProcessHandle | undefined;
   private nextId = 1;
-  private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void }>();
+  private readonly pending = new Map<number, PendingCall>();
   private readonly notificationListeners = new Set<(note: SshNotification) => void>();
   private stderrTail = '';
   private closed = false;
@@ -1233,65 +1238,58 @@ export class SshToolShimClient {
     if (!proc.stdout) return;
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
-    let buf = '';
-    let overflowed = false;
+    // One answer that is too large ends its own call, and the connection goes on.
+    const buffer = new NdjsonLineBuffer((line) => {
+      if (line.answers !== undefined) {
+        this.takePending(line.answers)?.reject(new Error(`${tooLargeText(this.target.destination, line)} Ask it for less at once.`));
+      }
+    });
+    const take = (message: unknown): void => this.take(message);
     try {
       while (!this.closed && this.proc === proc) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (!value) continue;
-        buf += decoder.decode(value, { stream: true });
-        if (Buffer.byteLength(buf, 'utf8') > MAX_SSH_STDOUT_BUFFER_BYTES) {
-          overflowed = true;
-          break;
-        }
-        while (true) {
-          const idx = buf.indexOf('\n');
-          if (idx === -1) break;
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line) continue;
-          try {
-            const msg = JSON.parse(line) as {
-              id?: number;
-              method?: string;
-              params?: Record<string, unknown>;
-              result?: unknown;
-              error?: { message?: string };
-            };
-            if (typeof msg.id === 'number') {
-              const p = this.pending.get(msg.id);
-              if (p) {
-                this.pending.delete(msg.id);
-                if (msg.error) p.reject(new Error(msg.error.message ?? 'SSH remote tool error'));
-                else p.resolve(msg.result);
-              }
-            } else if (typeof msg.method === 'string') {
-              const note: SshNotification = {
-                method: msg.method,
-                params: msg.params && typeof msg.params === 'object' ? msg.params : {},
-              };
-              for (const fn of [...this.notificationListeners]) {
-                try { fn(note); } catch { /* isolate listener errors */ }
-              }
-            }
-          } catch { /* ignore non-JSON diagnostic line */ }
+        for (const line of buffer.push(decoder.decode(value, { stream: true }))) {
+          const reading = readJsonLine(line, take);
+          if (reading) await reading;
         }
       }
     } catch { /* stream closed */ } finally {
       try { reader.releaseLock(); } catch { /* ignore */ }
-      const detail = overflowed
-        ? `SSH transport to "${this.target.destination}" exceeded ${MAX_SSH_STDOUT_BUFFER_BYTES} byte stdout frame cap`
-        : `SSH transport to "${this.target.destination}" disconnected${this.stderrTail.trim() ? `: ${this.stderrTail.trim().slice(0, 240)}` : ''}`;
+      const lastWords = this.stderrTail.trim().slice(0, 240);
+      const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
       for (const p of this.pending.values()) {
         p.reject(new Error(detail));
       }
       this.pending.clear();
-      if (overflowed) {
-        // Keep `this.proc` intact so `this.close()` runs full SIGTERM -> 1s -> SIGKILL escalation.
-        void this.close();
-      } else if (this.proc === proc) {
-        this.proc = undefined;
+      if (this.proc === proc) this.proc = undefined;
+    }
+  }
+
+  private takePending(id: number): PendingCall | undefined {
+    const asked = this.pending.get(id);
+    this.pending.delete(id);
+    return asked;
+  }
+
+  /** Takes a message of the other computer. Other lines it writes, such as a greeting, are none. */
+  private take(message: unknown): void {
+    if (!message || typeof message !== 'object') return;
+    const { id, method, params, result, error } = message as {
+      readonly id?: unknown;
+      readonly method?: unknown;
+      readonly params?: unknown;
+      readonly result?: unknown;
+      readonly error?: { readonly message?: string } | null;
+    };
+    if (typeof id === 'number') {
+      const asked = this.takePending(id);
+      if (error) asked?.reject(new Error(error.message ?? 'SSH remote tool error'));
+      else asked?.resolve(result);
+    } else if (typeof method === 'string') {
+      const note: SshNotification = { method, params: params && typeof params === 'object' ? params as Record<string, unknown> : {} };
+      for (const fn of [...this.notificationListeners]) {
+        try { fn(note); } catch { /* isolate listener errors */ }
       }
     }
   }

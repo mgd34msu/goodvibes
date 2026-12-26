@@ -400,9 +400,8 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
               if (path.startsWith('/api/rpc/')) {
                 const methodName = path.slice('/api/rpc/'.length);
                 const meta = registry.listMethods().find((m) => m.method === methodName);
-                if (meta) {
-                  return { riskClass: meta.riskClass as StepUpMethodFacts['riskClass'] };
-                }
+                // One that is not there, as those of a module that is switched off, does nothing and is answered with that
+                return { riskClass: (meta?.riskClass ?? 'read') as StepUpMethodFacts['riskClass'] };
               }
               return null;
             },

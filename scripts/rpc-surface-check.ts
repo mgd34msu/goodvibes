@@ -54,8 +54,6 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'acp.agents.public': 'ui',
   'acp.agents.remove': 'ui',
   'approval.resolve': 'ui',
-  'auth.deviceFlow.poll': 'admin',
-  'auth.deviceFlow.start': 'admin',
   'auth.oidc.configure': 'ui',
   'auth.oidc.revokeUser': 'ui',
   'auth.oidc.unrevokeUser': 'ui',

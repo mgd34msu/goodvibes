@@ -4031,8 +4031,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         'drivers.auth.start',
         'drivers.auth.answer',
         'drivers.auth.logout',
-        'auth.deviceFlow.start',
-        'auth.deviceFlow.poll',
       ] as const;
       for (const cap of addedModelNever) {
         expect(isModelNeverCapability(cap)).toBe(true);

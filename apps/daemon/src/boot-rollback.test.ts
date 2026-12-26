@@ -315,7 +315,7 @@ describe('BootRollbackCoordinator hardening', () => {
     }
   });
 
-  test('captures pre-migration SQLite snapshot on upgrade and restores matching DB alongside binaries on crash-loop rollback', () => {
+  test('captures pre-migration SQLite snapshot on upgrade and restores matching DB alongside binaries on crash-loop rollback', async () => {
     const dir = makeTempDir('gv-br-db-rollback-');
     try {
       const binDir = join(dir, 'bin');
@@ -364,7 +364,7 @@ describe('BootRollbackCoordinator hardening', () => {
 
       // Attempt 1: checkRollbackOnly does not rollback; ensurePreMigrationDbBackup snapshots pre-upgrade v4.2.0 DB
       expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
-      expect(newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(true);
+      expect(await newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(true);
       expect(existsSync(newCoord.getDbRollbackBackupPath()!)).toBe(true);
 
       // Simulate v4.3.0 applying a forward schema migration v2 and writing new rows
@@ -382,7 +382,7 @@ describe('BootRollbackCoordinator hardening', () => {
 
       // Attempt 2: ensurePreMigrationDbBackup MUST NOT overwrite the pre-upgrade v4.2.0 backup with migrated v2 DB!
       expect(newCoord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
-      expect(newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(false);
+      expect(await newCoord.ensurePreMigrationDbBackup({ coreLatestVersion: 2, daemonLatestVersion: 1 })).toBe(false);
       newCoord.recordBootAttempt();
 
       // Attempt 3: fails again

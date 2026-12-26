@@ -73,8 +73,6 @@ const SIGN_OUT_TIMEOUT_MS = 5 * 60_000;
 const ACCOUNT_WAIT_MS = 8_000;
 const USAGE_WAIT_MS = 25_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
-/** Stored turns come many in one line, with the output of their commands. */
-const MAX_STORED_LINE_CHARS = 128 * 1024 * 1024;
 
 /** Runs Codex through its own `codex app-server`, which signs in, keeps threads and runs the tools itself. */
 export class CodexAgentDriver implements AgentDriver {
@@ -322,7 +320,7 @@ export class CodexAgentDriver implements AgentDriver {
     if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
     signal?.throwIfAborted();
     const program = await this.spawnAppServer(resolveSafeProbeCwd());
-    const server = new CodexAppServer(program, undefined, MAX_STORED_LINE_CHARS);
+    const server = new CodexAppServer(program);
     const end = async (): Promise<void> => {
       await server.close();
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });

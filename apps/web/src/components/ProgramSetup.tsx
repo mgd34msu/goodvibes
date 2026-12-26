@@ -3,6 +3,7 @@ import {
   beginProgramSetup,
   followProgramSetup,
   loadProgramSetups,
+  withNewestVersion,
   type GoodVibesClient,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
@@ -53,6 +54,7 @@ export function useProgramSetups(input: {
         () => page.current !== open,
       );
       if (!ended?.job || page.current !== open) return;
+      void askForNewest(ended);
       const { status, message } = ended.job;
       onNotify(message, status === 'done' ? 'success' : status === 'failed' ? 'error' : 'info');
       onChanged(begun.driverId);
@@ -70,7 +72,18 @@ export function useProgramSetups(input: {
     const programs = await loadProgramSetups((method, params, options) => open.client.call(method, params, options), input.driverId);
     if (page.current !== open) return;
     setSetups(new Map(programs.map((setup) => [setup.driverId, setup])));
-    for (const setup of programs) if (setup.job?.status === 'running') void follow(setup);
+    for (const setup of programs) void (setup.job?.status === 'running' ? follow(setup) : askForNewest(setup));
+  };
+
+  const askForNewest = async (setup: ProgramSetup): Promise<void> => {
+    const open = page.current;
+    if (!open || !setup.isLooking) return;
+    const known = await withNewestVersion(
+      (method, params, options) => open.client.call(method, params, options),
+      setup,
+      () => page.current !== open,
+    ).catch(() => undefined);
+    if (known && page.current === open) show(known);
   };
 
   useEffect(() => {

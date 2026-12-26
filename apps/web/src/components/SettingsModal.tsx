@@ -21,6 +21,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
+import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -41,6 +42,7 @@ import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccounts } from './ProgramAccounts.tsx';
 import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
@@ -52,6 +54,7 @@ import {
   type SettingsSection,
 } from './settings-sections.ts';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 
 export type { SettingsSection };
 
@@ -70,6 +73,15 @@ const DesktopShellSettings = lazy(() =>
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
+
+/** Something from outside that a session has read. */
+interface Exposure {
+  readonly surface: string;
+  readonly origin: string;
+  readonly at: number;
+}
+
+const exposuresOf = (sessionId: string): string => `exposures:${sessionId}`;
 
 export function SettingsModal(props: {
   readonly open: boolean;
@@ -121,8 +133,9 @@ export function SettingsModal(props: {
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [rules, setRules] = useState<PolicyRuleEntry[]>([]);
   const [neverRunPatterns, setNeverRunPatterns] = useState<NeverRunEntry[]>([]);
-  const [sessionExposuresBySession, setSessionExposuresBySession] = useState<Record<string, Array<{ surface: string; origin: string; at: number }>>>({});
+  const [sessionExposuresBySession, setSessionExposuresBySession] = useState<Record<string, readonly Exposure[]>>({});
   const sessionExposures = activeSessionId ? (sessionExposuresBySession[activeSessionId] ?? []) : [];
+  const { readings, read, note: noteReading } = useReadings(client);
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
@@ -212,7 +225,9 @@ export function SettingsModal(props: {
     if (!client) return;
     const reqHostGen = hostGenRef.current;
     const { providers: refreshed } = await client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
-    if (isCurrentHost(client, reqHostGen)) setProviders(refreshed);
+    if (!isCurrentHost(client, reqHostGen)) return;
+    setProviders(refreshed);
+    noteReading('providers');
   };
   const signInInput = { client, onNotify, onError: notifyRpcErr, onSignedIn: () => void refreshProviders().catch(notifyRpcErr) };
   const chatGptSignIn = useSubscriptionSignIn({ ...signInInput, provider: 'openai-codex', name: 'ChatGPT' });
@@ -321,9 +336,22 @@ export function SettingsModal(props: {
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {
     if (!open || !client || state.connection !== 'connected') return;
-    // Without an answer the list already shown stays.
-    void client.openDrivers().catch(() => {});
+    const reqHostGen = hostGenRef.current;
+    void client.openDrivers().then(
+      () => { if (isCurrentHost(client, reqHostGen)) noteReading('programs'); },
+      (err: unknown) => { if (isCurrentHost(client, reqHostGen)) noteReading('programs', err); },
+    );
   }, [open, client, state.connection]);
+
+  const readModules = (): void => {
+    void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
+  };
+  const readRules = (isByPerson = false): void => {
+    void read<{ rules: PolicyRuleEntry[] }>('rules', 'permissions.rules.list', {}, (r) => setRules(r.rules), { isByPerson });
+  };
+  const readNeverRun = (isByPerson = false): void => {
+    void read<{ patterns: NeverRunEntry[] }>('neverRun', 'permissions.neverRun.list', {}, (r) => setNeverRunPatterns(r.patterns), { isByPerson });
+  };
 
   const refreshUsage = async (forceRefresh = false): Promise<void> => {
     const reqClient = client;
@@ -334,7 +362,10 @@ export function SettingsModal(props: {
       const res = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { forceRefresh });
       if (reqGen !== usageReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
       setDriverUsage(res.usage ?? []);
-    } catch { /* ignore */ }
+      noteReading('usage');
+    } catch (err) {
+      if (reqGen === usageReqGenRef.current && isCurrentHost(reqClient, reqHostGen)) noteReading('usage', err);
+    }
   };
   const refreshUsageOf = async (driverId: DriverId): Promise<void> => {
     const reqClient = client;
@@ -344,7 +375,9 @@ export function SettingsModal(props: {
       const { usage } = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { driverId });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       setDriverUsage((known) => [...known.filter((entry) => entry.driverId !== driverId), ...usage]);
-    } catch { /* ignore */ }
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) noteReading('usage', err);
+    }
   };
 
   useEffect(() => {
@@ -358,71 +391,42 @@ export function SettingsModal(props: {
         cancelled = true;
       };
     }
-    void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => {
-      if (!cancelled) setModules(r.modules);
-    }).catch(() => {});
+    readModules();
     const readProviders = (): void => {
-      void client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false }).then((r) => {
-        if (!cancelled) setProviders(r.providers);
-      }).catch(() => {});
+      void read<{ providers: ProviderEntry[] }>('providers', 'providers.list', { waitForPlugins: false }, (r) => setProviders(r.providers));
     };
     readProviders();
     const unsubPlugins = onPluginChanged(client, readProviders);
-    void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => {
-      if (!cancelled) setRules(r.rules);
-    }).catch(() => {});
-    void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => {
-      if (!cancelled) setNeverRunPatterns(r.patterns ?? []);
-    }).catch(() => {});
-    if (activeSessionId) {
-      const reqClient = client;
-      const reqHostGen = hostGenRef.current;
-      const reqSessionId = activeSessionId;
-      void reqClient
-        .call<{ sessionId?: string; exposures?: Array<{ surface: string; origin: string; at: number }> }>('exposure.list', { sessionId: reqSessionId })
-        .then((r) => {
-          if (!cancelled && isCurrentHost(reqClient, reqHostGen)) {
-            const list = Array.isArray(r?.exposures) ? r.exposures : [];
-            setSessionExposuresBySession((prev) => ({ ...prev, [reqSessionId]: list }));
-          }
-        })
-        .catch(() => {
-          if (!cancelled && isCurrentHost(reqClient, reqHostGen)) {
-            setSessionExposuresBySession((prev) => ({ ...prev, [reqSessionId]: [] }));
-          }
-        });
-    }
-    void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
-      .then((r) => {
-        if (!cancelled) setVoiceProviders(r.providers ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setVoiceProviders([]);
-      });
+    readRules();
+    readNeverRun();
+    void read<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voiceProviders', 'voice.providers', {}, (r) => setVoiceProviders(r.providers));
     const choices = voiceChoices.current;
-    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => {
-      if (!cancelled && voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
-      if (!cancelled) setStoredVoiceName(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
-      if (!cancelled && voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
-      if (cancelled) return;
-      const raw = r.value;
+    void read<{ value: unknown }>('voiceProvider', 'settings.get', { key: 'voice.ttsProvider' }, (r) => {
+      if (voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
+    });
+    void read<{ value: unknown }>('voiceName', 'settings.get', { key: 'voice.ttsVoice' }, (r) => setStoredVoiceName(typeof r.value === 'string' ? r.value : ''));
+    void read<{ value: unknown }>('voiceLanguage', 'settings.get', { key: SPEECH_LANGUAGE_SETTING }, (r) => {
+      if (voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
+    });
+    void read<{ value: unknown }>('toolRounds', 'settings.get', { key: 'agent.maxToolRounds' }, ({ value: raw }) => {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
       setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
-    }).catch(() => {});
+    });
     void refreshUsage();
     return () => {
       cancelled = true;
       unsubPlugins();
       usageReqGenRef.current += 1;
     };
+  }, [open, client, state.connection]);
+
+  useEffect(() => {
+    if (!open || state.connection !== 'connected' || !activeSessionId) return;
+    void read<{ exposures: Exposure[] }>(exposuresOf(activeSessionId), 'exposure.list', { sessionId: activeSessionId }, (r) => {
+      setSessionExposuresBySession((prev) => ({ ...prev, [activeSessionId]: r.exposures }));
+    });
   }, [open, client, state.connection, activeSessionId]);
 
   if (!open) return null;
@@ -435,6 +439,9 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
   };
 
+  const isVoiceOff = readings['voiceProviders']?.isOff === true;
+  const isPairingOff = isRead(readings['modules']) && modules.some(({ id, enabled }) => id === 'mod-remote-access' && !enabled);
+  const voiceChoiceProblem = [readings['voiceProvider'], readings['voiceName']].find((reading) => reading?.problem !== undefined);
   const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
@@ -462,11 +469,11 @@ export function SettingsModal(props: {
 
             {([
               ['harnesses', 'Harnesses & Routing', Cpu],
-              ['providers', `Providers (${providers.length || 50})`, KeyRound],
+              ['providers', isRead(readings['providers']) ? `Providers (${providers.length})` : 'Providers', KeyRound],
               ['permissions', 'Permissions & Jev', Shield],
               ['voice', 'Voice (TTS / STT)', Volume2],
               ['remote', 'Remote & QR Pairing', QrCode],
-              ['modules', `Modules (${modules.length})`, Puzzle],
+              ['modules', isRead(readings['modules']) ? `Modules (${modules.length})` : 'Modules', Puzzle],
               ['plugins', 'Plugins & Bundles', Puzzle],
               ['appearance', 'Appearance & Theme', Palette],
               ['diagnostics', 'Diagnostics & Health', Activity],
@@ -653,11 +660,6 @@ export function SettingsModal(props: {
                       </select>
                     </div>
                   ))}
-                  {state.drivers.some((d) => d.e2eTestingPaused) && (
-                    <div className="gv-banner-warn">
-                      One or more CLI harnesses are currently paused by runtime policy.
-                    </div>
-                  )}
                 </div>
 
                 <ProgramSwitches title="Conversations with Outside Programs" switches={PROGRAM_SWITCHES} {...storedSettings}>
@@ -720,6 +722,7 @@ export function SettingsModal(props: {
                       {savingMaxToolRounds ? 'Saving…' : 'Save'}
                     </button>
                   </div>
+                  {readings['toolRounds'] && <ReadingLine reading={readings['toolRounds']} what="The number that is stored" />}
                 </div>
 
                 <div className="gv-card">
@@ -729,6 +732,8 @@ export function SettingsModal(props: {
                       <RefreshCw size={12} /> Probe Usage
                     </button>
                   </div>
+                  {readings['programs'] && <ReadingLine reading={readings['programs']} what="How the programs are now" />}
+                  {readings['usage'] && <ReadingLine reading={readings['usage']} what="How much of their quota is used" />}
                   {state.drivers.map((d) => {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
                     const setup = programSetups.of(d.id);
@@ -766,6 +771,7 @@ export function SettingsModal(props: {
 
             {section === 'providers' && (
               <div className="gv-dest-stack">
+                <ReadingLine reading={readings['providers']} what="The providers and which of them have a key" />
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Default Reasoning Effort</strong>
@@ -802,7 +808,7 @@ export function SettingsModal(props: {
                   <Connections client={client} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
-                  <strong>Built-In Native Providers ({filteredProviders.length})</strong>
+                  <strong>Built-In Native Providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
                   {filteredProviders.map((p) => (
                     <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <div className="gv-row-between" style={{ fontSize: 12 }}>
@@ -854,9 +860,8 @@ export function SettingsModal(props: {
                                   setEditingKeyEnv(null);
                                   setEditingKeyValue('');
                                 }
-                                const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
+                                await refreshProviders();
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                setProviders(refreshed.providers ?? []);
                                 onNotify(`Stored encrypted key ${p.apiKeyEnv}`, 'success');
                               } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                             }}
@@ -932,7 +937,7 @@ export function SettingsModal(props: {
                 <DecisionModel {...decisionModel} />
 
                 <div className="gv-card">
-                  <strong>Durable Allow / Deny Rules ({rules.length})</strong>
+                  <strong>Durable Allow / Deny Rules{isRead(readings['rules']) ? ` (${rules.length})` : ''}</strong>
                   <div className="gv-row-wrap">
                     <input className="gv-input" style={{ width: 100 }} placeholder="Tool (exec)" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
                     <select className="gv-select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as 'allow' | 'deny')}>
@@ -972,6 +977,7 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setRules(res.rules ?? []);
+                          noteReading('rules');
                           setRuleCmdPrefix(emptied(ruleCmdPrefix));
                           setRulePathPrefix(emptied(rulePathPrefix));
                           onNotify('Added durable permission rule', 'success');
@@ -981,8 +987,9 @@ export function SettingsModal(props: {
                       <Plus size={12} /> Add
                     </button>
                   </div>
+                  <ReadingLine reading={readings['rules']} what="The rules" onLoad={() => readRules(true)} />
                   {rules.length === 0 ? (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>No remembered permission rules yet.</div>
+                    isRead(readings['rules']) && <div className="gv-muted" style={{ fontSize: 12 }}>No remembered permission rules yet.</div>
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
@@ -1006,8 +1013,7 @@ export function SettingsModal(props: {
                               try {
                                 await callWithStepUp('permissions.rules.revoke', { id: r.id });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                const refreshed = await reqClient.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {});
-                                if (isCurrentHost(reqClient, reqHostGen)) setRules(refreshed.rules);
+                                setRules((now) => now.filter(({ id }) => id !== r.id));
                               } catch (err) {
                                 if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                               }
@@ -1022,7 +1028,7 @@ export function SettingsModal(props: {
                 </div>
 
                 <div className="gv-card">
-                  <strong>Owner Never-Run Hard-Deny Rail ({neverRunPatterns.length})</strong>
+                  <strong>Owner Never-Run Hard-Deny Rail{isRead(readings['neverRun']) ? ` (${neverRunPatterns.length})` : ''}</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     Hard-denied shell patterns enforced even in <code>yolo</code> mode.
                   </div>
@@ -1044,6 +1050,7 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setNeverRunPatterns(res.patterns ?? []);
+                          noteReading('neverRun');
                           setNeverRunInput(emptied(neverRunInput));
                           setNeverRunLabel(emptied(neverRunLabel));
                           onNotify('Added never-run safety pattern', 'success');
@@ -1053,6 +1060,7 @@ export function SettingsModal(props: {
                       Block
                     </button>
                   </div>
+                  <ReadingLine reading={readings['neverRun']} what="The patterns" onLoad={() => readNeverRun(true)} />
                   {neverRunPatterns.map((p) => (
                     <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
                       <span><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
@@ -1073,7 +1081,9 @@ export function SettingsModal(props: {
                               const reqHostGen = hostGenRef.current;
                               try {
                                 const res = await callWithStepUp<{ patterns: NeverRunEntry[] }>('permissions.neverRun.remove', { id: p.id });
-                                if (isCurrentHost(reqClient, reqHostGen)) setNeverRunPatterns(res.patterns ?? []);
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                setNeverRunPatterns(res.patterns ?? []);
+                                noteReading('neverRun');
                               } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                             },
                           })}
@@ -1087,7 +1097,7 @@ export function SettingsModal(props: {
 
                 <div className="gv-card">
                   <div className="gv-row-between">
-                    <strong>Untrusted-Content Exposure ({sessionExposures.length})</strong>
+                    <strong>Untrusted-Content Exposure{sessionExposures.length > 0 ? ` (${sessionExposures.length})` : ''}</strong>
                     {activeSessionId && sessionExposures.length > 0 && (
                       <button
                         type="button"
@@ -1112,6 +1122,7 @@ export function SettingsModal(props: {
                                   ...prev,
                                   [targetSessionId]: [],
                                 }));
+                                noteReading(exposuresOf(targetSessionId));
                                 onNotify(`Cleared untrusted-content exposure for session ${targetSessionId}`, 'success');
                               } catch (err) {
                                 if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -1127,10 +1138,12 @@ export function SettingsModal(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     The web pages, email, CI logs, channels and MCP servers this session has read from. A session can read from as many as it needs, and that never locks it or makes it ask more.
                   </div>
+                  {activeSessionId && <ReadingLine reading={readings[exposuresOf(activeSessionId)]} what="The list" />}
                   {!activeSessionId ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No active session selected.</div>
                   ) : sessionExposures.length === 0 ? (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>Active session is clean (no external untrusted exposure).</div>
+                    isRead(readings[exposuresOf(activeSessionId)])
+                      && <div className="gv-muted" style={{ fontSize: 12 }}>This session has read nothing from outside.</div>
                   ) : (
                     <div style={{ maxHeight: 280, overflowY: 'auto' }}>
                       {sessionExposures.map((ex, idx) => (
@@ -1179,13 +1192,16 @@ export function SettingsModal(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     For the microphone and the wake word. Automatic takes the language of the browser you speak to.
                   </div>
+                  {readings['voiceLanguage'] && <ReadingLine reading={readings['voiceLanguage']} what="The language that is chosen" />}
                 </div>
                 <div className="gv-card">
                   <strong>Voice Providers (TTS / STT)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS. Without a voice name, the provider speaks each text in its language.
                   </div>
-                  {voiceProviders.length === 0 ? (
+                  {!isVoiceOff && <ReadingLine reading={readings['voiceProviders']} what="The voice providers" />}
+                  {voiceChoiceProblem && <ReadingLine reading={voiceChoiceProblem} what="The provider and the voice that are chosen" />}
+                  {voiceProviders.length === 0 ? (isVoiceOff || isRead(readings['voiceProviders'])) && (
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       Enable <code>mod-voice</code> in the Modules tab to activate OpenAI/ElevenLabs/local Whisper/Piper voice runtimes.
                     </div>
@@ -1333,7 +1349,13 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            {section === 'remote' && (
+            {section === 'remote' && isPairingOff && (
+              <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
+                Switch this on to reach GoodVibes from your phone or another computer.
+              </SwitchedOff>
+            )}
+
+            {section === 'remote' && !isPairingOff && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <strong>Remote Device Pairing &amp; QR Code</strong>
@@ -1391,7 +1413,7 @@ export function SettingsModal(props: {
                           setPairQrSvg(qr.svg);
                           onNotify('Generated pairing QR code', 'success');
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          if (isCurrentHost(reqClient, reqHostGen) && pairingAsked.current === turn) notifyRpcErr(err);
                         }
                       }}
                     >
@@ -1431,6 +1453,7 @@ export function SettingsModal(props: {
 
             {section === 'modules' && (
               <div className="gv-dest-stack">
+                <ReadingLine reading={readings['modules']} what="The modules" />
                 {filteredModules.map((m) => (
                   <div key={m.id} className="gv-card">
                     <div className="gv-row-between">
@@ -1454,6 +1477,7 @@ export function SettingsModal(props: {
                             const refreshed = await reqClient.call<{ modules: ModuleEntry[] }>('modules.list', {});
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             setModules(refreshed.modules);
+                            noteReading('modules');
                             onNotify(`${checked ? 'Enabled' : 'Disabled'} ${m.name}`, 'info');
                           } catch (err) {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);

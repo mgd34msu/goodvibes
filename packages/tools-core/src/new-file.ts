@@ -1,6 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { basename, dirname } from 'node:path';
+import { openOrMakeFolder, writeWholeIn } from '@goodvibes/sandbox';
 import { inspectMultiWorkspacePathNoSymlinks, type MultiWorkspaceContextLike } from './multi-workspace.ts';
 
 /** Put a file into the project under a name that is still free, wherever `write` may write as well. */
@@ -9,15 +8,17 @@ export function writeNewFile(
   path: string,
   bytes: Uint8Array,
 ): { readonly ok: true } | { readonly ok: false; readonly error: string } {
-  const inspect = (): ReturnType<typeof inspectMultiWorkspacePathNoSymlinks> =>
-    inspectMultiWorkspacePathNoSymlinks(ctx, path, { actionLabel: 'write', requireWritable: true });
-  const before = inspect();
-  if (!before.ok) return { ok: false, error: before.error };
-  if (before.stat) return { ok: false, error: `"${path}" exists already. Choose another name.` };
-  mkdirSync(dirname(before.fullPath), { recursive: true });
-  // The folders above it exist only now, and nothing may have been put in their place.
-  const target = inspect();
+  const isTaken = { ok: false, error: `"${path}" exists already. Choose another name.` } as const;
+  const target = inspectMultiWorkspacePathNoSymlinks(ctx, path, { actionLabel: 'write', requireWritable: true });
   if (!target.ok) return { ok: false, error: target.error };
-  writeFileAtomic(target.fullPath, bytes, { mode: 0o644, ensurePrivateParent: false });
-  return { ok: true };
+  if (target.stat) return isTaken;
+  const folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));
+  try {
+    const name = basename(target.realPath);
+    if (folder.has(name)) return isTaken;
+    writeWholeIn(folder, name, bytes, 0o644);
+    return { ok: true };
+  } finally {
+    folder.close();
+  }
 }

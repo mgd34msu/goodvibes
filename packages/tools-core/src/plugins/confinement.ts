@@ -1,25 +1,19 @@
-import {
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readSync,
-  realpathSync,
-} from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, readSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafePublicHttpUrl,
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
+  openFolder,
+  openInPlace,
+  openOrMakeFolder,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafePublicDestination,
   runContained,
-  writeFileAtomic,
+  thoseInPlace,
+  writeWholeIn,
 } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
@@ -543,10 +537,7 @@ export function checkHostExecNeverRun(
 export function defaultHostFsRead(ctx: HostConfinementContext, relPath: string): string {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath, false);
-  const fd = openSync(
-    safeFull,
-    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
-  );
+  const fd = openInPlace(safeFull);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {
@@ -591,7 +582,12 @@ export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string,
       throw err;
     }
   }
-  writeFileAtomic(safeFull, content, { mode: 0o644, ensurePrivateParent: false });
+  const folder = openOrMakeFolder(dirname(safeFull));
+  try {
+    writeWholeIn(folder, basename(safeFull), Buffer.from(content), 0o644);
+  } finally {
+    folder.close();
+  }
 }
 
 export function filterPluginListDirEntries(
@@ -614,21 +610,26 @@ export function filterPluginListDirEntries(
     .slice(0, MAX_PLUGIN_LIST_DIR_ENTRIES);
 }
 
-export function defaultHostFsListDir(ctx: HostConfinementContext, relPath?: string): readonly string[] {
+export async function defaultHostFsListDir(ctx: HostConfinementContext, relPath?: string): Promise<readonly string[]> {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath ?? '.', true);
   const st = lstatSync(safeFull);
   if (!st.isDirectory()) {
     throw new Error(`Path "${relPath ?? '.'}" is not a directory.`);
   }
-  return [...filterPluginListDirEntries(root, safeFull, readdirSync(safeFull))]
-    .sort((a, b) => a.localeCompare(b));
+  const folder = openFolder(safeFull);
+  try {
+    return [...filterPluginListDirEntries(root, safeFull, (await folder.entries()).map(({ name }) => name))]
+      .sort((a, b) => a.localeCompare(b));
+  } finally {
+    folder.close();
+  }
 }
 
 export function defaultHostFsExists(ctx: HostConfinementContext, relPath: string): boolean {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath, false);
-  return existsSync(safeFull);
+  return thoseInPlace([safeFull]).has(safeFull);
 }
 
 export interface NormalizedPluginFetchRequest {

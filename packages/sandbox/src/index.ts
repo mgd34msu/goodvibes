@@ -101,6 +101,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {

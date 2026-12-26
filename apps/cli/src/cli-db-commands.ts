@@ -27,7 +27,7 @@ export function formatDbHelpText(): string {
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
     '',
     'Notes:',
-    '  - Runs strictly offline without starting a daemon (refuses if a live daemon holds the writer lock).',
+    '  - GoodVibes must not run meanwhile. To end it: goodvibes service stop',
     '  - Preserves the original DB non-destructively as <db>.corrupt.<timestamp> before atomic swap.',
     '  - Quarantines process-bound outbox rows, settles stuck sessions/messages/approvals, and rebuilds FTS5.',
     '',
@@ -226,7 +226,7 @@ export async function runDbCommand(
   } catch (err) {
     let rawMsg: string;
     if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
-      rawMsg = `Cannot salvage "${dbName}" in "${dataDir}" while a live GoodVibes daemon holds the single-writer lock. Stop the daemon first (e.g. \`goodvibes service stop\`), then retry. (${err.message})`;
+      rawMsg = `${dbName} was not repaired. ${err.message}`;
     } else {
       rawMsg = err instanceof Error ? err.message : String(err);
     }

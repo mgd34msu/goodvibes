@@ -904,7 +904,7 @@ describe('mcp serve policy and cancel', () => {
       });
       rmSync(legacySourceDir, { recursive: true, force: true });
       expect(importCode).toBe(1);
-      expect(importErr).toMatch(/import-v3|already owned|lock/i);
+      expect(importErr).toContain('Nothing was imported');
 
       // 2b. `--ssh` MUST NOT crash with HomeLockBusyError when a local daemon holds the home lock;
       //     it falls back to an isolated ephemeral SSH client dataDir seeded read-only with settings/rules!

@@ -496,7 +496,7 @@ export async function handleDoctorCommand(input: {
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
       lines.push(
-        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). Stop the daemon and run \`goodvibes db salvage\` to recover safely.`,
+        `  WARNING:   SQLite integrity issue detected (${sanitizeDisplayText(dbDiagnostics.integrityWarning ?? dbDiagnostics.quickCheck ?? 'unknown')}). To repair it: goodvibes service stop, then goodvibes db salvage`,
       );
     }
     lines.push('');

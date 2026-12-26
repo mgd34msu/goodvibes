@@ -1,5 +1,5 @@
 import { computerTimeZone } from '@goodvibes/contracts';
-import { isValidIanaTimeZone, parseIcsZonedDateTime, utcToZonedWallClock } from './timezone.ts';
+import { isValidIanaTimeZone, parseIcsZonedDateTime, sameClockAgain, utcToZonedWallClock } from './timezone.ts';
 import { COMMON_TIME_ZONES, resolveTimeZoneName } from './zone-names.ts';
 
 const DAY_MS = 86_400_000;
@@ -19,8 +19,11 @@ export interface IcsTimeReader {
   readListedDate(raw: string, tzid: string | undefined, start: IcsTime | null): IcsTime | null;
   /** Read a RECURRENCE-ID. The date it replaces may have been a time although the event is all-day now, and the other way round. */
   readRecurrenceId(raw: string, tzid: string | undefined, start: IcsTime | null): IcsTime | null;
-  /** The times older versions took a RECURRENCE-ID for: 4.3.0 read it as UTC, 4.4.0 did not know the zone of the calendar. */
-  formerRecurrenceIds(raw: string, tzid: string | undefined): readonly string[];
+  /**
+   * The times older versions took a RECURRENCE-ID for: 4.3.0 read it as UTC, 4.4.0 did not know the zone of the calendar and
+   * could take a time the clock shows twice for the second one.
+   */
+  formerRecurrenceIds(raw: string, tzid: string | undefined, start: IcsTime | null): readonly string[];
 }
 
 /** One STANDARD or DAYLIGHT part of a VTIMEZONE. Its times are on the clock that was in use before the change. */
@@ -238,16 +241,21 @@ export function createIcsTimeReader(unfoldedLines: readonly string[], localTimeZ
     return matched ? parseIcsZonedDateTime(raw, matched) : { iso: new Date(wallMs - offsetAt(changes, wallMs)).toISOString() };
   };
 
+  const readRecurrenceId: IcsTimeReader['readRecurrenceId'] = (raw, tzid, start) =>
+    start?.dateOnly && !tzid && !/Z$/i.test(raw.trim())
+      ? read(raw.trim().slice(0, 8))
+      : read(raw, tzid, start && !start.dateOnly ? start.timeZone ?? 'UTC' : undefined);
+
   return {
     read,
     readListedDate: (raw, tzid, start) =>
       start?.dateOnly ? read(raw.trim().slice(0, 8)) : read(raw, tzid, start ? start.timeZone ?? 'UTC' : undefined),
-    readRecurrenceId: (raw, tzid, start) =>
-      start?.dateOnly && !tzid && !/Z$/i.test(raw.trim())
-        ? read(raw.trim().slice(0, 8))
-        : read(raw, tzid, start && !start.dateOnly ? start.timeZone ?? 'UTC' : undefined),
-    formerRecurrenceIds: (raw, tzid) =>
-      [parseIcsZonedDateTime(raw, tzid), calendarZone && !tzid ? parseIcsZonedDateTime(raw, ownerZone) : null]
-        .flatMap((time) => (time ? [time.iso] : [])),
+    readRecurrenceId,
+    formerRecurrenceIds: (raw, tzid, start) => {
+      const former = [parseIcsZonedDateTime(raw, tzid), calendarZone && !tzid ? parseIcsZonedDateTime(raw, ownerZone) : null];
+      const now = readRecurrenceId(raw, tzid, start);
+      const again = now?.timeZone ? sameClockAgain(Date.parse(now.iso), now.timeZone) : undefined;
+      return [...former.flatMap((time) => (time ? [time.iso] : [])), ...(again === undefined ? [] : [new Date(again).toISOString()])];
+    },
   };
 }

@@ -47,4 +47,19 @@ test('two windows on one chat and one form keep their own words, and a new windo
   expect([keptText('chat'), keptText('form')]).toEqual(['written second', '{"text":"A text"}']);
   goTo(later);
   expect([keptText('chat'), keptText('form')]).toEqual(['written second', '{"text":"A text"}']);
+
+  // The first one writes over what the second wrote, and sends that after the second was closed.
+  goTo(first);
+  keepText('chat', 'n', '');
+  keepText('chat', 'newer', 'n');
+  keepFields('form', { text: 'Newer' }, {});
+  goTo(later);
+  expect([keptText('chat'), keptText('form')]).toEqual(['newer', '{"text":"Newer"}']);
+  goTo(first);
+  keepText('chat', '', 'newer');
+  keepFields('form', {}, { text: 'Newer' });
+  goTo(later);
+  expect([keptText('chat'), keptText('form')]).toEqual(['written second', '{"text":"A text"}']);
+  keepText('chat', '', 'written second');
+  expect(keptText('chat')).toBeNull();
 });

@@ -78,6 +78,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
@@ -130,6 +131,7 @@ export interface InteractiveMutableState {
 export interface ExecuteSharedInteractiveLineHooks {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  readonly messageHooks: MessageHooks;
   readonly getSessionId: () => string;
   readonly buildContext: () => SlashCommandContext;
   readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
@@ -371,6 +373,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  /** What is said about a message that is not in the conversation at once. */
+  const messageHooksFor = (typed: string): MessageHooks => {
+    const sessionId = state.activeSessionId;
+    const text = typed.trim();
+    return {
+      onWaiting: () => {
+        if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
+      },
+      onFailed: (err) => {
+        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
+        const start = sanitizeDisplayText(text.length > 80 ? `${text.slice(0, 80)}…` : text);
+        writeInlineErr(unansweredMessage(activeClient, sessionId, text)
+          ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
+          : `Error: ${reason}\n`);
+        repaintPromptFn?.();
+      },
+    };
+  };
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -553,7 +573,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
       promptToSend = expanded.expanded;
     }
-    await activeClient.call('turn.send', { sessionId: state.activeSessionId, content: promptToSend });
+    await sendMessage(activeClient, 'turn.send', { sessionId: state.activeSessionId, content: promptToSend }, messageHooksFor(parsed.prompt));
   }
 
   await new Promise<void>((resolveLoop) => {
@@ -1003,6 +1023,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
+    const runLine = async (line: string): Promise<void> => {
+      const messageHooks = messageHooksFor(line);
+      await executeSharedInteractiveLine(line, {
+        out: writeInline,
+        errOut: writeInlineErr,
+        messageHooks,
+        getSessionId: () => state.activeSessionId,
+        buildContext: () => ({ ...buildCmdContext(), messageHooks }),
+        getApprovalShownAt: (id) => approvalShownAtById.get(id),
+        markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+        onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
+      });
+    };
+
     const buildCmdContext = (): SlashCommandContext => ({
       client: activeClient,
       sessionId: state.activeSessionId,
@@ -1443,15 +1477,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         await pickedAction.cmd.run([], buildCmdContext());
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         putInLine(pickedAction.text);
@@ -1483,15 +1509,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return { kind: 'prefill', line: cleanLine };
       });
       if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
@@ -1798,15 +1816,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       try {
-        await executeSharedInteractiveLine(line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          buildContext: buildCmdContext,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-        });
+        await runLine(line);
       } catch (err) {
         writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
       }
@@ -1828,7 +1838,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       process.off('SIGTERM', onSigterm);
       process.off('SIGHUP', onSighup);
       try { saveCliHistory(dataDir, liveHistory, slashMap); } catch { /* ignore history write errors */ }
-      resolveLoop();
+      void stopSending(activeClient).finally(resolveLoop);
     };
     const drainAccessibleLines = (): void => {
       if (!inlineAccessible) return;

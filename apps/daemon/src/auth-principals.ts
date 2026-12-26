@@ -174,6 +174,8 @@ export function bindDualStackLoopbackCallbackServer(
       const srv = Bun.serve({
         hostname: bindHost,
         port: resolvedPort,
+        // The page waits until the provider has answered.
+        idleTimeout: 255,
         fetch: fetchHandler,
       });
       if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {

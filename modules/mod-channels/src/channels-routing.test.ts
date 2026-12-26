@@ -769,7 +769,7 @@ describe('mod-channels', () => {
 
       const r1Promise = dlqMgr.replayDeadLetter(dlqItem.id);
       const r2Promise = dlqMgr.replayDeadLetter(dlqItem.id);
-      await expect(r2Promise).rejects.toThrow(/already in flight/i);
+      await expect(r2Promise).rejects.toThrow(/being sent right now/);
       expect(dlqSendCalls).toBe(1);
 
       releaseDlqSend({ delivered: true });

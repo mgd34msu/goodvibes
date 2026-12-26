@@ -37,7 +37,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 
 | Module | Package | Capabilities |
 | --- | --- | --- |
-| `mod-schedules` | `@goodvibes/mod-schedules` | Cron & one-shot scheduled autonomous jobs. Cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own |
+| `mod-schedules` | `@goodvibes/mod-schedules` | Work that starts by itself: once at a date and time, every so many minutes, hours or days, or by a cron line. Cron times, and one-time runs without an offset, are in the time zone of your profile, without one in that of the computer, unless a schedule names its own |
 | `mod-workflows` | `@goodvibes/mod-workflows` | Multi-step DAG workflows and repeatable routines |
 | `mod-watchers` | `@goodvibes/mod-watchers` | Filesystem and state watchers |
 | `mod-triggers` | `@goodvibes/mod-triggers` | Event-driven automation triggers |
@@ -61,7 +61,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 A message you send from a chat channel runs at your level, as if you typed it in the terminal. The answer comes back to that chat, and so does what the agent says there later by itself, for example when work in the background has ended or GoodVibes was restarted. What you write in the app in the same session is answered in the app.
 
 - **Slack, Discord, and WhatsApp set to accept any number (`*`)**: Only accounts you have added can write to GoodVibes. Until you add yours, nobody can, and the channel says so. When you set up the channel you get a code. Send it once in the channel from your own account. GoodVibes remembers that account as yours. The code works once, only for that channel, and the agent does not see it. You can also enter your account ID yourself (on WhatsApp, your phone number).
-- **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
+- **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels**, and on the channel's page in the terminal app, until you approve or reject them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. What you write on ntfy while GoodVibes is off is answered when it starts again, as long as the ntfy server still has it (12 hours on ntfy.sh).
 
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
@@ -71,6 +71,8 @@ A channel works in the project you choose for it, and with **Auto** in the one y
 You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off. While one of them can't be reached, the others can't know whether it still runs, so the first to take a message shows it in the chat service: with an 👀 reaction in Slack and Discord (in Discord after a short message that disappears again, and in both with a short message that stays if the bot is not allowed to react), and with a note in a separate topic on ntfy. Telegram has no such mark, so the first message after one of them went off can wait for up to a minute there.
 
 In the web app, the project, the code and the account ID field of a channel are under **Places** → **Channels**. In the terminal app, open `/channels` and press `Enter` on the channel. There you choose its project, make a code, enter your account IDs, start and stop listening, turn it on and off, and send a message. A new code replaces the old one.
+
+A message that a channel did not take is kept, with the reason. Both apps list these messages in the same place, and you can send each one again. When the channel has another address by then, GoodVibes asks before it sends the message there.
 
 ### Networking, Remote, Cluster, Power & Secrets (7)
 

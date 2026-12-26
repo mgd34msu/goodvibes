@@ -58,12 +58,14 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
+import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
@@ -125,10 +127,12 @@ import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
   isTreeRunning,
+  keepDraft,
   keepSessionView,
   restoreSessionView,
   setReplyDetails,
   showNote,
+  dropArrivedDrafts,
   dropSentPrompt,
   showSentPrompt,
   type SentPrompt,
@@ -2050,6 +2054,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       showNote(tui, s, true);
       renderNow();
     },
+    messageHooks: { onFailed: (err: unknown) => messageHooksFor().onFailed(err) },
     getSessionId: () => tui.activeSessionId,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
@@ -2509,11 +2514,30 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** Put a message that could not be sent back where it was written, unless something else is being written there. */
   const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt | undefined): void => {
     if (sessionId !== tui.activeSessionId) {
-      if (!tui.drafts.get(sessionId)?.text) tui.drafts.set(sessionId, draft);
+      if (!tui.drafts.get(sessionId)?.text) keepDraft(tui, sessionId, draft);
     } else if (!tui.composer.getDraft().text) {
       tui.composer.setDraft(draft);
       if (sent) dropSentPrompt(tui, sent);
     }
+  };
+
+  /** What happens when a message written in the session on screen can't be sent. */
+  const messageHooksFor = (draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
+    const sessionId = tui.activeSessionId;
+    return {
+      onFailed: (err) => {
+        if (draft) putBackDraft(sessionId, draft, sent);
+        if (tui.closed) return;
+        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
+        if (sessionId === tui.activeSessionId) {
+          showNote(tui, `Error: ${reason}`, true);
+        } else {
+          const title = tui.client.getState().sessions.find((session) => session.id === sessionId)?.title;
+          setTransientStatus(`A message was not sent${title ? ` in ${sanitizeDisplayText(title)}` : ''}: ${reason}`);
+        }
+        renderNow();
+      },
+    };
   };
 
   /** A typed line answers the open question. */
@@ -2623,16 +2647,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.composer.setHistory(tui.liveHistory);
     tui.compositor.scrollToBottom();
     const sending = !trimmed.startsWith('/') && !trimmed.startsWith('!') ? showSending(trimmed) : undefined;
-    const io = sending ? { ...ioHooks, onSend: sending.onSend } : ioHooks;
-    const sessionId = tui.activeSessionId;
+    // An outside program has commands of its own, and those go out as messages.
+    const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
+    const isMessage = sending !== undefined || command === 'steer' || (command !== undefined && !tui.slashMap.has(command));
+    const messageHooks = messageHooksFor(isMessage ? draft : undefined, sending?.sent);
     renderNow();
     tui.lineChain = tui.lineChain
-      .then(() => deps.executeLine(trimmed, io, images))
-      .catch((err) => {
-        if (draft && (sending || /^\/steer\b/i.test(trimmed))) putBackDraft(sessionId, draft, sending?.sent);
-        showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
-        renderNow();
-      });
+      .then(() => deps.executeLine(trimmed, { ...ioHooks, ...(sending ? { onSend: sending.onSend } : {}), messageHooks }, images))
+      .catch(messageHooks.onFailed);
   };
 
   const submitComposer = (): void => {
@@ -2770,10 +2792,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionTranscript(tui);
       resyncActiveSession();
     }
+    dropArrivedDrafts(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
+    if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -2992,6 +3016,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.composer.setHistory(tui.liveHistory);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
+      const { onFailed } = messageHooksFor({ text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
@@ -3012,15 +3037,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             contentToSend = expanded.expanded;
           }
           onSend(contentToSend);
-          const res = await tui.client.call<{ messageId: string }>('turn.send', { sessionId: targetSid, content: contentToSend });
-          onSend(contentToSend, res.messageId);
+          await sendMessage(tui.client, 'turn.send', { sessionId: targetSid, content: contentToSend }, {
+            onSent: (messageId) => onSend(contentToSend, messageId),
+            onFailed,
+          });
         })
-        .catch((err) => {
-          if (tui.closed) return;
-          putBackDraft(targetSid, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
-          showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
-          renderNow();
-        });
+        .catch(onFailed);
     }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
@@ -3066,5 +3088,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     keepSessionView(tui);
     try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
     await tui.lineChain.catch(() => {});
+    // What still waits for a connection is in the input again the next time
+    await stopSending(tui.client);
+    keepSessionView(tui);
   });
 }

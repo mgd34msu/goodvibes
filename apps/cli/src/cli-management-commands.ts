@@ -21,6 +21,7 @@ import {
   GoodVibesRpcError,
   groupProgramModels,
   loadProgramSetups,
+  newIdempotencyKey,
   readUpdate,
   versionLine,
   type ProgramRpcCall,
@@ -1413,6 +1414,7 @@ export async function handleAcpCommand(input: {
           void client!.call<{ queued?: boolean; messageId?: string; turnId?: string } | null>(
             'turn.send',
             { sessionId: sid, content: prompt },
+            { idempotencyKey: newIdempotencyKey() },
           ).then((sendRes) => {
             turnSendAcked = true;
             if (sendRes?.queued && sendRes.messageId) {

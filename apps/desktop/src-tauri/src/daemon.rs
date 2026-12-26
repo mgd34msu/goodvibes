@@ -523,6 +523,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
                     HomeHolder {
                         pid: s.pid,
                         service: Some("starting".to_string()),
+                        why: None,
                     }
                     .describe(),
                 ),
@@ -590,6 +591,7 @@ pub fn terminate_live_local_daemon_in(
     let ending = HomeHolder {
         pid,
         service: Some("ending".to_string()),
+        why: None,
     };
     while is_daemon_pid_alive(pid) {
         on_wait(ending.describe());

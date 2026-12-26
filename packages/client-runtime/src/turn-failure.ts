@@ -75,7 +75,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (isByRules || saysNothingFitted(reason)) {
     return {
       category: 'model',
-      title: isByRules ? 'Not allowed by the provider' : 'The answer was too long',
+      title: isByRules ? 'Not allowed by the provider' : 'No room left for an answer',
       guidance: isByRules ? `${text} No setting here changes that. Put your message in other words, or take another model.` : text,
       rawDetail: text,
       canRetry: true,

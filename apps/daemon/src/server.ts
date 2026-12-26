@@ -167,6 +167,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry } from './service-entry.ts';
+import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
@@ -1191,6 +1192,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
     }, channelReplies);
     settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
+    const sharedChats = new SharedChats({
+      sink,
+      engine,
+      exposure,
+      policy,
+      live,
+      replies: channelReplies,
+      goesOnAfterRestart: () => cutOffWork.isSwitchedOn(),
+      machines: () => daemonCtxRef?.clusterBridges?.messages.machines(),
+    });
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1415,6 +1426,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       sink,
       engine,
       channelReplies,
+      sharedChats,
       policy,
       exposure,
       fleet,
@@ -1505,6 +1517,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       idleDriverSessions,
       programActivities,
       cutOffWork,
+      sharedChats,
       ownTurns,
       nextMessages,
       modelChoices,

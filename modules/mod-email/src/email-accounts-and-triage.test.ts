@@ -17,7 +17,6 @@ import {
   decodeRfc2047,
   fetchRecentViaImap,
   parseBodyStructure,
-  parseImapIdleNotice,
   parseImapSelectMetadata,
   parseImapUidFetchLine,
   parseSpecialUseMailboxes,

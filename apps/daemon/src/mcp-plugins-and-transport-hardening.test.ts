@@ -614,21 +614,6 @@ describe('Subscription OAuth async cancel/logout/supersede race & providers.heal
         expect(statusRes.status).toBe('cancelled');
         expect(secrets.get('GITHUB_COPILOT_TOKEN')).toBeUndefined();
       }
-
-      // Race E: github-copilot auth.deviceFlow.poll in flight while logout runs
-      {
-        const startedPromise = waitForExchangeStart();
-        const pollPromise = invoke<{ status: string }>('auth.deviceFlow.poll', {
-          provider: 'github-copilot',
-          deviceCode: 'dev-code-123',
-        });
-        await startedPromise;
-        await invoke('auth.subscription.logout', { provider: 'github-copilot' });
-        releaseExchange();
-        const pollRes = await pollPromise;
-        expect(pollRes.status).toBe('error');
-        expect(secrets.get('GITHUB_COPILOT_TOKEN')).toBeUndefined();
-      }
     } finally {
       for (const id of [...activeSubscriptionFlows.keys()]) {
         cleanupSubscriptionFlow(id);

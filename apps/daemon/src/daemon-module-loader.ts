@@ -1137,6 +1137,7 @@ export function populateOptInCatalog(deps: {
       return channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere });
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
+    isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),

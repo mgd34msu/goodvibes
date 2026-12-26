@@ -1,10 +1,10 @@
 /** Files of any size for the agent's tool for reading: some lines of a text, some pages of a PDF, a picture made smaller. */
-import { constants } from 'node:fs';
-import { open, readFile } from 'node:fs/promises';
+import { closeSync, fstatSync, readFile, readSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { fileSizeText, fileText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
+import { openInPlace } from '@goodvibes/sandbox';
 import { readableFileText } from './file-text.ts';
 import type { ReadImage, ToolRunOutput } from './index.ts';
 import { sliceUtf16SafeStart } from './sensitive-files.ts';
@@ -15,7 +15,14 @@ const LINE_FEED = 0x0a;
 /** What every model reads that reads pictures; for a model with a smaller limit it is made smaller still. */
 const SMALLER_PICTURE = { alsoTakes: ['image/webp', 'image/gif'], maxSide: 8_000, maxBytes: 5 * 1024 * 1024 } as const;
 
-const FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+function headOf(fd: number, length: number): Buffer {
+  const bytes = Buffer.alloc(length);
+  return bytes.subarray(0, readSync(fd, bytes, 0, length, 0));
+}
+
+const wholeOf = (fd: number): Promise<Buffer> => new Promise((done, failed) => {
+  readFile(fd, (err, bytes) => (err ? failed(err) : done(bytes)));
+});
 
 export interface TextPart {
   /** The lines from `first` to `last`. */
@@ -69,18 +76,17 @@ function isText(head: Buffer, sizeBytes: number): boolean {
   return fileText(head.length < sizeBytes ? wholeCharacters(head) : head) !== undefined;
 }
 
-/** Lines of the text in a file, as many as fit into `maxChars`, at least a part of the first. `undefined` when it holds no text. */
+/** Lines of the text in the file at this real path, as many as fit into `maxChars`, at least a part of the first. `undefined` when it holds no text. */
 export async function readTextPart(path: string, { first = 1, column = 1, last = Infinity, maxChars }: TextRange, signal?: AbortSignal): Promise<TextPart | undefined> {
-  const file = await open(path, FLAGS);
+  const fd = openInPlace(path);
   try {
-    const { size: sizeBytes, dev, ino, mtimeMs } = await file.stat();
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(HEAD_BYTES), 0, HEAD_BYTES, 0);
-    if (!isText(buffer.subarray(0, bytesRead), sizeBytes)) return undefined;
+    const { size: sizeBytes, dev, ino, mtimeMs } = fstatSync(fd);
+    if (!isText(headOf(fd, HEAD_BYTES), sizeBytes)) return undefined;
     const key = `${dev} ${ino} ${sizeBytes} ${mtimeMs}`;
     const counted = lineCounts.get(key);
     const lines: string[] = [];
     let [chars, skipped, end, endsWithBreak] = [0, column - 1, 1, false];
-    for await (const { bytes, line, newLines, before } of textPieces(file.fd)) {
+    for await (const { bytes, line, newLines, before } of textPieces(fd)) {
       signal?.throwIfAborted();
       if (bytes.includes(0)) return undefined;
       end = line + newLines;
@@ -119,18 +125,20 @@ export async function readTextPart(path: string, { first = 1, column = 1, last =
       sizeBytes,
     };
   } finally {
-    await file.close();
+    closeSync(fd);
   }
 }
 
-/** The first bytes of a file, which say what it is. */
-export async function beginningOf(path: string): Promise<{ readonly head: Buffer; readonly sizeBytes: number }> {
-  const file = await open(path, FLAGS);
+/** The first bytes of an opened file, which say what it is. */
+const beginningOf = (fd: number): { readonly head: Buffer; readonly sizeBytes: number } => ({ head: headOf(fd, 1024), sizeBytes: fstatSync(fd).size });
+
+/** The first bytes of the file at this real path, which say what it is. */
+export function beginningOfFile(path: string): ReturnType<typeof beginningOf> {
+  const fd = openInPlace(path);
   try {
-    const { buffer, bytesRead } = await file.read(Buffer.alloc(1024), 0, 1024, 0);
-    return { head: buffer.subarray(0, bytesRead), sizeBytes: (await file.stat()).size };
+    return beginningOf(fd);
   } finally {
-    await file.close();
+    closeSync(fd);
   }
 }
 
@@ -150,6 +158,7 @@ export interface LargeFileInput {
 }
 
 export interface LargeFilePlace {
+  /** Its real path. */
   readonly file: string;
   /** Where a command finds it, when that is not the path the agent gave. */
   readonly forCommands?: string | undefined;
@@ -164,18 +173,19 @@ export const noteOnPlace = ({ forCommands }: LargeFilePlace): readonly string[] 
 /** A file that `readTextPart` finds no text in. */
 export async function readLargeFile(input: LargeFileInput, at: LargeFilePlace, signal?: AbortSignal): Promise<ToolRunOutput> {
   const { path } = input;
-  const { file } = at;
   const place = noteOnPlace(at);
-  const { head, sizeBytes } = await beginningOf(file);
-  const size = fileSizeText(sizeBytes);
-  const isPdf = head.includes('%PDF-');
-  if (!isPdf && mediaTypeOf(head) === undefined) {
-    return { ok: false, output: '', error: [`"${path}" (${size}) holds no text that can be read. Use commands for it.`, ...place].join(' ') };
-  }
+  const fd = openInPlace(at.file);
   try {
+    const { head, sizeBytes } = beginningOf(fd);
+    const size = fileSizeText(sizeBytes);
+    const isPdf = head.includes('%PDF-');
+    if (!isPdf && mediaTypeOf(head) === undefined) {
+      return { ok: false, output: '', error: [`"${path}" (${size}) holds no text that can be read. Use commands for it.`, ...place].join(' ') };
+    }
     if (sizeBytes * IN_MEMORY > freemem()) throw new Error('There is not enough free memory to open it.');
+    const bytes = await wholeOf(fd);
     if (!isPdf) {
-      const pictures = await picturesWithin(await readFile(file, { flag: FLAGS }), SMALLER_PICTURE, signal);
+      const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
       return {
         ok: true,
         output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...place].join(' '),
@@ -183,11 +193,11 @@ export async function readLargeFile(input: LargeFileInput, at: LargeFilePlace, s
         summary: `${path} (${size})`,
       };
     }
-    const partOf = await countPdfPages(file, signal);
+    const partOf = await countPdfPages(bytes, signal);
     const first = input.pages?.first ?? 1;
     if (first > partOf) return { ok: false, output: '', error: `"${path}" has only ${partOf} ${partOf === 1 ? 'page' : 'pages'}.` };
     const wanted = Math.min(input.pages?.last ?? partOf, partOf, first + MOST_PAGES - 1);
-    const { last, dataBase64 } = await pagesOf(await readFile(file, { flag: FLAGS }), first, wanted, signal);
+    const { last, dataBase64 } = await pagesOf(bytes, first, wanted, signal);
     const which = first === last ? `Page ${first}` : `Pages ${first}-${last}`;
     const others = last < partOf ? [`Read it again with pages like "${last + 1}-${Math.min(partOf, last + 20)}" for others.`] : [];
     return {
@@ -199,5 +209,7 @@ export async function readLargeFile(input: LargeFileInput, at: LargeFilePlace, s
   } catch (err) {
     if (signal?.aborted) throw err;
     return { ok: false, output: '', error: [`"${path}" can't be shown. ${err instanceof Error ? err.message : String(err)}`, ...place].join(' ') };
+  } finally {
+    closeSync(fd);
   }
 }

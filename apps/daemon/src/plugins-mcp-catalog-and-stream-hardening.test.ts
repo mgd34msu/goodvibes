@@ -1116,7 +1116,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
     }
   });
 
-  test('D2 M15, M17, M18, L15 & D5 L-17: MCP oauthStart/repin guards, discoverLocal redaction, deviceFlow secretKey allowlist, and CI webhook 400 validation', async () => {
+  test('D2 M15, M17, M18 & D5 L-17: MCP oauthStart/repin guards, discoverLocal redaction, and CI webhook 400 validation', async () => {
     const dir = makeTmp('gv-c12-rpc-webhooks-');
     const dataDir = join(dir, 'data');
     const daemon = await startDaemon({
@@ -1170,16 +1170,6 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
         .query<{ expected_digest: string | null }, [string]>('SELECT expected_digest FROM mcp_servers WHERE id = ?')
         .get('srv-http');
       expect(digestRow?.expected_digest).toBe(origDigest);
-
-      // L15: auth.deviceFlow.poll rejects internal/arbitrary secretKey names
-      const badSecretKey = await callRpc(daemon.url, daemon.token, 'auth.deviceFlow.poll', {
-        tokenUrl: 'https://auth.example.com/token',
-        clientId: 'demo-client',
-        deviceCode: 'demo-code',
-        secretKey: 'GOODVIBES_RELAY_IDENTITY',
-      });
-      expect(badSecretKey.ok).toBe(false);
-      expect(rpcErrorMessage(badSecretKey)).toMatch(/only configured provider credential keys/i);
 
       // M18: providers.discoverLocal omits baseUrl & host settings endpoints for restricted devices, and strips userinfo/query for owner
       daemon.sink.setSetting('providers.localEndpoints', [

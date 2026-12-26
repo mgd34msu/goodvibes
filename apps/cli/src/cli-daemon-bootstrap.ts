@@ -1206,7 +1206,6 @@ function enforceSshNativeOnlyDrivers(daemon: RunningDaemon): void {
           authenticated: false,
           models: [],
           capabilities: drv.capabilities,
-          testingNote: 'Disabled under --ssh remote-only isolation (native driver only)',
         };
       },
       async startSession() {

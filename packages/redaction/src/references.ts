@@ -132,7 +132,7 @@ const SHELL_COMMAND_RE = /\$\([\w./~-]+(?=[\s)])/y;
 const PLAIN_VARIABLE_RE =
   /\$(?:env:\w+|[A-Z_][A-Z0-9_]+(?![\w])|[0-9@*#?!](?![\w]))|%\([A-Za-z_]\w*\)[sdr]|%[sdvqr](?![\w])|%[A-Z_]{2,}%|%\{[\w.]+\}|\\\([\w.]+\)/y;
 const SMALL_VARIABLE_RE = /\$([a-z_]\w*)(?![\w])/y;
-const ANGLE_FIELD_RE =/<(?:[A-Za-z][A-Za-z _.:|/-]{0,60})>|&lt;[A-Za-z][A-Za-z _.:|/-]{0,60}&gt;/y;
+const ANGLE_FIELD_RE = /<(?:[A-Za-z][A-Za-z _.:|/-]{0,60})>|&lt;[A-Za-z][A-Za-z _.:|/-]{0,60}&gt;/y;
 const FORMAT_FIELD_RE = /\{([\w.]*)(?:![rsa])?(?::[^{}\n]{0,12})?\}/y;
 const BLANKED_RE = /(?:[*•●]{3,}|[xX]{3,}|\.{3,}|…+|(?<!_)_{3,}|-{3,})(?![\w])/y;
 const BOUND_NAME_RE = /[:@]([A-Za-z_]\w*)(?![\w])|\?(?=$|[\s,;)"'`])/y;

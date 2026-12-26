@@ -385,6 +385,26 @@ CREATE TABLE IF NOT EXISTS daemon_channel_texts (
 );
 `;
 
+/**
+ * What was said last in the chats that several machines have, here and on the others. `node_id` is where it was said,
+ * empty when it was read from the chat service, and `is_here` whether a session here has it.
+ */
+const DAEMON_SHARED_CHATS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_shared_chats (
+  id TEXT PRIMARY KEY,
+  place TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  read_from TEXT NOT NULL,
+  is_here INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_shared_chats_place ON daemon_shared_chats (place, sender, at);
+`;
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -463,6 +483,8 @@ export function ensureTurnPipelineSchema(db: Database): void {
 
 export function ensureChannelSessionBindingsSchema(db: Database): void {
   db.exec(CHANNEL_SESSION_BINDINGS_DDL);
+  const columns = db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all();
+  if (!columns.some(({ name }) => name === 'sender_key')) db.exec('ALTER TABLE channel_session_bindings ADD COLUMN sender_key TEXT');
 }
 
 export function ensureRoomsSchema(db: Database): void {
@@ -837,6 +859,16 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       const columns = db.query<{ name: string }, []>('PRAGMA table_info(daemon_channel_texts)').all();
       if (columns.some(({ name }) => name === 'from_backup')) return;
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_backup INTEGER NOT NULL DEFAULT 0');
+    },
+  },
+  {
+    version: 14,
+    name: 'daemon_shared_chats_v14',
+    checksumSource: DAEMON_SHARED_CHATS_DDL,
+    up(db) {
+      db.exec(DAEMON_SHARED_CHATS_DDL);
+      // What was said before is looked up by the sender.
+      ensureChannelSessionBindingsSchema(db);
     },
   },
 ];

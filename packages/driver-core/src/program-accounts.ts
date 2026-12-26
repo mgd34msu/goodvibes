@@ -96,8 +96,6 @@ export function withAccount(plain: AgentDriver, { accounts, create }: AccountDri
     id: plain.id,
     displayName: plain.displayName,
     capabilities: plain.capabilities,
-    ...(plain.e2eTestingPaused === undefined ? {} : { e2eTestingPaused: plain.e2eTestingPaused }),
-    ...(plain.testingNote === undefined ? {} : { testingNote: plain.testingNote }),
     ...(plain.signInHelp === undefined ? {} : { signInHelp: plain.signInHelp }),
     get installer() { return (made?.driver ?? plain).installer; },
     probeStatus: async (options): Promise<DriverStatusRecord> => unlessUnavailable(

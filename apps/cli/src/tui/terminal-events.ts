@@ -17,6 +17,7 @@ import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
+import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
@@ -1618,6 +1619,7 @@ export function handleDaemonEvent(
       tui.deps.onAutonomyLevelChanged?.(undefined);
     }
     actions.refreshAutonomyFallback();
+    refreshDecisionModel(tui, actions);
     actions.renderNow();
     return;
   }

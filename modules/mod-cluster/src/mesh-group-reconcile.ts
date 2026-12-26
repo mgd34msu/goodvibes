@@ -91,7 +91,8 @@ interface PendingAuthorityChunkTransfer {
   readonly total: number;
   readonly sha256: string;
   readonly issuedAt: number;
-  readonly createdAt: number;
+  /** When the last piece of it arrived. */
+  heardAt: number;
   readonly chunks: Map<number, Buffer>;
   totalBytes: number;
 }
@@ -1526,7 +1527,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       return;
     }
     for (const [key, xfer] of this.authorityChunkTransfers.entries()) {
-      if (now - xfer.createdAt > AUTHORITY_CHUNK_TTL_MS || now < xfer.createdAt - MAX_DATAGRAM_SKEW_MS) {
+      if (now - xfer.heardAt > AUTHORITY_CHUNK_TTL_MS || now < xfer.heardAt - MAX_DATAGRAM_SKEW_MS) {
         this.authorityChunkTransfers.delete(key);
       }
     }
@@ -1568,7 +1569,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
         total: frame.total,
         sha256: frame.sha256,
         issuedAt: frame.issuedAt,
-        createdAt: now,
+        heardAt: now,
         chunks: new Map<number, Buffer>(),
         totalBytes: 0,
       };
@@ -1583,6 +1584,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.lastRejectionReason = 'Conflicting metadata on authority.signed.chunk transfer';
       return;
     }
+    transfer.heardAt = now;
     const existingChunk = transfer.chunks.get(frame.index);
     if (existingChunk !== undefined) {
       if (existingChunk.length !== decoded.length || !existingChunk.equals(decoded)) {

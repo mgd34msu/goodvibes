@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { assertWithinWorkspace, compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import {
@@ -270,7 +270,7 @@ function loadGitignoreRules(dir: string, workspaceRoot: string): GitignoreRule[]
   let raw: string;
   let fd: number;
   try {
-    fd = openSync(giPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    fd = openInPlace(giPath);
   } catch {
     return [];
   }
@@ -354,8 +354,7 @@ function statIdentityOf(st: ReturnType<typeof fstatSync>): string {
 function readCodeIndexFile(fullPath: string, relPath: string, maxBytes: number): ReadCodeFileResult {
   let fd: number;
   try {
-    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
-    fd = openSync(fullPath, flags);
+    fd = openInPlace(fullPath);
   } catch {
     return { kind: 'error' };
   }
@@ -833,7 +832,7 @@ export class CodeIndexStore {
       throw new CodeSourceChangedError(relPath);
     }
     try {
-      const postFd = openSync(postChecked.fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      const postFd = openInPlace(postChecked.fullPath);
       try {
         const postStat = fstatSync(postFd);
         if (statIdentityOf(postStat) !== read.statIdentity) {
@@ -945,8 +944,9 @@ export class CodeIndexStore {
     };
 
     const discovered: string[] = [];
+    const root = resolvePathThroughSymlinks(this.workspaceRoot);
     const walk = (dir: string, inheritedRules: readonly GitignoreRule[]): void => {
-      const localRules = [...inheritedRules, ...loadGitignoreRules(dir, this.workspaceRoot)];
+      const localRules = [...inheritedRules, ...loadGitignoreRules(dir, root)];
       let entries: string[];
       try {
         entries = readdirSync(dir);
@@ -957,7 +957,7 @@ export class CodeIndexStore {
       entries.sort();
       for (const name of entries) {
         const full = join(dir, name);
-        const rel = relative(this.workspaceRoot, full).replace(/\\/g, '/');
+        const rel = relative(root, full).replace(/\\/g, '/');
         let st: ReturnType<typeof lstatSync>;
         try {
           st = lstatSync(full);
@@ -986,7 +986,7 @@ export class CodeIndexStore {
         }
       }
     };
-    walk(this.workspaceRoot, []);
+    walk(root, []);
 
     const existingRows = db.query('SELECT DISTINCT path, file_revision FROM code_chunks').all() as Array<{ path: string; file_revision: string }>;
     const existingByPath = new Map<string, string>(existingRows.map((r) => [r.path, r.file_revision]));
@@ -1068,7 +1068,7 @@ export class CodeIndexStore {
             postChanged = true;
           } else {
             try {
-              const postFd = openSync(postChecked.fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+              const postFd = openInPlace(postChecked.fullPath);
               try {
                 const postStat = fstatSync(postFd);
                 if (statIdentityOf(postStat) !== read.statIdentity) {
@@ -1282,10 +1282,9 @@ export class CodeIndexStore {
     if (isSensitiveWorkspaceFilePath(checked.relPath)) {
       return '';
     }
-    const full = checked.fullPath;
     let fd: number | undefined;
     try {
-      fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      fd = openInPlace(checked.fullPath);
       const st = fstatSync(fd);
       if (!st.isFile() || st.size > MAX_LEXICAL_SOURCE_BYTES) return undefined;
       if (expectedMtime !== undefined && Math.abs(Math.floor(st.mtimeMs) - expectedMtime) > STALE_MTIME_TOLERANCE_MS) {

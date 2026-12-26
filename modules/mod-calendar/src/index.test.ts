@@ -72,7 +72,7 @@ describe('mod-calendar', () => {
           password: 'pw',
           fetchImpl: fakeFetch,
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
-        }),
+        }, () => {}),
       ).rejects.toThrow(/cleartext http:\/\//i);
 
       // 3. Secret ICS subscription rejects cleartext http:// on both addSubscription and fetchSubscriptionIcs
@@ -99,8 +99,8 @@ describe('mod-calendar', () => {
           password: 'pw',
           fetchImpl: fakeFetch,
           dnsLookupFn: async () => [{ address: '192.168.1.50' }],
-        }),
-      ).resolves.toMatchObject({ resources: [] });
+        }, () => {}),
+      ).resolves.toEqual({ listedHrefs: [], complete: true, leftOut: [] });
       expect(fetchCalls).toBe(1);
     } finally {
       db.close();

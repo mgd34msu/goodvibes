@@ -146,14 +146,17 @@ function isHtmlResponse(resp) {
   return type.includes('text/html');
 }
 
-function offlineDocument() {
+/**
+ * In the place of the page, which is asked for again until it is there, or of what is shown in a frame of it. A `refresh`
+ * would only jump to the part of the address behind its `#`.
+ */
+function offlineDocument(isPage = true) {
   return new Response(
-    '<!doctype html><meta charset="utf-8"><title>GoodVibes — Offline</title>' +
+    `<!doctype html><meta charset="utf-8">${isPage ? '<script>setTimeout(()=>location.reload(),3000)</script>' : ''}<title>GoodVibes — Offline</title>` +
       '<body style="font-family:system-ui,sans-serif;background:#0e1015;color:#e8edf5;' +
       'display:grid;place-items:center;height:100dvh;margin:0;text-align:center">' +
       '<div><h1 style="font-size:1.1rem">Offline</h1>' +
-      '<p style="opacity:.75;max-width:34ch">GoodVibes can\'t be reached. ' +
-      'Open this page once while it can, and after that it opens without a connection too.</p></div>',
+      `<p style="opacity:.75;max-width:34ch">GoodVibes can't be reached.${isPage ? ' This page opens by itself as soon as it can.' : ''}</p></div>`,
     { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
   );
 }
@@ -262,7 +265,7 @@ function framePage(url) {
     .catch(() => undefined);
   const response = (async () => {
     const page = (await (await cachePromise).match(pageUrl)) || (await background.then(() => fresh));
-    if (!page || !page.ok) return page || offlineDocument();
+    if (!page || !page.ok) return page || offlineDocument(false);
     const headers = new Headers(page.headers);
     headers.append(
       'content-security-policy',

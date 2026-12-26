@@ -414,8 +414,6 @@ export function App() {
     rawClientRef,
     activeEnvIdRef,
     hostEpochRef,
-    activeEnvId,
-    hostEpoch,
   });
 
   const onConnectResetUi = useCallback((opts: {
@@ -508,6 +506,7 @@ export function App() {
     clientStore,
     poolEnvironments,
     poolRef,
+    clientOfMachine,
     signedOut,
     activePhoneExecutor,
     pluginStatuses,
@@ -1700,8 +1699,7 @@ export function App() {
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                     usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-                      // The one that is open can ask for the passkey, which a price and a model that is left out need over a relay
-                      const machine = environmentId === activeEnvId ? clientRef.current : poolRef.current?.getClient(environmentId);
+                      const machine = clientOfMachine(environmentId);
                       return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
                     })}
                     onOpenConversation={(id, environmentId) => {

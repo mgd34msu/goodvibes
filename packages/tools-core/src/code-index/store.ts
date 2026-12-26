@@ -1,41 +1,29 @@
-import { closeSync, fstatSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, type Stats } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { closeSync, fstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { firstChars } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import {
-  assertLeadsWhereAdded,
-  assertWithinWorkspace,
-  freeSpaceIn,
-  isDiskFull,
-  openFolder,
-  openInPlace,
-  Pace,
-  resolvePathThroughSymlinks,
-  sizeText,
-  TO_READ,
-} from '@goodvibes/sandbox';
+import { openInPlace } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
-import { isGoneError, pathPattern, walkFiles, type LeftOut, type WhatIsNamed } from '../file-walk.ts';
-import { Ignored, IGNORE_LISTS, isFileIgnored } from '../ignored-files.ts';
+import { IGNORE_LISTS } from '../ignored-files.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import {
   isSensitiveWorkspaceFilePath,
 } from '../sensitive-files.ts';
-import { chunkedRevision, type CodeChunkDraft } from './chunking.ts';
 import {
   EmbeddingProviderRegistry,
   embeddingSpaceKey,
   HASHED_EMBEDDING_PROVIDER,
-  type EmbeddingProvider,
 } from './embeddings.ts';
-import { readFileToCut, WHOLE_FILE_BYTES, type CutFile } from './file-pieces.ts';
+import { resolveSafeNonSymlinkFile } from './file-in-place.ts';
+import { WHOLE_FILE_BYTES } from './file-pieces.ts';
+import { buildIndex, errorText, indexFile, vectorsOfProvider, type CodeIndexBuildReport } from './index-build.ts';
 import { askIndex, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion } from './index-search.ts';
-import { CODE_INDEX_SCHEMA_VERSION, IndexTables, PIECES_AT_ONCE, type IndexChange, type KnownFile, type PieceRow } from './index-tables.ts';
-import { askIndexInThread, changeInThread } from './index-thread.ts';
+import { CODE_INDEX_SCHEMA_VERSION, IndexTables, type PieceRow } from './index-tables.ts';
+import { askIndexInThread, buildInThread, indexFileInThread } from './index-thread.ts';
 import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts';
 import {
   buildCodebaseForContext,
@@ -50,21 +38,13 @@ import { whereFound } from './text-pieces.ts';
  */
 
 export { CODE_INDEX_SCHEMA_VERSION };
-export const EMBED_BATCH_SIZE = 64;
-export const EMBED_BATCH_MAX_BYTES = 128 * 1024;
+export type { CodeIndexBuildReport, CodeIndexSkipReport } from './index-build.ts';
 export const MAX_EMBED_QUERY_CHARS = 4_096;
-export const MAX_CONSECUTIVE_INDEX_FAILURES = 5;
 export const DEFAULT_REINDEX_DEBOUNCE_MS = 300;
-/** So much stays free on the disk of the index. */
-const LEFT_FREE_BYTES = 250_000_000;
-const ROOM_KNOWN_MS = 1_000;
-/** Some file systems tell the time of a change only to two seconds: a file could change again and look the same. */
-const UNSURE_MS = 2_000;
 /** Through more pieces than this a search goes in a thread. */
 const MOST_HERE = 5_000;
 const STALE_MTIME_TOLERANCE_MS = 1;
 const SNIPPET_CHARS = 600;
-const MAX_PROBLEM_CHARS = 300;
 const MAX_RERANK_CHUNK_CHARS = 24_000;
 const RERANK_OVERLAP_CHARS = 1_000;
 const MAX_RERANK_CANDIDATES = 20;
@@ -75,144 +55,11 @@ const NOT_MADE = 'There is no index of this project yet. `codebase_build` makes 
 const NOT_DONE = 'This index is not complete. `codebase_build` goes on with it.';
 const FORMER = 'This index is from an earlier version: it finds no names of files, few words, and nothing in files over 1 MB or beyond the first 50,000. `codebase_build` adds them.';
 
-function escapesRelativePath(rel: string): boolean {
-  return rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel);
-}
-
-/** Everywhere but on Windows a name can hold a backslash. */
-const withSlashes = (path: string): string => (sep === '/' ? path : path.replaceAll(sep, '/'));
-
-function resolveRelativeWithinWorkspaceRoots(
-  root: string,
-  rootReal: string,
-  relPathRaw: string,
-): string | null {
-  if (!relPathRaw || relPathRaw.includes('\0')) return null;
-  if (isAbsolute(relPathRaw)) {
-    // Reject any raw `..` segments on absolute inputs so intermediate symlinks cannot be bypassed
-    if (relPathRaw.replace(/\\/g, '/').split('/').includes('..')) return null;
-    const absNorm = resolve(relPathRaw);
-    const relFromRoot = relative(root, absNorm);
-    if (relFromRoot && !escapesRelativePath(relFromRoot)) {
-      return withSlashes(relFromRoot);
-    }
-    const relFromReal = relative(rootReal, absNorm);
-    if (relFromReal && !escapesRelativePath(relFromReal)) {
-      return withSlashes(relFromReal);
-    }
-    return null;
-  }
-  return withSlashes(relPathRaw);
-}
-
-/**
- * Walk every path component of the raw un-dereferenced `resolve(workspaceRoot, relPathRaw)`
- * with `lstatSync` BEFORE `assertWithinWorkspace` dereferences symlinks via `realpathSync`.
- * Prevents in-workspace symlinks (e.g. `victim.ts -> .env`) from bypassing `O_NOFOLLOW` or `.gitignore`.
- */
-function resolveSafeNonSymlinkFile(
-  workspaceRoot: string,
-  relPathRaw: string,
-):
-  | { readonly kind: 'ok'; readonly fullPath: string; readonly relPath: string; readonly stat: ReturnType<typeof lstatSync> }
-  | { readonly kind: 'missing' }
-  | { readonly kind: 'rejected' } {
-  const root = resolve(workspaceRoot);
-  if (!relPathRaw || relPathRaw.includes('\0')) return { kind: 'rejected' };
-  let rootReal: string;
-  try {
-    rootReal = realpathSync(root);
-  } catch {
-    return { kind: 'rejected' };
-  }
-  const relCandidate = resolveRelativeWithinWorkspaceRoots(root, rootReal, relPathRaw);
-  if (!relCandidate) return { kind: 'rejected' };
-  const walkParts = relCandidate.split('/').filter((s) => s.length > 0 && s !== '.');
-  if (walkParts.length === 0) return { kind: 'rejected' };
-  let cur = rootReal;
-  let lastStat: ReturnType<typeof lstatSync> | undefined;
-  for (const part of walkParts) {
-    if (part === '..') {
-      // Never traverse `..` from a non-directory component (e.g. `file.ts/..`)
-      if (lastStat !== undefined && !lastStat.isDirectory()) return { kind: 'rejected' };
-      cur = resolve(cur, '..');
-      const relBack = relative(rootReal, cur);
-      if (escapesRelativePath(relBack)) return { kind: 'rejected' };
-      try {
-        const backStat = lstatSync(cur);
-        if (backStat.isSymbolicLink() || !backStat.isDirectory()) return { kind: 'rejected' };
-        lastStat = backStat;
-      } catch {
-        return { kind: 'rejected' };
-      }
-      continue;
-    }
-    cur = join(cur, part);
-    let st: ReturnType<typeof lstatSync>;
-    try {
-      st = lstatSync(cur);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing' };
-      return { kind: 'rejected' };
-    }
-    if (st.isSymbolicLink()) return { kind: 'rejected' };
-    lastStat = st;
-  }
-  const finalRel = withSlashes(relative(rootReal, cur));
-  if (!finalRel || escapesRelativePath(finalRel)) return { kind: 'rejected' };
-  if (!lastStat || !lastStat.isFile()) return { kind: 'rejected' };
-  let fullPath: string;
-  try {
-    fullPath = assertWithinWorkspace(workspaceRoot, finalRel);
-  } catch {
-    return { kind: 'rejected' };
-  }
-  if (resolve(fullPath) !== resolve(cur)) {
-    return { kind: 'rejected' };
-  }
-  return { kind: 'ok', fullPath, relPath: finalRel, stat: lastStat };
-}
-
-/** They hold what is made or installed, also where no list of ignored files names them. */
-const ALWAYS_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', '.goodvibes']);
-/** Hidden ones too, such as the settings of a project. */
-const ALL_FILES: WhatIsNamed = { isAny: false, folder: '', isHidden: true, never: [] };
-
 export class CodeSourceChangedError extends Error {
   constructor(relPath: string) {
     super(`File "${relPath}" changed during embedding; skipping stale write.`);
     this.name = 'CodeSourceChangedError';
   }
-}
-
-/** The provider of the vectors failed, not the index or a file. */
-class EmbeddingFailedError extends Error {}
-
-export interface CodeIndexSkipReport {
-  /** They hold no text and are only found by their names. */
-  binary: number;
-  ignoredByGitignore: number;
-  readErrors: number;
-  /** The embedding provider failed for them. */
-  notEmbedded: number;
-  /** The disk had no room for them. */
-  noRoom: number;
-  chunkedByWindow: number;
-}
-
-export interface CodeIndexBuildReport {
-  readonly indexedFiles: number;
-  readonly skippedUnchanged: number;
-  readonly removedFiles: number;
-  readonly totalChunks: number;
-  readonly vectorBackend: VectorBackend;
-  readonly embeddingSpace: string;
-  readonly skipped: CodeIndexSkipReport;
-  readonly durationMs: number;
-  readonly aborted: boolean;
-  /** What the index still lacks, and why. */
-  readonly lacks?: string | undefined;
 }
 
 export interface CodeIndexSearchHit {
@@ -252,39 +99,6 @@ export interface CodeIndexStatus {
   readonly lastBuild?: CodeIndexBuildReport | undefined;
 }
 
-/** A file for which this is the same hasn't changed. The number of its disk is no part of it: that changes with each start of the computer. */
-const identityOf = ({ ino, size, mtimeMs, ctimeMs }: Stats): string => `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
-
-interface ProjectFile {
-  readonly path: string;
-  /** Opens it, each time from its beginning on. */
-  readonly open: () => number;
-}
-
-/** What came of a file. */
-type Outcome = 'indexed' | 'unchanged' | 'empty' | 'no text' | 'unreadable' | 'gone' | 'changed' | 'no room' | 'not embedded' | 'over';
-
-/** One go at bringing the index up to date. */
-interface Run {
-  readonly tables: IndexTables;
-  readonly provider: EmbeddingProvider;
-  readonly pace: Pace;
-  readonly signal?: AbortSignal | undefined;
-  /** Makes the vectors of a file again though it hasn't changed. */
-  readonly isAnew?: boolean | undefined;
-  /** Also takes a file that changes meanwhile, such as a log that is always written to. The next build reads it again. */
-  readonly mayChange?: boolean | undefined;
-  /** It was stopped, or something else has begun to change the index. */
-  readonly isOver: () => boolean;
-}
-
-/** The files that a build has come across. */
-interface SeenFiles {
-  readonly ids: Set<number>;
-  /** Those that couldn't be taken over from an earlier version. What it knows of them stays. */
-  readonly former: Set<string>;
-}
-
 interface Build {
   readonly done: Promise<CodeIndexBuildReport>;
   readonly stop: AbortController;
@@ -295,10 +109,6 @@ interface Build {
   readonly listeners: Set<(said: string) => void>;
 }
 
-const errorText = (err: unknown): string => firstChars(err instanceof Error ? err.message : String(err), MAX_PROBLEM_CHARS).replace(/\.$/, '');
-
-const someFiles = (count: number): string => (count === 1 ? '1 file is' : `${count} files are`);
-
 export interface CodeIndexStoreOptions {
   readonly workspaceRoot: string;
   readonly dbPath: string;
@@ -306,26 +116,20 @@ export interface CodeIndexStoreOptions {
   readonly keepCurrent?: boolean | undefined;
 }
 
-let stores = 0;
-
 export class CodeIndexStore {
-  private readonly number = stores += 1;
   readonly workspaceRoot: string;
   readonly dbPath: string;
   readonly embeddings: EmbeddingProviderRegistry;
   private db: Database | undefined;
   private tables: IndexTables | undefined;
   private epoch = 0;
-  private mutationEpoch = 0;
   private build: Build | undefined;
   /** Single files are taken one after the other. */
   private singles: Promise<unknown> = Promise.resolve();
-  /** The step that is being done, or was the last one. */
-  private step: Promise<unknown> = Promise.resolve();
-  private isOpenInThread = false;
+  /** Ends the one that is being taken. */
+  private single = new AbortController();
   private lastBuild?: CodeIndexBuildReport | undefined;
   private lacks: string | undefined;
-  private roomSeenAt = -Infinity;
   private keepCurrentFlag: boolean;
 
   constructor(opts: CodeIndexStoreOptions) {
@@ -399,11 +203,11 @@ export class CodeIndexStore {
 
   close(): void {
     this.epoch += 1;
-    this.mutationEpoch += 1;
+    this.single.abort();
+    this.build?.stop.abort();
     this.tables = undefined;
     this.db?.close();
     this.db = undefined;
-    void this.endChanges();
   }
 
   status(): CodeIndexStatus {
@@ -436,345 +240,45 @@ export class CodeIndexStore {
     return this.lacks ?? (tables.holdsPieces() ? NOT_DONE : NOT_MADE);
   }
 
-  private async setLacks(tables: IndexTables, lacks: string | undefined): Promise<void> {
-    this.lacks = lacks;
-    await this.change(tables, { kind: 'marks', marks: { lacks } }).catch((err: unknown) => {
-      // It is said as long as the service runs, and the next build finds out again.
-      if (!isDiskFull(err)) throw err;
-    });
-  }
-
-  private freeSpace(): number {
-    return this.dbPath === ':memory:' ? Infinity : freeSpaceIn(dirname(this.dbPath)) ?? Infinity;
-  }
-
-  /** While there is enough room it asks the disk once a second: with thousands of files the answer takes longer than reading them. */
-  private isDiskNearlyFull(): boolean {
-    const now = performance.now();
-    if (now - this.roomSeenAt < ROOM_KNOWN_MS) return false;
-    if (this.freeSpace() < LEFT_FREE_BYTES) return true;
-    this.roomSeenAt = now;
-    return false;
-  }
-
-  /** Changes the index in one step, in a thread. Something else may have closed or begun to build it when that is done. */
-  private async change(tables: IndexTables, change: IndexChange): Promise<boolean> {
-    if (this.tables !== tables) throw new Error('CodeIndexStore is closed.');
-    if (this.dbPath === ':memory:') return tables.change(change);
-    this.isOpenInThread = true;
-    const step = changeInThread({ store: this.number, dbPath: this.dbPath, dims: tables.dims, change });
-    this.step = step.catch(() => undefined);
-    return step;
-  }
-
-  /** For when no more changes come for now: the thread closes the index. */
-  private async endChanges(): Promise<void> {
-    if (!this.isOpenInThread) return;
-    this.isOpenInThread = false;
-    await changeInThread({ store: this.number, dbPath: this.dbPath, dims: 0 }).catch(() => undefined);
-  }
-
-  /** Empties the index for vectors of another model, or says of which one those are that come. */
-  private async takeModel(tables: IndexTables, space: string, dims: number, isEmptied: boolean): Promise<void> {
-    if (isEmptied) {
-      await this.change(tables, { kind: 'reset', dims });
-      tables.readDims();
-    }
-    if (tables.meta('embedding_space') !== space) await this.change(tables, { kind: 'marks', marks: { embedding_space: space } });
-  }
-
-  /** What the file system says now of a file that is in its place, with no link on the way. */
-  private identityNow(path: string): string | undefined {
-    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, path);
-    if (checked.kind !== 'ok') return undefined;
-    try {
-      const fd = openInPlace(checked.fullPath);
-      try {
-        return identityOf(fstatSync(fd));
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Brings the index up to date with one file. Throws when the embedding provider or the database fails. */
-  private async takeFile(file: ProjectFile, known: KnownFile | undefined, run: Run): Promise<Outcome> {
-    const { tables, pace } = run;
-    const { path } = file;
-    let stat: Stats;
-    try {
-      const fd = file.open();
-      try {
-        stat = fstatSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    } catch (err) {
-      return isGoneError(err) ? 'gone' : 'unreadable';
-    }
-    if (!stat.isFile()) return 'unreadable';
-    const identity = identityOf(stat);
-    if (!run.isAnew && known?.isWhole && known.identity === identity) return known.isText ? 'unchanged' : 'no text';
-    const settled = Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs) < UNSURE_MS ? '' : identity;
-    if (!known && this.isDiskNearlyFull()) return 'no room';
-
-    let cut: CutFile | undefined;
-    try {
-      cut = await readFileToCut({ path, sizeBytes: stat.size, open: file.open }, pace);
-    } catch {
-      return 'unreadable';
-    }
-    if (run.isOver()) return 'over';
-    if (!cut) {
-      if (!(await this.dropPieces(path, run))) return 'over';
-      await this.change(tables, { kind: 'file', path, state: { identity: settled, revision: '', chunks: 0, isText: false, isWhole: true } });
-      return 'no text';
-    }
-    const revision = chunkedRevision(path, cut.hash);
-    if (!run.isAnew && known?.isWhole && known.isText && known.revision === revision) {
-      await this.change(tables, { kind: 'file', path, state: { ...known, identity: settled } }).catch((err: unknown) => {
-        // Then it is only read again the next time.
-        if (!isDiskFull(err)) throw err;
-      });
-      return 'unchanged';
-    }
-    if (!run.isAnew && !known && await this.takeOverPieces(path, cut, revision, settled, run)) return run.isOver() ? 'over' : 'unchanged';
-    return this.writePieces(file, cut, { identity, settled, revision, mtime: Math.floor(stat.mtimeMs) }, known, run);
-  }
-
-  /** An index of an earlier version has the pieces of the file with their vectors, which can cost money. They only lack their words. */
-  private async takeOverPieces(path: string, cut: CutFile, revision: string, settled: string, run: Run): Promise<boolean> {
-    const { tables, pace, isOver } = run;
-    const former = tables.piecesOf(path, revision);
-    if (former === 0) return false;
-    const pieces: CodeChunkDraft[] = [];
-    for await (const some of cut.pieces()) pieces.push(...some);
-    if (pieces.length !== former) return false;
-    for (let from = 0; from < pieces.length && !isOver(); from += EMBED_BATCH_SIZE) {
-      await this.change(tables, { kind: 'words', pieces: pieces.slice(from, from + EMBED_BATCH_SIZE) });
-      if (pace.isDue()) await pace.rest();
-    }
-    if (!isOver()) await this.change(tables, { kind: 'file', path, state: { identity: settled, revision, chunks: former, isText: true, isWhole: true } });
-    return true;
-  }
-
-  /**
-   * Puts the pieces of a file in the place of those it had. A small file changes in one step. A large one takes many, and
-   * when they end in the middle, the next build goes on there.
-   */
-  private async writePieces(
-    { path }: ProjectFile,
-    cut: CutFile,
-    { identity, settled, revision, mtime }: { readonly identity: string; readonly settled: string; readonly revision: string; readonly mtime: number },
-    known: KnownFile | undefined,
-    run: Run,
-  ): Promise<Outcome> {
-    const { tables, isOver } = run;
-    let done = !run.isAnew && known && !known.isWhole && known.revision === revision ? known.chunks : 0;
-    let isBegun = done > 0;
-    let isChanged = false;
-    let [batch, bytes]: [CodeChunkDraft[], number] = [[], 0];
-
-    const write = async (isLast: boolean): Promise<Outcome | undefined> => {
-      const pieces = batch;
-      [batch, bytes] = [[], 0];
-      // Before the vectors, which can cost money.
-      if (this.isDiskNearlyFull()) return 'no room';
-      const vectors = await this.embed(pieces, run);
-      if (isOver()) return 'over';
-      const now = this.identityNow(path);
-      if (now === undefined) return 'gone';
-      if (now !== identity) {
-        if (!run.mayChange) return 'changed';
-        isChanged = true;
-      }
-      const isInstead = !isBegun && isLast && tables.piecesOf(path) <= PIECES_AT_ONCE;
-      if (!isBegun && !isInstead && !(await this.dropPieces(path, run))) return 'over';
-      await this.change(tables, {
-        kind: 'pieces',
-        path,
-        state: { identity: isLast && !isChanged ? settled : '', revision, chunks: done + pieces.length, isText: true, isWhole: isLast },
-        mtime,
-        pieces: pieces.map(({ embedText: _, ...piece }) => piece),
-        vectors: vectors.map((vector) => encodeEmbeddingBlob(vector, tables.dims)),
-        isInstead,
-      });
-      done += pieces.length;
-      isBegun = true;
-      return undefined;
-    };
-
-    let count = 0;
-    for await (const some of cut.pieces()) {
-      for (const piece of some) {
-        count += 1;
-        if (count <= done && batch.length === 0) continue;
-        const size = Buffer.byteLength(piece.embedText);
-        if (batch.length > 0 && (batch.length >= EMBED_BATCH_SIZE || bytes + size > EMBED_BATCH_MAX_BYTES)) {
-          const end = await write(false);
-          if (end) return end;
-        }
-        batch.push(piece);
-        bytes += size;
-      }
-      if (isOver()) return 'over';
-    }
-    return await write(true) ?? (count > 0 ? 'indexed' : 'empty');
-  }
-
-  private async embed(pieces: readonly CodeChunkDraft[], { provider, pace, signal, isOver }: Run): Promise<readonly (readonly number[])[]> {
-    if (pieces.length === 0) return [];
-    if (pace.isDue()) await pace.rest();
-    let vectors: readonly (readonly number[])[];
-    try {
-      vectors = await provider.embedBatch(pieces.map(({ embedText }) => embedText), signal);
-      if (vectors.length !== pieces.length) throw new Error(`it gave ${vectors.length} vectors for ${pieces.length} texts`);
-    } catch (err) {
-      if (isOver()) return [];
-      throw new EmbeddingFailedError(errorText(err), { cause: err });
-    }
-    if (pace.isDue()) await pace.rest();
-    return vectors;
-  }
-
-  /** Deletes the pieces of a file, some at a time. False when the run is over. */
-  private async dropPieces(path: string, run: Run): Promise<boolean> {
-    const { tables, pace, isOver } = run;
-    if (tables.file(path) === undefined && tables.piecesOf(path) === 0) return true;
-    for (;;) {
-      const isDone = await this.change(tables, { kind: 'drop', path });
-      if (isOver()) return false;
-      if (isDone) return true;
-      if (pace.isDue()) await pace.rest();
-      if (isOver()) return false;
-    }
-  }
-
-  private async forgetFile(path: string, run: Run): Promise<void> {
-    if (await this.dropPieces(path, run)) await this.change(run.tables, { kind: 'forget', path });
-  }
-
   /**
    * Re-index a single workspace-relative file (with concurrent-edit verification).
    */
   indexSingleFile(relPathRaw: string, options?: { readonly forceReembed?: boolean | undefined; readonly signal?: AbortSignal | undefined }): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
-    const run = this.singles.then(() => this.runSingleFile(relPathRaw, options)).finally(() => (this.build ? undefined : this.endChanges()));
+    const run = this.singles.then(() => this.runSingleFile(relPathRaw, options));
     this.singles = run.catch(() => undefined);
     return run;
   }
 
   private async runSingleFile(relPathRaw: string, options: Parameters<CodeIndexStore['indexSingleFile']>[1]): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
     if (this.build) return 'skipped';
-    const startEpoch = this.epoch;
-    const startMutationEpoch = this.mutationEpoch;
     const tables = this.requireTables();
+    const stop = this.single = new AbortController();
+    const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
     const provider = this.embeddings.getActive();
-    const activeSpace = embeddingSpaceKey(provider);
-    const run: Run = {
-      tables,
-      provider,
-      pace: new Pace(),
-      signal: options?.signal,
-      isAnew: options?.forceReembed,
-      isOver: () => options?.signal?.aborted === true
-        || this.epoch !== startEpoch
-        || this.mutationEpoch !== startMutationEpoch
-        || this.build !== undefined
-        || embeddingSpaceKey(this.embeddings.getActive()) !== activeSpace,
+    const vectors = vectorsOfProvider(provider, signal);
+    const work = {
+      workspaceRoot: this.workspaceRoot,
+      dbPath: this.dbPath,
+      vectors: {
+        ...vectors,
+        vectorsOf: async (texts: readonly string[], dims: number) => {
+          const made = await vectors.vectorsOf(texts, dims);
+          // With another model the index is built again as a whole.
+          if (embeddingSpaceKey(this.embeddings.getActive()) !== vectors.space) stop.abort();
+          return made;
+        },
+      },
+      signal,
     };
-    if (!relPathRaw || relPathRaw.includes('\0')) return 'skipped';
-    const absRoot = resolve(this.workspaceRoot);
-    let rootReal: string;
-    try {
-      rootReal = realpathSync(absRoot);
-    } catch {
-      return 'skipped';
-    }
-    const relCandidate = resolveRelativeWithinWorkspaceRoots(absRoot, rootReal, relPathRaw);
-    if (!relCandidate) {
-      return 'skipped';
-    }
-    const hasParentTraversal = relCandidate.split('/').includes('..');
-    const lexRelPath = withSlashes(relative(rootReal, resolve(rootReal, relCandidate)));
-    if (!lexRelPath || escapesRelativePath(lexRelPath)) {
-      return 'skipped';
-    }
-    const lexSegments = lexRelPath.split('/').filter(Boolean);
-    if (lexSegments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg))) {
-      if (!hasParentTraversal) {
-        await this.forgetFile(lexRelPath, run);
-      }
-      return 'skipped';
-    }
-    const checked = resolveSafeNonSymlinkFile(this.workspaceRoot, relPathRaw);
-    if (checked.kind === 'missing') {
-      if (hasParentTraversal && resolveSafeNonSymlinkFile(this.workspaceRoot, lexRelPath).kind === 'ok') {
-        return 'skipped';
-      }
-      await this.forgetFile(lexRelPath, run);
-      return 'removed';
-    }
-    if (checked.kind !== 'ok') {
-      if (hasParentTraversal) {
-        return 'skipped';
-      }
-      await this.forgetFile(lexRelPath, run);
-      return 'skipped';
-    }
-    const relPath = checked.relPath;
-    const fullPath = checked.fullPath;
-    const segments = relPath.split('/').filter(Boolean);
-    if (segments.some((seg) => ALWAYS_IGNORE_DIRS.has(seg)) || isSensitiveWorkspaceFilePath(relPath)) {
-      await this.forgetFile(relPath, run);
-      return 'skipped';
-    }
-
-    const isIgnored = await isFileIgnored(rootReal, relPath, run.pace);
-    if (run.isOver()) return 'skipped';
-    if (isIgnored) {
-      await this.forgetFile(relPath, run);
-      return 'skipped';
-    }
-
-    // Vectors of different models never get into one index: for another model it is built again as a whole.
-    const storedSpace = tables.meta('embedding_space');
-    if (storedSpace === undefined ? tables.holdsPieces() : storedSpace !== activeSpace) return 'skipped';
-    const isOtherSize = provider.dimensions !== tables.dims;
-    if (isOtherSize && tables.holdsPieces()) return 'skipped';
-    await this.takeModel(tables, activeSpace, provider.dimensions, isOtherSize);
-    if (run.isOver()) return 'skipped';
-
-    let outcome: Outcome;
-    try {
-      outcome = await this.takeFile({ path: relPath, open: () => openInPlace(fullPath) }, tables.file(relPath), run);
-    } catch (err) {
-      if (!isDiskFull(err)) throw err;
-      outcome = 'no room';
-    }
-    if (this.epoch !== startEpoch) return 'skipped';
-    switch (outcome) {
-      case 'indexed':
-      case 'unchanged':
-        return outcome;
-      case 'empty':
-        return 'removed';
-      case 'gone':
-        await this.forgetFile(relPath, run);
-        return 'removed';
-      case 'changed':
-        throw new CodeSourceChangedError(relPath);
-      case 'no room':
-        if (this.lacks === undefined && !run.isOver()) await this.setLacks(tables, this.noRoomFor(1));
-        return 'skipped';
-      default:
-        return 'skipped';
-    }
-  }
-
-  private noRoomFor(files: number): string {
-    return `${someFiles(files)} missing in the index, or out of date there, because its disk is nearly full: ${sizeText(this.freeSpace())} are free, and the index leaves ${sizeText(LEFT_FREE_BYTES)} for everything else. \`codebase_build\` goes on when there is more room.`;
+    const isAnew = options?.forceReembed === true;
+    const { outcome, path, lacks } = this.dbPath === ':memory:'
+      ? await indexFile({ ...work, tables }, relPathRaw, isAnew)
+      : await indexFileInThread(work, relPathRaw, isAnew);
+    if (this.tables !== tables) return 'skipped';
+    tables.readDims();
+    this.lacks ??= lacks;
+    if (outcome === 'changed') throw new CodeSourceChangedError(path);
+    return outcome;
   }
 
   /**
@@ -808,7 +312,8 @@ export class CodeIndexStore {
     const { promise, resolve: end, reject: fail } = Promise.withResolvers<CodeIndexBuildReport>();
     const build: Build = { done: promise, stop: new AbortController(), callers: 0, files: 0, listeners: new Set() };
     this.build = build;
-    void this.runBuild(build).finally(() => this.endChanges()).finally(() => {
+    this.single.abort();
+    void this.runBuild(build).finally(() => {
       this.build = undefined;
     }).then(end, fail);
     return build;
@@ -823,155 +328,24 @@ export class CodeIndexStore {
   }
 
   private async runBuild(build: Build): Promise<CodeIndexBuildReport> {
-    const root = resolvePathThroughSymlinks(this.workspaceRoot);
-    assertLeadsWhereAdded(this.workspaceRoot, root);
-    const startedAt = Date.now();
-    const startEpoch = this.epoch;
     const tables = this.requireTables();
-    const provider = this.embeddings.getActive();
-    const activeSpace = embeddingSpaceKey(provider);
-    const buildMutationEpoch = ++this.mutationEpoch;
     const { signal } = build.stop;
-    const isOpen = (): boolean => this.epoch === startEpoch;
-    const isOver = (): boolean => signal.aborted || !isOpen() || this.mutationEpoch !== buildMutationEpoch;
-    const run: Run = { tables, provider, pace: new Pace(), signal, mayChange: true, isOver };
-    try {
-      // What a single file has begun is seen here only when it is done.
-      await this.step;
-      // Vectors of different models never get into one index.
-      const isEmptied = provider.dimensions !== tables.dims || (tables.holdsPieces() && tables.meta('embedding_space') !== activeSpace);
-      if (isEmptied) this.lacks = undefined;
-      await this.takeModel(tables, activeSpace, provider.dimensions, isEmptied);
-    } catch (err) {
-      if (isOpen()) throw err;
-    }
-
-    const skipped: CodeIndexSkipReport = { binary: 0, ignoredByGitignore: 0, readErrors: 0, notEmbedded: 0, noRoom: 0, chunkedByWindow: 0 };
-    const seen: SeenFiles = { ids: new Set(), former: new Set() };
-    let [indexedFiles, skippedUnchanged, removedFiles, failuresInARow, problem] = [0, 0, 0, 0, ''];
-    const left: LeftOut = { unreadable: [], unnamed: [], onIgnored: () => { skipped.ignoredByGitignore += 1; } };
-    const top = openFolder(root);
-    try {
-      const rules = { named: ALL_FILES, above: await Ignored.above(root, root, run.pace) };
-      const isMade = (path: string): boolean => path.endsWith('/') && ALWAYS_IGNORE_DIRS.has(basename(path));
-      for await (const { path, name, folder } of walkFiles(top, pathPattern('**'), left, signal, isMade, rules)) {
-        if (isOver()) break;
-        if (isSensitiveWorkspaceFilePath(path)) {
-          skipped.ignoredByGitignore += 1;
-          continue;
-        }
-        const known = tables.file(path);
-        let outcome: Outcome;
-        try {
-          outcome = await this.takeFile({ path, open: () => folder.open(name, TO_READ) }, known, run);
-        } catch (err) {
-          if (isOver()) break;
-          if (err instanceof EmbeddingFailedError) [outcome, problem] = ['not embedded', err.message];
-          else if (isDiskFull(err)) outcome = 'no room';
-          else throw err;
-        }
-        if (outcome === 'over') break;
-        build.files += 1;
-        for (const tell of build.listeners) tell(`${build.files} files so far`);
-        if (outcome === 'gone') continue;
-        const id = known?.id ?? tables.file(path)?.id;
-        if (id !== undefined) seen.ids.add(id);
-        else if (tables.piecesOf(path) > 0) seen.former.add(path);
-        if ((outcome === 'no text' || outcome === 'empty') && known && known.chunks > 0) removedFiles += 1;
-        if (outcome === 'indexed') {
-          indexedFiles += 1;
-          failuresInARow = 0;
-          if (tables.isCutByLines(path)) skipped.chunkedByWindow += 1;
-        } else if (outcome === 'unchanged') skippedUnchanged += 1;
-        else if (outcome === 'no text') skipped.binary += 1;
-        else if (outcome === 'unreadable') skipped.readErrors += 1;
-        else if (outcome === 'no room') skipped.noRoom += 1;
-        else if (outcome === 'not embedded') {
-          skipped.notEmbedded += 1;
-          failuresInARow += 1;
-          if (failuresInARow === MAX_CONSECUTIVE_INDEX_FAILURES) break;
-        }
-      }
-    } catch (err) {
-      if (!isOver()) throw err;
-    } finally {
-      top.close();
-    }
-    skipped.readErrors += left.unreadable.length;
-    const hasFailed = failuresInARow === MAX_CONSECUTIVE_INDEX_FAILURES;
-    if (!hasFailed && !isOver()) removedFiles += await this.forgetMissing(seen, run);
-    const aborted = hasFailed || isOver();
-
-    const lacks = this.lacksAfter(build, skipped, { hasFailed, aborted, problem });
-    try {
-      if (isOpen()) await this.setLacks(tables, lacks);
-      if (!aborted) await this.change(tables, { kind: 'marks', marks: { built_at: String(Date.now()), complete: '1' } });
-    } catch (err) {
-      if (isOpen()) throw err;
-    }
-    const report: CodeIndexBuildReport = {
-      indexedFiles,
-      skippedUnchanged,
-      removedFiles,
-      totalChunks: isOpen() ? tables.counts().chunks : 0,
-      vectorBackend: tables.backend,
-      embeddingSpace: activeSpace,
-      skipped,
-      durationMs: Date.now() - startedAt,
-      aborted,
-      ...(lacks === undefined ? {} : { lacks }),
+    const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: vectorsOfProvider(this.embeddings.getActive(), signal), signal };
+    const said = (files: number): void => {
+      build.files = files;
+      for (const tell of build.listeners) tell(`${files} files so far`);
     };
-    if (!aborted) this.lastBuild = report;
-    return report;
-  }
-
-  private lacksAfter(
-    { files }: Build,
-    { notEmbedded, noRoom }: CodeIndexSkipReport,
-    { hasFailed, aborted, problem }: { readonly hasFailed: boolean; readonly aborted: boolean; readonly problem: string },
-  ): string | undefined {
-    const said: string[] = [];
-    if (hasFailed) {
-      said.push(`The build ended after ${files} files, because the embedding provider failed ${MAX_CONSECUTIVE_INDEX_FAILURES} times in a row: ${problem}. \`codebase_build\` goes on from there.`);
-    } else if (aborted) said.push(`The build was stopped after ${files} files. \`codebase_build\` goes on from there.`);
-    else if (notEmbedded > 0) {
-      said.push(`${someFiles(notEmbedded)} missing in the index, or out of date there, because the embedding provider failed: ${problem}. \`codebase_build\` tries again.`);
-    }
-    if (noRoom > 0) said.push(this.noRoomFor(noRoom));
-    return said.length > 0 ? said.join(' ') : undefined;
-  }
-
-  /** Forgets the files that a build hasn't come across any more, and says how many of them had pieces. */
-  private async forgetMissing(seen: SeenFiles, run: Run): Promise<number> {
-    const { tables, pace, isOver } = run;
-    let count = 0;
     try {
-      for (let files = tables.filesAfter(0, 1_000); files.length > 0; files = tables.filesAfter(files.at(-1)!.id, 1_000)) {
-        for (const { id, path, chunks } of files) {
-          if (seen.ids.has(id)) continue;
-          await this.forgetFile(path, run);
-          if (chunks > 0) count += 1;
-          if (pace.isDue()) await pace.rest();
-          if (isOver()) return count;
-        }
-        if (pace.isDue()) await pace.rest();
-        if (isOver()) return count;
-      }
-      if (tables.meta('former') === undefined) return count;
-      for (let path = tables.pathAfter(''); path !== undefined; path = tables.pathAfter(path)) {
-        if (!seen.former.has(path) && tables.file(path) === undefined) {
-          await this.forgetFile(path, run);
-          count += 1;
-        }
-        if (pace.isDue()) await pace.rest();
-        if (isOver()) return count;
-      }
-      if (seen.former.size === 0) await this.change(tables, { kind: 'marks', marks: { former: undefined } });
+      const report = this.dbPath === ':memory:' ? await buildIndex({ ...work, tables }, said) : await buildInThread(work, said);
+      this.lacks = report.lacks;
+      if (!report.aborted) this.lastBuild = report;
+      return report;
     } catch (err) {
-      // To delete takes room too. The next build does it.
-      if (!isDiskFull(err)) throw err;
+      if (this.tables === tables) this.lacks = tables.meta('lacks');
+      throw err;
+    } finally {
+      if (this.tables === tables) tables.readDims();
     }
-    return count;
   }
 
   private async ask(tables: IndexTables, question: IndexQuestion): Promise<IndexAnswer> {
@@ -1005,7 +379,11 @@ export class CodeIndexStore {
     const limit = Math.max(1, Math.min(50, normalizedLimit));
     const provider = this.embeddings.getActive();
     const activeSpace = embeddingSpaceKey(provider);
-    const isComparable = (): boolean => tables.meta('embedding_space') === activeSpace && provider.dimensions === tables.dims;
+    const isComparable = (): boolean => {
+      // A build may just have begun for another model.
+      tables.readDims();
+      return tables.meta('embedding_space') === activeSpace && provider.dimensions === tables.dims;
+    };
     const result = (found: Omit<CodeIndexSearchResult, 'reason'>, reason?: string): CodeIndexSearchResult => {
       const reasons = [reason, this.whatIsMissing(tables)].filter((one) => one !== undefined);
       return {

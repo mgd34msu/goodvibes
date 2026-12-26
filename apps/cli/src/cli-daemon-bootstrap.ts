@@ -13,14 +13,14 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
-  completeSearchPath,
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
   NewerDataError,
   ownCheckout,
-  relaunchDaemonDetached,
+  relaunchUntilItRuns,
   relaunchWhenUnwatched,
+  setUpAsInTerminal,
   START_AGAIN,
   startArgs,
   startDaemon,
@@ -808,13 +808,13 @@ export async function handleDaemonOrWebCommand(input: {
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
   readonly startDaemonImpl?: typeof startDaemon | undefined;
   readonly isSupervisedImpl?: (() => boolean) | undefined;
-  readonly relaunchDaemonImpl?: typeof relaunchDaemonDetached | undefined;
+  readonly relaunchDaemonImpl?: typeof relaunchUntilItRuns | undefined;
   readonly onStarted?: ((running: RunningDaemon) => void) | undefined;
 }): Promise<number> {
   const { parsed, cwd, dataDir, standaloneDaemonOptions, out } = input;
   const startDaemonFn = input.startDaemonImpl ?? startDaemon;
   const isSupervisedFn = input.isSupervisedImpl ?? isDaemonSupervised;
-  const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchDaemonDetached;
+  const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchUntilItRuns;
   const openCleanWebUrl = (baseUrl: string): void => {
     const cleanUrl = `${webUiUrl(baseUrl)}/`;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
@@ -843,7 +843,7 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
-  completeSearchPath();
+  setUpAsInTerminal();
   const explicitWebDist = standaloneDaemonOptions?.webDistDir;
   const resolvedWebDistDir = explicitWebDist !== undefined
     ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)
@@ -873,14 +873,12 @@ export async function handleDaemonOrWebCommand(input: {
         if (running) {
           await running.stop();
         }
-        const relaunched = relaunchDaemonFn();
-        if (!relaunched.ok) {
-          return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
-        }
+        const { ok, reason = 'Failed to relaunch updated daemon binary', whenItRuns } = relaunchDaemonFn(effectiveDataDir);
+        if (!ok) return { ok, reason };
         restartHandoverRequested = true;
         exitCode = 0;
-        resolveRunWait?.();
-        return { ok: true };
+        void Promise.resolve(whenItRuns).finally(() => resolveRunWait?.());
+        return { ok };
       },
       onIncompleteHandover: (reason, stopStarted) => {
         console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);

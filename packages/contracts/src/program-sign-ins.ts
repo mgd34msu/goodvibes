@@ -176,12 +176,40 @@ export interface McpServerSignIn {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
-/** What an MCP server does when the calls that run at it have ended: apply changed settings, or only connect anew. */
-export type McpServerAfterCalls = 'change' | 'reconnect';
+/** What a server was given for its old address or command. Another server does not get it. */
+export type McpNotKept = 'key' | 'headers' | 'variables' | 'sign-in';
+
+/** That as a sentence, as `mcp.servers.add` answers a change; nothing when all was kept. */
+export function mcpNotKeptLine(notKept: readonly McpNotKept[] = []): string | undefined {
+  const names = notKept.map((one) => (one === 'headers' && notKept.includes('key') ? 'other headers' : one));
+  const last = names.pop();
+  if (last === undefined) return undefined;
+  const were = names.length > 0 || last === 'headers' || last === 'variables' ? 'were' : 'was';
+  return `Its ${names.length > 0 ? `${names.join(', ')} and ` : ''}${last} belonged to the old ${notKept.includes('variables') ? 'command' : 'address'} and ${were} removed.`;
+}
+
+/** For a field with the address or the command of a server, which `mcp.servers.list` answers without the secrets in it. */
+export function hiddenPartLine(target: string, isProgram: boolean): string | undefined {
+  if (!/\[REDACTED(?::[^\]]*)?\]/.test(target)) return undefined;
+  return `A secret in the ${isProgram ? 'command' : 'address'} is hidden here. To change the ${isProgram ? 'command' : 'address'}, type all of it.`;
+}
+
+/** What becomes of an MCP server when the calls that run at it have ended: changed settings apply, it only connects anew, or it goes. */
+export type McpServerAfterCalls = 'change' | 'reconnect' | 'remove';
+
+const AFTER_CALLS: Record<McpServerAfterCalls, string> = {
+  change: 'The change applies',
+  reconnect: 'Reconnects',
+  remove: 'Is removed',
+};
 
 export function mcpServerAfterCallsLine(afterCalls: McpServerAfterCalls | undefined): string | undefined {
-  if (!afterCalls) return undefined;
-  return `${afterCalls === 'change' ? 'The change applies' : 'Reconnects'} when its running calls have ended.`;
+  return afterCalls && `${AFTER_CALLS[afterCalls]} when its running calls have ended.`;
+}
+
+/** Whether it was removed and only its running calls keep it: there is nothing left to do with it. */
+export function isMcpServerLeaving({ afterCalls }: Pick<McpServerStanding, 'afterCalls'>): boolean {
+  return afterCalls === 'remove';
 }
 
 export function isSigningIn({ signIn }: McpServerSignIn): boolean {
@@ -231,6 +259,7 @@ export function isMcpServerConnected({ status = 'connected' }: McpServerStanding
 
 /** That in a word or two, for a list. */
 export function mcpServerStateLabel(server: McpServerStanding): string {
+  if (isMcpServerLeaving(server)) return 'being removed';
   const isConnected = isMcpServerConnected(server);
   if (server.isStarting && !isConnected) return 'starting…';
   return mcpServerNeedLabel(server) ?? (isConnected ? 'connected' : 'not connected');

@@ -1,6 +1,6 @@
 /** What a user gives an MCP server so that it lets them in: a key for an address, variables for a local program. */
 import type { Database } from 'bun:sqlite';
-import { isAtServerOf, type McpServerKey, type McpServerVariable } from '@goodvibes/contracts';
+import { isAtServerOf, type McpNotKept, type McpServerKey, type McpServerVariable } from '@goodvibes/contracts';
 import { buildSanitizedEnv } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 
@@ -97,6 +97,13 @@ export function withKey(headers: Values | undefined, saved: string | undefined, 
     headers: { ...Object.fromEntries(all.filter(([name]) => !isIt(name) && !(isNew && name === old))), [header]: sent },
     header,
   };
+}
+
+/** What of these headers a server at another address does not get. A key that is given anew takes the place of the one there was. */
+export function headersNotKept(headers: Values | undefined, saved: string | undefined, hasNewKey: boolean): readonly McpNotKept[] {
+  const key = keyHeaderOf(headers, saved);
+  const others = Object.keys(headers ?? {}).filter((name) => name !== key);
+  return [...(key !== undefined && !hasNewKey ? ['key'] as const : []), ...(others.length > 0 ? ['headers'] as const : [])];
 }
 
 /** The headers without what a sign-in is sent in. */

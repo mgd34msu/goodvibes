@@ -20,7 +20,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { defineModule, type DeletedKey, type GoodVibesModule, KEYS_FOR_SERVERS, noteAfter, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
+import { assertAddresses, defineModule, type DeletedKey, type GoodVibesModule, KEYS_FOR_SERVERS, noteAfter, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
@@ -1149,6 +1149,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const wait = options?.wait;
     if (!wait) return EncryptedSecretsStore.openOnce(dataDir, options);
     const isToGoWithout = (): boolean => existsSync(join(dataDir, START_WITHOUT));
+    // It was said to an earlier start, which has ended before it saw that. This one asks anew.
+    rmSync(join(dataDir, START_WITHOUT), { force: true });
     while (true) {
       const before = vaultFilesNow(dataDir);
       try {
@@ -3117,6 +3119,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
           scope: z.enum(['daemon-needed', 'surface-local']).optional(),
         }),
         handler: async (p) => {
+          assertAddresses({ [p.key]: p.value });
           const res = store.set(p.key, p.value, p.scope);
           options?.onChange?.(p.key);
           return res;
@@ -3128,6 +3131,7 @@ export function createSecretsModule(store: EncryptedSecretsStore, options?: { re
         description: 'Store several encrypted secrets in one write, all of them or none, such as a token and the address it is sent to. null removes one.',
         inputSchema: z.object({ secrets: z.record(z.string().trim().min(1).max(128), z.string().min(1).nullable()) }),
         handler: async ({ secrets }) => {
+          assertAddresses(secrets);
           store.setAll(secrets);
           const keys = Object.keys(secrets);
           for (const key of keys) options?.onChange?.(key);

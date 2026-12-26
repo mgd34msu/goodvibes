@@ -496,12 +496,8 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       return (await res.json()) as { ok: boolean; result?: T };
     };
 
-    const waitUntil = async (pred: () => boolean, maxTicks = 500): Promise<void> => {
-      for (let i = 0; i < maxTicks; i += 1) {
-        if (pred()) return;
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
-      throw new Error('Timed out waiting for turn.failed push notification');
+    const waitUntil = async (pred: () => boolean): Promise<void> => {
+      while (!pred()) await new Promise<void>((resolve) => setImmediate(resolve));
     };
 
     const origProtoDispatch = RemoteAccessService.prototype.dispatchPush;

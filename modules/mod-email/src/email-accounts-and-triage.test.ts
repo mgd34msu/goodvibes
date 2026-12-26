@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import * as net from 'node:net';
 import type { ModuleContext } from '@goodvibes/contracts';
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
@@ -23,7 +24,6 @@ import {
   parseSpecialUseMailboxes,
   readMailContent,
   sendViaSmtp,
-  stripHtmlToText,
   type EmailSecretStorePort,
   type InboundTriageNotice,
 } from './index.ts';

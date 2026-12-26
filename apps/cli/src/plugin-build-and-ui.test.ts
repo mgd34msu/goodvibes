@@ -154,7 +154,7 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     expect(initSource).toContain('definePlugin');
     expect(initSource).not.toContain('function definePlugin');
     expect(initSource).not.toContain('untrusted: register.panel');
-    expect(initSource.toLowerCase()).toContain('quarantined');
+    expect(initSource).toContain('untrusted: never runs');
 
     // Starter template passes `plugin validate <dir>` out of the box!
     const initValidate = await execPluginCli(['plugin', 'validate', 'bundle-demo', '--json'], work, dataDir);

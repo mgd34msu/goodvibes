@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpNotKept,
   McpServerSignIn,
   ModuleManifest,
   OptionValue,
@@ -346,6 +347,8 @@ export interface McpClientEntry {
   readonly project?: string | undefined;
 }
 
+export type RemovedMcpServer = Pick<McpConnectConfig, 'id' | 'transport' | 'command' | 'url' | 'project'>;
+
 export interface McpConnectConfig {
   readonly id: string;
   readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
@@ -379,8 +382,6 @@ export interface McpConnectConfig {
   /** Ends the start of its new connection. One that runs goes on as it was. */
   readonly stop?: AbortSignal | undefined;
 }
-
-export type McpNotKept = 'headers' | 'variables' | 'sign-in';
 
 export interface McpConnectResult {
   readonly id: string;
@@ -487,6 +488,8 @@ export interface SpawnDelegatedSessionResult {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly hostNodeId?: string | undefined;
+  /** What the machine it works on is called. */
+  readonly hostName?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }
@@ -695,8 +698,13 @@ export interface DaemonContext {
     work: (client: McpClientEntry['client']) => Promise<T>,
     options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<T>;
-  /** Stops a connection that is not used any more, once its calls have ended. */
-  stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  /**
+   * Stops a connection that is not used any more, once its calls have ended. It doesn't wait for them. `removed` is the
+   * server it was for, when that goes with it.
+   */
+  stopMcpClient: (client: McpClientEntry['client'], removed?: RemovedMcpServer) => Promise<void>;
+  /** The servers that were removed while calls ran at them, until those have ended. Another server may have such a name by now. */
+  removedMcpServersWithCalls: () => readonly RemovedMcpServer[];
   /** Why a program of the server is still there after it was stopped; nothing when none is. */
   whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;

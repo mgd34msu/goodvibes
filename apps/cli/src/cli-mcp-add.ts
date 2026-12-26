@@ -1,6 +1,6 @@
 /** `goodvibes mcp add` and `goodvibes mcp change`: an MCP server with its key or its variables. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { mcpServerAfterCallsLine, mcpServerSignInLine, toolCountText, typedSecret, type McpServerSignIn } from '@goodvibes/contracts';
+import { mcpNotKeptLine, mcpServerAfterCallsLine, mcpServerSignInLine, toolCountText, typedSecret, type McpNotKept, type McpServerSignIn } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { accessHints, tellMcpServerStarts } from './mcp-server-lines.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
@@ -140,7 +140,7 @@ export async function handleMcpAddCommand(input: {
   const isText = parsed.output === 'text';
   const res = await client.call<{
     toolNames?: readonly string[];
-    notKept?: readonly string[];
+    notKept?: readonly McpNotKept[];
     afterCalls?: boolean;
     isStarting?: boolean;
   } & McpServerSignIn>('mcp.servers.add', {
@@ -164,11 +164,11 @@ export async function handleMcpAddCommand(input: {
   const { isStarting } = res;
   const need = mcpServerSignInLine(res);
   const place = project === 'all' ? ' for all projects' : project === 'this' || !isChange ? ' for this project' : '';
-  const notKept = res.notKept ?? [];
+  const notKept = mcpNotKeptLine(res.notKept);
   const isDone = !isStarting && !need && !res.afterCalls;
   out([
     `${isChange ? 'Changed' : isDone ? 'Connected' : 'Saved'} MCP server "${name}"${place}${isDone ? ` (${toolCountText(res.toolNames?.length ?? 0)})` : ''}.${isStarting ? ' Starting…' : need ? ` ${need}` : ''}`,
-    ...(notKept.length > 0 ? [`  Its ${notKept.join(' and ')} belonged to the old target and were removed.`] : []),
+    ...(notKept ? [`  ${notKept}`] : []),
     ...(res.afterCalls ? [`  ${mcpServerAfterCallsLine('change')}`] : []),
     ...accessHints(name, res),
   ].join('\n').concat('\n'));

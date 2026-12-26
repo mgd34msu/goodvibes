@@ -1,5 +1,4 @@
 import { existsSync, readFileSync, rmSync, type FSWatcher } from 'node:fs';
-import { unrefTimer } from '@goodvibes/contracts';
 import type { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { remainsEnded, type DriverRegistry } from '@goodvibes/driver-core';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
@@ -203,10 +202,8 @@ export function createDaemonStopper(deps: {
         try {
           await Promise.race([
             Promise.allSettled(tasks),
-            new Promise<void>((resolveDeadline) => {
-              timer = setTimeout(resolveDeadline, deadlineMs);
-              unrefTimer(timer);
-            }),
+            // It keeps the program from ending before the rest is done, when nothing else does.
+            new Promise<void>((resolveDeadline) => { timer = setTimeout(resolveDeadline, deadlineMs); }),
           ]);
         } finally {
           if (timer !== undefined) clearTimeout(timer);

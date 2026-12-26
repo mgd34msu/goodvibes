@@ -740,6 +740,8 @@ export class AcpAgentDriver implements AgentDriver {
     let replyBegan = false;
     /** The text before is over, by a call or by the end of a reply. The next one starts a paragraph of its own. */
     let paragraphDue = false;
+    /** The message the text last came from, with an agent that says it. */
+    let lastMessageId: string | undefined;
     /** Forms of the agent the user has not answered. */
     let openForms = 0;
     let openTurn: OpenTurn | undefined;
@@ -1320,9 +1322,14 @@ export class AcpAgentDriver implements AgentDriver {
       if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'plan') {
         replyBegan = true;
       }
-      if (kind === 'tool_call') paragraphDue = true;
+      if (kind === 'tool_call' || kind === 'user_message_chunk') paragraphDue = true;
       if (kind === 'agent_message_chunk') {
         const said = messageChunkText(update);
+        const { messageId } = update;
+        if (said && typeof messageId === 'string') {
+          paragraphDue ||= lastMessageId !== undefined && messageId !== lastMessageId;
+          lastMessageId = messageId;
+        }
         if (said) {
           const text = paragraphDue && activeOutput ? `\n\n${said}` : said;
           paragraphDue = false;

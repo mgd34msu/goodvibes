@@ -17,6 +17,7 @@ import {
   stateWords,
   unofferedApprovalText,
   versionLine,
+  whyNotDone,
   type GoodVibesClient,
   type ProgramRpcCall,
   type RestoreAnswer,
@@ -71,7 +72,7 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
   reloadedPluginsLine,
@@ -874,7 +875,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'delegate',
       category: 'fleet',
       summary: 'Give a task to another agent that works beside this chat, on this machine or another one',
-      usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
+      usage: '/delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
       async run(args, ctx) {
         if (ctx.sshActive) {
           ctx.write(`${DELEGATE_OVER_SSH}\n`);
@@ -943,7 +944,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = titleTokens.join(' ').trim();
         const prompt = promptTokens.join(' ').trim();
         if (!title || !prompt) {
-          ctx.write('Usage: /delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
+          ctx.write('Usage: /delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
           return;
         }
         const hasPlacement =
@@ -957,7 +958,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               ...(fallbackLocal !== undefined ? { fallbackLocal } : {}),
             }
           : undefined;
-        const res = await ctx.client.call<{ sessionId: string; hostNodeId?: string }>('delegate.spawn', {
+        const res = await ctx.client.call<{ sessionId: string; hostName?: string }>('delegate.spawn', {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
@@ -965,7 +966,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...(targetNodeId ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
         });
-        const where = res.hostNodeId ? ` on the machine ${sanitizeDisplayText(res.hostNodeId)}` : '';
+        const where = res.hostName ? ` on the machine ${sanitizeDisplayText(res.hostName)}` : '';
         ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.\n`);
       },
     }),
@@ -1566,8 +1567,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
-          await ctx.client.call('mcp.servers.remove', { id: args[1] });
-          ctx.write(`The MCP server "${sanitizeDisplayText(args[1])}" is removed.\n`);
+          ctx.write(mcpRemovalText(args[1], await ctx.client.call<McpRemoval>('mcp.servers.remove', { id: args[1] })));
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
@@ -2223,7 +2223,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
         if (args.length === 0) {
           // An update can wait for a long reply, and the next message must not wait for the update.
-          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          void writeUpdate(call, writeLine).catch((err) => writeLine(whyNotDone('The update failed', err)));
           return;
         }
         await writeUntoldEnd(call, writeLine);
@@ -2309,7 +2309,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       aliases: ['plugin'],
       category: 'modules',
       summary: 'Plugins: install, start, stop or remove one',
-      usage: '/plugins [status|reload|unload <id>]',
+      usage: '/plugins [status|reload [<id>]|unload <id>]',
       complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
       run: (args, ctx) => runPluginsSlashCommand(args, ctx),
     }),

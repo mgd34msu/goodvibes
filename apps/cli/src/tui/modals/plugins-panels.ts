@@ -1,4 +1,4 @@
-import { hasMoreRows } from '@goodvibes/contracts';
+import { hasMoreRows, pluginLoadAction, pluginStateLabel } from '@goodvibes/contracts';
 import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
@@ -8,6 +8,7 @@ import {
   clipText,
   drawList,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -37,6 +38,7 @@ export interface PluginModalEntry {
   readonly state: string;
   readonly trustTier: 'untrusted' | 'limited' | 'trusted' | string;
   readonly reason?: string | undefined;
+  readonly olderRuns?: boolean | undefined;
   readonly toolCount?: number | undefined;
   readonly commandCount?: number | undefined;
   readonly panelCount?: number | undefined;
@@ -52,6 +54,8 @@ export interface PluginBundleSummaryEntry {
   readonly kind: string;
   readonly trustTier: string;
   readonly quarantined?: boolean | undefined;
+  /** Why it doesn't run. */
+  readonly reason?: string | undefined;
   readonly description?: string | undefined;
 }
 
@@ -76,7 +80,7 @@ export interface PluginTrustChoice {
 }
 
 export type PluginConfirmAction =
-  | { readonly kind: 'unload'; readonly pluginId: string }
+  | { readonly kind: 'unload'; readonly pluginId: string; readonly pluginKind?: string | undefined }
   | PluginTrustChoice;
 
 function trustChoiceRows({ pluginId, currentTier, selectedTier }: PluginTrustChoice, isNarrow: boolean, tokens: TuiThemeTokens): KitRow[] {
@@ -105,7 +109,7 @@ export function filterPluginManagerItems(
   };
   const out: PluginManagerListItem[] = [];
   for (const plugin of plugins) {
-    if (matches([plugin.id, plugin.name, plugin.state, plugin.trustTier, plugin.reason, plugin.version])) {
+    if (matches([plugin.id, plugin.name, pluginStateLabel(plugin.state), plugin.trustTier, plugin.reason, plugin.version])) {
       out.push({ entryKind: 'plugin', plugin });
     }
   }
@@ -156,6 +160,7 @@ export function buildPluginsManagerModal(input: {
     return st === 'active' || st === 'loaded';
   }).length;
 
+  const loadAction = focused?.entryKind === 'plugin' ? pluginLoadAction(focused.plugin) : undefined;
   const trustChoice = input.confirmAction?.kind === 'trust' ? input.confirmAction : undefined;
   const hints: KitHint[] = input.confirmAction
     ? trustChoice
@@ -165,8 +170,8 @@ export function buildPluginsManagerModal(input: {
         ['↑↓', 'move'],
         ['⏎', 'log'],
         ['ctrl+t', 'trust'],
-        ['ctrl+d', 'stop'],
-        ['ctrl+r', 'load again'],
+        ...(loadAction ? [['ctrl+d', loadAction] satisfies KitHint] : []),
+        ['ctrl+r', 'load all again'],
         ['ctrl+p', 'pages'],
         ['esc', 'close'],
       ];
@@ -205,14 +210,13 @@ export function buildPluginsManagerModal(input: {
         const p = item.plugin;
         const safeId = sanitizeDisplayText(p.id);
         const safeVer = p.version ? `@${sanitizeDisplayText(p.version)}` : '';
-        const safeState = sanitizeDisplayText(p.state);
         const safeTier = sanitizeDisplayText(p.trustTier);
-        const glyph = pluginStatusGlyph(safeState, tokens);
+        const glyph = pluginStatusGlyph(p.state, tokens);
         rows.push({
           mark: glyph.mark,
           markFg: glyph.fg,
           label: `${safeId}${safeVer}`,
-          desc: safeState,
+          desc: sanitizeDisplayText(pluginStateLabel(p.state)),
           right: safeTier,
           rightFg: trustTierColor(safeTier, tokens),
           selected: idx === clamped,
@@ -272,16 +276,15 @@ export function buildPluginsManagerModal(input: {
       const pl = focused.plugin;
       const safeName = sanitizeDisplayText(pl.name || pl.id);
       const safeId = sanitizeDisplayText(pl.id);
-      const safeState = sanitizeDisplayText(pl.state);
       const safeTier = sanitizeDisplayText(pl.trustTier);
       lines.push({ text: safeName, style: { fg: tokens.text, bold: true } });
       lines.push({
         text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · ${safeTier}`,
         style: { fg: trustTierColor(safeTier, tokens) },
       });
-      lines.push({ text: `State: ${safeState}`, style: { fg: pluginStatusGlyph(safeState, tokens).fg } });
+      lines.push({ text: `State: ${sanitizeDisplayText(pluginStateLabel(pl.state))}`, style: { fg: pluginStatusGlyph(pl.state, tokens).fg } });
       if (pl.reason) {
-        lines.push({ text: `Reason: ${sanitizeDisplayText(pl.reason)}`, style: { fg: tokens.warning } });
+        lines.push({ text: sanitizeDisplayText(pl.reason), style: { fg: tokens.warning } });
       }
       lines.push({ text: '' });
       const counts = [
@@ -302,7 +305,8 @@ export function buildPluginsManagerModal(input: {
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Enter: log · Ctrl+T: trust · Ctrl+D: stop · Ctrl+R: load all again · Ctrl+P: pages of plugins', style: { fg: tokens.textFaint } });
+      const loadKey = loadAction ? ` · Ctrl+D: ${loadAction}` : '';
+      lines.push({ text: `Enter: log · Ctrl+T: trust${loadKey} · Ctrl+R: load all again · Ctrl+P: pages of plugins`, style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
@@ -311,7 +315,7 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
       lines.push({ text: `${safeKind} · ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
       if (b.quarantined) {
-        lines.push({ text: 'It runs once its trust is limited or trusted.', style: { fg: tokens.warning } });
+        lines.push({ text: sanitizeDisplayText(b.reason ?? 'It runs once its trust is limited or trusted.'), style: { fg: tokens.warning } });
       }
       if (b.description) {
         lines.push({ text: '' });
@@ -327,6 +331,8 @@ export function buildPluginsManagerModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
+    /** For the notice and for the reason of the selected one, so that the list keeps most of it. */
+    const textRoom = Math.floor((frame.bottom - bodyTop + 1) / 4);
     const banner = input.confirmAction
       ? {
           text: `Stop "${sanitizeDisplayText(input.confirmAction.pluginId)}"? y/n`,
@@ -338,10 +344,13 @@ export function buildPluginsManagerModal(input: {
     if (trustChoice) {
       curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
     } else if (banner && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(banner.text, innerW), banner.style);
-      curTop += 1;
+      for (const line of firstLines(banner.text, innerW, Math.max(1, textRoom))) frame.canvas.put(frame.l, curTop++, line, banner.style);
     }
-    const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const reason = trustChoice ? undefined : focused?.entryKind === 'plugin' ? focused.plugin.reason : focused?.bundle.reason;
+    const reasonLines = reason ? firstLines(reason, innerW, textRoom) : [];
+    const listBottom = reasonLines.length > 0 ? frame.bottom - reasonLines.length - 1 : frame.bottom;
+    const res = drawList(frame.canvas, { rows, top: curTop, bottom: listBottom, x0: frame.l, x1: frame.r });
+    reasonLines.forEach((line, at) => frame.canvas.put(frame.l, listBottom + 2 + at, line, { fg: tokens.warning }));
     frame.hintRight = scrollCountText(res.above, res.below);
   }
 
@@ -827,7 +836,7 @@ export function buildPanelsModal(input: {
   } else {
     let curTop = bodyTop;
     if (activePanel && curTop <= frame.bottom) {
-      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(activePanel.title || activePanel.id)}`;
+      const headerLabel = `${clampedPanelIdx + 1} of ${input.panels.length}: ${sanitizeDisplayText(`${activePanel.title || activePanel.id} (${activePanel.pluginId})`)}`;
       frame.canvas.put(frame.l, curTop, clipText(headerLabel, innerW), { fg: tokens.brand, bold: true });
       curTop += 1;
     }

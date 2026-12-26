@@ -6,6 +6,7 @@ import {
   connectionKeyLine,
   connectionStateLine,
   isMcpServerConnected,
+  isMcpServerLeaving,
   isSigningIn,
   isSignInOver,
   KEEPS_CONVERSATIONS,
@@ -45,6 +46,7 @@ import {
   drawList,
   drawTabs,
   finishModal,
+  firstLines,
   fitModalPresetHeight,
   inset,
   insetLines,
@@ -220,8 +222,9 @@ export function buildMcpWorkspaceModal(input: {
   const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
   const isFocusedConnected = focused !== undefined && isMcpServerConnected(focused);
   const isFocusedStarting = focused?.isStarting === true && !isFocusedConnected;
+  const isLeaving = focused !== undefined && isMcpServerLeaving(focused);
   /** Its last start failed, and nothing is wanted of the user. */
-  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isForSignIn && !isForKey;
+  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isLeaving && !isForSignIn && !isForKey;
   const whatToPress = isForSignIn
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
@@ -230,12 +233,14 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
     hints: [
-      ...(isElsewhere || isFocusedStarting
+      ...(isElsewhere || isFocusedStarting || isLeaving
         ? []
         : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
-      ['ctrl+n', 'add'], ['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
+      ['ctrl+n', 'add'],
+      ...(isLeaving ? [] : [['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del']] satisfies KitHint[]),
+      ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
@@ -248,7 +253,7 @@ export function buildMcpWorkspaceModal(input: {
   const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {
     if (mcpServerNeedLabel(s) !== undefined) return { mark: '◐', markFg: tokens.warning };
     if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
-    return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
+    return s.isStarting || s.nextRetryAt !== undefined || isMcpServerLeaving(s) ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
   };
   const nothing = input.servers.length > 0
     ? `Nothing matches "${sanitizeModalInput(input.query)}".`
@@ -332,28 +337,22 @@ export function buildMcpWorkspaceModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.confirmRemoveId && curTop <= frame.bottom) {
-      const confirmBanner = `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`;
-      frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
-      curTop += 1;
-    }
-    for (const { text, style } of notices.map((notice) => noticeLine(notice, tokens))) {
-      if (curTop > frame.bottom) break;
-      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
-      curTop += 1;
-    }
-    const say = (text: string, fg: TuiThemeTokens['text']): void => {
+    const say = ({ text, style }: InsetLine): void => {
       // Two rows stay for the list.
       const room = Math.max(1, frame.bottom - curTop - 1);
-      for (const line of wrapLines(sanitizeModalInput(text), innerW).slice(0, room)) {
+      for (const line of firstLines(text, innerW, room)) {
         if (curTop > frame.bottom) break;
-        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg });
+        frame.canvas.put(frame.l, curTop, line, style);
         curTop += 1;
       }
     };
-    if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
-    if (focused && nextLine) say(`${focused.id}: ${nextLine}`, tokens.brand);
-    if (focused && lastError) say(`✕ ${focused.id}: ${redactLocalText(lastError)}`, tokens.error);
+    if (input.confirmRemoveId) {
+      say({ text: `⚠ Remove "${input.confirmRemoveId}"? Press y/Enter to confirm, n/Esc to cancel.`, style: { fg: tokens.error, bold: true } });
+    }
+    for (const notice of notices) say(noticeLine(notice, tokens));
+    if (focused && signInLine) say({ text: sanitizeModalInput(`${focused.id}: ${signInLine}`), style: { fg: signInFg } });
+    if (focused && nextLine) say({ text: `${focused.id}: ${nextLine}`, style: { fg: tokens.brand } });
+    if (focused && lastError) say({ text: sanitizeModalInput(`✕ ${focused.id}: ${redactLocalText(lastError)}`), style: { fg: tokens.error } });
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }

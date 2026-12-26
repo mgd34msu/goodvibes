@@ -1,5 +1,5 @@
 /** What the last row of a list in the terminal app makes: what is asked for it first, and the call behind it. */
-import { parseContractCriteria } from '@goodvibes/client-runtime';
+import { parseContractCriteria, StoppedWaitingError } from '@goodvibes/client-runtime';
 import { isBranchName, toBranchName, type CheckpointRecord } from '@goodvibes/contracts';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
 import { describeChangesError } from '../git-changes.ts';
@@ -39,7 +39,7 @@ export interface NewEntry {
 const TITLE: EntryPart = { id: 'title', label: 'Title' };
 
 const inPlainWords = (err: unknown): never => {
-  throw new Error(describeChangesError(err));
+  throw err instanceof StoppedWaitingError ? err : new Error(describeChangesError(err));
 };
 
 export const NEW_ENTRIES: Partial<Record<ResourceInspectorModalKind, NewEntry>> = {

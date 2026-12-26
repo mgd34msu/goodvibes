@@ -654,7 +654,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       await daemon.whenMcpServerRunsAgain(p.serverName, signal);
       signal.throwIfAborted();
       if (!daemon.mcpClients.has(p.serverName)) {
-        throw new Error(`MCP server "${p.serverName}" is not connected`);
+        throw new Error(`The MCP server "${p.serverName}" is not running.`);
       }
       const sessionId = p.sessionId ?? 'mcp-apps';
       const wsRoot = daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
@@ -767,7 +767,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       signal.throwIfAborted();
       const entry = daemon.mcpClients.get(p.serverName);
       if (!entry) {
-        throw new Error(`MCP server "${p.serverName}" is not connected`);
+        throw new Error(`The MCP server "${p.serverName}" is not running.`);
       }
       const colonPrefix = `mcp:${p.serverName}:`;
       const underscorePrefix = `mcp_${p.serverName}_`;

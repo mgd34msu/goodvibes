@@ -4,7 +4,6 @@ export type { FileOpenings } from './file-openings.ts';
 export { readGmailContent, type GmailMessagePart } from './gmail.ts';
 export * from './imap-protocol.ts';
 export * from './inbound-supervisor.ts';
-export { stripHtmlToText } from './html-text.ts';
 export * from './mail-content.ts';
 export * from './mime.ts';
 export type {

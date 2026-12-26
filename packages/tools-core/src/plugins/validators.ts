@@ -669,15 +669,54 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
+/**
+ * Puts `instead` in the place of all that starts with `start` and goes to the next `last`, or as far as `endOf` says. It
+ * goes through the text once, however many of them start and never end.
+ */
+function replaceSpans(text: string, start: RegExp, last: string, instead: string, endOf = (_: string, end: number): number | undefined => end): string {
+  let kept = '';
+  let from = 0;
+  let end = 0;
+  for (const { 0: found, 1: name = '', index } of text.matchAll(start)) {
+    if (index < from) continue;
+    if (end <= index + found.length) end = text.indexOf(last, index + found.length) + 1;
+    if (end === 0) break;
+    const spanEnd = endOf(name.toLowerCase(), end);
+    if (spanEnd === undefined) continue;
+    kept += text.slice(from, index) + instead;
+    from = spanEnd;
+  }
+  return kept + text.slice(from);
+}
+
+const LOADING_TAG = /<\s*(script|iframe|object|embed|style|link|meta|base)\b/gi;
+
+/** Without what stands between such a tag and its end. Tags with no end stay. */
+function withoutLoadedParts(text: string): string {
+  const ends = new Map<string, number[]>();
+  for (const { 0: found, 1: name = '', index } of text.matchAll(/<\s*\/\s*(script|iframe|object|embed|style|link|meta|base)\s*>/gi)) {
+    const places = ends.get(name.toLowerCase()) ?? [];
+    ends.set(name.toLowerCase(), places);
+    places.push(index, index + found.length);
+  }
+  const used = new Map<string, number>();
+  return replaceSpans(text, LOADING_TAG, '>', '', (name, tagEnd) => {
+    const places = ends.get(name) ?? [];
+    let next = used.get(name) ?? 0;
+    while (next < places.length && places[next]! < tagEnd) next += 2;
+    used.set(name, next);
+    return places[next + 1];
+  });
+}
+
 export function sanitizePanelMarkdown(raw: string): string {
-  return raw
+  const plain = raw
     .replace(/\u0000/g, '')
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
-    .replace(/<\s*(script|iframe|object|embed|style|link|meta|base)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
-    .replace(/<\s*(script|iframe|object|embed|style|link|meta|base)\b[^>]*\/?>/gi, '')
-    .replace(/\]\(\s*(?:javascript|vbscript|data\s*:\s*text\/html)\s*:[^)]*\)/gi, '](#)');
+    .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
+  const withoutTags = replaceSpans(withoutLoadedParts(plain), LOADING_TAG, '>', '');
+  return replaceSpans(withoutTags, /\]\(\s*(?:(?:javascript|vbscript)\s*:|data\s*:\s*text\/html)/gi, ')', '](#)');
 }
 
 /** What a panel shows, as the plugin made it. How large it may be in all is decided where it leaves the sandbox. */

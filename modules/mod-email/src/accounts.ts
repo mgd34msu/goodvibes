@@ -50,12 +50,15 @@ export interface EmailAccountCredentials {
   readonly expiresAt?: number | undefined;
 }
 
+/** The ones that count where an account names none. */
+const USUAL_PORTS = { imap: 993, smtp: 587 } as const;
+
 /**
  * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
  * service ends between the two, the new password stands there with the former server, and is not sent to that one.
  */
 function destinationOf(account: Omit<EmailAccountRecord, 'id' | 'label' | 'emailAddress' | 'createdAt' | 'updatedAt'>): string {
-  const { provider, imapHost, imapPort, smtpHost, smtpPort, tokenEndpoint, tenantId } = account;
+  const { provider, imapHost, imapPort = USUAL_PORTS.imap, smtpHost, smtpPort = USUAL_PORTS.smtp, tokenEndpoint, tenantId } = account;
   return JSON.stringify([provider, normalizeMailHost(imapHost), imapPort, normalizeMailHost(smtpHost), smtpPort, tokenEndpoint, tenantId?.trim()]);
 }
 
@@ -95,11 +98,8 @@ function normalizeMailHost(raw?: string | null): string | null {
   return clean || null;
 }
 
-/** Where no port is named, it is the usual one. */
-const isOtherPort = (kind: 'imap' | 'smtp', before: number | undefined, now: number | null): boolean => {
-  const usual = kind === 'imap' ? 993 : 587;
-  return (before ?? usual) !== (now ?? usual);
-};
+const isOtherPort = (kind: 'imap' | 'smtp', before: number | undefined, now: number | null): boolean =>
+  (before ?? USUAL_PORTS[kind]) !== (now ?? USUAL_PORTS[kind]);
 
 function validateMailPort(port: number | undefined, label: string): number | null {
   if (port === undefined) return null;

@@ -1,7 +1,7 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
 import type { RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
-import { failure } from '../modals/notice.ts';
+import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem, type MemoryEntry, type ResourceInspectorList } from './loaders.ts';
 
@@ -67,10 +67,12 @@ export function keepSelected(wm: InspectorModal, change: () => void): void {
 }
 
 /** Shows the items as they are now, or those of before when they could not be loaded. */
-export function showItems(wm: InspectorModal, { items, subtitle, emptyMessage, problem }: ResourceInspectorList): void {
+export function showItems(wm: InspectorModal, { items, subtitle, emptyMessage, primaryHint, problem }: ResourceInspectorList): void {
   if (problem !== undefined) return;
   wm.subtitle = subtitle;
   wm.emptyMessage = emptyMessage;
+  wm.primaryHint = primaryHint;
+  if (isListNotLoaded(wm.statusNotice)) wm.statusNotice = undefined;
   keepSelected(wm, () => {
     wm.items = items;
     if (!wm.found) return;

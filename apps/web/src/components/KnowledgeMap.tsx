@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Network, RefreshCw } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 
 /** Entries that are read and drawn at a time, in one ring each. More of them in a ring would stand on each other. */
@@ -227,7 +226,7 @@ export function KnowledgeMap(props: {
       setFound(next);
     } catch (err) {
       if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
-      const msg = errMsg(err);
+      const msg = whyNotLoaded(err);
       setLoadError(msg);
       onNotify(msg, 'error');
     } finally {

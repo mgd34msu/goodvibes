@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { computeSemanticDiff } from './semantic-diff.ts';
 import type { ChangedFileEntry, ChangesViewScope } from './modals/changes-diff.ts';
@@ -309,5 +310,5 @@ export async function loadCutFile(call: Call, cwd: string, scope: ChangesViewSco
 /** Says in plain words why the changes could not be read. */
 export function describeChangesError(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
-  return /not a git repository/i.test(text) ? 'This folder is not in a Git repository.' : text;
+  return /not a git repository/i.test(text) ? 'This folder is not in a Git repository.' : whyNotLoaded(err);
 }

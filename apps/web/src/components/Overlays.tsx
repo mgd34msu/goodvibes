@@ -7,6 +7,8 @@ import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
   foundText,
+  fromService,
+  NOT_REACHED,
   relayBase64UrlDecode,
   type GoodVibesClient,
   type ParsedRelayPairingPayload,
@@ -801,7 +803,7 @@ export function ConnectionGate(props: {
     const normalizedWsUrl = validated.wsUrl;
     setConnectBusy(true);
     try {
-      const resp = await fetch(`${redeemBaseUrl}/api/pair/redeem`, {
+      const resp = await fromService(fetch(`${redeemBaseUrl}/api/pair/redeem`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -809,7 +811,7 @@ export function ConnectionGate(props: {
           deviceName: deviceName.trim() || 'GoodVibes Client',
           principalId: `client-${Date.now().toString(36)}`,
         }),
-      });
+      }));
       const data = (await resp.json()) as {
         ok?: boolean;
         bearerToken?: string;
@@ -948,6 +950,8 @@ export function ConnectionGate(props: {
                 ? 'This browser is not paired any more'
               : isAuthError
                 ? 'Disconnected from local daemon'
+              : props.lastError === NOT_REACHED
+                ? NOT_REACHED
                 : `Daemon: ${props.connection}`}
           </strong>
           {props.connection === 'connected' && hasPendingPair
@@ -958,7 +962,7 @@ export function ConnectionGate(props: {
               ? <> — pair it again to connect over the relay</>
             : isAuthError
               ? <> — reconnect locally or sign in with a pairing code</>
-              : props.lastError
+              : props.lastError && props.lastError !== NOT_REACHED
                 ? ` — ${props.lastError}`
                 : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}

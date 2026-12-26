@@ -1206,7 +1206,7 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
 
       // Verify adopted WS has an error listener updating lastError cleanly
       (lanWs as unknown as { emit(t: string, e: unknown): void }).emit('error', {});
-      expect(client.getState().lastError).toBe('WebSocket connection error');
+      expect(client.getState().lastError).toBe("GoodVibes can't be reached at the moment");
 
       client.disconnect();
     } finally {

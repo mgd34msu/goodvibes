@@ -1,4 +1,5 @@
 import { RPC_RESEND_WITHIN_MS, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
+import { LostAnswerError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
@@ -53,14 +54,6 @@ export interface CallLine {
   readonly nextConnection: (failed: object | null, giveUpAt: number, signal: AbortSignal) => Promise<'same' | 'other' | 'none' | 'closed'>;
   readonly onWaiting: (call: WaitingCall, stop: () => void) => void;
   readonly onEnded: (callId: string) => void;
-}
-
-/** The connection broke, and nobody can tell any more what became of the call. */
-export class LostAnswerError extends Error {
-  constructor(cause: unknown) {
-    super('The connection to GoodVibes broke before the answer came. It is not known whether this was done.', { cause });
-    this.name = 'LostAnswerError';
-  }
 }
 
 /** The person ended it with the control beside what takes long. */

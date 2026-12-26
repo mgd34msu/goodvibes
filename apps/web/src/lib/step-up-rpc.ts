@@ -1,4 +1,7 @@
 import {
+  fromService,
+  isNotReached,
+  NotReachedError,
   postRpc,
   relayBase64UrlEncode,
   type ActiveClientTransport,
@@ -468,7 +471,7 @@ export async function submitConnectionStepUpAssertion(
     if (transport === 'relay') {
       const tunnel = typeof rawClient.getRelayTunnel === 'function' ? rawClient.getRelayTunnel() : null;
       if (!tunnel || !tunnel.isConnected) {
-        throw new Error('GoodVibes relay tunnel is not connected; cannot submit step-up assertion.');
+        throw new NotReachedError();
       }
       res = await tunnel.fetch(boundPath, {
         method: 'POST',
@@ -479,13 +482,13 @@ export async function submitConnectionStepUpAssertion(
     } else {
       const fetchFn = options?.fetchImpl ?? globalThis.fetch;
       const base = resolveHttpBaseUrl(rawClient);
-      res = await fetchFn(`${base}${boundPath}`, {
+      res = await fromService(fetchFn(`${base}${boundPath}`, {
         method: 'POST',
         headers,
         body: '{}',
         ...(typeof globalThis.window !== 'undefined' ? { credentials: 'include' as RequestCredentials } : {}),
         ...(signal ? { signal } : {}),
-      });
+      }), signal);
     }
     const rawText = await res.text();
     let parsed: Record<string, unknown> | null = null;
@@ -674,7 +677,7 @@ async function postRpcOverHttpOrRelay<TResult = unknown>(
   const base = useRelayTunnel ? '' : resolveHttpBaseUrl(rawClient);
   const sendOverRelay: SendRequest = async (path, init) => {
     if (!tunnel || !tunnel.isConnected) {
-      throw new Error('GoodVibes relay tunnel is not connected');
+      throw new NotReachedError();
     }
     return tunnel.fetch(path, init);
   };
@@ -787,7 +790,7 @@ export async function mintStepUpChallenge(
     } catch (err) {
       const canFallbackToHttp =
         transport === 'ws'
-        && /not connected/i.test(errMsg(err))
+        && isNotReached(err)
         && (typeof rawClient.getActiveRoute === 'function'
           || typeof rawClient.getState === 'function'
           || options?.fetchImpl !== undefined);

@@ -16,7 +16,7 @@ import {
   type RunningHook,
 } from '@goodvibes/contracts';
 import { keepSelected, reloadList, shownItems, type InspectorModal } from './modal-keys/inspector-items.ts';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice, listNotLoaded } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -248,7 +248,7 @@ export function followHooks(tui: TuiSessionState, { renderNow }: Actions, list: 
       renderNow();
     },
     onProblem: (err) => {
-      list.statusNotice = failure(err, 'The hooks that run could not be read');
+      list.statusNotice = listNotLoaded(err);
       renderNow();
     },
   });

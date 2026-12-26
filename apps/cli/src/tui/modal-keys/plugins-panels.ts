@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
 import {
   extractPluginPanelsFromList,
@@ -181,7 +182,7 @@ export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
       .call<Record<string, unknown>>('plugins.status', {})
       .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
       .catch((err: unknown) => {
-        problem = failure(err, 'The plugins could not be read');
+        problem = failure(whyNotLoaded(err), 'The plugins could not be loaded');
         return null;
       }),
     loadBundleSummaries(tui),
@@ -548,7 +549,7 @@ function handlePluginListKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-        wm.statusNotice = sanitizeDisplayText(failure(err, 'Reload failed'));
+        wm.statusNotice = sanitizeDisplayText(failure(whyNotLoaded(err), 'The plugins could not be loaded again'));
         actions.renderNow();
       });
     return;

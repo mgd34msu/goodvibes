@@ -6,6 +6,7 @@ import {
   type RpcParts,
 } from '@goodvibes/contracts/rpc-parts';
 import { RELAY_PIPE_BYTES_PER_SECOND } from '@goodvibes/relay-protocol';
+import { NotReachedError } from './not-reached.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 
 /** One request to the service over the line in use, the relay or plain HTTP. */
@@ -181,17 +182,29 @@ async function readText(res: Response, onMoved: (() => void) | undefined): Promi
   return text + decoder.decode();
 }
 
-const readAnswer = async (res: Response, onMoved?: () => void): Promise<PostedAnswer> => (
-  { ok: res.ok, status: res.status, text: await readText(res, onMoved) }
-);
-
 /**
  * Makes a call with `POST /api/rpc`. When it doesn't fit into one request it goes in parts, and over a relay so does a
  * large answer: made again with the same params after its line broke, the call goes on where it was. `relay` is the
  * connection when there is one.
  */
-export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay: object | null = null): Promise<PostedAnswer> {
+export async function postRpc(
+  send: SendRequest,
+  call: PostedCall,
+  relay: { readonly isConnected: boolean } | null = null,
+): Promise<PostedAnswer> {
   const { method, params, callId, stepUpAssertion, onMoved } = call;
+  /** Waits for a request or its answer. A relay that is still there has a reason of its own when that fails. */
+  const over = async <T>(work: Promise<T>): Promise<T> => {
+    try {
+      return await work;
+    } catch (err) {
+      throw call.signal?.aborted || relay?.isConnected ? err : new NotReachedError(err);
+    }
+  };
+  const sendRequest: SendRequest = (path, init) => over(send(path, init));
+  const readAnswer = async (res: Response, onPiece?: () => void): Promise<PostedAnswer> => (
+    { ok: res.ok, status: res.status, text: await over(readText(res, onPiece)) }
+  );
   const key = keyOf(params);
   const line = relay ? relayLineOf(relay) : HTTP_LINE;
   const lineHeaders: Record<string, string> = call.token ? { Authorization: `Bearer ${call.token}` } : {};
@@ -265,7 +278,7 @@ export async function postRpc(sendRequest: SendRequest, call: PostedCall, relay:
       { method: 'GET' },
       async (res) => {
         if (!res.ok) return readAnswer(res);
-        download.parts[part] = new Uint8Array(await res.arrayBuffer());
+        download.parts[part] = new Uint8Array(await over(res.arrayBuffer()));
         return null;
       },
     )));

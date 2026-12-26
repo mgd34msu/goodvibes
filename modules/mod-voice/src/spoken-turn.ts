@@ -413,7 +413,7 @@ export class StreamingVoiceSessionManager {
       s.failedChunks += 1;
       return;
     }
-    s.message =`${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
+    s.message = `${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
     const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language })
       .then((res) => {
         this.bufferChunkOrFail(s, index, text, res);

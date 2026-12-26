@@ -926,7 +926,7 @@ const move = (folder, at, toFolder, toAt, flags) => {
   if (!isIts || isItsTo === false) return;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   if (to.f.isCopy && !lstat(path)?.isFile) return;
-  if (to.f.own &&!claim(to.f, to.name, idOf(path)?.id)) return 5;
+  if (to.f.own && !claim(to.f, to.name, idOf(path)?.id)) return 5;
   if (from.f.own && flags & 2 && isItsTo && !claim(from.f, from.name, idOf(pathTo)?.id)) return 5;
   const aside = isItsTo && !flags ? putAside(pathTo) : null;
   const result = after(renameWith(path, pathTo, flags), aside);

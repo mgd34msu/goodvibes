@@ -638,7 +638,7 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
   const fmtDate = (ms: number): string => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '');
   const seriesAllDay = new Map(events.filter((e) => !e.recurrenceId).map((e) => [e.id, e.allDay === true]));
   const stripCtl = (s: string): string => s.replace(/[\r\n\0]+/g, '');
-  const esc =(s: string): string =>
+  const esc = (s: string): string =>
     s.replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
   const out = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//GoodVibes//v4 Calendar//EN'];
   for (const e of events) {

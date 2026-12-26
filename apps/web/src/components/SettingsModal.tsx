@@ -435,7 +435,7 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
   };
 
-  const q =search.trim().toLowerCase();
+  const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
     (p) => !p.isConnection && (!q

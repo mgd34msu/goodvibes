@@ -3,6 +3,7 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
+import { showText, type PageView } from './page-view.ts';
 import {
   validateExpectedSite,
   type BrowserRefActionInput,
@@ -192,15 +193,20 @@ export function createBrowserModule(
         method: 'browser.snapshotControls',
         riskClass: 'admin',
         description: 'Capture a scrubbed, ref-indexed DOM/accessibility control snapshot (`e1`, `e2`, ...)',
-        inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        inputSchema: z.object({
+          pageId: z.string().min(1),
+          sessionId: z.string().trim().min(1).optional(),
+          /** Where to begin in the text of the page, which comes in parts. */
+          textOffset: z.number().int().nonnegative().optional(),
+        }),
         handler: async (p) => {
           const ctrl = assertActive();
           const sid = assertOwnerSession('browser.snapshotControls', p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           const snap = await ctrl.snapshotControls(p.pageId, sid);
-          return ctrl.isSecretContained(p.pageId)
-            ? { ...snap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
-            : snap;
+          if (ctrl.isSecretContained(p.pageId)) return { ...snap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' };
+          const { text, next, length } = showText(snap.textExcerpt, { textOffset: p.textOffset });
+          return { ...snap, textExcerpt: text, textLength: length, ...(next !== undefined ? { nextTextOffset: next } : {}) };
         },
       });
       ctx.registerRpc({
@@ -413,19 +419,31 @@ export function createBrowserModule(
           );
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { url: string };
-          const page = await resolved.ctrl.open(p.url, resolved.sessionId);
+          const page = await resolved.ctrl.open(p.url, resolved.sessionId, toolCtx.signal);
           const readOnlyNote = page.backend === 'fetch'
             ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${resolved.ctrl.whyNoBrowser()}`
             : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
+          const length = page.textLength ?? 0;
+          const restNote = length > page.textExcerpt.length
+            ? `\n\n(The first ${page.textExcerpt.length} of ${length} characters. Read on with browser_snapshot and textOffset ${page.textExcerpt.length}, or find something on the page with its query.)`
+            : '';
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${restNote}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
         },
       });
       ctx.registerTool?.({
         name: 'browser_snapshot',
-        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...) and its text. Take a new one after the page changed.',
+        description: 'Read an open browser page as it is now: its controls with their refs (`e1`, `e2`, ...), those on the screen first, and its text. Of a long page the first part comes, with how much there is; `offset` and `textOffset` go on, and `query` finds controls and text anywhere on the page. A control keeps its ref while it is on the page. Take a new one after the page changed.',
         riskClass: 'read',
-        inputSchema: z.object({ pageId: z.string().min(1) }),
-        activityLabel: (i) => `Snapshotting controls on ${(i as { pageId?: string }).pageId ?? 'page'}`,
+        inputSchema: z.object({
+          pageId: z.string().min(1),
+          query: z.string().trim().min(1).optional().describe('Only controls and places of the text that contain this'),
+          offset: z.number().int().nonnegative().optional().describe('Go on with the controls after this many'),
+          textOffset: z.number().int().nonnegative().optional().describe('Go on with the text at this character'),
+        }),
+        activityLabel: (i) => {
+          const { pageId, query } = i as { pageId?: string; query?: string };
+          return query ? `Looking for “${query}” on ${pageId ?? 'page'}` : `Snapshotting controls on ${pageId ?? 'page'}`;
+        },
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(
             'browser_snapshot',
@@ -433,24 +451,22 @@ export function createBrowserModule(
             toolCtx,
           );
           if (!resolved.ok) return { output: resolved.output, isError: true };
-          const p = input as { pageId: string };
+          const p = input as { pageId: string } & PageView;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const { ctrl, sessionId } = resolved;
-          const snap = await ctrl.snapshotControls(p.pageId, sessionId).catch((err: unknown) => {
+          const shown = await ctrl.showPage(p.pageId, p, sessionId, toolCtx.signal).catch((err: unknown) => {
             if (err instanceof PageBoxOpenError && ctrl.openBox(p.pageId)) return null;
             throw err;
           });
-          if (!snap) {
+          if (!shown) {
             return {
               output: `URL: ${ctrl.getPageUrl(p.pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(p.pageId)), box: ctrl.openBox(p.pageId, sessionId) })}`,
               detail: 'A box is open',
             };
           }
-          const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}${c.frame ? ` (in the frame from ${c.frame})` : ''}`);
-          const text = resolved.ctrl.isSecretContained(p.pageId) ? '[REDACTED_LIVE_SECRET_PAGE]' : snap.textExcerpt.trim();
           return {
-            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
-            detail: `${snap.controls.length} controls`,
+            output: `# ${shown.snap.title}\nURL: ${shown.snap.url}\n\n${shown.output}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
+            detail: shown.detail,
           };
         },
       });

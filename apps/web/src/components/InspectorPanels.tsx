@@ -36,14 +36,12 @@ import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
-  fetchRelayedPreviewDocument,
   mintPreviewTunnelTicket,
   openPreviewTunnelClient,
   resolveDaemonBaseUrlForPreviewTunnel,
   resolvePreviewTunnelUrl,
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
-  type RelayedPreviewDocument,
 } from '../lib/preview-tunnel-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
@@ -56,7 +54,7 @@ import { ForgeListRows } from './ForgeListRows.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { PageFrame } from './PageFrame.tsx';
+import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
 
@@ -228,9 +226,6 @@ export function InspectorPanels(props: {
   const [tunnelBytesRx, setTunnelBytesRx] = useState(0);
   const [tunnelProbeExcerpt, setTunnelProbeExcerpt] = useState('');
   const [tunnelError, setTunnelError] = useState<string | null>(null);
-  const [relayedPreviewDoc, setRelayedPreviewDoc] = useState<RelayedPreviewDocument | null>(null);
-  const [relayedPreviewLoading, setRelayedPreviewLoading] = useState(false);
-  const [relayedPreviewNavViolation, setRelayedPreviewNavViolation] = useState(false);
   const tunnelHandleRef = useRef<PreviewTunnelClientHandle | null>(null);
   const tunnelGenRef = useRef(0);
 
@@ -633,37 +628,6 @@ export function InspectorPanels(props: {
     }
     return effectivePreviewUrl;
   })();
-
-  useEffect(() => {
-    setRelayedPreviewNavViolation(false);
-    if (activeTab !== 'preview' || !isRelayedPreview || !resolvedPreview?.relayPath) {
-      setRelayedPreviewDoc(null);
-      setRelayedPreviewLoading(false);
-      return undefined;
-    }
-    const controller = new AbortController();
-    setRelayedPreviewLoading(true);
-    void fetchRelayedPreviewDocument(client, resolvedPreview.relayPath, { signal: controller.signal })
-      .then((doc) => {
-        if (!controller.signal.aborted) {
-          setRelayedPreviewNavViolation(false);
-          setRelayedPreviewDoc(doc);
-          setRelayedPreviewLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted) {
-          setRelayedPreviewDoc({
-            ok: false,
-            status: 0,
-            contentType: 'text/plain',
-            error: errMsg(err),
-          });
-          setRelayedPreviewLoading(false);
-        }
-      });
-    return () => controller.abort();
-  }, [activeTab, client, isRelayedPreview, resolvedPreview?.relayPath, previewNonce]);
 
   const openTunnelForCurrentPreview = async (): Promise<void> => {
     if (!currentPreview || !currentPreviewTarget) return;
@@ -1823,51 +1787,21 @@ export function InspectorPanels(props: {
                   </div>
                 )}
                 {currentPreview && (
-                  isRelayedPreview ? (
-                    relayedPreviewLoading ? (
-                      <div className="gv-card gv-muted">Loading preview over E2EE Relay…</div>
-                    ) : relayedPreviewNavViolation ? (
-                      <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-                        Blocked unexpected relayed preview iframe navigation.
-                      </div>
-                    ) : relayedPreviewDoc && !relayedPreviewDoc.ok ? (
-                      <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-                        {relayedPreviewDoc.error ?? `Relayed preview error (HTTP ${relayedPreviewDoc.status})`}
-                      </div>
-                    ) : relayedPreviewDoc?.html !== undefined ? (
-                      <div className={`gv-preview-frame-wrap ${viewportMode}`}>
-                        <PageFrame
-                          key={`relay-${resolvedPreview?.relayPath ?? ''}-${previewNonce}`}
-                          title={currentPreview.title}
-                          html={relayedPreviewDoc.html}
-                          allowForms
-                          onLeft={() => {
-                            setRelayedPreviewNavViolation(true);
-                            setRelayedPreviewDoc(null);
-                          }}
-                          className="gv-preview-iframe"
-                        />
-                      </div>
-                    ) : relayedPreviewDoc?.text !== undefined ? (
-                      <pre className="gv-code" style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>
-                        {relayedPreviewDoc.text}
-                      </pre>
-                    ) : (
-                      <div className="gv-card gv-muted">
-                        Preview is proxied through E2EE Relay ({resolvedPreview?.relayPath ?? '/api/preview/http'}). Click Reload to fetch.
-                      </div>
-                    )
+                  isRelayedPreview && resolvedPreview?.relayPath ? (
+                    <RelayedPreview
+                      key={`${resolvedPreview.relayPath}-${previewNonce}`}
+                      client={client}
+                      relayPath={resolvedPreview.relayPath}
+                      title={currentPreview.title}
+                      viewportMode={viewportMode}
+                    />
                   ) : (
-                    <div className={`gv-preview-frame-wrap ${viewportMode}`}>
-                      <iframe
-                        key={`${effectivePreviewUrl}-${previewNonce}`}
-                        title={currentPreview.title}
-                        src={effectivePreviewUrl}
-                        sandbox="allow-scripts allow-forms"
-                        referrerPolicy="no-referrer"
-                        className="gv-preview-iframe"
-                      />
-                    </div>
+                    <FramedPreview
+                      key={`${effectivePreviewUrl}-${previewNonce}`}
+                      url={effectivePreviewUrl}
+                      title={currentPreview.title}
+                      viewportMode={viewportMode}
+                    />
                   )
                 )}
               </>

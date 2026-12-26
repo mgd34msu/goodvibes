@@ -4,7 +4,6 @@ import {
   SandboxedHtmlTooLargeError,
   stripDangerousSandboxedHtml,
 } from '@goodvibes/client-runtime/sandbox-html';
-import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { redactExportText } from '@goodvibes/redaction';
 import {
@@ -31,6 +30,8 @@ import {
 } from './shared.ts';
 
 export { PLUGIN_PANEL_HTML_SANDBOX_CSP };
+
+export const PREVIEW_HTTP_PATH = '/api/preview/http';
 
 export interface PreviewRouteHandlers {
   readonly handlePreviewTunnelUpgrade: (
@@ -243,7 +244,6 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
   const handlePreviewHttpProxy: PreviewRouteHandlers['handlePreviewHttpProxy'] = async (req, httpCtx, helpers) => {
     const { url, withCors, isAllowedForRequest, classifyRequestTransport } = helpers;
-    const MAX_PREVIEW_HTTP_BODY_BYTES = 16 * 1024 * 1024;
     // Enforce opaque-origin sandboxing server-side (WITHOUT `allow-same-origin`) so proxied localhost
     // HTML opened directly in a top-level browser tab can NEVER access daemon `gv_session` cookies, `/api/rpc`, or `/ws`.
     const PREVIEW_HTTP_SANDBOX_CSP = 'sandbox allow-scripts allow-forms';
@@ -298,19 +298,20 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       ? `[${validation.target.host}]`
       : validation.target.host;
     const targetUrl = `http://${targetHost}:${validation.target.port}${trimmedPath}`;
-    const timeoutAc = new AbortController();
-    const timeoutTimer = setTimeout(() => timeoutAc.abort(), 15_000);
-    unrefTimer(timeoutTimer);
-    const fetchSignal = AbortSignal.any([req.signal, timeoutAc.signal]);
+    // A dev server that builds first may be silent for minutes. The connection breaks when it ends, and the signal when
+    // the page is closed. Without `timeout: false` Bun gives up after five minutes.
+    const request: RequestInit & { readonly timeout: false } = {
+      method: 'GET',
+      redirect: 'manual',
+      signal: req.signal,
+      timeout: false,
+      headers: {
+        accept: req.headers.get('accept') ?? '*/*',
+        'accept-encoding': 'identity',
+      },
+    };
     try {
-      const upstream = await fetch(targetUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: fetchSignal,
-        headers: {
-          accept: req.headers.get('accept') ?? '*/*',
-        },
-      });
+      const upstream = await fetch(targetUrl, request);
       if (req.signal.aborted || live.daemonStopped || sink.isClosed()) {
         void upstream.body?.cancel().catch(() => {});
         return withPreviewSandbox(new Response(req.signal.aborted ? 'Client Closed Request' : 'Service Unavailable', { status: req.signal.aborted ? 499 : 503 }));
@@ -350,51 +351,18 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           }
         }
       }
-      if (!upstream.body) {
-        return withPreviewSandbox(new Response(null, { status: upstream.status, headers: outHeaders }));
-      }
-      const reader = upstream.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_PREVIEW_HTTP_BODY_BYTES) {
-            await reader.cancel().catch(() => {});
-            return withPreviewSandbox(
-              Response.json(
-                { ok: false, code: 'PREVIEW_RESPONSE_TOO_LARGE', message: 'Preview response exceeded 16 MiB limit' },
-                { status: 502 },
-              ),
-            );
-          }
-          chunks.push(value);
-        }
-      } finally {
-        try { reader.releaseLock(); } catch { /* ignore */ }
-      }
-      const bodyBytes = new Uint8Array(totalBytes);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bodyBytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return withPreviewSandbox(new Response(bodyBytes, { status: upstream.status, headers: outHeaders }));
+      return withPreviewSandbox(new Response(upstream.body, { status: upstream.status, headers: outHeaders }));
     } catch (err) {
       if (req.signal.aborted) {
         return withPreviewSandbox(new Response('Client Closed Request', { status: 499 }));
       }
-      return withPreviewSandbox(
-        Response.json(
-          { ok: false, code: 'PREVIEW_UPSTREAM_ERROR', message: err instanceof Error ? err.message : 'Preview upstream request failed' },
-          { status: 502 },
-        ),
-      );
-    } finally {
-      clearTimeout(timeoutTimer);
+      const place = `${targetHost}:${validation.target.port}`;
+      const isRefused = err instanceof Error && 'code' in err && err.code === 'ConnectionRefused';
+      const why = err instanceof Error ? err.message : String(err);
+      const message = isRefused ? `Nothing answers at ${place}. Is the dev server running?` : `The dev server at ${place} gave no answer: ${why}`;
+      // A browser that opens the page itself shows the answer as it is.
+      if (req.headers.get('accept')?.includes('text/html')) return withPreviewSandbox(new Response(message, { status: 502 }));
+      return withPreviewSandbox(Response.json({ ok: false, code: 'PREVIEW_UPSTREAM_ERROR', message }, { status: 502 }));
     }
   };
 

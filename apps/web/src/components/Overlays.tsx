@@ -486,6 +486,7 @@ export function StepUpVerificationModal(props: {
         <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
           {prompt.reason ?? 'This relayed action requires hardware passkey confirmation (WebAuthn STEP_UP_REQUIRED).'}
         </p>
+        {prompt.machine && <p style={{ margin: '0 0 10px', fontSize: 13 }}>For the machine <strong>{prompt.machine}</strong></p>}
         <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 10, fontSize: 11 }}>
           <span className="gv-pill"><code>{prompt.method}</code></span>
           <span className="gv-pill"><code>{prompt.path}</code></span>

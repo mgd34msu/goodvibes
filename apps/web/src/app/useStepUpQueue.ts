@@ -57,23 +57,31 @@ export async function performWebAuthnStepUpAssertion(
   return encodeWebAuthnStepUpAssertion(pk);
 }
 
+/** A machine that isn't open, on which something is done from here all the same. */
+export interface OtherMachine {
+  readonly name: string;
+  /** Whether it is still reached over the client that asks. */
+  readonly isCurrent: () => boolean;
+}
+
 export interface PendingGlobalStepUpEntry {
   readonly promptId: string;
   readonly client: GoodVibesClient;
-  readonly envId: string;
-  readonly hostEpoch: number;
+  /** Whether the machine it was asked for is still there, and still open when it was. */
+  readonly isCurrent: () => boolean;
   readonly prompt: StepUpChallengePrompt;
   readonly retryWithAssertion: StepUpChallengeContext['retryWithAssertion'];
   readonly resolve: (value: StepUpAssertionPayload | null | undefined) => void;
 }
+
+/** Opens the question, for the machine that is open or for another one. */
+export type AskForPasskey = (ctx: StepUpChallengeContext, other?: OtherMachine) => Promise<StepUpAssertionPayload | null | undefined>;
 
 export interface UseStepUpQueueParams {
   readonly activeClientState: GoodVibesClient | null;
   readonly rawClientRef: RefObject<GoodVibesClient | null>;
   readonly activeEnvIdRef: RefObject<string>;
   readonly hostEpochRef: RefObject<number>;
-  readonly activeEnvId: string;
-  readonly hostEpoch: number;
 }
 
 export interface UseStepUpQueueResult {
@@ -82,9 +90,7 @@ export interface UseStepUpQueueResult {
     params?: Record<string, unknown>,
     options?: CallRpcWithStepUpOptions,
   ) => Promise<TResult>;
-  readonly requestGlobalStepUpAssertion: (
-    ctx: StepUpChallengeContext,
-  ) => Promise<StepUpAssertionPayload | null | undefined>;
+  readonly requestGlobalStepUpAssertion: AskForPasskey;
   readonly cancelAllGlobalStepUps: () => void;
   readonly activeGlobalStepUp: PendingGlobalStepUpEntry | null;
   readonly activeGlobalStepUpMatchesHost: boolean;
@@ -99,8 +105,6 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
     rawClientRef,
     activeEnvIdRef,
     hostEpochRef,
-    activeEnvId,
-    hostEpoch,
   } = params;
 
   const globalStepUpQueueRef = useRef<PendingGlobalStepUpEntry[]>([]);
@@ -114,24 +118,24 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
   } = useStepUpRpc(activeClientState);
 
   const requestGlobalStepUpAssertion = useCallback(
-    (ctx: StepUpChallengeContext): Promise<StepUpAssertionPayload | null | undefined> => {
-      // Strictly reject step-up challenges arriving from background/previous host connections
-      // so a stale Host A 428 can never open a WebAuthn modal while viewing Host B.
-      if (!rawClientRef.current || ctx.client !== rawClientRef.current) {
-        return Promise.resolve(null);
-      }
+    (ctx: StepUpChallengeContext, other?: OtherMachine): Promise<StepUpAssertionPayload | null | undefined> => {
       const boundEnvId = activeEnvIdRef.current;
       const boundHostEpoch = hostEpochRef.current;
+      const isCurrent = other?.isCurrent ?? ((): boolean => (
+        ctx.client === rawClientRef.current && boundEnvId === activeEnvIdRef.current && boundHostEpoch === hostEpochRef.current
+      ));
+      // What was asked of a machine that was open before never opens a question on the one that is open now.
+      if (!isCurrent()) return Promise.resolve(null);
       return new Promise<StepUpAssertionPayload | null | undefined>((resolve) => {
         const promptId = nextStepUpPromptId();
         const entry: PendingGlobalStepUpEntry = {
           promptId,
           client: ctx.client,
-          envId: boundEnvId,
-          hostEpoch: boundHostEpoch,
+          isCurrent,
           prompt: {
             ...ctx.prompt,
             promptId,
+            ...(other ? { machine: other.name } : {}),
           },
           retryWithAssertion: ctx.retryWithAssertion,
           resolve,
@@ -152,12 +156,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
         return;
       }
       // Re-verify active host identity, epoch, and queue head before retrying the privileged RPC
-      if (
-        entry.client !== rawClientRef.current
-        || entry.envId !== activeEnvIdRef.current
-        || entry.hostEpoch !== hostEpochRef.current
-        || globalStepUpQueueRef.current[0] !== entry
-      ) {
+      if (!entry.isCurrent() || globalStepUpQueueRef.current[0] !== entry) {
         const staleIdx = globalStepUpQueueRef.current.indexOf(entry);
         if (staleIdx !== -1) {
           globalStepUpQueueRef.current.splice(staleIdx, 1);
@@ -169,14 +168,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
       try {
         await untilRunning((onRunning) => entry.retryWithAssertion(assertion, onRunning));
       } catch (err) {
-        if (
-          globalStepUpQueueRef.current[0] !== entry
-          || entry.client !== rawClientRef.current
-          || entry.envId !== activeEnvIdRef.current
-          || entry.hostEpoch !== hostEpochRef.current
-        ) {
-          return;
-        }
+        if (globalStepUpQueueRef.current[0] !== entry || !entry.isCurrent()) return;
         throw err;
       }
       const idx = globalStepUpQueueRef.current.indexOf(entry);
@@ -186,7 +178,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
         entry.resolve(undefined);
       }
     },
-    [activeEnvIdRef, hostEpochRef, rawClientRef],
+    [],
   );
 
   const handleGlobalStepUpCancel = useCallback((entry: PendingGlobalStepUpEntry, cancelledPromptId?: string): void => {
@@ -211,12 +203,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
     cancelAllAppStepUps('Connection changed before passkey step-up completed.');
   }, [cancelAllAppStepUps]);
 
-  const activeGlobalStepUpMatchesHost = Boolean(
-    activeGlobalStepUp
-    && activeGlobalStepUp.client === rawClientRef.current
-    && activeGlobalStepUp.envId === activeEnvId
-    && activeGlobalStepUp.hostEpoch === hostEpoch,
-  );
+  const activeGlobalStepUpMatchesHost = activeGlobalStepUp?.isCurrent() === true;
   const activeStepUpPrompt = (activeGlobalStepUpMatchesHost ? activeGlobalStepUp?.prompt : null) ?? appPendingStepUpPrompt;
 
   const handleActiveStepUpVerified = useCallback(async (assertion: string, verifiedPromptId?: string): Promise<void> => {

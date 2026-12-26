@@ -116,9 +116,13 @@ function makeFakeSshShimHandle(remoteExecResult: { stdout: string; stderr: strin
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (line) {
-        const req = JSON.parse(line) as { id: number; op: string };
-        const result = req.op === 'ping' ? { ok: true } : remoteExecResult;
-        stdoutStream.write(`${JSON.stringify({ id: req.id, ok: true, result })}\n`);
+        const { id, method } = JSON.parse(line) as { id: number; method: string };
+        const say = (message: object): void => { stdoutStream.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); };
+        if (method === 'exec') {
+          // The output comes in pieces before the answer
+          say({ method: 'exec/chunk', params: { requestId: id, stream: 0, base64: Buffer.from(remoteExecResult.stdout).toString('base64') } });
+        }
+        say({ id, result: method === 'exec' ? remoteExecResult : { ok: true } });
       }
       nl = buf.indexOf('\n');
     }

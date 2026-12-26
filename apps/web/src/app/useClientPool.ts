@@ -80,8 +80,6 @@ import {
   createStepUpAwareFetch,
   isStepUpRequiredError,
   unwrapStepUpRawClient,
-  type StepUpAssertionPayload,
-  type StepUpChallengeContext,
 } from '../lib/step-up-rpc.ts';
 import {
   TURN_FAILURES_STORAGE_KEY,
@@ -94,6 +92,7 @@ import {
   normalizeHttpBaseUrl,
   resolveClusterPeerEnvironmentId,
 } from './routes-and-cluster.ts';
+import type { AskForPasskey } from './useStepUpQueue.ts';
 
 function hasAnyStoredPhoneNodeIdentity(): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
@@ -133,9 +132,7 @@ export interface UseClientPoolParams {
   readonly setPendingPair: Dispatch<SetStateAction<PendingPairInfo | null>>;
   readonly setBlockedExternalNotice: Dispatch<SetStateAction<ResolvedDaemonConnection['blockedExternalWs']>>;
   readonly setPluginPromptQueue: Dispatch<SetStateAction<readonly PluginPromptItem[]>>;
-  readonly requestGlobalStepUpAssertion: (
-    ctx: StepUpChallengeContext,
-  ) => Promise<StepUpAssertionPayload | null | undefined>;
+  readonly requestGlobalStepUpAssertion: AskForPasskey;
   readonly cancelAllGlobalStepUps: () => void;
   readonly notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onConnectResetUi: (opts: {
@@ -152,6 +149,8 @@ export interface UseClientPoolResult {
   readonly clientStore: ClientStore;
   readonly poolEnvironments: readonly EnvironmentPoolRecord[];
   readonly poolRef: RefObject<MultiEnvironmentConnectionPool | null>;
+  /** For what a person does on any of their machines: also on one that isn't open it asks for the passkey where that is needed. */
+  readonly clientOfMachine: (envId: string) => GoodVibesClient | null;
   readonly signedOut: boolean;
   readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
   readonly pluginStatuses: readonly PluginStatusEntry[];
@@ -178,6 +177,13 @@ export interface UseClientPoolResult {
 export type DesktopHostSwitchAction =
   | { readonly action: 'local'; readonly url: string }
   | { readonly action: 'cluster'; readonly route: ClusterNodeRouteEntry };
+
+/** What a machine is called among the others, with its id where two have the same name. */
+function machineName(machines: readonly EnvironmentPoolRecord[], envId: string): string {
+  const label = machines.find(({ environmentId }) => environmentId === envId)?.label;
+  if (!label) return envId;
+  return machines.some((one) => one.environmentId !== envId && one.label === label) ? `${label} · ${envId}` : label;
+}
 
 /** How the connection pool reaches the computer of a pairing. */
 function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing) {
@@ -328,6 +334,20 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     return poolRef.current;
   }, []);
+
+  /** One for each connection, since what is known of a machine is kept with its client. */
+  const askingClientsRef = useRef(new WeakMap<GoodVibesClient, GoodVibesClient>());
+  const clientOfMachine = useCallback((envId: string): GoodVibesClient | null => {
+    if (envId === activeEnvIdRef.current) return clientRef.current;
+    const raw = poolRef.current?.getClient(envId);
+    if (!raw) return null;
+    const asking = askingClientsRef.current.get(raw) ?? createStepUpAwareClientProxy(raw, (ctx) => requestGlobalStepUpAssertion(ctx, {
+      name: machineName(poolRef.current?.listEnvironments() ?? [], envId),
+      isCurrent: () => poolRef.current?.getClient(envId) === raw,
+    }));
+    askingClientsRef.current.set(raw, asking);
+    return asking;
+  }, [activeEnvIdRef, clientRef, requestGlobalStepUpAssertion]);
 
   const syncClusterRoutesToPool = useCallback((routes: readonly ClusterNodeRouteEntry[]): void => {
     const pool = poolRef.current;
@@ -1477,6 +1497,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientStore,
     poolEnvironments,
     poolRef,
+    clientOfMachine,
     signedOut,
     activePhoneExecutor,
     pluginStatuses,

@@ -1211,7 +1211,7 @@ export function wrapContainedCommand(
       }
       // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
       const check = areChecked
-        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && texts['config.worktree'] !== null ? 'all' : 'nothing'))
+        ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother, texts }) => ((isOwn || isOfAnother) && typeof texts['config.worktree'] === 'string' ? 'all' : 'nothing'))
         : null;
       if (check) standIns?.watchWorktrees(check);
       mounts = standIns?.begin(mounts, protectedPaths, helper?.canWatch) ?? mounts;

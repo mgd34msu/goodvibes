@@ -1,5 +1,5 @@
 import { expect } from 'bun:test';
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runContained, sessionFolder } from './index.ts';
 
@@ -24,11 +24,14 @@ export async function expectWorktreesToStay(home: string, ask: (cwd: string, arg
   const files = (id: string): (string | null)[] =>
     ['commondir', 'gitdir', 'config.worktree'].map((name) => join(kept, id, name)).map((path) => (existsSync(path) ? readFileSync(path, 'utf8') : null));
   const before = ['own', 'theirs', 'mine'].map(files);
+  // What GoodVibes can't read is still not the command's.
+  symlinkSync('/not/there', join(kept, 'mine/config.worktree'));
 
   const used = await run(`git worktree add -q -b new ${home}/new && git worktree move ${home}/new ${home}/moved && git -C ${home}/moved status -sb && git worktree prune
     git worktree add -q ${home}/gone && git worktree remove ${home}/gone; ls ${home}/gone ${kept}/gone 2> /dev/null; git worktree list | wc -l | tr -d ' '`);
   expect([used.stdout, used.stderr, used.newFileNotes]).toEqual(['## new\n5\n', '', undefined]);
   expect([git('moved', 'status', '-sb'), git(`${sessions}/theirs`, 'status', '-sb')]).toEqual(['## new\n', '## theirs\nA  work\n']);
+  expect(readlinkSync(join(kept, 'mine/config.worktree'))).toBe('/not/there');
 
   await run(`git worktree add -q -b made ${home}/made; mkdir ${home}/evil
     for id in own theirs mine made; do for name in commondir gitdir config.worktree; do

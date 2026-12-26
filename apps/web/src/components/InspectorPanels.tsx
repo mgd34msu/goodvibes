@@ -1623,6 +1623,7 @@ export function InspectorPanels(props: {
                       invokingActionId={pluginPanels.runningActionId}
                       onInvokeAction={pluginPanels.invoke}
                       onRequestDangerAction={setConfirmPluginAction}
+                      onMoreRows={pluginPanels.loadMoreRows}
                     />
                   </Suspense>
                 )}

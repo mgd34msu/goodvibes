@@ -68,7 +68,10 @@ describe('mod-calendar RPC coverage', () => {
           ],
         });
       }
-      if (url.startsWith('https://graph.microsoft.com/v1.0/me/events')) {
+      if (url.startsWith('https://www.googleapis.com/calendar/v3/users/me/calendarList')) {
+        return Response.json({ items: [{ id: 'owner@example.test', summary: 'Owner', primary: true, selected: true }, { id: 'team', summary: 'Team', selected: true }] });
+      }
+      if (url.startsWith('https://graph.microsoft.com/v1.0/me/calendar/events')) {
         return Response.json({
           value: [
             {
@@ -118,6 +121,16 @@ describe('mod-calendar RPC coverage', () => {
       // Sync Google and MS Graph via RPC
       expect(await harness.call('calendar.syncGoogle', { calendarId: 'primary', accountId: 'acct_google_1' })).toEqual({ synced: 1 });
       expect(await harness.call('calendar.syncMicrosoftGraph', { accountId: 'acct_ms_1', calendarId: 'msgraph', limit: 25 })).toEqual({ synced: 1 });
+
+      // Without the id of a calendar, every one that the account shows is synced. Switched off, only its own events go
+      expect(await harness.call('calendar.syncGoogle', { accountId: 'acct_google_1' })).toEqual({ synced: 2 });
+      const eventsIn = (calendarId: string): number =>
+        db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM mod_calendar_events WHERE account_id = 'acct_google_1' AND calendar_id = ?").get(calendarId)?.n ?? 0;
+      expect([eventsIn('primary'), eventsIn('team')]).toEqual([1, 1]);
+      expect(await harness.call('calendar.accounts.setCalendar', { id: 'acct_google_1', calendarId: 'team', isOn: false })).toEqual({ isOn: false });
+      expect(await harness.call('calendar.syncGoogle', { accountId: 'acct_google_1' })).toEqual({ synced: 1 });
+      expect([eventsIn('primary'), eventsIn('team')]).toEqual([1, 0]);
+      await expect(harness.call('calendar.accounts.setCalendar', { id: 'acct_google_1', calendarId: 'other', isOn: true })).rejects.toThrow(/does not have this calendar/);
 
       // Provider mismatch and unknown account fail closed
       await expect(harness.call('calendar.syncGoogle', { accountId: 'acct_ms_1' })).rejects.toThrow(/not a Google OAuth account/i);

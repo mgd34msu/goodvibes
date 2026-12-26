@@ -250,7 +250,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         expect(body.attendees?.length).toBe(2); // Preserved other attendee!
         return Response.json({ ok: true });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events?') || url.includes('graph.microsoft.com/v1.0/me/calendarView?')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/calendar/events?') || url.includes('graph.microsoft.com/v1.0/me/calendar/calendarView?')) {
         return Response.json({
           value: [{
             id: 'msev1',
@@ -542,7 +542,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
         if (method === 'PATCH') return Response.json({ ok: true });
         if (method === 'DELETE') return new Response(null, { status: 204 });
       }
-      if (url.includes('graph.microsoft.com/v1.0/me/events')) {
+      if (url.includes('graph.microsoft.com/v1.0/me/calendars/work/events')) {
         return Response.json({
           value: [{
             id: 'ms_tz_1',
@@ -620,7 +620,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
       credentials: { accessToken: 'ms-tok', expiresAt: Date.now() + 600_000 },
     });
     await store.syncMicrosoftGraphCalendar('ms-tz', 'work', 10);
-    const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/events'));
+    const graphCall = calls.find((c) => c.url.includes('graph.microsoft.com/v1.0/me/calendars/work/events'));
     expect(graphCall?.headers?.['prefer']).toBe('outlook.timezone="UTC"');
     const msEv = store.get(msgraphEventId('work', 'ms_tz_1', 'ms-tz'));
     expect(msEv?.startIso).toBe('2026-06-15T14:00:00.000Z');

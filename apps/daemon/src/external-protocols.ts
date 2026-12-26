@@ -93,6 +93,16 @@ const MAY_HAVE_FREED_THE_SESSION: ReadonlySet<string> = new Set([
   'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.resumed', 'queue.deleted', 'session.updated',
 ]);
 
+/** What a reply has used, as OpenAI says it. */
+function chatUsage({ input, output, cached }: ReplyTokens): Record<string, unknown> {
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: input + output,
+    ...(cached !== undefined ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+  };
+}
+
 /** A run as it is stored. While its message waits in the queue, the turn's place holds the id of that message. */
 function runFromRecord({ turnId, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
   return { ...rest, ...(turnId !== undefined && rest.status !== 'queued' ? { turnId } : {}) };
@@ -1112,13 +1122,20 @@ export class ExternalProtocolsHandler {
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
 
     if (streamRequested) {
-      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => ({
+      const streamOptions = body['stream_options'];
+      const asksForUsage = typeof streamOptions === 'object' && streamOptions !== null
+        && 'include_usage' in streamOptions && streamOptions.include_usage === true;
+      const pieceOf = (choices: readonly Record<string, unknown>[], usage: Record<string, unknown> | null = null): Record<string, unknown> => ({
         id: completionId,
         object: 'chat.completion.chunk',
         created: createdSec,
         model: effectiveModel,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
+        choices,
+        ...(asksForUsage ? { usage } : {}),
       });
+      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => (
+        pieceOf([{ index: 0, delta, finish_reason: finishReason }])
+      );
       return this.createManagedSseResponse({
         req,
         httpCtx,
@@ -1131,7 +1148,9 @@ export class ExternalProtocolsHandler {
           send(() => chunkOf({ role: 'assistant' }));
           void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, onDelta: sendText }).then((outcome) => {
             if (outcome.status === 'completed') {
+              const { tokens } = outcome;
               send(() => chunkOf({}, 'stop'));
+              if (asksForUsage && tokens) send(() => pieceOf([], chatUsage(tokens)));
               closeNormal('data: [DONE]\n\n');
               return;
             }
@@ -1179,14 +1198,7 @@ export class ExternalProtocolsHandler {
               finish_reason: 'stop',
             },
           ],
-          ...(tokens ? {
-            usage: {
-              prompt_tokens: tokens.input,
-              completion_tokens: tokens.output,
-              total_tokens: tokens.input + tokens.output,
-              ...(tokens.cached !== undefined ? { prompt_tokens_details: { cached_tokens: tokens.cached } } : {}),
-            },
-          } : {}),
+          ...(tokens ? { usage: chatUsage(tokens) } : {}),
         },
         { status: 200, headers: { 'cache-control': 'no-store' } },
       ),

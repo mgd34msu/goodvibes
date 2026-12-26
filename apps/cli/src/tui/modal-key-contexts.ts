@@ -366,16 +366,8 @@ function formatLeaderDisplay(raw: string, leaderPrefix: string): string {
     const keyPart = parsed.key.length === 1 ? parsed.key.toLowerCase() : formatKeyCombo({ ...parsed, leader: false });
     return `${leaderPrefix} ${keyPart}`;
   }
-  const formatted = formatKeyCombo(parsed);
-  if (formatted === 'tab') return 'Tab';
-  if (formatted === 'up') return 'Up';
-  if (formatted === 'down') return 'Down';
-  if (formatted === 'left') return 'Left';
-  if (formatted === 'right') return 'Right';
-  if (formatted === 'delete') return 'Del';
-  if (formatted === 'pageup') return 'PgUp';
-  if (formatted === 'pagedown') return 'PgDn';
-  return formatted.replace(/\+tab$/i, '+Tab').replace(/\+up$/i, '+Up').replace(/\+down$/i, '+Down');
+  const short: Readonly<Record<string, string>> = { delete: 'Del', pageup: 'PgUp', pagedown: 'PgDn' };
+  return formatKeyCombo(parsed).replace(/(?<=^|\+)[a-z]\w+$/, (name) => short[name] ?? `${name.charAt(0).toUpperCase()}${name.slice(1)}`);
 }
 
 function getLeaderPrefixLabel(kb: KeybindingsManager): string {
@@ -435,7 +427,6 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
   const kPaste = formatActionFirst(mgr, 'composer.paste', 'Ctrl+V', lp);
   const kWorkTree = formatActionFirst(mgr, 'work-tree.focus', 'Alt+Up', lp);
   const kDelete = formatActionFirst(mgr, 'mcp.delete', 'Ctrl+D', lp);
-  const kApprovalDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp);
 
   return [
     {
@@ -463,7 +454,7 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
         [`${kKillStart} / ${kKillLine}`, 'Kill to start / to end'],
         [`${kYank} / ${kYankPop}`, 'Yank / cycle kill ring'],
         [kPaste, 'Paste text or an image'],
-        ['Ctrl+Z / Esc', 'Undo / cancel active turn'],
+        ['Ctrl+Z / Esc', 'Undo / stop the turn'],
       ],
     },
     {
@@ -471,8 +462,10 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
       items: [
         [kWorkTree, 'Select a Work Tree row'],
         ['← / → / Enter', 'Fold / open the row'],
-        ['n · y / s / b', 'Next problem · copy / save / mark'],
-        [`y/a/w/n / ${kApprovalDetail}`, 'Approve/deny / details'],
+        ['n', 'Next problem'],
+        ['y / s / b', 'Copy / save / mark a row'],
+        ['y / a / w / A', 'Approve once / longer'],
+        ['n / d', 'Deny / show the details'],
         [formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret asked for'],
         ['Shift+Arrows', 'Keyboard text selection'],
         ['PgUp / PgDn', 'Scroll transcript history'],
@@ -500,7 +493,7 @@ export function buildTuiShortcutSections(kb?: KeybindingsManager): readonly Gene
 export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly string[] {
   const mgr = kb ?? new KeybindingsManager();
   const lp = getLeaderPrefixLabel(mgr);
-  const pad = (combo: string, desc: string): string => `${combo.padEnd(18)}${desc}`;
+  const line = (combo: string, desc: string): readonly [string, string] => [combo, desc];
 
   const kPalette = formatActionBinding(mgr, 'palette.open', 'Ctrl+K / Ctrl+P', lp);
   const kHistory = formatActionBinding(mgr, 'history.search', 'Ctrl+R', lp);
@@ -530,24 +523,26 @@ export function buildTuiShortcutsHelpLines(kb?: KeybindingsManager): readonly st
   const kApprDeny = formatActionFirst(mgr, 'approval.deny', 'n', lp).toLowerCase();
   const kApprDetail = formatActionFirst(mgr, 'approval.detail', 'd', lp).toLowerCase();
 
-  return [
-    pad(kPalette, 'Open Command Palette (modals, models, diff, bookmarks, MCP)'),
-    pad(kHistory, 'Reverse history search (loads into composer)'),
-    pad(kSearch, 'In-transcript search (Enter next · Esc close)'),
-    pad(kMode, 'Cycle autonomy / permission level (2-step confirm for YOLO!)'),
-    pad(kFleet, 'Toggle Agent / Autonomy & Fleet cockpit'),
-    pad(kWorkTree, 'Select a Work Tree row, or click it (arrows/Enter open/n next problem/y copy/b bookmark/Esc)'),
-    pad('Mouse drag', 'Select transcript text (strips chrome & auto-copies)'),
-    pad(`${lp} <key>`, `Leader chords (${lp} ${kEditor}=$EDITOR · ${lp} ${kModels}=Models · ${lp} ${kDiff}=Diff · ${lp} ${kContext}=Context · ${lp} ${kBookmarks}=Bookmarks · ${lp} ${kMcp}=MCP · ${lp} ${kSetup}=Setup)`),
-    pad(`${kModalDel} / Del`, 'Remove / delete focused item in MCP, Bookmarks, Permissions, or Inspector modals'),
-    pad(`${kKillStart} / ${kKillLine}`, `Emacs kill to start/end of line (${kKillWordBack}/${kKillWordFwd} word)`),
-    pad(`${kYank} / ${kYankPop}`, 'Yank / Yank-pop from Kill Ring (or redo)'),
-    pad('Shift+Enter', 'Insert newline in multiline composer (or Alt+Enter / Ctrl+J)'),
-    pad('PageUp / PageDown', 'Scroll transcript (or mouse wheel · End = bottom)'),
-    pad(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprAlways}/${kApprDeny} / ${kApprDetail}`, 'Approve once / session / workspace / always, deny, or inspect details (when pending)'),
-    pad(formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret the agent asks for, or go back to the message (when asked)'),
-    pad(kPaste, 'Paste text or an image'),
-    pad('Ctrl+Z', 'Undo in composer'),
-    pad('Esc / Ctrl+C', 'Close modal, cancel active turn, or exit'),
+  const lines = [
+    line(kPalette, 'Open Command Palette (modals, models, diff, bookmarks, MCP)'),
+    line(kHistory, 'Reverse history search (loads into composer)'),
+    line(kSearch, 'In-transcript search (Enter next · Esc close)'),
+    line(kMode, 'Cycle autonomy / permission level (2-step confirm for YOLO!)'),
+    line(kFleet, 'Toggle Agent / Autonomy & Fleet cockpit'),
+    line(kWorkTree, 'Select a Work Tree row, or click it (arrows/Enter open/n next problem/y copy/b bookmark/Esc)'),
+    line('Mouse drag', 'Select transcript text (strips chrome & auto-copies)'),
+    line(`${lp} <key>`, `Leader chords (${lp} ${kEditor}=$EDITOR · ${lp} ${kModels}=Models · ${lp} ${kDiff}=Diff · ${lp} ${kContext}=Context · ${lp} ${kBookmarks}=Bookmarks · ${lp} ${kMcp}=MCP · ${lp} ${kSetup}=Setup)`),
+    line(`${kModalDel} / Del`, 'Remove / delete focused item in MCP, Bookmarks, Permissions, or Inspector modals'),
+    line(`${kKillStart} / ${kKillLine}`, `Emacs kill to start/end of line (${kKillWordBack}/${kKillWordFwd} word)`),
+    line(`${kYank} / ${kYankPop}`, 'Yank / Yank-pop from Kill Ring (or redo)'),
+    line('Shift+Enter', 'Insert newline in multiline composer (or Alt+Enter / Ctrl+J)'),
+    line('PageUp / PageDown', 'Scroll transcript (or mouse wheel · End = bottom)'),
+    line(`${kApprOnce}/${kApprSess}/${kApprWs}/${kApprAlways}/${kApprDeny} / ${kApprDetail}`, 'Approve once / session / workspace / always, deny, or inspect details (when pending)'),
+    line(formatActionFirst(mgr, 'secret.field', 'Ctrl+S', lp), 'Type a secret the agent asks for, or go back to the message (when asked)'),
+    line(kPaste, 'Paste text or an image'),
+    line('Ctrl+Z', 'Undo in composer'),
+    line('Esc / Ctrl+C', 'Close modal, cancel active turn, or exit'),
   ];
+  const width = Math.max(...lines.map(([combo]) => combo.length)) + 2;
+  return lines.map(([combo, desc]) => `${combo.padEnd(width)}${desc}`);
 }

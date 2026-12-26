@@ -10,10 +10,7 @@ import { readSound, readSoundInJson, readTranscript, refusal, type SpokenSound }
 
 export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const GEMINI_SAMPLE_RATE = 24_000;
-const MAX_JSON_BYTES = 256 * 1024;
-const MAX_CLOUD_AUDIO_B64_CHARS = 5_500_000;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const UNRESOLVED_CLOUD_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const ELEVENLABS_VOICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -21,13 +18,8 @@ export const SAFE_VOICE_AUDIO_MIME_RE = /^(?:audio|video)\/[a-z0-9][a-z0-9.+-]{0
 
 function validateStrictBase64Audio(raw: string, label: string): string {
   const clean = raw.replace(/\s+/g, '');
-  if (!clean || clean.length > MAX_CLOUD_AUDIO_B64_CHARS || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+  if (!clean || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
     throw new Error(`${label} received malformed base64 audio`);
-  }
-  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-  const decodedBytes = (clean.length * 3) / 4 - padding;
-  if (decodedBytes <= 0 || decodedBytes > MAX_AUDIO_BYTES) {
-    throw new Error(`${label} audio exceeds maximum allowed size (${MAX_AUDIO_BYTES} bytes)`);
   }
   return clean;
 }
@@ -157,12 +149,21 @@ async function askService<T>(
   who: string,
   apiKey: string,
   { fetchImpl = fetch, dnsLookupFn, signal }: ServiceAccess,
-  request: { readonly url: string; readonly headers: Record<string, string>; readonly body: string | Uint8Array<ArrayBuffer> },
+  request: {
+    readonly url: string;
+    readonly headers: Record<string, string>;
+    readonly body: string | Uint8Array<ArrayBuffer>;
+    /** Sound is written down, which the service answers nothing to before it is done: that lasts longer the more there is. */
+    readonly isListening?: boolean | undefined;
+  },
   read: (resp: Response) => Promise<T>,
 ): Promise<T> {
-  const { url, headers, body } = request;
+  const { url, headers, body, isListening } = request;
+  const post = (within?: AbortSignal): Promise<Response> => cloudVoicePost(url, fetchImpl, dnsLookupFn, {
+    headers, body, signal: within, isOpenEnded: isListening,
+  });
   try {
-    return await read(await requestUntilSilent(who, (within) => cloudVoicePost(url, fetchImpl, dnsLookupFn, { headers, body, signal: within }), signal));
+    return await read(isListening ? await post(signal) : await requestUntilSilent(who, post, signal));
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
@@ -175,7 +176,9 @@ async function cloudVoicePost(
   init: {
     readonly headers: Record<string, string>;
     readonly body: string | Uint8Array<ArrayBuffer>;
-    readonly signal: AbortSignal;
+    readonly signal?: AbortSignal | undefined;
+    /** It waits for as long as the service is there. */
+    readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
   if (fetchImpl === fetch) {
@@ -185,6 +188,7 @@ async function cloudVoicePost(
       headers: init.headers,
       body: init.body,
       signal: init.signal,
+      isOpenEnded: init.isOpenEnded,
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
@@ -200,7 +204,7 @@ async function cloudVoicePost(
     redirect: 'error',
     headers: init.headers,
     body: init.body,
-    signal: init.signal,
+    ...(init.signal ? { signal: init.signal } : {}),
   });
 }
 
@@ -266,7 +270,8 @@ export async function transcribeDeepgram(params: {
       'content-type': safeMimeType,
     },
     body: audioBytes,
-  }, (resp) => readTranscript(DEEPGRAM, resp, MAX_JSON_BYTES, (answer: DeepgramAnswer) => (
+    isListening: true,
+  }, (resp) => readTranscript(DEEPGRAM, resp, (answer: DeepgramAnswer) => (
     answer.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? null
   )));
   return { text };
@@ -379,7 +384,8 @@ export async function transcribeGoogleCloud(params: {
       },
       audio: { content: cleanB64 },
     }),
-  }, (resp) => readTranscript(GOOGLE, resp, MAX_JSON_BYTES, ({ results }: GoogleAnswer) => (Array.isArray(results)
+    isListening: true,
+  }, (resp) => readTranscript(GOOGLE, resp, ({ results }: GoogleAnswer) => (Array.isArray(results)
     ? results.map((r) => r?.alternatives?.[0]?.transcript).filter((t) => typeof t === 'string' && t).join(' ').trim()
     : null)));
   return { text };
@@ -446,7 +452,8 @@ export async function transcribeAzureSpeech(params: {
       'content-type': safeMimeType,
     },
     body: audioBytes,
-  }, (resp) => readTranscript(AZURE, resp, MAX_JSON_BYTES, ({ RecognitionStatus, DisplayText }: AzureAnswer) => {
+    isListening: true,
+  }, (resp) => readTranscript(AZURE, resp, ({ RecognitionStatus, DisplayText }: AzureAnswer) => {
     // It says so in an answer that counts as a success
     if (RecognitionStatus === 'Error') throw refusal(AZURE, 500, 'it could not go on with the recording');
     return DisplayText ?? null;

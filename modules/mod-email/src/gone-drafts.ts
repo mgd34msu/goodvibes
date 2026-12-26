@@ -3,7 +3,7 @@
  * syncs while it doesn't. No sync brings them back in the meantime: one that was sent could be sent a second time.
  */
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const GONE_DRAFTS_DDL = `
   CREATE TABLE IF NOT EXISTS mod_email_gone_drafts (
@@ -20,7 +20,7 @@ export const GONE_DRAFTS_MIGRATION: SchemaMigrationSpec = {
   name: 'mod_email_v10_gone_drafts',
   checksumSource: GONE_DRAFTS_DDL,
   up(db: Database): void {
-    db.exec(GONE_DRAFTS_DDL);
+    runStatements(db, GONE_DRAFTS_DDL);
   },
 };
 

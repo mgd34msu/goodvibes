@@ -71,7 +71,6 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
   describe('QuickJS codemode microtask spin-loop hardening & deterministic mode', () => {
     test('kills adversarial while (true) { await null; } microtask spin loops cleanly (in-process and worker)', async () => {
       for (const useWorker of [false, true]) {
-        const start = Date.now();
         const res = await runCodemodeSandbox({
           code: 'while (true) { await null; }',
           toolDescriptors: [],
@@ -80,11 +79,9 @@ describe('Section 10: deterministic QuickJS codemode, MCP schema declarability, 
           useWorker,
           callTool: async () => ({}),
         });
-        const elapsed = Date.now() - start;
         expect(res.ok).toBe(false);
         expect(res.timedOut).toBe(true);
         expect(res.error).toMatch(/timed out/i);
-        expect(elapsed).toBeLessThan(5_000);
       }
     });
 

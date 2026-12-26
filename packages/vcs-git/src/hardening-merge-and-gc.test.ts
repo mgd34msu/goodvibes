@@ -286,7 +286,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       writeFileSync(join(dir, 'file.txt'), 'modified-by-user\n', 'utf8');
       const status = await getGitStatus(dir);
       expect(status.dirty).toBe(true);
-      const diff = await getGitDiff(dir);
+      const { diff } = await getGitDiff(dir);
       expect(diff).toContain('+modified-by-user');
 
       const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'ghsa-sess', turnNumber: 1 });

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { copyFile, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { cloneFile, freeSpaceIn, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { cloneFile, freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import type { UndoReason } from './boot-rollback.ts';
 import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './kept-database.ts';
 import type { KnownDatabase } from './known-databases.ts';
@@ -51,7 +51,14 @@ export const copyNeeds = (path: string): number => sizeOf(path) + 2 * sizeOf(`${
  * left there belongs to the copy as well, and cannot change: at most it still comes into the file, which says the same.
  */
 function hold(db: Database): void {
-  db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+  db.exec('PRAGMA busy_timeout = 0;');
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // It is copied along.
+  }
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('BEGIN IMMEDIATE;');
 }
 
 /** The copy as a database in one file, whole on the disk. */
@@ -132,7 +139,7 @@ export class DatabaseBackup {
       }
     } catch (err) {
       this.removeUnfinished();
-      if (/ENOSPC|EDQUOT|database or disk is full/.test(`${(err as NodeJS.ErrnoException).code} ${String(err)}`)) this.expectRoom();
+      if (isDiskFull(err)) this.expectRoom();
       throw err;
     } finally {
       db.close();

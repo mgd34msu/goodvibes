@@ -1,4 +1,4 @@
-import { Suspense, lazy, type ReactNode } from 'react';
+import { Suspense, type ReactNode } from 'react';
 import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import {
   useClientState,
@@ -6,6 +6,7 @@ import {
   useSessionMessages,
   type ClientStore,
 } from '../lib/client-store.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { useOlderMessages } from '../lib/older-messages.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 

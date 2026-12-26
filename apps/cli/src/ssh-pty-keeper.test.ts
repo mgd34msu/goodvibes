@@ -50,7 +50,6 @@ function createLocalPythonSshClient(workspaceDir: string, xdgRuntimeDir: string)
     {
       cwd: workspaceDir,
       pingTimeoutMs: 10_000,
-      defaultCallTimeoutMs: 15_000,
       spawnImpl: () =>
         spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
           cwd: workspaceDir,

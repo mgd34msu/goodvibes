@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { existsSync, statSync, watch } from 'node:fs';
+import { existsSync, rmSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -48,6 +48,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
   verifyHomeCustody,
@@ -250,13 +251,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   }
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
+  const discoveryPath = join(dataDir, 'daemon.json');
   sweepStaleWebSocketOutboxes();
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
-    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
+    if (!options.checkStartOnly) {
+      clearBackupLeftovers(dataDir);
+      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+      removeUnfinishedFiles(dataDir);
+      rmSync(discoveryPath, { force: true });
+    }
   }
   bootTimer.endPhase('lockMs');
 
@@ -285,6 +292,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
+    recordings: null,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -739,6 +747,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      shareSignIns: {
+        restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
+        forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
+      },
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
@@ -1768,7 +1780,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // other programs, so the service comes up without them; whoever needs one of them waits for it.
       await pluginHost.loadPacks();
       void pluginHost.loadAll();
-      mcpManager.restoreSavedMcpServers();
+      mcpManager.restoreSavedMcpServers(started.promise);
     }
     bootTimer.endPhase('modulesMs');
 
@@ -1881,8 +1893,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
-    const discoveryPath = join(dataDir, 'daemon.json');
-
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,

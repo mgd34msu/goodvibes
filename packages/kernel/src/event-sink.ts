@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseJsonExactly } from '@goodvibes/redaction';
-import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
+import { chmodPrivateFile, ensurePrivateDir, runStatements } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -414,7 +414,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private disableBrokenFts5Triggers(): void {
     try {
-      this.db.exec(`
+      runStatements(this.db, `
         DROP TRIGGER IF EXISTS trg_messages_fts_ai;
         DROP TRIGGER IF EXISTS trg_messages_fts_au;
         DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
@@ -428,7 +428,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private initFts5(): void {
     try {
-      this.db.exec(`
+      runStatements(this.db, `
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
           content,
           session_id UNINDEXED,

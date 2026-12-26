@@ -5,12 +5,11 @@ import { buildSanitizedEnv, removeTreeSync, spawnContainedProcess, stopChildGrac
 import {
   CAPTURE_SAMPLE_RATE,
   SPEEX_BLOCK_SAMPLES,
-  computePcmRms,
   createSpeexNoiseSuppression,
-  encodePcm16ToWav,
   validateCaptureSampleRate,
   type NoiseSuppressionStage,
 } from './noise-suppression.ts';
+import { Loudness, SILENCE_RMS } from './recordings.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export type RecorderBackendKind = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
@@ -183,18 +182,18 @@ export function discoverRecorderBackends(whichFn: (bin: string) => string | null
 export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosis {
   const lower = stderr.toLowerCase();
   if (/enoent|not found|no such file/.test(lower)) {
-    return { cause: 'backend_missing', summary: 'Audio recorder binary was not found on PATH (install pipewire, pulseaudio-utils, alsa-utils, ffmpeg, or sox).' };
+    return { cause: 'backend_missing', summary: 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.' };
   }
   if (/permission denied|eacces|not authorized|microphone access/.test(lower)) {
-    return { cause: 'permission_denied', summary: 'Microphone capture permission was denied by the OS.' };
+    return { cause: 'permission_denied', summary: 'The system doesn\'t let GoodVibes use the microphone' };
   }
   if (/device or resource busy|ebusy|already in use/.test(lower)) {
-    return { cause: 'device_busy', summary: 'Audio capture device is currently locked by another process.' };
+    return { cause: 'device_busy', summary: 'Another program has the microphone' };
   }
   if (/no such device|no audio|cannot open audio|node not found/.test(lower)) {
-    return { cause: 'device_missing', summary: 'No microphone capture device was detected or the configured device is unplugged.' };
+    return { cause: 'device_missing', summary: 'No microphone was found' };
   }
-  return { cause: 'unknown', summary: 'Audio recorder exited unexpectedly.' };
+  return { cause: 'unknown', summary: 'The microphone could not be recorded' };
 }
 
 export interface PushToTalkResult {
@@ -203,18 +202,17 @@ export interface PushToTalkResult {
   readonly rms: number;
   readonly isSilent: boolean;
   readonly noiseSuppressed: boolean;
-  readonly wavBase64: string;
   readonly stderr?: string | undefined;
   readonly diagnosis?: RecorderFailureDiagnosis | undefined;
+  /** Why it ended before anybody stopped it. */
+  readonly endedBecause?: string | undefined;
 }
 
-/**
- * Push-to-Talk microphone capture session lifted from v3 `platform/voice/capture/push-to-talk.ts`:
- * - Spawns the discovered host recorder via `spawnContainedProcess(..., { sandboxPolicy: 'host' })`
- * - Pipes raw s16le PCM frames optionally through the embedded SpeexDSP 1.2.1 WASM noise suppressor
- * - Computes RMS silence floor so accidental key-presses with no speech aren't billed to cloud STT
- * - Encodes clean mono 16kHz RIFF WAV on `stop()` and tears down child process via `stopChildGracefully`
- */
+/** A recorder gives sound many times a second. This often it is looked whether any came. */
+const SOUND_CHECK_MS = 5_000;
+/** It is broken when nothing came between so many looks. A wireless microphone needs a moment to begin. */
+const CHECKS_WITHOUT_SOUND = 3;
+
 function resolveVoiceRecorderCwd(): { readonly cwd: string; readonly ephemeral: boolean } {
   const baseTmp = tmpdir();
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
@@ -244,6 +242,10 @@ function resolveVoiceRecorderCwd(): { readonly cwd: string; readonly ephemeral: 
   return { cwd: fallback, ephemeral: true };
 }
 
+/**
+ * Records with a program of this computer until it is stopped, and hands the sound on as it comes, with its noise taken
+ * out. When the recorder ends by itself, `onEnded` tells why. What was recorded until then counts.
+ */
 export class PushToTalkSession {
   private child: ContainedProcessHandle | null = null;
   private ephemeralCwd: string | null = null;
@@ -253,23 +255,29 @@ export class PushToTalkSession {
   private stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private stderrText = '';
   private noiseStage: NoiseSuppressionStage | null = null;
-  private readonly chunks: Float32Array[] = [];
-  private totalSamples = 0;
+  private noiseSuppressed = false;
+  /** Less than a block of the noise suppressor. */
+  private unfiltered = new Float32Array(0);
+  private readonly loudness: Loudness;
+  private receivedSamples = 0;
   private carryByte: number | null = null;
   private readonly maxSamples: number;
-  private readonly maxDurationMs: number;
+  private readonly maxDurationMs: number | undefined;
   private readonly silenceRmsFloor: number;
   private readonly sampleRate: number;
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null;
+  private soundCheck: ReturnType<typeof setInterval> | undefined;
+  private checksWithoutSound = 0;
   private stopInFlight: Promise<void> | null = null;
   private starting = false;
   private cancelled = false;
   private finishing = false;
-  private timedOut = false;
+  private endedBecause: string | undefined;
 
   constructor(
     private readonly options?: {
       readonly sampleRate?: number | undefined;
+      /** Without one it records until it is stopped. */
       readonly maxDurationMs?: number | undefined;
       readonly silenceRmsFloor?: number | undefined;
       readonly enableNoiseSuppression?: boolean | undefined;
@@ -277,17 +285,20 @@ export class PushToTalkSession {
       readonly stopChild?: typeof stopChildGracefully | undefined;
       readonly discoverBackends?: typeof discoverRecorderBackends | undefined;
       readonly createNoiseSuppression?: typeof createSpeexNoiseSuppression | undefined;
-      readonly onTimeout?: (() => void) | undefined;
+      /** Takes the sound. The recording ends when it can't. */
+      readonly onSound?: ((samples: Float32Array) => void) | undefined;
+      readonly onEnded?: ((why: string) => void) | undefined;
     },
   ) {
     this.sampleRate = validateCaptureSampleRate(options?.sampleRate ?? CAPTURE_SAMPLE_RATE);
-    const rawMaxDurationMs = options?.maxDurationMs ?? 60_000;
-    if (typeof rawMaxDurationMs !== 'number' || !Number.isFinite(rawMaxDurationMs) || rawMaxDurationMs <= 0) {
-      throw new RangeError(`Invalid maxDurationMs: ${String(rawMaxDurationMs)} (expected finite positive number)`);
+    this.loudness = new Loudness(this.sampleRate);
+    const maxDurationMs = options?.maxDurationMs;
+    if (maxDurationMs !== undefined && !(maxDurationMs > 0)) {
+      throw new RangeError(`Invalid maxDurationMs: ${String(maxDurationMs)} (expected a positive number)`);
     }
-    this.maxDurationMs = Math.floor(Math.max(1_000, Math.min(rawMaxDurationMs, 120_000)));
-    this.maxSamples = Math.floor((this.sampleRate * this.maxDurationMs) / 1000);
-    const rawSilenceRmsFloor = options?.silenceRmsFloor ?? 120;
+    this.maxDurationMs = maxDurationMs === undefined ? undefined : Math.floor(Math.max(1_000, maxDurationMs));
+    this.maxSamples = this.maxDurationMs === undefined ? Infinity : Math.floor((this.sampleRate * this.maxDurationMs) / 1000);
+    const rawSilenceRmsFloor = options?.silenceRmsFloor ?? SILENCE_RMS;
     if (typeof rawSilenceRmsFloor !== 'number' || !Number.isFinite(rawSilenceRmsFloor) || rawSilenceRmsFloor < 0) {
       throw new RangeError(`Invalid silenceRmsFloor: ${String(rawSilenceRmsFloor)} (expected finite non-negative number)`);
     }
@@ -302,11 +313,8 @@ export class PushToTalkSession {
     }
   }
 
-  hasTimedOut(): boolean {
-    return this.timedOut;
-  }
-
-  private clearMaxDurationTimer(): void {
+  private clearTimers(): void {
+    clearInterval(this.soundCheck);
     if (this.maxDurationTimer !== null) {
       clearTimeout(this.maxDurationTimer);
       this.maxDurationTimer = null;
@@ -314,7 +322,7 @@ export class PushToTalkSession {
   }
 
   private stopActiveChild(): Promise<void> {
-    this.clearMaxDurationTimer();
+    this.clearTimers();
     if (this.stopInFlight) return this.stopInFlight;
     const child = this.child;
     if (!child) return Promise.resolve();
@@ -328,21 +336,47 @@ export class PushToTalkSession {
     return this.stopInFlight;
   }
 
-  private triggerTimeoutOnce(): void {
-    if (this.timedOut || this.cancelled || this.finishing) return;
-    this.timedOut = true;
+  /** Nobody has stopped it. */
+  private endByItself(why: string): void {
+    if (this.endedBecause !== undefined || this.cancelled || this.finishing) return;
+    this.endedBecause = why;
     void this.stopActiveChild();
-    try { this.options?.onTimeout?.(); } catch { /* ignore */ }
+    try { this.options?.onEnded?.(why); } catch { /* ignore */ }
+  }
+
+  /** The recorder has closed its output, or gives no sound: in its own words, when it has any. */
+  private why(fallback: string): string {
+    const said = this.stderrText.trim();
+    if (!said) return fallback;
+    const { cause, summary } = diagnoseRecorderFailure(said);
+    return cause === 'unknown' ? `${fallback}: ${said.split('\n').at(-1)}` : summary;
+  }
+
+  /** Hands on what has no noise in it any more. */
+  private take(samples: Float32Array): void {
+    this.loudness.add(samples);
+    this.options?.onSound?.(samples);
+  }
+
+  private filter(frame: Float32Array): void {
+    if (!this.noiseStage) {
+      this.take(frame);
+      return;
+    }
+    const all = new Float32Array(this.unfiltered.length + frame.length);
+    all.set(this.unfiltered);
+    all.set(frame, this.unfiltered.length);
+    const whole = all.length - (all.length % SPEEX_BLOCK_SAMPLES);
+    this.unfiltered = all.slice(whole);
+    if (whole === 0) return;
+    this.noiseSuppressed = true;
+    this.take(this.noiseStage.process(all.subarray(0, whole)));
   }
 
   /** Feed raw 16-bit little-endian signed PCM bytes (used by live subprocess stdout AND deterministic unit tests). */
   pushRawPcm16Bytes(buf: Uint8Array): void {
-    if (this.cancelled) return;
-    if (this.totalSamples >= this.maxSamples) {
-      this.triggerTimeoutOnce();
-      return;
-    }
-    if (buf.length === 0) return;
+    if (this.cancelled || this.endedBecause !== undefined || buf.length === 0) return;
+    this.checksWithoutSound = 0;
     let data = buf;
     if (this.carryByte !== null) {
       const merged = new Uint8Array(buf.length + 1);
@@ -355,18 +389,20 @@ export class PushToTalkSession {
     if (data.length % 2 === 1) {
       this.carryByte = data[data.length - 1]!;
     }
-    const count = Math.min(usableBytes / 2, this.maxSamples - this.totalSamples);
+    const count = Math.min(usableBytes / 2, this.maxSamples - this.receivedSamples);
     if (count <= 0) return;
     const view = new DataView(data.buffer, data.byteOffset, usableBytes);
     const frame = new Float32Array(count);
     for (let i = 0; i < count; i += 1) {
       frame[i] = view.getInt16(i * 2, true);
     }
-    this.chunks.push(frame);
-    this.totalSamples += count;
-    if (this.totalSamples >= this.maxSamples) {
-      this.triggerTimeoutOnce();
+    this.receivedSamples += count;
+    try {
+      this.filter(frame);
+    } catch (err) {
+      this.endByItself(err instanceof Error ? err.message : String(err));
     }
+    if (this.receivedSamples >= this.maxSamples) this.endByItself('The recording is as long as it was meant to be');
   }
 
   async start(options?: { readonly backend?: RecorderBackendKind | undefined; readonly device?: string | undefined }): Promise<RecorderCommandSpec> {
@@ -413,14 +449,22 @@ export class PushToTalkSession {
         stderr: 'pipe',
       });
 
-      this.clearMaxDurationTimer();
-      const timer = setTimeout(() => {
-        this.maxDurationTimer = null;
-        this.triggerTimeoutOnce();
-      }, this.maxDurationMs);
-      unrefTimer(timer);
-      this.maxDurationTimer = timer;
+      this.clearTimers();
+      if (this.maxDurationMs !== undefined) {
+        const timer = setTimeout(() => {
+          this.maxDurationTimer = null;
+          this.endByItself('The recording is as long as it was meant to be');
+        }, this.maxDurationMs);
+        unrefTimer(timer);
+        this.maxDurationTimer = timer;
+      }
+      this.soundCheck = setInterval(() => {
+        this.checksWithoutSound += 1;
+        if (this.checksWithoutSound >= CHECKS_WITHOUT_SOUND) this.endByItself(this.why('No sound comes from the microphone'));
+      }, SOUND_CHECK_MS);
+      unrefTimer(this.soundCheck);
 
+      const { exited } = this.child;
       const stdout = this.child.stdout;
       if (stdout && typeof stdout !== 'number') {
         this.stdoutDone = (async () => {
@@ -431,7 +475,7 @@ export class PushToTalkSession {
               const { done, value } = await reader.read();
               if (done || this.cancelled) break;
               if (value) this.pushRawPcm16Bytes(value);
-              if (this.totalSamples >= this.maxSamples) {
+              if (this.endedBecause !== undefined) {
                 await reader.cancel().catch(() => {});
                 break;
               }
@@ -463,6 +507,11 @@ export class PushToTalkSession {
           }
         })();
       }
+      void this.stdoutDone?.then(async () => {
+        // What it complains about may come after its sound, unless something else still holds its output
+        await Promise.race([this.stderrDone, exited.catch(() => {}).then(() => new Promise((resolve) => { setTimeout(resolve, 500); }))]);
+        this.endByItself(this.why('The program that records has ended by itself'));
+      });
       return spec;
     } catch (err) {
       await this.stopActiveChild();
@@ -475,11 +524,9 @@ export class PushToTalkSession {
     }
   }
 
+  /** Takes no more sound. */
   async cancel(): Promise<void> {
     this.cancelled = true;
-    this.chunks.length = 0;
-    this.totalSamples = 0;
-    this.carryByte = null;
     await Promise.allSettled([
       this.stdoutReader?.cancel(),
       this.stderrReader?.cancel(),
@@ -496,9 +543,6 @@ export class PushToTalkSession {
     this.cleanupEphemeralCwd();
     this.noiseStage?.close();
     this.noiseStage = null;
-    this.chunks.length = 0;
-    this.totalSamples = 0;
-    this.carryByte = null;
   }
 
   async finish(): Promise<PushToTalkResult> {
@@ -514,42 +558,23 @@ export class PushToTalkSession {
     }
     this.cleanupEphemeralCwd();
 
-    const merged = new Float32Array(this.totalSamples);
-    let offset = 0;
-    for (const c of this.chunks) {
-      merged.set(c, offset);
-      offset += c.length;
-    }
+    this.noiseStage?.close();
+    this.noiseStage = null;
 
-    let finalSamples: Float32Array = merged;
-    let noiseSuppressed = false;
-    try {
-      if (this.noiseStage && merged.length >= SPEEX_BLOCK_SAMPLES) {
-        const alignedLen = merged.length - (merged.length % SPEEX_BLOCK_SAMPLES);
-        const aligned = merged.subarray(0, alignedLen);
-        finalSamples = this.noiseStage.process(aligned);
-        noiseSuppressed = true;
-      }
-    } finally {
-      this.noiseStage?.close();
-      this.noiseStage = null;
-    }
-
-    const rms = computePcmRms(finalSamples);
-    const wav = encodePcm16ToWav(finalSamples, this.sampleRate);
+    const { samples, rms, loudest } = this.loudness;
     const trimmedStderr = this.stderrText.trim();
-    const diagnosis = finalSamples.length === 0 && trimmedStderr
+    const diagnosis = samples === 0 && trimmedStderr
       ? diagnoseRecorderFailure(trimmedStderr)
       : undefined;
     return {
-      durationMs: Math.round((finalSamples.length / this.sampleRate) * 1000),
-      sampleCount: finalSamples.length,
+      durationMs: Math.round((samples / this.sampleRate) * 1000),
+      sampleCount: samples,
       rms,
-      isSilent: rms < this.silenceRmsFloor,
-      noiseSuppressed,
-      wavBase64: wav.toString('base64'),
+      isSilent: loudest < this.silenceRmsFloor,
+      noiseSuppressed: this.noiseSuppressed,
       ...(trimmedStderr ? { stderr: trimmedStderr } : {}),
       ...(diagnosis ? { diagnosis } : {}),
+      ...(this.endedBecause === undefined ? {} : { endedBecause: this.endedBecause }),
     };
   }
 }

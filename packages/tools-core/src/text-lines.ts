@@ -1,5 +1,6 @@
 import { read } from 'node:fs';
 import { newLinesIn } from '@goodvibes/sandbox';
+import type { ToolRunOutput } from './index.ts';
 import { sliceUtf16SafeStart } from './sensitive-files.ts';
 
 /** So much of a file is read at once. */
@@ -74,9 +75,11 @@ export interface SomeLines {
   readonly total: number;
 }
 
+export const fromColumn = (lines: readonly string[], column: number): string[] => lines.map((line, i) => (i === 0 ? line.slice(column - 1) : line));
+
 export function linesOfText(text: string, { start, column, end }: LineRange): SomeLines {
   const all = text.split('\n');
-  return { lines: all.slice(start - 1, end).map((line, i) => (i === 0 ? line.slice(column - 1) : line)), total: all.length };
+  return { lines: fromColumn(all.slice(start - 1, end), column), total: all.length };
 }
 
 /** As many lines as there is room for, each with its number before it. A first line that is too long is cut. */
@@ -99,4 +102,64 @@ export function numberedLines(lines: readonly string[], { start, column }: LineR
     numbered.push(number + line);
   }
   return { text: numbered.join('\n'), shown: lines.slice(0, numbered.length) };
+}
+
+/** So much of a file or folder is given at once. */
+export const MAX_READ_OUTPUT_CHARS = 48 * 1024;
+
+export interface ReadInput {
+  readonly path: string;
+  readonly startLine?: number | undefined;
+  readonly startColumn?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly pages?: string | undefined;
+}
+
+export const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
+
+/** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
+export function showLines(input: ReadInput, { lines, total }: SomeLines, notes: readonly string[] = []): ToolRunOutput {
+  if (input.pages !== undefined) {
+    return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
+  }
+  const range = rangeOf(input);
+  const { start } = range;
+  if (range.end < start) {
+    return {
+      ok: false,
+      output: '',
+      error: `Invalid line range for "${input.path}": endLine (${range.end}) must be >= startLine (${start}).`,
+    };
+  }
+  if (start > total) {
+    return {
+      ok: true,
+      output: `[Requested startLine ${start} is past end of file "${input.path}" (${total} lines). No lines to show.]`,
+      summary: `${input.path} (0/${total} lines)`,
+    };
+  }
+  const { text, shown, nextColumn } = numberedLines(lines, range, MAX_READ_OUTPUT_CHARS);
+  const end = start + shown.length - 1;
+  const notices: string[] = [];
+  if (nextColumn !== undefined) {
+    notices.push(`[Line ${start} is longer: shown are its characters ${range.column}-${nextColumn - 1}. Pass startLine=${start} startColumn=${nextColumn} to read on.]`);
+  }
+  if (start > 1 || range.column > 1 || end !== total) {
+    notices.push(`[Showing lines ${start}-${end} of ${total}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
+  }
+  notices.push(...notes.map((note) => `[${note}]`));
+  return {
+    ok: true,
+    output: notices.length > 0 ? `${text}\n${notices.join(' ')}` : text,
+    summary: `${input.path} (${shown.length}/${total} lines)`,
+    shown: { kind: 'code', text: shown.join('\n'), path: input.path, firstLine: start },
+  };
+}
+
+/** What `read` gives of a folder: its entries, one on each line, and how many there are. */
+export function showFolder(input: ReadInput, entries: SomeLines): ToolRunOutput {
+  const { total } = entries;
+  if (total === 0) return { ok: true, output: `[The folder "${input.path}" is empty.]`, summary: `${input.path} (empty)` };
+  const list = showLines(input, entries);
+  return list.ok ? { ...list, output: `[The folder "${input.path}" has ${total} ${total === 1 ? 'entry' : 'entries'}:]\n${list.output}` } : list;
 }

@@ -391,7 +391,7 @@ describe('VoiceStreamClient streaming capture, spoken turns, barge-in & fallback
         onOpenInspectorTab={noop}
       />,
     );
-    expect(chatHtml).toContain('aria-label="Voice input"');
+    expect(chatHtml).toContain('aria-label="Speak your message"');
   });
 });
 

@@ -34,6 +34,8 @@ const LOST = '[Remote worker "';
 const MAY_GO_ON = 'It may still be working on it.]';
 /** Ends it when its machine was removed from the linked ones. */
 const NOT_LINKED = 'is not linked with this machine any more, so what the agent does there does not arrive here.]';
+/** Ends it when its machine has finished and an earlier version there did not hand the text over. */
+const COMES_WITH_UPDATE = 'and the text arrives here.]';
 /** The ids of what the agent has written, and of what the user has written to it from the fleet. */
 const FROM_AGENT = 'rmsg_';
 const TO_AGENT = 'rsteer_';
@@ -45,10 +47,13 @@ export const BETWEEN_REPLIES = '\n\n';
 /** For an agent here that waited for one whose machine was lost. */
 export const RESULT_TO_COME = '[If its result arrives after all, you get it as a message.]';
 
+/** Whether what an agent's message says of its machine leaves its result still to come. */
+const isResultToCome = (written: string): boolean => written.endsWith(MAY_GO_ON) || written.endsWith(COMES_WITH_UPDATE);
+
 /** Keeps that an agent here was told that the one it waits for was lost. False when that one is over. */
 export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPort, 'sink' | 'engine'>, parentSessionId: string, sessionId: string): boolean {
   const written = sink.listMessages(sessionId).findLast((message) => message.id.startsWith(FROM_AGENT))?.content ?? '';
-  if (!written.endsWith(MAY_GO_ON) && !written.includes(LINK_IS_OFF)) return false;
+  if (!isResultToCome(written) && !written.includes(LINK_IS_OFF)) return false;
   engine.addNote({
     sessionId,
     id: `${RESULT_FOR}${parentSessionId}`,
@@ -110,6 +115,8 @@ interface StepElsewhere {
   readonly reject: (reason: Error) => void;
   /** When its machine last said that it works on the step, or was still away. */
   heardAt: number;
+  /** Its machine is done with it and needs an update to hand the text over. */
+  comesWithUpdate?: boolean | undefined;
 }
 
 export class JobsElsewhere {
@@ -121,6 +128,8 @@ export class JobsElsewhere {
   private readonly detach: Array<() => void> = [];
   /** The agents here that were given a result just now, by their session. */
   private readonly answered = new Set<string>();
+  /** The jobs of agents whose machine was lost and may have finished them since. */
+  private readonly lost = new Map<string, JobLeaseRecord>();
   private lastSweepAt = Date.now();
 
   /** `link` is the last one there was while the link is off. */
@@ -221,6 +230,7 @@ export class JobsElsewhere {
     // One that was stopped here is over.
     const written = this.daemon.sink.listMessages(session.id).findLast((message) => message.id.startsWith(FROM_AGENT));
     if (written?.deliveryState !== 'failed') return false;
+    this.lost.delete(lease.jobId);
     this.takeUp(session, lease);
     return true;
   }
@@ -405,6 +415,13 @@ export class JobsElsewhere {
     return `${this.labelOf(nodeId)} could not be reached any more while it worked on ${what}. It may be done there in part or in full, so it was not run again.`;
   }
 
+  /** Its machine has finished the job, and what came of it only arrives when GoodVibes is updated there. */
+  private updateReason(nodeId: string, isStep: boolean): string {
+    const label = this.labelOf(nodeId);
+    return `${label} has finished this${isStep ? ' step' : ''}, and the text is in the session there. Its version of GoodVibes could not hand it over, `
+      + `because it has more than 4 MB or the link broke off too often. Update GoodVibes on ${label}, and ${isStep ? 'the workflow goes on here' : 'the text arrives here'}.`;
+  }
+
   waitNotice(nodeId: string): string {
     return `Waits for your answer on ${this.labelOf(nodeId)}`;
   }
@@ -449,9 +466,11 @@ export class JobsElsewhere {
     if (this.isClosing()) return [];
     for (const agent of [...this.agents.values()]) {
       if (this.isRemoved(agent.nodeId)) this.leases.giveUp(agent.jobId);
-      // What is paused, or is to be paused or resumed once its machine is back, is not given up meanwhile.
-      else if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
+      // What is paused, or is to begin, be paused or be resumed once its machine is back, is not given up meanwhile.
+      else if (agent.isPaused || agent.wanted || this.leases.isClaimOnTheWay(agent.jobId)) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
+      else if (this.leases.isResultHeldBack({ jobId: agent.jobId, workerNodeId: agent.nodeId }) === undefined) this.leases.extendLeases(2 * SWEEP_MS, agent.jobId);
     }
+    for (const lease of [...this.lost.values()]) if (this.leases.isResultHeldBack(lease)) this.tellUpdateBringsIt(lease);
     const now = this.daemon.clockNow();
     for (const step of [...this.steps.values()]) this.waitForStep(step, now);
     const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
@@ -480,7 +499,15 @@ export class JobsElsewhere {
       this.leases.giveUp(jobId);
       return;
     }
-    if (!this.svc.isPeerReachableOnMesh(workerNodeId)) {
+    const isUpdated = this.leases.takesParts(workerNodeId) === true;
+    if (!isUpdated && (step.comesWithUpdate || this.leases.isResultHeldBack(step.lease))) {
+      step.comesWithUpdate = true;
+      step.heardAt = now;
+      step.context.onWaiting?.(this.updateReason(workerNodeId, true));
+    } else if (step.comesWithUpdate) {
+      step.comesWithUpdate = false;
+      step.context.onWaiting?.(undefined);
+    } else if (!this.svc.isPeerReachableOnMesh(workerNodeId)) {
       step.heardAt = now;
       step.context.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
     }
@@ -595,6 +622,7 @@ export class JobsElsewhere {
     const text = agent.wanted === 'pause' ? (isReachable ? `Pausing on ${label}…` : `Pauses on ${label} as soon as it can be reached`)
       : agent.wanted === 'resume' ? (isReachable ? `Resuming on ${label}…` : `Resumes on ${label} as soon as it can be reached`)
         : agent.isPaused ? `Paused on ${label}`
+          : !isReachable && this.leases.isClaimOnTheWay(agent.jobId) ? `Begins on ${label} as soon as it can be reached`
           : agent.restarts && !agent.isWaiting ? `Goes on after the restart on ${label}` : undefined;
     this.daemon.programActivities.showElsewhere(agent.sessionId, text);
   }
@@ -716,7 +744,22 @@ export class JobsElsewhere {
   private applyExpiry(lease: JobLeaseRecord): void {
     const agent = this.current(lease);
     if (!agent) return;
-    this.settle(agent, 'failed', [agent.text, this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), this.lostReason(agent.nodeId, 'this'));
+    const isDoneThere = this.leases.isResultHeldBack(lease) === true;
+    const reason = isDoneThere ? this.updateReason(agent.nodeId, false) : this.lostReason(agent.nodeId, 'this');
+    if (!isDoneThere && !this.isRemoved(agent.nodeId)) this.lost.set(lease.jobId, lease);
+    this.settle(agent, 'failed', [agent.text, isDoneThere ? `[${reason}]` : this.lostNotice(agent.nodeId)].filter(Boolean).join('\n\n'), reason);
+  }
+
+  /** An agent whose machine was lost has finished there, as is known now that the machine is back. */
+  private tellUpdateBringsIt(lease: JobLeaseRecord): void {
+    this.lost.delete(lease.jobId);
+    const { sink } = this.daemon;
+    const written = sink.listMessages(lease.sessionId).findLast((message) => message.id.startsWith(FROM_AGENT));
+    if (!sink.getSession(lease.sessionId) || !written?.content.endsWith(MAY_GO_ON)) return;
+    const reason = this.updateReason(lease.workerNodeId, false);
+    const content = [withoutNotice(written.content), `[${reason}]`].filter(Boolean).join('\n\n');
+    sink.commit([{ event: { type: 'message.upserted', message: { ...written, content, updatedAt: this.daemon.clockNow() } }, sessionId: lease.sessionId }]);
+    this.tellWaiting(lease.sessionId, `rupdate_${lease.jobId}`, 'failed', reason);
   }
 
   private lostNotice(nodeId: string): string {
@@ -821,7 +864,7 @@ export class JobsElsewhere {
     daemon.releaseDelegatedChild(agent.sessionId);
     agent.onEnd?.(state === 'failed' ? failure : undefined);
     daemon.live.ciWatchService?.sessionEnded(agent.sessionId, state === 'sent' ? 'completed' : isStopped ? 'stopped' : 'failed', true);
-    if (!isStopped && !text.endsWith(MAY_GO_ON)) this.giveLateResult(agent, state === 'sent', failure);
+    if (!isStopped && !isResultToCome(text)) this.giveLateResult(agent, state === 'sent', failure);
     // What the user wrote meanwhile is next.
     daemon.engine.drainSessionQueue(agent.sessionId);
   }
@@ -837,31 +880,35 @@ export class JobsElsewhere {
     }
   }
 
-  /** Whoever was told that the agent was lost gets what became of it, as a message to work on. */
+  /** Whoever was told that the agent was lost gets what became of it. */
   private giveLateResult(agent: AgentElsewhere, isDone: boolean, failure: string | undefined): void {
+    const end = isDone ? `${this.labelOf(agent.nodeId)} has handed it over now. This is its answer:` : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
+    this.tellWaiting(agent.sessionId, `${LATE_RESULT}${agent.jobId}`, isDone ? 'finished' : 'failed', `${end}\n\n${shortenAgentText(agent.text) || '(nothing)'}`);
+  }
+
+  /** Whoever was told that the agent was lost hears more of it, as a message to work on. */
+  private tellWaiting(sessionId: string, messageId: string, result: 'finished' | 'failed', text: string): void {
     const { sink, engine, exposure, policy, narrowSessionCeiling } = this.daemon;
-    const title = sink.getSession(agent.sessionId)?.title;
-    for (const { id } of sink.listNotes(agent.sessionId)) {
+    const title = sink.getSession(sessionId)?.title;
+    for (const { id } of sink.listNotes(sessionId)) {
       const parentId = id.startsWith(RESULT_FOR) ? id.slice(RESULT_FOR.length) : '';
       const parent = sink.getSession(parentId);
       // It has just got the result itself when it waits again.
       if (!parent || this.answered.has(parentId)) continue;
-      exposure.inherit(agent.sessionId, parentId);
-      policy.taintLedger.inherit(agent.sessionId, parentId);
-      narrowSessionCeiling(parentId, agent.sessionId);
-      const who = `The agent "${title}" (session ${agent.sessionId}) on ${this.labelOf(agent.nodeId)} could not be reached before.`;
-      const end = isDone ? 'It has finished now. This is its answer:' : `It did not finish. ${failure ?? ''}\nThis is what it wrote:`;
+      exposure.inherit(sessionId, parentId);
+      policy.taintLedger.inherit(sessionId, parentId);
+      narrowSessionCeiling(parentId, sessionId);
       try {
         engine.startOwnTurn(parentId, {
-          messageId: `${LATE_RESULT}${agent.jobId}_${parentId}`,
+          messageId: `${messageId}_${parentId}`,
           driverId: parent.driverId,
-          reason: { isHeld: false, causes: [{ kind: 'helper', result: isDone ? 'finished' : 'failed', ...ownTurnName(title) }] },
-          content: `${who} ${end}\n\n${shortenAgentText(agent.text) || '(nothing)'}`,
+          reason: { isHeld: false, causes: [{ kind: 'helper', result, ...ownTurnName(title) }] },
+          content: `About the agent "${title}" (session ${sessionId}), whose result did not come before. ${text}`,
         });
       } catch (err) {
         engine.addNote({
           sessionId: parentId,
-          id: `${LATE_RESULT}${agent.jobId}`,
+          id: messageId,
           text: `The agent "${title}" is over, but this session could not go on with its result: ${err instanceof Error ? err.message : String(err)}`,
           tone: 'error',
         });
@@ -884,7 +931,7 @@ export class JobsElsewhere {
 function withoutNotice(content: string): string {
   const linkIsOff = content.lastIndexOf(LINK_IS_OFF);
   const written = (linkIsOff < 0 ? content : content.slice(0, linkIsOff)).trimEnd();
-  const begin = written.endsWith(MAY_GO_ON) ? LOST : written.endsWith(NOT_LINKED) ? '[' : undefined;
+  const begin = written.endsWith(MAY_GO_ON) ? LOST : written.endsWith(NOT_LINKED) || written.endsWith(COMES_WITH_UPDATE) ? '[' : undefined;
   return begin ? written.slice(0, Math.max(0, written.lastIndexOf(begin))).trimEnd() : written;
 }
 

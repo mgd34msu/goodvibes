@@ -10,6 +10,7 @@ import {
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
   securityHeaders,
+  signInCookieName,
   toPrincipalKey,
   type AuthPrincipal,
 } from '../auth-principals.ts';
@@ -17,6 +18,7 @@ import type { DaemonContext } from '../daemon-context.ts';
 import {
   canUseLocalSessionBootstrap,
   constantTimeEqualUtf8,
+  isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   type HttpRequestContext,
 } from './loopback-uid.ts';
@@ -212,16 +214,14 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
   const handleLogout: AuthRouteHandlers['handleLogout'] = (req, helpers) => {
     const { isHttpsRequest, withCors, isAllowedForRequest } = helpers;
     const authRes = auth.resolveRequestAuth(req);
-    const cookieId = auth.readCookieValue(req, 'gv_session');
+    const cookieName = signInCookieName(req.headers);
+    const cookieId = auth.readCookieValue(req, cookieName);
     if (!isAllowedForRequest(Boolean(cookieId))) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
-    if (cookieId) {
-      auth.browserSessions.delete(cookieId);
-      auth.revokeCookieConnections(cookieId);
-    }
+    if (cookieId) auth.endBrowserSession(cookieId);
     if (!authRes && !cookieId) {
       return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
     }
@@ -233,7 +233,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
           status: 200,
           headers: {
             'cache-control': 'no-store',
-            'set-cookie': `gv_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
+            'set-cookie': `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
             ...securityHeaders(),
           },
         },
@@ -246,9 +246,6 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
     const hostHeader = req.headers.get('host');
     const localReqOrigin = req.headers.get('origin');
-    const secFetchSite = req.headers.get('sec-fetch-site');
-    const secFetchMode = req.headers.get('sec-fetch-mode');
-    const secFetchDest = req.headers.get('sec-fetch-dest');
     const presentedBootstrap = req.headers.get(LOCAL_BOOTSTRAP_HEADER)?.trim() ?? '';
     const ct = (req.headers.get('content-type') ?? '').toLowerCase();
     let originMatchesSelfLoopback = false;
@@ -275,9 +272,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     if (
       !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayed)
       || !originMatchesSelfLoopback
-      || secFetchSite !== 'same-origin'
-      || secFetchMode !== 'cors'
-      || secFetchDest !== 'empty'
+      || !isOwnPageFetch(req.headers)
       || !bootstrapTokenValid
       || !ct.startsWith('application/json')
     ) {

@@ -19,6 +19,7 @@ import {
   connectionKeyName,
   connectionKeyPart,
   keyProblem,
+  nameStoredKey,
   readConnectionFile,
   removeConnection,
   uncheckedAddress,
@@ -202,6 +203,7 @@ export class Connections {
         : undefined;
       const value = key || stays;
       if (value) secrets.set(`provider.connection.${connectionKeyPart(id, address)}`, value, 'daemon-needed');
+      nameStoredKey(path, id, (keyName) => secrets.has(keyName));
     } catch (error) {
       if (!before) removeConnection(path, id);
       throw error;

@@ -1,8 +1,8 @@
 /** What the commands typed with `!` have put out goes with the next message in their chat, also after GoodVibes was closed. */
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { madeSessionFolder, type JoinedOutput } from '@goodvibes/sandbox';
+import { basename, dirname, join } from 'node:path';
+import { temporaryFolderOf, type JoinedOutput } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 
 /** As much as a model gets to see of what one of its own commands put out. */
@@ -23,20 +23,10 @@ export interface ShellOutput {
   readonly wasSent?: boolean | undefined;
 }
 
-/** What the tools of the agent that gets a message have access to. */
-export type OutputReader =
-  /** GoodVibes' own agent on this computer. */
-  | 'own-agent'
-  /** Another program on this computer. */
-  | 'program'
-  /** An agent on another computer, or one whose tools work there. */
-  | 'elsewhere';
-
-const PLACE_FOR: Readonly<Record<OutputReader, (file: string) => string>> = {
-  'own-agent': (file) => `$TMPDIR/${basename(file)}`,
-  program: (file) => `${file} (/tmp/${basename(file)} if you run in a sandbox)`,
-  elsewhere: (file) => `${file} on the user's computer (out of reach of your tools)`,
-};
+/** Commands that run in bubblewrap have the folder of the file as `/tmp`. */
+const placeFor = (file: string, canRead: boolean): string => (canRead
+  ? `${file} (/tmp/${basename(file)} in a sandbox)`
+  : `${file} on the user's computer (out of reach of your tools)`);
 
 const inAttribute = (text: string): string => text
   .replace(/[\r\n]+/g, ' ')
@@ -45,9 +35,12 @@ const inAttribute = (text: string): string => text
   .replace(/</g, '&lt;')
   .replace(/>/g, '&gt;');
 
-/** An output as it stands in a message. `readSentPrompt` knows it again. */
-export function shellContext({ command, exit, text, file }: ShellOutput, reader: OutputReader): string {
-  const named = file ? text.replaceAll(file, () => PLACE_FOR[reader](file)) : text;
+/**
+ * An output as it stands in a message. `readSentPrompt` knows it again. `canRead` says whether the agent works on this
+ * computer, so that it has the file.
+ */
+export function shellContext({ command, exit, text, file }: ShellOutput, canRead: boolean): string {
+  const named = file ? text.replaceAll(file, () => placeFor(file, canRead)) : text;
   const body = named.replace(/<\/shell_context>/gi, '<\\/shell_context>');
   return `<shell_context command="${inAttribute(command)}" exitCode="${inAttribute(exit)}">\n${body}\n</shell_context>`;
 }
@@ -92,10 +85,10 @@ export class ShellOutputs {
   }
 
   /** All that goes with the message that is sent now. `sent` are the messages of the person's that are in the chat. */
-  take(sessionId: string, reader: OutputReader, sent: () => readonly string[]): readonly ShellOutput[] {
+  take(sessionId: string, canRead: boolean, sent: () => readonly string[]): readonly ShellOutput[] {
     const outputs = this.read(sessionId);
     if (outputs.length > 0) this.write(sessionId, []);
-    return outputs.filter((output) => !output.wasSent || !sent().some((message) => message.includes(shellContext(output, reader))));
+    return outputs.filter((output) => !output.wasSent || !sent().some((message) => message.includes(shellContext(output, canRead))));
   }
 
   /** For a message that failed: what was in it goes with the next one, or with the same one sent again. */
@@ -149,7 +142,7 @@ export class ShellOutputs {
 
   /** Beside what the commands of the chat see as `/tmp`, so that it is gone when the chat is. */
   private fileOf(sessionId: string): string | undefined {
-    const folder = madeSessionFolder(sessionId, this.dataDir);
-    return folder && join(folder, `next-message-${encodeURIComponent(sessionId)}.json`);
+    const tmp = temporaryFolderOf(sessionId, this.dataDir);
+    return tmp && join(dirname(tmp), `next-message-${encodeURIComponent(sessionId)}.json`);
   }
 }

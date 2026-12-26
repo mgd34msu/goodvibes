@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   Globe,
@@ -22,12 +22,15 @@ import {
   type ClusterPowerSummary,
   type ClusterRoutesFetchResult,
 } from '../lib/cluster-routes.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { asNewestOf, insteadOf, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { speechServiceDoes, speechServiceName, speechServiceStands, type SpeechService } from '../lib/speech-services.ts';
 import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 
 const CloudflareOperatorPanel = lazy(() =>
   import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
@@ -301,6 +304,17 @@ const WHAT_IS_READ: Record<InfraSubTab, string> = {
   onepassword: 'The settings for 1Password',
 };
 
+const WHEN_OFF: Record<InfraSubTab, string> = {
+  browser: 'The browser that GoodVibes opens pages in is switched off.',
+  voice: 'Voice is switched off.',
+  tailscale: 'Tailscale is switched off.',
+  cloudflare: 'Cloudflare is switched off.',
+  ssh: 'Work on other computers over SSH is switched off.',
+  peers: 'Links to other computers are switched off.',
+  cluster: 'Working with a group of computers is switched off.',
+  onepassword: '1Password is switched off.',
+};
+
 export function InfraView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -337,7 +351,7 @@ export function InfraView(props: {
   const [pages, setPages] = useState<Array<{ pageId: string; url: string; title: string; textExcerpt: string }>>([]);
 
   // Voice
-  const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
+  const [voiceProviders, setVoiceProviders] = useState<readonly SpeechService[]>([]);
   const [ttsText, setTtsText] = useState('');
   const [ttsProvider, setTtsProvider] = useState('');
   const [ttsVoice, setTtsVoice] = useState('');
@@ -647,20 +661,6 @@ export function InfraView(props: {
   const parsedTsPort = tsPort.trim() ? Number(tsPort) : NaN;
   const tsPortValid = Number.isInteger(parsedTsPort) && parsedTsPort >= 1 && parsedTsPort <= 65535;
 
-  const enableMod = async (modId: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    try {
-      await callWithStepUp('modules.setEnabled', { moduleId: modId, enabled: true });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Enabled ${modId}`, 'success');
-      await loadTab();
-    } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    }
-  };
-
   return (
     <div className="gv-dest-stack">
       <div className="gv-row-wrap">
@@ -681,13 +681,16 @@ export function InfraView(props: {
       </div>
 
       {disabledMod ? (
-        <div className="gv-card">
-          <strong>Module <code>{disabledMod}</code> is disabled.</strong>
-          <p className="gv-muted">Enable it live to activate its UI, RPCs, and agent tools.</p>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod(disabledMod)}>
-            Enable {disabledMod}
-          </button>
-        </div>
+        <SwitchedOff
+          key={disabledMod}
+          client={client}
+          call={callWithStepUp}
+          moduleId={disabledMod}
+          onOn={() => void loadTab(tab, { isByPerson: true })}
+          onError={notifyRpcErr}
+        >
+          {WHEN_OFF[tab]}
+        </SwitchedOff>
       ) : (
         <>
           {readings[tab] && (
@@ -750,26 +753,26 @@ export function InfraView(props: {
           {tab === 'voice' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Voice Runtimes (STT / TTS)</strong>
+                <strong>Speech Services</strong>
                 {voiceProviders.map((v) => (
                   <div key={v.id} className="gv-row-between">
-                    <span><strong>{v.id}</strong> ({v.supportsStt ? 'STT' : ''}{v.supportsStt && v.supportsTts ? '/' : ''}{v.supportsTts ? 'TTS' : ''})</span>
-                    <span className={`gv-pill ${v.available ? 'gv-pill-ok' : ''}`}>{v.available ? 'ready' : 'unconfigured'}</span>
+                    <span><strong>{speechServiceName(v.id)}</strong> {speechServiceDoes(v)}</span>
+                    <span className={`gv-pill ${v.available ? 'gv-pill-ok' : ''}`}>{speechServiceStands(v)}</span>
                   </div>
                 ))}
               </div>
               <div className="gv-card">
-                <strong>Test Speech Synthesis (TTS)</strong>
+                <strong>Read a Text Aloud</strong>
                 <div className="gv-row">
-                  <select className="gv-select" value={ttsProvider} onChange={(e) => setTtsProvider(e.target.value)}>
-                    <option value="">Auto provider</option>
+                  <select className="gv-select" aria-label="Speech service" value={ttsProvider} onChange={(e) => setTtsProvider(e.target.value)}>
+                    <option value="">First one that is ready</option>
                     {voiceProviders.filter((v) => v.supportsTts).map((v) => (
-                      <option key={v.id} value={v.id}>{v.id}</option>
+                      <option key={v.id} value={v.id}>{speechServiceName(v.id)}</option>
                     ))}
                   </select>
-                  <input className="gv-input" style={{ width: 130 }} placeholder="Voice (optional)" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
+                  <input className="gv-input" style={{ width: 130 }} placeholder="Voice name (optional)" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
                 </div>
-                <input className="gv-input" placeholder="Text to synthesize..." value={ttsText} onChange={(e) => setTtsText(e.target.value)} />
+                <input className="gv-input" placeholder="Text" aria-label="Text to read aloud" value={ttsText} onChange={(e) => setTtsText(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -795,9 +798,6 @@ export function InfraView(props: {
                         if (activeAudioRef.current === audio) activeAudioRef.current = null;
                       };
                       await audio.play();
-                      if (reqGen === ttsGenRef.current && activeTabRef.current === 'voice' && isCurrentHost(reqClient, reqHostGen)) {
-                        onNotify('Played synthesized speech', 'success');
-                      }
                     } catch (err) {
                       if (reqGen === ttsGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                     } finally {
@@ -807,7 +807,7 @@ export function InfraView(props: {
                     }
                   }}
                 >
-                  {ttsBusy ? 'Synthesizing…' : 'Synthesize & Play'}
+                  {ttsBusy ? 'One moment…' : 'Read Aloud'}
                 </button>
               </div>
             </div>

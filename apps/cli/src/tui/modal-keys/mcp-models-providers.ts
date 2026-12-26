@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { deletedKeyNote, isMcpServerConnected, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
@@ -919,10 +920,10 @@ export function handleProvidersModalKey(
           actions.renderNow();
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
           wm.refreshing = false;
-          wm.statusNotice = failedNotice('Refresh unavailable — using cached catalog');
+          wm.statusNotice = failure(whyNotLoaded(err), 'The models could not be refreshed');
           actions.renderNow();
         }
       });

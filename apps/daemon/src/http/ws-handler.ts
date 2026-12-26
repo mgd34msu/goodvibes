@@ -8,10 +8,8 @@ import {
 } from '@goodvibes/contracts';
 import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
-import {
-  callNeedsStepUp,
-  describeStepUpRefusal,
-} from '../opt-in-ports.ts';
+import { describeStepUpRefusal } from '../opt-in-ports.ts';
+import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
 import {
   authorizePrincipalSessionScope,
   isOwnerPrincipal,
@@ -522,7 +520,8 @@ export function createBunWebsocketHandler(
           }
           const meta = registry.listMethods().find((m) => m.method === methodName);
           const riskClass = meta?.riskClass as RiskClass | undefined;
-          if (!meta || !riskClass || !callNeedsStepUp({ riskClass }, 'WS')) {
+          const principalId = passkeyHolder(livePrincipal);
+          if (!meta || !riskClass || !needsPasskey({ method: methodName, riskClass, params: frame.params, holder: principalId }, live)) {
             return null;
           }
           const authzDenied = auth.authorizeDaemonRpc(livePrincipal, methodName, riskClass);
@@ -553,12 +552,6 @@ export function createBunWebsocketHandler(
           const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
             ? paramsObj['sessionId'].trim()
             : undefined;
-          const principalId =
-            livePrincipal.kind === 'owner'
-              ? 'owner'
-              : livePrincipal.kind === 'device'
-                ? livePrincipal.deviceId
-                : toPrincipalKey(livePrincipal);
           const activeRid = wsIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
           let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
           try {

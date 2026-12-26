@@ -13,10 +13,8 @@ import {
 } from '../lib/approval-hotkey-guard.ts';
 import {
   bootstrapLocalLoopbackSessionDetailed,
-  clearLocalReauthReloadGuard,
   extractLocalBootstrapNonceFromHtml,
   resolveDaemonConnection,
-  triggerGuardedLocalReauthReload,
 } from '../lib/desktop-bridge.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
 import { ChatView } from './ChatView.tsx';
@@ -347,22 +345,24 @@ describe('Local loopback auto-reauth, nonce refresh, and bearer token isolation'
     expect(calls[2]?.nonce).toBe('fresh-boot-nonce');
   });
 
-  test('bootstrapLocalLoopbackSessionDetailed distinguishes stale-nonce from unreachable when GET / omits nonce', async () => {
-    installFakeBrowser('http://127.0.0.1:4878/', 'old-nonce');
+  test('bootstrapLocalLoopbackSessionDetailed tells a refusal from a service that is away', async () => {
+    const fake = installFakeBrowser('http://127.0.0.1:4878/', 'old-nonce');
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url === '/api/local-session' && init?.method === 'POST') {
         return new Response('forbidden', { status: 403 });
       }
       if (url === '/') {
-        // Strict Sec-Fetch-Mode: navigate daemon returns 200 HTML without meta nonce on fetch()
+        // The page comes without a number when the service doesn't let a page sign in by itself.
         return new Response('<!doctype html><html><body>GoodVibes</body></html>', { status: 200 });
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
 
-    const stale = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
-    expect(stale).toEqual({ ok: false, status: 'stale-nonce' });
+    const refused = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
+    expect(refused).toEqual({ ok: false, status: 'refused' });
+    // Loading the page anew would lose what is typed in it.
+    expect(fake.reloadCount).toBe(0);
 
     // Network failure reports unreachable cleanly
     globalThis.fetch = (async () => {
@@ -370,22 +370,6 @@ describe('Local loopback auto-reauth, nonce refresh, and bearer token isolation'
     }) as unknown as typeof fetch;
     const down = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
     expect(down).toEqual({ ok: false, status: 'unreachable' });
-  });
-
-  test('triggerGuardedLocalReauthReload enforces cooldown against reload loops while allowing forced user retry', () => {
-    const fake = installFakeBrowser('http://127.0.0.1:4878/');
-    expect(triggerGuardedLocalReauthReload()).toBe(true);
-    expect(fake.reloadCount).toBe(1);
-    // Second automatic attempt within cooldown is suppressed
-    expect(triggerGuardedLocalReauthReload()).toBe(false);
-    expect(fake.reloadCount).toBe(1);
-    // Explicit user click with force: true still reloads
-    expect(triggerGuardedLocalReauthReload({ force: true })).toBe(true);
-    expect(fake.reloadCount).toBe(2);
-    // Clearing guard on connect re-enables future guarded auto-reload
-    clearLocalReauthReloadGuard();
-    expect(triggerGuardedLocalReauthReload()).toBe(true);
-    expect(fake.reloadCount).toBe(3);
   });
 
   test('resolveDaemonConnection never reads or returns persisted gv_ws_token and scrubs legacy sessionStorage tokens', async () => {
@@ -527,7 +511,8 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
 
     // L2 tab-switch secret clearing
     expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
-    expect(personalSrc).toContain("if (tab !== 'home') {\n      setHaToken('');");
+    // The typed access token goes with the page that holds it.
+    expect(personalSrc).toContain("{tab === 'home' && (\n            <HomePage");
     expect(settingsSrc).toContain("if (section !== 'providers')");
     expect(readWebFile('components/DecisionModel.tsx')).toContain('if (!isShown) setTyped(withoutKeys);');
   });

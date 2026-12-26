@@ -1272,6 +1272,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
         powerManager: null,
         activeBrowserHandle: null,
         activePaymentsHandle: null,
+        recordings: null,
         currentJudgmentPort: undefined,
         currentDecisionTarget: undefined,
         hub: null,

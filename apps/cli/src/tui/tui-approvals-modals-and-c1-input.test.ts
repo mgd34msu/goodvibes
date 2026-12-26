@@ -106,6 +106,7 @@ function makeStubActions(overrides: Partial<TuiSessionActions> = {}): {
     openInBrowser: () => {},
     lendTerminal: () => () => {},
     refreshGitDirty: () => {},
+    followCommits: () => {},
     refreshAutonomyFallback: () => {},
     resyncActiveSession: () => {},
     setThemeId: () => {},

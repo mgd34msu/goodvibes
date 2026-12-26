@@ -11,7 +11,7 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { RELEASE_PROGRAMS, unpackedSize, unpackReleaseArchive } from './archive-extract.ts';
+import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
   CRASH_LOOP_WINDOW_MS,
@@ -243,7 +243,7 @@ export class DaemonAutoUpdater {
   private request: { readonly onState: (status: DaemonUpdateStatus) => void } | undefined;
   /** The last download that cannot be used here. */
   private unusable: { readonly sha256: string; readonly reason: string } | undefined;
-  /** The room the last download needs to be unpacked. */
+  /** The room the last archive needs to be unpacked. */
   private unpacked: { readonly sha256: string; readonly bytes: number } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -646,8 +646,25 @@ export class DaemonAutoUpdater {
     throw new Error(`there is not enough space on the disk: ${version} needs ${megabytes(needed)} in ${folder}, and ${megabytes(free)} are free. ${this.currentVersion} stays`);
   }
 
+  /** The room an archive on the server needs to be unpacked. Undefined when the server doesn't give the end of a file by itself. */
+  private async unpackedOnServer(assetUrl: string, size: number): Promise<number | undefined> {
+    try {
+      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', {
+        'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
+        Range: `bytes=${size - 4}-${size - 1}`,
+      });
+      if (response.status !== 206 || response.headers.get('content-length') !== '4') {
+        await response.body?.cancel();
+        return undefined;
+      }
+      return unpackedSizeIn(Buffer.from(await response.arrayBuffer()), size);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Fetches the release into a new file. Throws when it is not what the release page says. */
-  private async download({ assetUrl, sha256, size: stated, version }: ReleaseAssetManifest, path: string): Promise<void> {
+  private async download({ assetUrl, assetName, format, sha256, size: stated, version }: ReleaseAssetManifest, path: string): Promise<void> {
     const silence = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waitForMore = (): void => {
@@ -662,7 +679,13 @@ export class DaemonAutoUpdater {
       const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
       if (!response.ok) throw new Error(`Update download failed with HTTP ${response.status}`);
       const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
-      this.expectRoom(dirname(path), (size ?? 0) + (this.unpacked?.sha256 === sha256 ? this.unpacked.bytes : 0), version);
+      if (size !== undefined && size > 4 && this.unpacked?.sha256 !== sha256 && (format ?? detectReleaseAssetFormat(assetUrl, assetName)) !== 'raw') {
+        const bytes = await this.unpackedOnServer(assetUrl, size);
+        if (bytes !== undefined) this.unpacked = { sha256, bytes };
+        waitForMore();
+      }
+      // The folder of the programs. The one this goes into is only there meanwhile.
+      this.expectRoom(dirname(dirname(path)), (size ?? 0) + (this.unpacked?.sha256 === sha256 ? this.unpacked.bytes : 0), version);
       const hash = createHash('sha256');
       let arrived = 0;
       const file = await open(path, 'wx', 0o755);

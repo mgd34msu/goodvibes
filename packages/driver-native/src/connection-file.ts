@@ -131,7 +131,8 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
     const address = text(entry[addressField(entry)]);
     const format = formatOf(entry['protocol']);
     const name = text(entry['displayName']) || id || `Entry ${index + 1}`;
-    const keyName = text(entry['apiKeyEnv']) || undefined;
+    const named = text(entry['apiKeyEnv']);
+    const keyName = named === '' || named.startsWith(connectionKeyName(id)) ? undefined : named;
     const written = Array.isArray(entry['defaultModels'])
       ? entry['defaultModels'].filter((model): model is string => typeof model === 'string' && model.trim() !== '').map((model) => model.trim())
       : [];
@@ -260,6 +261,18 @@ export function writeConnection(path: string, change: ConnectionChange, isTaken:
   };
   save(path, read, index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)));
   return id;
+}
+
+/** Names the stored key of a connection in the file, when there is one. Up to 4.4 it is only found by that name. */
+export function nameStoredKey(path: string, id: string, isStored: (keyName: string) => boolean): void {
+  const read = readFile(path);
+  const entries = read ? readEntries(read.list) : [];
+  const index = entries.findIndex((entry) => entry.id === id);
+  const raw = asRecord(read?.list[index]);
+  if (!read || !raw) return;
+  const keyName = connectionKeyName(id, entries[index]!.address);
+  if (text(raw['apiKeyEnv']) === keyName || !isStored(keyName)) return;
+  save(path, read, read.list.map((item, at) => (at === index ? { ...raw, apiKeyEnv: keyName } : item)));
 }
 
 /** Takes a connection out of the file. Returns what was there. */

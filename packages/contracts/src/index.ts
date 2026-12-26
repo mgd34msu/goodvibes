@@ -37,6 +37,7 @@ import {
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './branch-names.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
@@ -61,6 +62,7 @@ export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
+export * from './recordings.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './speech-parts.ts';

@@ -20,7 +20,7 @@ import {
   inspectorRefreshTicketMap, loadResourceInspector, readContractItems, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './modal-keys/loaders.ts';
 import type { ResourceInspectorItem } from './modals.ts';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice, failure, listNotLoaded } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { rowOfHit, type PagesOnScreen } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -231,7 +231,7 @@ export async function showContracts(
     });
   } catch (err) {
     if (!isWanted() || tui.activeWorkspaceModal !== list) return;
-    list.statusNotice = failure(err);
+    list.statusNotice = listNotLoaded(err);
     actions.renderNow();
   }
 }

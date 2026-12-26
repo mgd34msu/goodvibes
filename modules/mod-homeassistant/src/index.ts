@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -8,6 +8,9 @@ import {
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  readBoundedTextStream,
+  readBoundedTextStrict,
+  requestUntilSilent,
   resolveSafeServiceDestination,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -50,7 +53,17 @@ export interface HomeAssistantClientOptions {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/** Nobody entered where Home Assistant is, or the token for it. */
+class NotConfiguredError extends Error {
+  constructor() {
+    super('Home Assistant URL and token are not configured');
+    this.name = 'NotConfiguredError';
+  }
+}
+
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** More than any reason why a request is refused. */
+const MAX_HA_REASON_BYTES = 64 * 1024;
 /** All states come in one answer, some hundred bytes each. */
 const MAX_HA_STATES_BYTES = 32 * 1024 * 1024;
 /** Devices the agent gets at a time. */
@@ -313,8 +326,24 @@ function assertSafeHaEntityId(val: string): string {
   return val;
 }
 
+/** Why Home Assistant refused a request, in its own words where it gives some. */
+async function refusalOf(resp: Response): Promise<Error> {
+  const said = readableErrorBody((await readBoundedTextStream(resp, MAX_HA_REASON_BYTES)).text);
+  return new Error(resp.status === 401
+    ? 'Home Assistant does not accept the access token. Enter a new one.'
+    : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+}
+
 /** What the rooms template gives: each room's name with the entity_ids in it. */
 const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
+
+function roomsIn(answer: string): z.infer<typeof roomListSchema> {
+  try {
+    return roomListSchema.parse(JSON.parse(answer));
+  } catch {
+    throw new Error('Home Assistant answered with something else than a list of rooms');
+  }
+}
 
 function isHomeAssistantState(value: unknown): value is HomeAssistantEntityState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -457,7 +486,7 @@ export class HomeAssistantClient {
       || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": RCE, Supervisor, backup, reload, and core lifecycle services are blocked unless explicitly allowlisted`,
+        `Refused dangerous Home Assistant service "${key}": actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked`,
       );
     }
     const isPhysicalSecurityCall =
@@ -653,7 +682,7 @@ export class HomeAssistantClient {
         rawToken = await this.lookupFirstEnvAsync(tokenKeys, 'token');
       }
     }
-    if (!rawUrl || !rawToken) throw new Error('Home Assistant URL and token are not configured');
+    if (!rawUrl || !rawToken) throw new NotConfiguredError();
     return {
       baseUrl: this.baseUrl ?? validateHaBaseUrl(rawUrl),
       token: validateResolvedHaToken(rawToken),
@@ -674,14 +703,9 @@ export class HomeAssistantClient {
     const gen = this.generation;
     const ac = new AbortController();
     this.inFlightControllers.add(ac);
-    const timer = setTimeout(() => {
-      try { ac.abort(new Error('Home Assistant request timed out after 15000ms')); } catch { /* ignore */ }
-    }, 15_000);
-    unrefTimer(timer);
     try {
       return await fn(ac.signal, gen);
     } finally {
-      clearTimeout(timer);
       this.inFlightControllers.delete(ac);
     }
   }
@@ -713,12 +737,12 @@ export class HomeAssistantClient {
     const safeBaseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
     const targetUrl = new URL(`${safeBaseUrl}${path}`);
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
-      const resp = await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
+      const resp = await requestUntilSilent('Home Assistant', (untilSilent) => pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
         method: init.method ?? 'GET',
         headers: init.headers,
         ...(init.body !== undefined ? { body: init.body } : {}),
-        signal,
-      });
+        signal: untilSilent,
+      }), signal);
       this.assertRequestActive(signal, gen);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
@@ -726,13 +750,13 @@ export class HomeAssistantClient {
       }
       return resp;
     }
-    const resp = await this.fetchImpl(targetUrl.toString(), {
+    const resp = await requestUntilSilent('Home Assistant', (untilSilent) => this.fetchImpl(targetUrl.toString(), {
       ...(init.method ? { method: init.method } : {}),
       redirect: 'error',
       headers: init.headers,
-      signal,
+      signal: untilSilent,
       ...(init.body !== undefined ? { body: init.body } : {}),
-    });
+    }), signal);
     this.assertRequestActive(signal, gen);
     return resp;
   }
@@ -747,8 +771,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant states failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -761,7 +784,7 @@ export class HomeAssistantClient {
     });
   }
 
-  /** The room each entity is in, by entity_id. Rejects when the token may not read it: that takes an administrator's token. */
+  /** The room each entity is in, by entity_id. Reading them takes an administrator's token; the error says why it failed. */
   async listRooms(sessionId?: string): Promise<ReadonlyMap<string, string>> {
     this.assertNotDisposed();
     return this.withRequestSignal(async (signal, gen) => {
@@ -773,11 +796,14 @@ export class HomeAssistantClient {
           headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
           body: JSON.stringify({ template: ROOMS_TEMPLATE }),
         }, signal, gen);
-        if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant rooms failed: HTTP ${resp.status}`);
+          throw new Error('reading them takes an access token of a Home Assistant administrator');
         }
-        const json = roomListSchema.parse(await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
+        if (!resp.ok) {
+          throw await refusalOf(resp);
+        }
+        const json = roomsIn(await readBoundedTextStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
         this.assertRequestActive(signal, gen);
         this.recordResponseRead(sessionId, 'rooms', json);
         return new Map(json.flatMap(([room, ids]) => ids.map((id) => [id, room] as const)));
@@ -802,8 +828,7 @@ export class HomeAssistantClient {
           return null;
         }
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant state ${safeEntityId} failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -826,8 +851,7 @@ export class HomeAssistantClient {
           headers: { authorization: `Bearer ${token}` },
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant services failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -867,8 +891,7 @@ export class HomeAssistantClient {
           body: JSON.stringify(data),
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant service ${d}.${s} failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -894,8 +917,7 @@ export class HomeAssistantClient {
           body: JSON.stringify(eventData),
         }, signal, gen);
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Home Assistant event ${safeEventType} failed: HTTP ${resp.status}`);
+          throw await refusalOf(resp);
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
@@ -932,7 +954,7 @@ function countsByName(names: Iterable<string>): string {
 /** One page of the entities that fit the search, with what the agent needs to find the others. */
 function describeDevicesForAgent(
   states: readonly HomeAssistantEntityState[],
-  rooms: ReadonlyMap<string, string> | null,
+  { rooms, problem }: { readonly rooms?: ReadonlyMap<string, string> | undefined; readonly problem?: string | undefined },
   ask: { readonly search?: string | undefined; readonly offset?: number | undefined },
 ): { readonly output: string; readonly detail: string } {
   const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
@@ -953,7 +975,7 @@ function describeDevicesForAgent(
         : 'No entity is assigned to a room.');
     }
   }
-  if (!rooms) lines.push('Rooms could not be read; reading them takes an access token of a Home Assistant administrator.');
+  if (problem) lines.push(`Rooms could not be read: ${problem.replace(/\.$/, '')}.`);
   if (page.length < found.length) {
     lines.push(page.length === 0
       ? `Offset ${offset} is behind the last of ${found.length}.`
@@ -995,7 +1017,7 @@ export function createHomeAssistantModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Inspect smart-home entity states and call Home Assistant services',
-      capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
+      capabilities: ['ha.configure', 'ha.states', 'ha.rooms', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -1056,11 +1078,26 @@ export function createHomeAssistantModule(
       ctx.registerRpc({
         method: 'ha.states',
         riskClass: 'admin',
-        description: 'List Home Assistant entity states',
+        description: 'List Home Assistant entity states, and tell whether its address and token were entered at all',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const sid = assertOwnerSession('ha.states', p?.sessionId);
-          return { states: await activeClient().listStates(sid) };
+          try {
+            return { states: await activeClient().listStates(sid), isConfigured: true };
+          } catch (err) {
+            if (err instanceof NotConfiguredError) return { states: [], isConfigured: false };
+            throw err;
+          }
+        },
+      });
+      ctx.registerRpc({
+        method: 'ha.rooms',
+        riskClass: 'admin',
+        description: 'Tell which room each Home Assistant entity is in, which takes the token of an administrator there',
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
+        handler: async (p) => {
+          const sid = assertOwnerSession('ha.rooms', p?.sessionId);
+          return { rooms: Object.fromEntries(await activeClient().listRooms(sid)) };
         },
       });
       ctx.registerRpc({
@@ -1144,7 +1181,10 @@ export function createHomeAssistantModule(
           }
           const [states, rooms] = await Promise.all([
             active.listStates(toolCtx.sessionId),
-            active.listRooms(toolCtx.sessionId).catch(() => null),
+            active.listRooms(toolCtx.sessionId).then(
+              (byEntity) => ({ rooms: byEntity }),
+              (err: unknown) => ({ problem: err instanceof Error ? err.message : String(err) }),
+            ),
           ]);
           return describeDevicesForAgent(states, rooms, i as { search?: string; offset?: number });
         },

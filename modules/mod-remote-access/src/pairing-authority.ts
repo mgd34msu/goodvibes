@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { runStatements } from '@goodvibes/kernel';
 
 /**
  * Pairing Authority Sync (versioned device & revocation snapshots with integrity digest &
@@ -184,7 +185,7 @@ export class PairingAuthorityStore {
     private readonly nowFn: () => number = () => Date.now(),
     private readonly signingKey?: Uint8Array | string | undefined,
   ) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_pairing_authority_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -658,7 +659,7 @@ export class CompanionTokenManager {
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
   ) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_companion_tokens (
         id TEXT PRIMARY KEY,
         peer_id TEXT NOT NULL,
@@ -842,7 +843,7 @@ export class NativeContinuationStore {
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
   ) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_native_continuations (
         id TEXT PRIMARY KEY,
         token_hash TEXT NOT NULL UNIQUE,

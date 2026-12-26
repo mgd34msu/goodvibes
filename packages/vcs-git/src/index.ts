@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -28,19 +28,21 @@ import {
   parseStrictGitPointerPath,
   type RepositoryFilters,
 } from './hardening.ts';
+import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
 import { takeLastIndex } from './checkpoint-index.ts';
 import { findFilesToKeep, nameTogether, readCheckpoint } from './checkpoint-notes.ts';
 import { createHiddenCheckpoint, listIgnoredTrackedFiles } from './checkpoints.ts';
 import { hashSizeOf, listTree, putFilesBack } from './exact-files.ts';
 import {
-  findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, isSafeName, joinNames, listChangedFiles, listGit, listNameBytes, look, moveFile, nameText,
- onNames, placeOf, textName,
+  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, isSafeName, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
+  nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { canBeSparse, keepLeftOutFiles } from './sparse-checkout.ts';
+import { addToIndex, canBeSparse, keepLeftOutFiles } from './sparse-checkout.ts';
 import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
+import { whenAllEnded } from './when-all-ended.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
 export type { BuildHardenedGitArgsOptions } from './hardening.ts';
@@ -66,6 +68,8 @@ export interface GitStatusSummary {
   readonly files: readonly GitFileStatus[];
   readonly totalAdditions: number;
   readonly totalDeletions: number;
+  /** Why all numbers of lines are 0, when Git could not count them. */
+  readonly countError?: string | undefined;
 }
 
 export type ManagedWorktreeKind = 'user' | 'subagent' | 'contract' | 'handoff';
@@ -229,8 +233,10 @@ export interface PruneOrphanManagedWorktreesResult {
 const PRODUCT_WORKTREE_MARKER_FILE = 'goodvibes-created';
 const DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
 export const CHECKPOINT_LISTING_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
-const STATUS_LISTING_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
-const DIFF_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** How much of a diff an app gets at once. Every file is counted also when the diff is longer, and can be asked for alone. */
+const MAX_DIFF_BYTES = 16 * 1024 * 1024;
+/** The files that a summary names. It says how many there are. */
+const FILES_IN_SUMMARY = 1_000;
 const DEFAULT_ORPHAN_WORKTREE_MIN_AGE_MS = 5 * 60 * 1000;
 const MANAGED_ORPHAN_BRANCH_RE = /^gv\/(?:subagent|contract|handoff)-/;
 const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -747,32 +753,6 @@ export function createTempCheckpointIndexDir(safeCwd: string): string {
   return dir;
 }
 
-function parseNumstatZ(stdout: string, statMap: Map<string, { add: number; del: number }>): void {
-  const tokens = stdout.split('\0');
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i];
-    if (!tok) continue;
-    const parts = tok.split('\t');
-    if (parts.length < 3) continue;
-    const add = Number.parseInt(parts[0]!, 10) || 0;
-    const del = Number.parseInt(parts[1]!, 10) || 0;
-    let filePath = parts.slice(2).join('\t');
-    if (filePath === '' && i + 2 < tokens.length) {
-      // Rename/copy entry in `-z`: `ADD\tDEL\t\0OLD\0NEW\0`
-      filePath = tokens[i + 2]!;
-      i += 2;
-    }
-    if (!filePath) continue;
-    const prev = statMap.get(filePath);
-    if (prev) {
-      prev.add += add;
-      prev.del += del;
-    } else {
-      statMap.set(filePath, { add, del });
-    }
-  }
-}
-
 /** Where `cwd` lies in its repository, the way Git writes it: "" at the top, otherwise "a/b/". */
 export async function folderInRepository(cwd: string, containment?: VcsContainmentOptions): Promise<string> {
   const res = await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
@@ -785,74 +765,67 @@ export async function folderInRepository(cwd: string, containment?: VcsContainme
 /** The state of the files in `cwd`, with paths from there. Changes elsewhere in the repository are not part of it. */
 export async function getGitStatus(cwd: string, containment?: VcsContainmentOptions): Promise<GitStatusSummary> {
   const c = pickContainment(containment);
-  const readStatus = async (...extra: string[]): Promise<string[]> => {
-    const res = await git(
-      cwd,
-      ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '-z', ...extra, '--', '.'],
-      { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
-    );
-    if (res.truncated) {
-      throw new Error('git status output exceeded maximum buffer limit and was truncated.');
+  const readStatus = (...extra: string[]): Promise<string[]> =>
+    listAllGit(cwd, ['status', '--ignore-submodules=all', '--porcelain', '-z', ...extra, '--', '.'], c)
+      .catch((err: unknown) => { throw new Error(`git status failed: ${err instanceof Error ? err.message : String(err)}`); });
+  // Without them the files are still told, and why the numbers are missing.
+  const countAll = async (): Promise<{ readonly counts: ReadonlyMap<string, LineCount>; readonly countError?: string }> => {
+    const counting = ['diff', '--relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'];
+    const counts = new Map<string, LineCount>();
+    try {
+      const [{ result }] = await whenAllEnded([
+        compareReadable(cwd, c, (options) => countLines(cwd, counting, options)),
+        countLines(cwd, [...counting, '--cached'], c, counts),
+      ]);
+      for (const [name, { added, removed }] of result) {
+        const staged = counts.get(name);
+        counts.set(name, { added: added + (staged?.added ?? 0), removed: removed + (staged?.removed ?? 0) });
+      }
+      return { counts };
+    } catch (err) {
+      return { counts: new Map(), countError: err instanceof Error ? err.message : String(err) };
     }
-    if (!res.ok) {
-      throw new Error(`git status failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
-    }
-    return res.stdout.split('\0');
   };
-  const [branchRes, headRes, listed, folder, unstagedNumstatRes, stagedNumstatRes] = await Promise.all([
-    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
+  const [branch, headRes, listed, folderText, { counts, countError }] = await Promise.all([
+    readBranch(cwd, c),
     git(cwd, ['rev-parse', 'HEAD'], c),
     readStatus(),
     folderInRepository(cwd, c),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(cwd, ['-c', 'core.quotepath=false', 'diff', '--relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--numstat', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    countAll(),
   ]);
+  const folder = textName(folderText);
   // When all of the folder is new, Git names the folder itself or one above it: list what is in it instead.
   const entries = folder && listed.some((entry) => entry.startsWith('?? ') && folder.startsWith(entry.slice(3)))
     ? await readStatus('--untracked-files=all')
     : listed;
-  const statMap = new Map<string, { add: number; del: number }>();
-  if (unstagedNumstatRes.ok && !unstagedNumstatRes.truncated) parseNumstatZ(unstagedNumstatRes.stdout, statMap);
-  if (stagedNumstatRes.ok && !stagedNumstatRes.truncated) parseNumstatZ(stagedNumstatRes.stdout, statMap);
 
   const files: GitFileStatus[] = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
   for (let i = 0; i < entries.length; i += 1) {
-    const entry = entries[i];
-    if (!entry || entry.length < 4) continue;
-    const indexStatus = entry[0] ?? ' ';
-    const worktreeStatus = entry[1] ?? ' ';
-    const path = entry.slice(3 + folder.length);
+    const entry = entries[i]!;
+    if (entry.length < 4) continue;
+    const indexStatus = entry[0]!;
+    const worktreeStatus = entry[1]!;
+    const name = entry.slice(3 + folder.length);
     let oldPath: string | undefined;
-    if (indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C') {
-      const next = entries[i + 1];
-      if (next !== undefined) {
-        oldPath = next.slice(folder.length);
-        i += 1;
-      }
+    if (/[RC]/.test(indexStatus + worktreeStatus)) {
+      i += 1;
+      oldPath = nameText((entries[i] ?? '').slice(folder.length));
     }
-    const counts = statMap.get(path) ?? { add: 0, del: 0 };
-    totalAdditions += counts.add;
-    totalDeletions += counts.del;
-    files.push({
-      path,
-      ...(oldPath ? { oldPath } : {}),
-      indexStatus,
-      worktreeStatus,
-      additions: counts.add,
-      deletions: counts.del,
-    });
+    const { added: additions, removed: deletions } = counts.get(name) ?? { added: 0, removed: 0 };
+    totalAdditions += additions;
+    totalDeletions += deletions;
+    files.push({ path: nameText(name), ...(oldPath ? { oldPath } : {}), indexStatus, worktreeStatus, additions, deletions });
   }
-  // Before the first commit only the name of the branch is there.
-  const branchName = branchRes.ok ? branchRes : await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
   return {
-    branch: branchName.ok ? branchName.stdout.trim() : 'detached',
+    branch: branch ?? (headRes.ok ? 'HEAD' : 'detached'),
     headSha: headRes.ok ? headRes.stdout.trim() : '',
     dirty: files.length > 0,
     files,
     totalAdditions,
     totalDeletions,
+    ...(countError !== undefined ? { countError } : {}),
   };
 }
 
@@ -956,9 +929,9 @@ export async function inspectWorktreeSafety(
 
   if (wtExists) {
     const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
-    const [unsaved, symBranchRes, wtHeadRes, notInStatus] = await Promise.all([
+    const [unsaved, branch, wtHeadRes, notInStatus] = await Promise.all([
       listChangedFiles(safeWorktreePath, UNSAVED_FILES, c).catch(asError),
-      git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
+      readBranch(safeWorktreePath, c),
       git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
       findWorkNotInStatus(safeWorktreePath, c).catch(asError),
     ]);
@@ -976,9 +949,7 @@ export async function inspectWorktreeSafety(
       };
     }
     dirtyFilesCount = unsaved.length;
-    if (symBranchRes.ok && symBranchRes.stdout.trim()) {
-      effectiveBranch = symBranchRes.stdout.trim();
-    }
+    effectiveBranch = branch ?? effectiveBranch;
     if (!wtHeadRes.ok || !wtHeadRes.stdout.trim()) {
       return {
         worktreePath: safeWorktreePath,
@@ -1119,31 +1090,28 @@ export async function inspectWorktreeSafety(
 
 export async function listGitBranches(cwd: string, containment?: VcsContainmentOptions): Promise<{ readonly current: string; readonly branches: readonly string[] }> {
   const c = pickContainment(containment);
-  const [curRes, listRes] = await Promise.all([
+  const [curRes, names] = await Promise.all([
     git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
-    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], {
-      ...c,
-      maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
-    }),
+    listAllGit(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes'], c, '\n'),
   ]);
-  if (listRes.truncated) {
-    throw new Error('Failed to list git branches: output exceeded limit and was truncated');
-  }
-  const current = curRes.ok ? curRes.stdout.trim() : '';
-  const branches = listRes.ok
-    ? [...new Set(listRes.stdout.split('\n').map((s) => s.trim()).filter((s) => Boolean(s) && !s.endsWith('/HEAD')))]
-    : [];
-  return { current, branches };
+  return {
+    current: curRes.ok ? curRes.stdout.trim() : '',
+    branches: [...new Set(names.map((name) => nameText(name).trim()).filter((name) => name && !name.endsWith('/HEAD')))],
+  };
 }
 
-const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^-]{1,200}$/;
-
+/** A branch, a tag, or a commit, or one before them such as `main~2`. */
 function assertSafeGitRef(ref: string, label: string): string {
   const trimmed = assertSafeGitArg(ref, label);
-  if (!SAFE_GIT_REF_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('@{')) {
-    throw new Error(`Invalid git ${label}: "${ref}"`);
-  }
+  const name = trimmed.replace(/[~^][~^\d]*$/, '');
+  if (name !== 'HEAD' && name !== '@' && !isBranchName(name)) throw new Error(`Invalid git ${label}: "${ref}"`);
   return trimmed;
+}
+
+/** The branch of the folder, if it is on one. Git's own short name for it begins with `heads/` when a tag is named the same. */
+async function readBranch(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
+  const res = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
+  return res.ok ? res.stdout.trim().replace(/^refs\/heads\//, '') || undefined : undefined;
 }
 
 const DIFF_ARGS = [
@@ -1155,100 +1123,141 @@ const DIFF_MODE_ARGS = { head: ['HEAD'], unstaged: [], staged: ['--cached'] } as
 export interface GitChanges {
   readonly diff: string;
   /** Every changed file with its number of lines, when `diff` was too long and ends somewhere in between. */
-  readonly counts?: ReadonlyArray<{ readonly path: string; readonly added: number; readonly removed: number }>;
+  readonly counts?: ReadonlyArray<ChangedPath & { readonly added: number; readonly removed: number }>;
+  /** The changed files that Git can't read, so that `diff` has nothing of them. */
+  readonly unreadable?: readonly string[];
+}
+
+export interface ChangedPath {
+  readonly path: string;
+  /** Its name before a rename, without which it would look like a new file. */
+  readonly oldPath?: string | undefined;
+}
+
+function wherePaths(cwd: string, file: string | ChangedPath | undefined): string[] {
+  const { path, oldPath } = typeof file === 'object' ? file : { path: file };
+  if (!path) return ['--', '.'];
+  return ['--', ...[path, oldPath].flatMap((name) => (name ? [assertSafeGitPathspec(resolve(cwd), name, 'filePath', true)] : []))];
+}
+
+/** What `git diff` says, as much of it as an app gets at once. `compared` is what is compared, and where. */
+async function readChanges(cwd: string, compared: readonly string[], options: GitExecOptions): Promise<GitChanges> {
+  const { result, unreadable } = await compareReadable(cwd, options, async (opts): Promise<GitChanges> => {
+    const isEnough = new AbortController();
+    const pieces: Buffer[] = [];
+    let bytes = 0;
+    const res = await git(cwd, [...DIFF_ARGS, ...compared], {
+      ...opts,
+      signal: AbortSignal.any([isEnough.signal, ...(opts.signal ? [opts.signal] : [])]),
+      onOutput: (piece) => {
+        if (bytes < MAX_DIFF_BYTES) pieces.push(Buffer.from(piece.subarray(0, MAX_DIFF_BYTES - bytes)));
+        bytes += piece.length;
+        if (bytes > MAX_DIFF_BYTES) isEnough.abort();
+      },
+    });
+    opts.signal?.throwIfAborted();
+    const diff = Buffer.concat(pieces);
+    if (bytes <= MAX_DIFF_BYTES) {
+      if (!res.ok) throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+      return { diff: diff.toString('utf8') };
+    }
+    const counts = await countLines(cwd, [...DIFF_ARGS, '--numstat', '-z', ...compared], opts);
+    return {
+      diff: diff.subarray(0, diff.lastIndexOf('\n') + 1).toString('utf8'),
+      counts: [...counts].map(([name, { added, removed, oldName }]) => ({
+        path: nameText(name), ...(oldName !== undefined ? { oldPath: nameText(oldName) } : {}), added, removed,
+      })),
+    };
+  });
+  return unreadable.length > 0 ? { ...result, unreadable } : result;
 }
 
 /** The changes in `cwd` as `getGitDiff` gives them, and also the contents of new files that Git was not told of. */
 export async function getGitChanges(
   cwd: string,
   mode: 'head' | 'unstaged' | 'staged',
-  filePath?: string,
+  file?: string | ChangedPath,
   containment?: VcsContainmentOptions,
 ): Promise<GitChanges> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const c = pickContainment(containment);
-  const where = ['--', filePath ? assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true) : '.'];
+  const where = wherePaths(safeCwd, file);
   const isFirst = mode === 'head' && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok;
   const against = isFirst ? [(await git(safeCwd, ['hash-object', '-t', 'tree', '/dev/null'], c)).stdout.trim()] : DIFF_MODE_ARGS[mode];
+  if (mode === 'staged') return readChanges(safeCwd, [...against, ...where], c);
+  let anyNew = false;
+  /** Folders with a repository of their own, which end with a slash. Git would take in the repository itself. */
+  const repositories: string[] = [];
+  /** The versions of files in conflict, each with its content. */
+  const inConflict: [name: string, content: string][] = [];
+  const list = ['--literal-pathspecs', 'ls-files', '-t', '--others', '--unmerged', '--exclude-standard', '--full-name', '-z', ...where];
+  await listGit(safeCwd, list, c, (entry) => {
+    const [, content, name] = /^M ([^\t]*)\t([^]*)$/.exec(entry) ?? [];
+    if (content !== undefined && name !== undefined) inConflict.push([name, content]);
+    else if (entry.endsWith('/')) repositories.push(entry.slice(2, -1));
+    else anyNew = true;
+  });
+  if (!anyNew) return readChanges(safeCwd, [...against, ...where], c);
   const tmpDir = createTempCheckpointIndexDir(safeCwd);
   try {
     const index = join(tmpDir, 'index');
-    let opts: GitExecOptions = c;
-    if (mode !== 'staged') {
-      // A folder with a repository of its own ends with a slash.
-      const names = (await listNameBytes(safeCwd, ['ls-files', '--others', '--exclude-standard', ...where], c)).filter((name) => name.at(-1) !== 0x2f);
-      if (names.length > 0) {
-        opts = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
-        const { gitDir } = discoverRepoLayout(safeCwd);
-        if (gitDir && existsSync(join(gitDir, 'index'))) copyFileSync(join(gitDir, 'index'), index);
-        const list = join(tmpDir, 'new-files');
-        writeFileSync(list, joinNames(names));
-        await git(safeCwd, ['--literal-pathspecs', 'add', '--intent-to-add', '--ignore-errors', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], opts);
-      }
-    }
-    const res = await git(safeCwd, [...DIFF_ARGS, ...against, ...where], { ...opts, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
-    if (!res.truncated) {
-      if (!res.ok) throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
-      return { diff: res.stdout };
-    }
-    const counted = await git(safeCwd, [...DIFF_ARGS, '--numstat', '-z', ...against, ...where], { ...opts, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
-    const counts = new Map<string, { add: number; del: number }>();
-    parseNumstatZ(counted.stdout, counts);
-    return { diff: res.stdout, counts: [...counts].map(([path, { add, del }]) => ({ path, added: add, removed: del })) };
+    const { gitDir } = discoverRepoLayout(safeCwd);
+    if (gitDir) await copyIndex(join(gitDir, 'index'), index);
+    const opts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
+    // Each file by its name would take Git minutes when there are very many. By its folder, Git goes over the files it
+    // knows there as well: it leaves the entries of changed ones alone, and with `--ignore-removal` those of deleted ones.
+    // But it would put an empty file in the place of all versions of one in conflict, so those are not there meanwhile.
+    await addToIndex(safeCwd, inConflict.map(([name, content]) => [name, content.replace(/^\d+/, '0')]), opts);
+    const files = join(tmpDir, 'new-files');
+    writeFileSync(files, joinNames([
+      ...where.slice(1).map((path) => Buffer.from(path === '.' ? path : `:(literal)${path}`, 'utf8')),
+      ...[...repositories, ...new Set(inConflict.map(([name]) => name))].map((name) => Buffer.from(`:(top,exclude,literal)${name}`, 'latin1')),
+    ]));
+    const added = await git(
+      safeCwd,
+      ['add', '--intent-to-add', '--ignore-removal', '--ignore-errors', `--pathspec-from-file=${files}`, '--pathspec-file-nul'],
+      opts,
+    );
+    await addToIndex(safeCwd, inConflict, opts);
+    // Git takes no file with a name like "git~1", for example.
+    const notTaken = added.ok ? [] : (await listAllGit(safeCwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...where], opts))
+      .filter((name) => !name.endsWith('/')).map(nameText);
+    const changes = await readChanges(safeCwd, [...against, ...where], opts);
+    return notTaken.length > 0 ? { ...changes, unreadable: [...changes.unreadable ?? [], ...notTaken] } : changes;
   } finally {
     removeTreeSync(tmpDir);
   }
 }
 
-/** The changes in `cwd` while there is no commit yet to compare with: every file is new, also one that Git was not told of. */
-async function diffBeforeFirstCommit(cwd: string, pathArgs: readonly string[], c: VcsContainmentOptions): ReturnType<typeof git> {
-  const nothing = await git(cwd, ['hash-object', '-t', 'tree', '/dev/null'], c);
-  if (!nothing.ok) return nothing;
-  const tmpDir = createTempCheckpointIndexDir(cwd);
-  try {
-    const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
-    const { gitDir } = discoverRepoLayout(cwd);
-    if (gitDir && existsSync(join(gitDir, 'index'))) copyFileSync(join(gitDir, 'index'), join(tmpDir, 'index'));
-    await git(cwd, ['add', '--intent-to-add', '--ignore-errors', '--', '.'], indexOpts);
-    return await git(cwd, [...DIFF_ARGS, nothing.stdout.trim(), ...pathArgs], { ...indexOpts, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
-  } finally {
-    removeTreeSync(tmpDir);
-  }
-}
-
-/** The changes in `cwd`, with paths from there. Changes elsewhere in the repository are not part of it. */
+/** The changes in `cwd`, or of one file there, with paths from there. Changes elsewhere in the repository are not part of it. */
 export async function getGitDiff(
   cwd: string,
-  filePath?: string,
+  file?: string | ChangedPath,
   mode: 'head' | 'unstaged' | 'staged' = 'head',
   refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined } & VcsContainmentOptions,
-): Promise<string> {
+): Promise<GitChanges> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const args: string[] = [...DIFF_ARGS];
+  const compared: string[] = [];
   if (refs?.baseRef && refs?.targetRef) {
     const base = assertSafeGitRef(refs.baseRef, 'baseRef');
     const target = assertSafeGitRef(refs.targetRef, 'targetRef');
-    args.push(`${base}...${target}`);
+    compared.push(`${base}...${target}`);
   } else if (refs?.targetRef) {
     assertSafeGitRef(refs.targetRef, 'targetRef');
     throw new Error('git diff requires baseRef when targetRef is specified');
   } else if (refs?.baseRef) {
-    args.push(assertSafeGitRef(refs.baseRef, 'baseRef'));
+    compared.push(assertSafeGitRef(refs.baseRef, 'baseRef'));
   } else {
-    args.push(...DIFF_MODE_ARGS[mode]);
+    compared.push(...DIFF_MODE_ARGS[mode]);
   }
-  const pathArgs = filePath !== undefined && filePath !== ''
-    ? ['--', assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true)]
-    : [];
   const c = pickContainment(refs);
-  let res = await git(safeCwd, [...args, ...pathArgs], { ...c, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
-  if (!res.ok && mode === 'head' && !refs?.baseRef && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok) {
-    res = await diffBeforeFirstCommit(safeCwd, pathArgs, c);
+  try {
+    return await readChanges(safeCwd, [...compared, ...wherePaths(safeCwd, file)], c);
+  } catch (err) {
+    // Before the first commit there is nothing to compare with, and every file is new.
+    if (mode !== 'head' || refs?.baseRef || (await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok) throw err;
+    return getGitChanges(safeCwd, mode, file, c);
   }
-  if (!res.ok) {
-    throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
-  }
-  return res.truncated ? `${res.stdout}\n... [git diff truncated at ${DIFF_MAX_OUTPUT_BYTES} bytes]\n` : res.stdout;
 }
 
 export async function listWorktrees(cwd: string, containment?: VcsContainmentOptions): Promise<GitWorktreeInfo[]> {
@@ -1260,14 +1269,6 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
     const { worktreeRoot, commonDir } = discoverRepoLayout(safeCwd);
     return folderOfGitFolder(path) ?? (commonDir === undefined ? worktreeRoot : undefined) ?? path;
   };
-  const res = await git(safeCwd, ['worktree', 'list', '--porcelain', '-z'], {
-    ...pickContainment(containment),
-    maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
-  });
-  if (res.truncated) {
-    throw new Error('Failed to list git worktrees: output exceeded limit and was truncated');
-  }
-  if (!res.ok) return [];
   const entries: GitWorktreeInfo[] = [];
   let current: { path?: string; head?: string; branch?: string; locked?: boolean; lockReason?: string } = {};
   const flush = (): void => {
@@ -1290,19 +1291,17 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
     }
     current = {};
   };
-  for (const record of res.stdout.split('\0')) {
-    if (record.length === 0) {
-      flush();
-      continue;
-    }
-    if (record.startsWith('worktree ')) current.path = record.slice('worktree '.length);
+  await listGit(safeCwd, ['worktree', 'list', '--porcelain', '-z'], pickContainment(containment), (entry) => {
+    const record = nameText(entry);
+    if (record.length === 0) flush();
+    else if (record.startsWith('worktree ')) current.path = record.slice('worktree '.length);
     else if (record.startsWith('HEAD ')) current.head = record.slice('HEAD '.length);
     else if (record.startsWith('branch ')) current.branch = record.slice('branch '.length).replace(/^refs\/heads\//, '');
     else if (record === 'locked' || record.startsWith('locked ')) {
       current.locked = true;
       current.lockReason = record.slice('locked '.length).trim();
     }
-  }
+  });
   flush();
   return entries;
 }
@@ -1475,33 +1474,9 @@ export async function removeWorktree(
   }
 }
 
-function truncateUtf8ToByteBudget(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) {
-    return { text, truncated: false };
-  }
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  if (end > 0) {
-    const lead = buf[end - 1]!;
-    const expectedLen =
-      (lead & 0x80) === 0 ? 1
-      : (lead & 0xe0) === 0xc0 ? 2
-      : (lead & 0xf0) === 0xe0 ? 3
-      : (lead & 0xf8) === 0xf0 ? 4
-      : 1;
-    if (end - 1 + expectedLen > maxBytes) {
-      end -= 1;
-    }
-  }
-  return { text: buf.subarray(0, end).toString('utf8'), truncated: true };
-}
-
 /**
- * Compute a bounded diff summary and unified diff for a worktree relative to its merge-base
- * with `repoRoot`, including tracked changes and an untracked-file summary.
+ * The changes of a worktree since its branch left that of `repoRoot`, and the names of its new files. The summary and
+ * the diff have a size that can be stored and judged. Both say what is not in them; `changedFiles` has every file.
  */
 export async function diffWorktree(
   repoRoot: string,
@@ -1533,52 +1508,29 @@ export async function diffWorktree(
 
   // Of a submodule, the diff shows that it is at another commit. That is all a merge takes along.
   const diff = ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short'];
-  const [statRes, diffRes, namesRes, untrackedRes] = await Promise.all([
-    git(safeWorktreePath, [...diff, '--stat', baseRef], c),
-    git(safeWorktreePath, [...diff, '--src-prefix=a/', '--dst-prefix=b/', baseRef], { ...c, maxOutputBytes: maxDiffBytes + 1 }),
-    git(safeWorktreePath, [...diff, '--name-only', '-z', baseRef], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+  const [stat, changes, tracked, untracked] = await Promise.all([
+    // The last line counts all of them, also those that are not listed.
+    readGit(safeWorktreePath, [...diff, '--stat', `--stat-count=${FILES_IN_SUMMARY}`, baseRef], c),
+    readDiffWithin(safeWorktreePath, [...diff, '--src-prefix=a/', '--dst-prefix=b/', baseRef], c, maxDiffBytes),
+    listAllGit(safeWorktreePath, [...diff, '--name-only', '-z', baseRef], c),
+    listAllGit(safeWorktreePath, ['ls-files', '--others', '--exclude-standard', '-z'], c),
   ]);
 
-  if (!statRes.ok) {
-    throw new Error(`diffWorktree stat failed: ${statRes.stderr.trim() || statRes.stdout.trim()}`);
-  }
-  if (!diffRes.ok) {
-    throw new Error(`diffWorktree diff failed: ${diffRes.stderr.trim() || diffRes.stdout.trim()}`);
-  }
-  if (!namesRes.ok || namesRes.truncated) {
-    throw new Error(`diffWorktree name-only failed${namesRes.truncated ? ' (output truncated)' : ''}: ${namesRes.stderr.trim() || namesRes.stdout.trim()}`);
-  }
-  if (!untrackedRes.ok || untrackedRes.truncated) {
-    throw new Error(`diffWorktree untracked scan failed${untrackedRes.truncated ? ' (output truncated)' : ''}: ${untrackedRes.stderr.trim() || untrackedRes.stdout.trim()}`);
-  }
+  const untrackedFiles = untracked.map(nameText);
+  const listUntracked = (mark: string, count: number): string => untrackedFiles.length === 0 ? '' : [
+    `${mark}Untracked files (${untrackedFiles.length}):`,
+    ...untrackedFiles.slice(0, count).map((file) => `${mark}  ${file}`),
+    ...(untrackedFiles.length > count ? [`${mark}  … and ${(untrackedFiles.length - count).toLocaleString('en-US')} more`] : []),
+  ].join('\n');
 
-  const trackedFiles = namesRes.stdout.split('\0').filter(Boolean);
-  const untrackedFiles = untrackedRes.stdout.split('\0').filter(Boolean);
-  const changedFiles = [...new Set([...trackedFiles, ...untrackedFiles])];
-
-  let diffStat = statRes.stdout.trimEnd();
-  if (untrackedFiles.length > 0) {
-    const untrackedStatBlock = `Untracked files (${untrackedFiles.length}):\n${untrackedFiles.map((f) => `  ${f}`).join('\n')}`;
-    diffStat = diffStat ? `${diffStat}\n${untrackedStatBlock}` : untrackedStatBlock;
-  }
-
-  let rawUnified = diffRes.stdout;
-  if (!diffRes.truncated && untrackedFiles.length > 0) {
-    const untrackedDiffBlock = `# Untracked files (${untrackedFiles.length}):\n${untrackedFiles.map((f) => `#   ${f}`).join('\n')}\n`;
-    if (rawUnified) {
-      rawUnified = rawUnified.endsWith('\n') ? `${rawUnified}${untrackedDiffBlock}` : `${rawUnified}\n${untrackedDiffBlock}`;
-    } else {
-      rawUnified = untrackedDiffBlock;
-    }
-  }
-
-  const bounded = truncateUtf8ToByteBudget(rawUnified, maxDiffBytes);
+  const free = maxDiffBytes - Buffer.byteLength(changes.text);
+  const untrackedInDiff = [FILES_IN_SUMMARY, 10, 0].map((count) => listUntracked('# ', count))
+    .find((text) => Buffer.byteLength(text) < free) ?? '';
   return {
-    diffStat,
-    unifiedDiff: bounded.text,
-    changedFiles,
-    truncated: diffRes.truncated || bounded.truncated,
+    diffStat: [stat.toString('utf8').trimEnd(), listUntracked('', FILES_IN_SUMMARY)].filter(Boolean).join('\n'),
+    unifiedDiff: untrackedInDiff ? `${changes.text}${untrackedInDiff}\n` : changes.text,
+    changedFiles: [...new Set([...tracked.map(nameText), ...untrackedFiles])],
+    truncated: changes.isCut,
   };
 }
 
@@ -1600,10 +1552,9 @@ async function resolveFallbackCommitIdentityEnv(cwd: string, containment?: VcsCo
   return Object.keys(env).length > 0 ? env : undefined;
 }
 
-async function collectUnmergedConflictFiles(cwd: string, containment?: VcsContainmentOptions): Promise<readonly string[]> {
-  const res = await git(cwd, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '--diff-filter=U', '-z'], pickContainment(containment));
-  if (!res.ok) return [];
-  return [...new Set(res.stdout.split('\0').filter(Boolean))];
+async function collectUnmergedConflictFiles(cwd: string, c: VcsContainmentOptions): Promise<readonly string[]> {
+  const names = await listAllGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '--diff-filter=U', '-z'], c);
+  return [...new Set(names.map(nameText))];
 }
 
 async function removeSquashMsgIfPresent(cwd: string, containment?: VcsContainmentOptions): Promise<void> {
@@ -1615,29 +1566,28 @@ async function removeSquashMsgIfPresent(cwd: string, containment?: VcsContainmen
 
 async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasVerifiedClean: boolean, containment?: VcsContainmentOptions): Promise<void> {
   const c = pickContainment(containment);
+  // Where Git can't tell, there may be some
+  const hasConflicts = (): Promise<boolean> => collectUnmergedConflictFiles(cwd, c).then((files) => files.length > 0, () => true);
   await removeSquashMsgIfPresent(cwd, c);
   const mergeHeadRes = await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
   if (mergeHeadRes.ok) {
     const abortRes = await git(cwd, ['merge', '--abort'], c);
-    if (abortRes.ok) {
-      const remaining = await collectUnmergedConflictFiles(cwd, c);
-      if (remaining.length === 0) return;
-    }
+    if (abortRes.ok && !(await hasConflicts())) return;
   }
   // Never run destructive resets over a repository whose working tree/index was not verified clean before merge!
   if (!repoWasVerifiedClean) {
     return;
   }
-  const [headNowRes, unstagedClean, stagedClean, remainingBeforeReset] = await Promise.all([
+  const [headNowRes, unstagedClean, stagedClean, hadConflicts] = await Promise.all([
     git(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], c),
     git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--quiet'], c),
     git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c),
-    collectUnmergedConflictFiles(cwd, c),
+    hasConflicts(),
   ]);
   const stillHasMergeHeadBefore = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
   if (
     !stillHasMergeHeadBefore
-    && remainingBeforeReset.length === 0
+    && !hadConflicts
     && unstagedClean.ok
     && stagedClean.ok
     && headNowRes.ok
@@ -1647,8 +1597,7 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
   }
   const resetMergeRes = await git(cwd, ['reset', '--merge', headBefore], c);
   const stillHasMergeHead = (await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c)).ok;
-  const remaining = await collectUnmergedConflictFiles(cwd, c);
-  if (!resetMergeRes.ok || stillHasMergeHead || remaining.length > 0) {
+  if (!resetMergeRes.ok || stillHasMergeHead || await hasConflicts()) {
     await git(cwd, ['reset', '--hard', headBefore], c);
   }
   await removeSquashMsgIfPresent(cwd, c);
@@ -1715,20 +1664,16 @@ export async function mergeWorktreeBranch(
   if (existingMergeHead.ok) {
     return {
       ok: false,
-      conflictFiles: await collectUnmergedConflictFiles(safeRepoRoot, c),
+      conflictFiles: await collectUnmergedConflictFiles(safeRepoRoot, c).catch(() => []), // The error says enough
       error: 'Refused to merge into repository with an in-progress merge (MERGE_HEAD present).',
     };
   }
-  const dirtyStatusRes = await git(
-    safeRepoRoot,
-    ['-c', 'core.quotepath=false', 'status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'],
-    { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES },
-  );
-  if (!dirtyStatusRes.ok || dirtyStatusRes.truncated) {
+  const dirtyStatusRes = await git(safeRepoRoot, ['status', '--ignore-submodules=all', '--porcelain', '--untracked-files=no', '-z'], c);
+  if (!dirtyStatusRes.ok) {
     return {
       ok: false,
       conflictFiles: [],
-      error: `Failed to verify clean repository state before merge${dirtyStatusRes.truncated ? ' (status output truncated)' : ''}: ${dirtyStatusRes.stderr.trim() || dirtyStatusRes.stdout.trim()}`,
+      error: `Failed to verify clean repository state before merge: ${dirtyStatusRes.stderr.trim()}`,
     };
   }
   if (dirtyStatusRes.stdout.length > 0) {
@@ -1739,7 +1684,13 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${safeBranch}^{commit}`], c);
+  // By its short name, Git would take a tag that is named the same.
+  let toMerge = `refs/heads/${safeBranch}`;
+  let branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
+  if (!branchCheckRes.ok) {
+    toMerge = safeBranch;
+    branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
+  }
   if (!branchCheckRes.ok) {
     return {
       ok: false,
@@ -1748,37 +1699,36 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const currentBranchRes = await git(safeRepoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
-  const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim() : '';
-  const branchMergeOptOverride: string[] =
-    currentBranch.length > 0 && !/[=\0\r\n]/.test(currentBranch)
-      ? ['-c', `branch.${currentBranch}.mergeOptions=`]
-      : [];
+  const currentBranch = await readBranch(safeRepoRoot, c);
+  const branchMergeOptOverride: string[] = currentBranch && !currentBranch.includes('=') ? ['-c', `branch.${currentBranch}.mergeOptions=`] : [];
 
   const identityEnv = await resolveFallbackCommitIdentityEnv(safeRepoRoot, c);
   const execOpts: GitExecOptions = { ...c, ...(identityEnv ? { env: identityEnv } : {}) };
   const cleanup = await prepareMergeCleanup(safeRepoRoot, headBefore, c);
+  /** Undoes a merge that Git gave up. */
+  const giveUp = async (error: string): Promise<MergeWorktreeBranchResult> => {
+    const conflicts = await collectUnmergedConflictFiles(safeRepoRoot, c)
+      .catch((err: unknown) => `The files in conflict could not be listed: ${err instanceof Error ? err.message : String(err)}`);
+    await cleanup();
+    return typeof conflicts === 'string'
+      ? { ok: false, conflictFiles: [], error: `${error}\n${conflicts}` }
+      : { ok: false, conflictFiles: conflicts, error };
+  };
 
   if (strategy === 'ff-only') {
-    const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', safeBranch], execOpts);
+    const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', toMerge], execOpts);
     if (res.ok) {
       const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
       return { ok: true, mergedCommit: headAfter.stdout.trim() };
     }
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
-    await cleanup();
-    return {
-      ok: false,
-      conflictFiles,
-      error: (res.stderr || res.stdout).trim() || `Fast-forward merge of "${safeBranch}" failed`,
-    };
+    return giveUp((res.stderr || res.stdout).trim() || `Fast-forward merge of "${safeBranch}" failed`);
   }
 
   if (strategy === 'merge') {
     const customMsg = opts?.commitMessage?.trim();
     const mergeArgs = customMsg
-      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, safeBranch]
-      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', safeBranch];
+      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, toMerge]
+      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', toMerge];
     const res = await git(safeRepoRoot, mergeArgs, execOpts);
     if (res.ok) {
       const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
@@ -1793,26 +1743,12 @@ export async function mergeWorktreeBranch(
       const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
       return { ok: true, mergedCommit: headAfter.stdout.trim() };
     }
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
-    await cleanup();
-    return {
-      ok: false,
-      conflictFiles,
-      error: (res.stderr || res.stdout).trim() || `Merge of "${safeBranch}" failed`,
-    };
+    return giveUp((res.stderr || res.stdout).trim() || `Merge of "${safeBranch}" failed`);
   }
 
   // strategy === 'squash'
-  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', safeBranch], execOpts);
-  if (!squashRes.ok) {
-    const conflictFiles = await collectUnmergedConflictFiles(safeRepoRoot, c);
-    await cleanup();
-    return {
-      ok: false,
-      conflictFiles,
-      error: (squashRes.stderr || squashRes.stdout).trim() || `Squash merge of "${safeBranch}" failed`,
-    };
-  }
+  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', toMerge], execOpts);
+  if (!squashRes.ok) return giveUp((squashRes.stderr || squashRes.stdout).trim() || `Squash merge of "${safeBranch}" failed`);
 
   const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c);
   if (stagedQuiet.ok) {
@@ -1898,61 +1834,27 @@ function normalizeWorktreePathForComparison(rawPath: string): string {
 }
 
 const WORKTREE_ACTIVITY_SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'dist-types', 'target']);
-const WORKTREE_ACTIVITY_MAX_DEPTH = 6;
-const WORKTREE_ACTIVITY_MAX_ENTRIES = 2_000;
 
-function getManagedWorktreeActivityMs(worktreePath: string, expectedCommonGitDir?: string): number {
-  let latestMs = 0;
-  const recordMtime = (p: string): void => {
-    try {
-      const st = lstatSync(p);
-      if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
-    } catch {
-      // ignore missing path
-    }
-  };
-
-  recordMtime(worktreePath);
+/** Whether anything in a worktree has changed after `sinceMs`, however many files it has. */
+async function hasWorktreeChangedSince(worktreePath: string, sinceMs: number, expectedCommonGitDir?: string): Promise<boolean> {
   const adminDir = worktreeAdminDir(worktreePath, expectedCommonGitDir);
-  if (adminDir) {
-    recordMtime(adminDir);
-    recordMtime(join(adminDir, PRODUCT_WORKTREE_MARKER_FILE));
-    recordMtime(join(adminDir, 'index'));
-    recordMtime(join(adminDir, 'HEAD'));
-    recordMtime(join(adminDir, 'ORIG_HEAD'));
-    recordMtime(join(adminDir, 'FETCH_HEAD'));
-    recordMtime(join(adminDir, 'logs', 'HEAD'));
-  }
-
-  // Bounded walk of worktree files/subdirectories so edits inside nested dirs prevent premature pruning.
-  let visited = 0;
-  const walk = (dir: string, depth: number): void => {
-    if (depth > WORKTREE_ACTIVITY_MAX_DEPTH || visited >= WORKTREE_ACTIVITY_MAX_ENTRIES) return;
-    let names: string[];
+  const inGit = adminDir === null ? [] : ['', PRODUCT_WORKTREE_MARKER_FILE, 'index', 'HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'logs/HEAD'];
+  if (inGit.some((name) => (look(join(adminDir!, name))?.mtimeMs ?? 0) > sinceMs)) return true;
+  const pace = new Pace();
+  const paths = [worktreePath];
+  for (let path = paths.pop(); path !== undefined; path = paths.pop()) {
+    if (pace.isDue()) await pace.rest();
+    const found = look(path);
+    if (!found) continue;
+    if (found.mtimeMs > sinceMs) return true;
+    if (!found.isDirectory()) continue;
     try {
-      names = readdirSync(dir);
+      for (const name of readdirSync(path)) if (!WORKTREE_ACTIVITY_SKIP_DIRS.has(name)) paths.push(join(path, name));
     } catch {
-      return;
+      // What can't be opened did not change
     }
-    for (const name of names) {
-      if (visited >= WORKTREE_ACTIVITY_MAX_ENTRIES) return;
-      if (WORKTREE_ACTIVITY_SKIP_DIRS.has(name)) continue;
-      visited += 1;
-      const full = join(dir, name);
-      let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(full);
-      } catch {
-        continue;
-      }
-      if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
-      if (!st.isSymbolicLink() && st.isDirectory()) {
-        walk(full, depth + 1);
-      }
-    }
-  };
-  walk(worktreePath, 0);
-  return latestMs;
+  }
+  return false;
 }
 
 /**
@@ -2022,9 +1924,9 @@ export async function pruneOrphanManagedWorktrees(
       continue;
     }
 
-    if (minAgeMs > 0) {
-      const activityMs = getManagedWorktreeActivityMs(wtPath, expectedCommonGitDir);
-      if (activityMs > 0 && nowMs - activityMs < minAgeMs) { skippedTooNewPaths.push(wtPath); continue; }
+    if (minAgeMs > 0 && await hasWorktreeChangedSince(wtPath, nowMs - minAgeMs, expectedCommonGitDir)) {
+      skippedTooNewPaths.push(wtPath);
+      continue;
     }
 
     // Fail-closed safety guard: NEVER delete ANY worktree with uncommitted/untracked changes
@@ -2431,8 +2333,7 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
     await must(['read-tree', 'HEAD'], indexOpts);
     await must(['rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', '--', '.'], indexOpts);
   }
-  const anyStaged = await must(['ls-files', '--cached', '-z', '--', '.'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
-  if (anyStaged) {
+  if (await must(['ls-files', '--cached', '-z', '--', '.'], c)) {
     const tree = await must(['write-tree', `--prefix=${folder}`], c);
     await must(['read-tree', `--prefix=${folder}`, tree], indexOpts);
   }
@@ -2806,25 +2707,24 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.diff',
         riskClass: 'read',
-        description: 'Return unified git diff (head, unstaged, staged, or baseRef...targetRef)',
+        description: 'Return unified git diff (head, unstaged, staged, or baseRef...targetRef). When it is too long and cut, `counts` has every file; ask for one alone with filePath',
         inputSchema: z.object({
           cwd: z.string().min(1),
           filePath: z.string().optional(),
+          /** With filePath, where a renamed file was before. */
+          oldPath: z.string().min(1).optional(),
           mode: z.enum(['head', 'unstaged', 'staged']).optional(),
           baseRef: z.string().min(1).optional(),
           targetRef: z.string().min(1).optional(),
-          /** Also the contents of new files that Git was not told of, and the number of lines of every file when the text is cut. */
+          /** Also the contents of new files that Git was not told of. */
           newFiles: z.boolean().optional(),
         }),
-        handler: async (input) => (input.newFiles && !input.baseRef && !input.targetRef
-          ? getGitChanges(input.cwd, input.mode ?? 'head', input.filePath, containment)
-          : {
-              diff: await getGitDiff(input.cwd, input.filePath, input.mode, {
-                ...containment,
-                baseRef: input.baseRef,
-                targetRef: input.targetRef,
-              }),
-            }),
+        handler: async (input) => {
+          const file = input.filePath ? { path: input.filePath, oldPath: input.oldPath } : undefined;
+          return input.newFiles && !input.baseRef && !input.targetRef
+            ? getGitChanges(input.cwd, input.mode ?? 'head', file, containment)
+            : getGitDiff(input.cwd, file, input.mode, { ...containment, baseRef: input.baseRef, targetRef: input.targetRef });
+        },
       });
       ctx.registerRpc({
         method: 'git.worktree.list',

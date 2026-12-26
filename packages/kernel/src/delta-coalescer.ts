@@ -332,6 +332,11 @@ export class StreamingDeltaCoalescer {
     return { keys, entries };
   }
 
+  /** What of a reply, or of its thinking, is not stored yet. */
+  waiting(sessionId: string, turnId: string, assistantMessageId: string, kind: StreamingDeltaKind): string {
+    return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, kind))?.delta ?? '';
+  }
+
   /** What a very long reply has more than is stored of it, when that is only text. */
   unstoredText(sessionId: string, turnId: string, assistantMessageId: string): string | undefined {
     if (!this.longFlushTimers.has(sessionId)) return undefined;

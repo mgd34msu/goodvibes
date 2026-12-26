@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { firstChars, unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
-import { redactExportText } from '@goodvibes/redaction';
+import { redactExportText, TextCleaner, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
   createSessionScopeLookup,
   isGuestPrincipal,
   isRelayedHttpRequest,
+  isRestrictedDevicePrincipal,
   isUserPrincipal,
   linkSessionLimit,
   relayStepUpVerifiedStorage,
@@ -342,14 +343,20 @@ export class ExternalProtocolsHandler {
     this.runsById.clear();
   }
 
-  private redactForExternal(text: string, principal: AuthPrincipal): string {
-    const ctx = getPrincipalRedactionContext(
+  /** What a program may not see in a reply. One with all rights gets it as it was written, as the apps do. */
+  private hiddenFrom(principal: AuthPrincipal): ExportRedactionContext | undefined {
+    if (!isRestrictedDevicePrincipal(principal)) return undefined;
+    return getPrincipalRedactionContext(
       principal,
       buildDefaultExportRedactionContext({
         profileValues: this.daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
       }),
     );
-    return redactExportText(text, ctx);
+  }
+
+  private textFor(principal: AuthPrincipal, text: string): string {
+    const hidden = this.hiddenFrom(principal);
+    return hidden ? redactExportText(text, hidden) : text;
   }
 
   private canStartTurns(principal: AuthPrincipal): boolean {
@@ -720,7 +727,7 @@ export class ExternalProtocolsHandler {
   }): Response {
     const { req, httpCtx, helpers, liveAuth, authorizePrincipal, partOf, refusalOf, run } = input;
     const encoder = new TextEncoder();
-    const dataLine = (payload: Record<string, unknown>): Uint8Array => encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+    const dataLine = (payload: Record<string, unknown>): string => `data: ${JSON.stringify(payload)}\n\n`;
     /** Whether the program reads and gets what comes next at once. */
     let isReading = false;
     let handOver: () => void = () => {};
@@ -761,7 +768,7 @@ export class ExternalProtocolsHandler {
             const why = this.daemon.live.daemonStopped
               ? STOPPED_WITH_SERVICE
               : 'What this program signed in with no longer works, or no longer reaches this session.';
-            close(dataLine(refusalOf(why)));
+            close(encoder.encode(dataLine(refusalOf(why))));
             streamAbort.abort();
           };
 
@@ -775,9 +782,18 @@ export class ExternalProtocolsHandler {
             authorizePrincipal,
           });
 
-          const lineFor = (next: NonNullable<ReturnType<typeof unread.take>>, principal: AuthPrincipal): Uint8Array | undefined => {
-            if ('line' in next) return typeof next.line === 'string' ? encoder.encode(next.line) : dataLine(next.line(principal));
-            const text = this.redactForExternal(next.text, principal);
+          /** Set for a program that may not see everything: what is hidden may be cut in two by the parts the reply goes out in. */
+          let cleaner: TextCleaner | undefined;
+          const lineFor = (next: NonNullable<ReturnType<typeof unread.take>>, principal: AuthPrincipal): string | undefined => {
+            const hidden = this.hiddenFrom(principal);
+            if ('line' in next) {
+              if (typeof next.line === 'string') return next.line;
+              // The text goes on no further.
+              const rest = cleaner?.rest(hidden ?? {});
+              return `${rest ? dataLine(partOf(rest)) : ''}${dataLine(next.line(principal))}`;
+            }
+            if (hidden) cleaner ??= new TextCleaner();
+            const text = cleaner ? cleaner.next(next.text, hidden ?? {}) : next.text;
             return text ? dataLine(partOf(text)) : undefined;
           };
 
@@ -785,8 +801,9 @@ export class ExternalProtocolsHandler {
             const principal = revalidate();
             while (principal && isReading && !unread.isEmpty && portions.hasRoom()) {
               const next = unread.take();
-              const line = next && lineFor(next, principal);
-              if (!line) continue;
+              const text = next && lineFor(next, principal);
+              if (!text) continue;
+              const line = encoder.encode(text);
               isReading = false;
               portions.give(line.byteLength);
               try {
@@ -989,13 +1006,13 @@ export class ExternalProtocolsHandler {
 
   /** Why a reply did not finish, in words for whoever asked for it. */
   private failureText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
-    return this.redactForExternal(outcome.error ?? (outcome.status === 'canceled' ? 'The reply was stopped.' : 'The reply failed.'), principal);
+    return this.textFor(principal, outcome.error ?? (outcome.status === 'canceled' ? 'The reply was stopped.' : 'The reply failed.'));
   }
 
   /** What a task has to say: its reply, or why there is none. */
   private taskText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
-    if (outcome.status === 'completed') return this.redactForExternal(outcome.content, principal);
-    return [this.redactForExternal(outcome.content, principal), this.failureText(outcome, principal)].filter(Boolean).join('\n\n');
+    const text = this.textFor(principal, outcome.content);
+    return outcome.status === 'completed' ? text : [text, this.failureText(outcome, principal)].filter(Boolean).join('\n\n');
   }
 
   private chatError(outcome: TurnCompletionOutcome, principal: AuthPrincipal): Record<string, string | null> {
@@ -1141,7 +1158,7 @@ export class ExternalProtocolsHandler {
         ),
       );
     }
-    const safeContent = this.redactForExternal(outcome.content, activePrincipal);
+    const safeContent = this.textFor(activePrincipal, outcome.content);
     return helpers.withCors(
       Response.json(
         {
@@ -1299,8 +1316,8 @@ export class ExternalProtocolsHandler {
         return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: caller lacks scope for run session' }, { status: 403 }));
       }
       const activeSusp = this.daemon.sink.getActiveSuspension(run.sessionId);
-      const safeOutput = run.output !== undefined ? this.redactForExternal(run.output, auth.principal) : undefined;
-      const safeError = run.error !== undefined ? this.redactForExternal(run.error, auth.principal) : undefined;
+      const safeOutput = run.output !== undefined ? this.textFor(auth.principal, run.output) : undefined;
+      const safeError = run.error !== undefined ? this.textFor(auth.principal, run.error) : undefined;
       return helpers.withCors(
         Response.json(
           {

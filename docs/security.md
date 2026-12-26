@@ -37,7 +37,7 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Logs are cleaned**: The service's log output, telemetry and traces, and support bundles have passwords, keys, tokens and payment card numbers replaced by `[REDACTED]`.
 - **Deterministic tiers**:
   - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal text to `[REDACTED]`.
-  - `export`: Takes out the home folder, the user name and the owner profile (used for exported sessions and shared links). Passwords stay readable, so treat an export as you treat the session itself.
+  - `export`: Takes out the home folder, the user name and the owner profile (used for exported sessions, shared links, and every device or sign-in without full rights, also while a reply is still being written; you and what has full rights get it as it was written, a program that uses `/v1`, `/v1/runs` or A2A too). Passwords stay readable, so treat an export as you treat the session itself.
   - `log`: `local` + `export` (used for traces and `support-bundle`).
   - `telemetry`: Metadata and counters only (withholds free-text content).
 - **GoodVibes' own keys**: Error texts of services GoodVibes calls with a stored key never show that key, and the vault never hands a stored value to the agent.

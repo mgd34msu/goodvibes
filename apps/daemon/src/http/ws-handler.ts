@@ -12,6 +12,7 @@ import { describeStepUpRefusal } from '../opt-in-ports.ts';
 import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
 import {
   authorizePrincipalSessionScope,
+  getPrincipalRedactionContext,
   isOwnerPrincipal,
   isPeerPrincipal,
   isRestrictedDevicePrincipal,
@@ -34,6 +35,7 @@ import {
   type SessionScopeLookup,
   type WsData,
 } from '../auth-principals.ts';
+import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import {
   createPreviewTunnelSession,
@@ -389,13 +391,14 @@ export function createBunWebsocketHandler(
           return false;
         }
       };
+      const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
       ws.data.handlers = live.hub!.attach({
         send: (frame) => {
           const liveWsPrincipal = revalidateWsPrincipal();
           if (!liveWsPrincipal) {
             return false;
           }
-          let outFrame: unknown = frame;
+          let outFrames: readonly unknown[] = [frame];
           if (frame.kind === 'event') {
             if (!isOwnerPrincipal(liveWsPrincipal) || isSessionScopedPrincipal(liveWsPrincipal)) {
               const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
@@ -408,21 +411,22 @@ export function createBunWebsocketHandler(
               if (!sanitizedEnv) {
                 return true;
               }
-              outFrame = sanitizedEnv === frame.envelope
-                ? frame
-                : { ...frame, envelope: sanitizedEnv };
+              const envelopes = isRestrictedDevicePrincipal(liveWsPrincipal)
+                ? cleanedReplies.inPlaceOf(frame.envelope, sanitizedEnv, getPrincipalRedactionContext(liveWsPrincipal))
+                : [sanitizedEnv];
+              outFrames = envelopes.map((envelope) => ({ ...frame, envelope }));
             }
           } else if (frame.kind === 'snapshot') {
-            outFrame = {
+            outFrames = [{
               ...frame,
               protocolVersion: PROTOCOL_VERSION,
               minClientProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
-            };
+            }];
           }
-          const payload = JSON.stringify(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame);
-          if (payload.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return WS_FRAME_TOO_LARGE;
-          outbox.send(payload);
+          const payloads = outFrames.map((outFrame) => JSON.stringify(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
+          if (payloads.some(({ length }) => length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS)) return WS_FRAME_TOO_LARGE;
+          for (const payload of payloads) outbox.send(payload);
           return true;
         },
         ...(isOwnerPrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true

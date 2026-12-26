@@ -28,6 +28,7 @@ import {
 } from '@goodvibes/tools-core';
 import {
   authorizePrincipalSessionScope,
+  getPrincipalRedactionContext,
   isPeerPrincipal,
   isRelayedHttpRequest,
   isRestrictedDevicePrincipal,
@@ -51,6 +52,7 @@ import {
   type DeviceAuthKind,
   type WsData,
 } from '../auth-principals.ts';
+import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
@@ -711,6 +713,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               return false;
             }
           };
+          const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
           const sendEvent = (env: EventEnvelope): boolean => {
             const liveSsePrincipal = revalidateSsePrincipal();
             if (!liveSsePrincipal) return false;
@@ -724,13 +727,18 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               isRoomAllowedForSsePrincipal,
             );
             if (!sanitizedEnv) return false;
-            const { seq } = sanitizedEnv;
-            const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(sanitizedEnv, STREAM_FILES_CHARS) : sanitizedEnv);
-            if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
-              // It starts over behind the event, and loads the conversation it shows anew
-              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
-            } else {
-              enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+            const envelopes = isRestrictedDevicePrincipal(liveSsePrincipal)
+              ? cleanedReplies.inPlaceOf(env, sanitizedEnv, getPrincipalRedactionContext(liveSsePrincipal))
+              : [sanitizedEnv];
+            for (const envelope of envelopes) {
+              const { seq } = envelope;
+              const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
+              if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
+                // It starts over behind the event, and loads the conversation it shows anew
+                enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
+              } else {
+                enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+              }
             }
             return !closed;
           };

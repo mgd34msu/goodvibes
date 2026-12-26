@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactLogText, redactValue } from './index.ts';
+import { redactExportText, redactLocalText, redactLogText, redactValue, TextCleaner } from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1009,6 +1009,22 @@ describe('@goodvibes/redaction tiers', () => {
 
     const redRaw = redactExportText(rawLine, { homeDirectory: 'C:\\Users\\alice' });
     expect(redRaw).toBe('Error at C:\\Users\\[REDACTED]\\repo\\app.ts and C:/Users/[REDACTED]/repo/lib.ts');
+  });
+
+  test('a text that comes in pieces is cleaned like the whole one wherever it is cut, and only what may be hidden waits', () => {
+    const context = { homeDirectory: '/home/alice', userName: 'alice', profileValues: ['Alice Miller', 'alice@example.test', 'Ali'] };
+    const text = 'ls /home/alice/work /home/alice.old: Alice Miller, alice and Ali, not Alicia. \u{1F600} Write to alice@example.test';
+    const inPieces = (pieces: readonly string[]): string => {
+      const cleaner = new TextCleaner();
+      return pieces.map((piece) => cleaner.next(piece, context)).join('') + cleaner.rest(context);
+    };
+    const whole = redactExportText(text, context);
+    expect(inPieces(text.split(''))).toBe(whole);
+    for (let cut = 0; cut <= text.length; cut += 1) expect(inPieces([text.slice(0, cut), text.slice(cut)])).toBe(whole);
+
+    const cleaner = new TextCleaner();
+    expect(cleaner.next('This is in /home/ali', context)).toBe('This is in ');
+    expect(cleaner.next('en, which is not hidden', context)).toBe('/home/alien, which is not hidden');
   });
 
   test('redactLocalText never falsely flags canonical git SHA-1/SHA-256 hex digests as payment cards', () => {

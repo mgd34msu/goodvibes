@@ -49,11 +49,9 @@ import {
   tryDecodeMcpRoutingHeaderValue,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { CALL_TOO_LARGE, MAX_RPC_CALL_BYTES, unrefTimer } from '@goodvibes/contracts';
 
-export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
-export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
-export const MAX_HTTP_MCP_BATCH_SIZE = 64;
+const MAX_HTTP_MCP_BATCH_SIZE = 64;
 
 const idText = (id: unknown): string => (isLongNumber(id) ? id.rawJSON : String(id));
 
@@ -674,7 +672,7 @@ export class McpStdioServer {
 
   constructor(private readonly options: McpStdioServerOptions) {
     this.core = new OperatorMcpServer(options);
-    this.maxLineChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+    this.maxLineChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   }
 
   async handleLine(rawLine: string): Promise<void> {
@@ -683,7 +681,7 @@ export class McpStdioServer {
         JSON.stringify({
           jsonrpc: '2.0',
           id: null,
-          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Line exceeds ${this.maxLineChars} character limit` },
+          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
         }),
       );
       return;
@@ -714,7 +712,7 @@ export async function serveOperatorMcp(
   options: McpStdioServerOptions,
 ): Promise<void> {
   const server = new McpStdioServer(options);
-  const maxChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+  const maxChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const reader = input.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -760,7 +758,7 @@ export async function serveOperatorMcp(
               JSON.stringify({
                 jsonrpc: '2.0',
                 id: null,
-                error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Line exceeds ${maxChars} character limit` },
+                error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
               }),
             );
             buf = '';
@@ -953,7 +951,7 @@ export interface UniversalHttpMcpHandler {
  */
 export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions): UniversalHttpMcpHandler {
   const core = new OperatorMcpServer(options);
-  const maxBodyBytes = options.maxBodyBytes ?? MAX_HTTP_MCP_BODY_BYTES;
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_RPC_CALL_BYTES;
   const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
   const maxSessions = options.maxSessions ?? 256;
   const maxStreams = options.maxStreams ?? 256;
@@ -1279,7 +1277,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       session.lastActiveAt = nowFn();
       const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
       if (bodyResult.status === 'aborted') return new Response('Client Closed Request', { status: 499 });
-      if (bodyResult.status === 'too-large') return new Response('Payload Too Large', { status: 413 });
+      if (bodyResult.status === 'too-large') return new Response(CALL_TOO_LARGE, { status: 413 });
       if (bodyResult.status === 'error') {
         return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
       }
@@ -1468,7 +1466,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       return new Response('Client Closed Request', { status: 499 });
     }
     if (bodyResult.status === 'too-large') {
-      return new Response('Payload Too Large', { status: 413 });
+      return new Response(CALL_TOO_LARGE, { status: 413 });
     }
     if (bodyResult.status === 'error') {
       return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });

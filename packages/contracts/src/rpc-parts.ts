@@ -15,6 +15,9 @@ export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
 /** What one call may hold, whichever way it comes. */
 export const MAX_RPC_CALL_BYTES = 32 * 1024 * 1024;
 
+/** What a program is told whose call is larger. */
+export const CALL_TOO_LARGE = `The call is too large: more than ${MAX_RPC_CALL_BYTES / 1024 / 1024} MB.`;
+
 export const MAX_RPC_PARTS = 4096;
 
 /** How long a call waits for its connection to come back, and so how long its parts and its answer are kept. */

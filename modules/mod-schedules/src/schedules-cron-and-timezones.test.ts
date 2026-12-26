@@ -493,6 +493,14 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     const chathamSpring45 = computeNextCronRun('45 3 * * *', chathamSpringFrom, 'Pacific/Chatham');
     expect(new Date(chathamSpring45).toISOString()).toBe('2026-09-26T14:00:00.000Z');
 
+    //    02:50 is skipped, so it comes right after the change, and the next one on the next day. An hourly one goes on.
+    const chathamSkipped = computeNextCronRun('50 2 * * *', chathamSpringFrom, 'Pacific/Chatham');
+    expect(new Date(chathamSkipped).toISOString()).toBe('2026-09-26T14:00:00.000Z');
+    expect(new Date(computeNextCronRun('50 2 * * *', chathamSkipped, 'Pacific/Chatham')).toISOString()).toBe('2026-09-27T13:05:00.000Z');
+    expect(cronMatchesDate('50 2 * * *', new Date(chathamSkipped), 'Pacific/Chatham')).toBe(true);
+    expect(cronMatchesDate('50 2 * * *', new Date(chathamSkipped + 60_000), 'Pacific/Chatham')).toBe(false);
+    expect(new Date(computeNextCronRun('50 * * * *', chathamSpringFrom, 'Pacific/Chatham')).toISOString()).toBe('2026-09-26T14:05:00.000Z');
+
     // 3. Australia/Lord_Howe 30-minute DST fall-back on 2026-04-05: 02:00 LHDT (+11:00) -> 01:30 LHST (+10:30) at 2026-04-04T15:00:00.000Z
     //    Starting at 01:35 LHDT (2026-04-04T14:35:00.000Z), 01:30 LHST occurs 25 minutes later at 2026-04-04T15:00:00.000Z.
     const lordHoweFallFrom = Date.parse('2026-04-04T14:35:00.000Z');

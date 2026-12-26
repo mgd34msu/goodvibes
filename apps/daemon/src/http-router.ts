@@ -33,7 +33,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { heldForSlowClient, keptWhileRead } from './http/unsent.ts';
-import { pageAddress, pageHeaders, withSlashScript } from './http/web-page.ts';
+import { pageAddress, pageHeaders, withFirstScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
@@ -236,7 +236,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       return hostIsLoopback && (isDocNav || isOwnPageFetch(req.headers)) && await canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext);
     };
     const servePage = async (filePath: string): Promise<Response> => {
-      const page = withSlashScript(readFileSync(filePath, 'utf8'));
+      const page = withFirstScript(readFileSync(filePath, 'utf8'));
       const isSignedIn = await maySignInByItself();
       const html = isSignedIn ? injectLocalBootstrapMeta(page, state.localSessionBootstrapToken) : page;
       return new Response(req.method === 'HEAD' ? null : html, {

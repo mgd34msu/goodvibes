@@ -226,8 +226,8 @@ describe('#2: Gate ALL 3 unguarded yolo permission-mode entry points behind Conf
     const handled = await executeAppSlashCommand('/mode yolo', {
       client: fakeClient,
       ensureSession: async () => undefined,
-      setActiveSessionId: noop,
       handleNewChat: async () => {},
+      forkSession: async () => {},
       navigate: noop,
       openInspector: noop,
       openSettingsTab: noop,

@@ -2,9 +2,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { createInitialClientState, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import type { ApprovalRecord, SessionRecord } from '@goodvibes/contracts';
-import { executeAppSlashCommand } from '../app/commands-and-palette.ts';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   evaluateApprovalHotkey,
@@ -432,35 +431,6 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(overlaysCss).toContain('z-index: 1200;');
     expect(shellCss).toContain('z-index: 50;');
     expect(mobileCss).not.toContain('.gv-settings-nav-footer { display: none; }');
-  });
-
-  test('/fork slash command marks forked session as freshlyCreated to prevent snap-back race', async () => {
-    const selected: Array<{ id: string; freshlyCreated?: boolean | undefined }> = [];
-    const client: Pick<GoodVibesClient, 'call'> = {
-      async call<T>(method: string): Promise<T> {
-        if (method === 'session.fork') {
-          return mkSession('sess_forked_1', 'Forked Chat') as unknown as T;
-        }
-        throw new Error(`Unexpected RPC ${method}`);
-      },
-    };
-    const handled = await executeAppSlashCommand('/fork', {
-      client,
-      activeSessionId: 'sess_orig',
-      ensureSession: async () => 'sess_orig',
-      setActiveSessionId: (id, opts) => {
-        selected.push({ id, freshlyCreated: opts?.freshlyCreated });
-      },
-      handleNewChat: async () => {},
-      navigate: () => {},
-      openInspector: () => {},
-      openSettingsTab: () => {},
-      requestAutonomyChange: () => {},
-      requestPermissionModeChange: () => {},
-      notify: () => {},
-    });
-    expect(handled).toBe(true);
-    expect(selected).toEqual([{ id: 'sess_forked_1', freshlyCreated: true }]);
   });
 
   test('InspectorPanels snapshots cwd for Git confirmations, gates destructive actions, guards mutations, and keeps steer text on error', () => {

@@ -675,6 +675,10 @@ export function App() {
     return undefined;
   }, [theme, density, reducedMotion]);
 
+  /** The page and the chat that are open now, for what asks after a wait. */
+  const placeRef = useRef({ destination, activeSessionId });
+  placeRef.current = { destination, activeSessionId };
+
   // Sync destination with URL hash using pushState so browser Back/Forward works
   const navigate = useCallback((dest: Destination) => {
     setDestination(dest);
@@ -1120,14 +1124,29 @@ export function App() {
     putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
   };
 
+  /**
+   * Opens a chat that the service has made, asked for when the page was at `askedAt`. Who has opened another chat since then
+   * stays there. On another page the new one is only chosen. False when it isn't in front of the person.
+   */
+  const openMadeChat = useCallback((id: string, askedAt: { readonly destination: Destination; readonly activeSessionId: string | undefined }): boolean => {
+    const now = placeRef.current;
+    if (now.activeSessionId !== askedAt.activeSessionId && now.activeSessionId !== id) return false;
+    recentlyCreatedSessionRef.current = { id, hostEpoch: hostEpochRef.current };
+    setActiveSessionId(id);
+    if (now.destination !== askedAt.destination) return false;
+    navigate('chat');
+    return true;
+  }, [navigate]);
+
   const handleNewChat = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
     const reqEpoch = hostEpochRef.current;
+    const askedAt = placeRef.current;
     try {
       let projectId = activeProject?.id;
       if (!projectId) {
-        const p = await callWithStepUp<{ id: string }>('project.upsert', { name: 'Workspace', path: '.' });
+        const p = await callWithStepUp<{ id: string }>('project.upsert', { name: 'Workspace', path: '.' }, { idempotencyKey: newIdempotencyKey() });
         if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
         projectId = p.id;
       }
@@ -1135,16 +1154,26 @@ export function App() {
         projectId,
         title: 'New chat',
         driverId: defaultDriver,
-      });
+      }, { idempotencyKey: newIdempotencyKey() });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
-      recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
       setFreshSessionId(created.id);
-      setActiveSessionId(created.id);
-      navigate('chat');
+      openMadeChat(created.id, askedAt);
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     }
-  }, [activeProject?.id, callWithStepUp, navigate, notify, defaultDriver]);
+  }, [activeProject?.id, callWithStepUp, notify, defaultDriver, openMadeChat]);
+
+  const handleForkSession = useCallback(async (sessionId: string): Promise<void> => {
+    const reqEpoch = hostEpochRef.current;
+    const askedAt = placeRef.current;
+    try {
+      const forked = await callWithStepUp<SessionRecord>('session.fork', { sessionId }, { idempotencyKey: newIdempotencyKey() });
+      if (hostEpochRef.current !== reqEpoch) return;
+      notify(openMadeChat(forked.id, askedAt) ? 'Forked. You are in the new chat.' : 'Forked. The new chat is in the list.', 'success');
+    } catch (err) {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+    }
+  }, [callWithStepUp, notify, openMadeChat]);
 
   const handleAutonomyChange = useCallback(async (level: AutonomyLevel): Promise<void> => {
     const client = clientRef.current;
@@ -1205,8 +1234,8 @@ export function App() {
       activeSessionId,
       activeCwd,
       ensureSession,
-      setActiveSessionId: selectSession,
       handleNewChat,
+      forkSession: handleForkSession,
       navigate,
       openInspector,
       openSettingsTab,
@@ -1214,7 +1243,7 @@ export function App() {
       requestPermissionModeChange,
       notify,
     });
-  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, selectSession]);
+  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleForkSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange]);
 
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
@@ -1307,20 +1336,7 @@ export function App() {
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     activeSessionId,
-    forkCurrentSession: () => {
-      if (!activeSessionId) return;
-      const reqEpoch = hostEpochRef.current;
-      void callWithStepUp<SessionRecord>('session.fork', { sessionId: activeSessionId })
-        .then((f) => {
-          if (hostEpochRef.current !== reqEpoch) return;
-          recentlyCreatedSessionRef.current = { id: f.id, hostEpoch: reqEpoch };
-          setActiveSessionId(f.id);
-          notify('Forked. You are in the new chat.', 'success');
-        })
-        .catch((err) => {
-          if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-        });
-    },
+    forkCurrentSession: () => { if (activeSessionId) void handleForkSession(activeSessionId); },
     handleNewChat: () => void handleNewChat(),
     toggleInspector,
     openArtifacts: () => setArtifactsOpen(true),
@@ -1333,7 +1349,7 @@ export function App() {
     openSettingsTab,
     openShortcuts: () => setShortcutsOpen(true),
     notify,
-  }), [activeSessionId, callWithStepUp, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, toggleInspector]);
+  }), [activeSessionId, handleForkSession, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, toggleInspector]);
 
   const handleAddProject = useCallback(async (): Promise<void> => {
     if (!newProjectPath.trim() || !clientRef.current) return;
@@ -1378,24 +1394,6 @@ export function App() {
       setRenamingSessionId((prev) => (prev === sessionId ? null : prev));
     }
   }, [callWithStepUp, notify, renameText]);
-
-  const handleForkSession = useCallback(async (sessionId: string): Promise<void> => {
-    const reqEpoch = hostEpochRef.current;
-    try {
-      const forked = await callWithStepUp<SessionRecord>('session.fork', { sessionId });
-      if (hostEpochRef.current !== reqEpoch) return;
-      if (forked) {
-        recentlyCreatedSessionRef.current = { id: forked.id, hostEpoch: reqEpoch };
-        setActiveSessionId(forked.id);
-        navigate('chat');
-      }
-      notify('Forked. You are in the new chat.', 'success');
-    } catch (err) {
-      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
-        notify(errMsg(err), 'error');
-      }
-    }
-  }, [callWithStepUp, navigate, notify]);
 
   const handleRespondPluginPrompt = useCallback(async (resp: {
     readonly promptId: string;

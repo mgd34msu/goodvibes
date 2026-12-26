@@ -47,6 +47,7 @@ import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { Recordings } from '@goodvibes/mod-voice';
 import type { WatcherChange, WatcherRegistry } from '@goodvibes/mod-watchers';
 import type {
   WorkflowEngine,
@@ -63,6 +64,7 @@ import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDe
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
+import { passkeyHolder } from './passkey-gate.ts';
 
 const BROWSER_SECRET_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -548,6 +550,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHookRun?: HookRunWatcher | undefined;
   /** What was dictated and is kept, each time that changes. */
   readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+  readonly onRecordingsReady?: ((recordings: Recordings) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1311,8 +1314,8 @@ export function createDefaultOptInCatalog(deps: {
     }),
     entry('mod-voice', async () => {
       const { createVoiceModule, VoiceService } = await import('@goodvibes/mod-voice');
-      return wrapModuleWithWarmSecrets(createVoiceModule(
-        () => new VoiceService(
+      return wrapModuleWithWarmSecrets(createVoiceModule(() => {
+        const service = new VoiceService(
           fetch,
           process.env,
           deps.getExtraSecrets,
@@ -1324,9 +1327,15 @@ export function createDefaultOptInCatalog(deps: {
           hasVaultKey,
           () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
           undefined,
-          { dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'), onChange: deps.onRecordings },
-        ),
-      ));
+          {
+            dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
+            onChange: deps.onRecordings,
+            device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+          },
+        );
+        deps.onRecordingsReady?.(service.recordings);
+        return service;
+      }));
     }),
     entry('mod-payments', async () => {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');

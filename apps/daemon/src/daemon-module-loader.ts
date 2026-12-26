@@ -746,6 +746,7 @@ export function populateOptInCatalog(deps: {
     onRecordings: (recordings) => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings }, { adminOnly: true });
     },
+    onRecordingsReady: (recordings) => { live.recordings = recordings; },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

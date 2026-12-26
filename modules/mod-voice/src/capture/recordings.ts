@@ -36,6 +36,8 @@ const storedRecording = z.object({
   id: z.string().regex(ID_RE),
   startedAt: z.number(),
   isOver: z.boolean(),
+  /** The devices that have recorded it or asked for its text. */
+  of: z.array(z.string()).optional(),
   language: z.string().optional(),
   problem: z.string().optional(),
   parts: z.array(z.object({
@@ -129,6 +131,8 @@ export class Recordings {
     private readonly dir: string | undefined,
     private readonly writeDown: (part: SpeechPart) => Promise<string>,
     private readonly onChange: (recordings: readonly KeptRecording[]) => void = () => {},
+    /** The device whose call is being worked on. */
+    private readonly device: () => string = () => 'owner',
   ) {}
 
   private root(): string {
@@ -175,6 +179,11 @@ export class Recordings {
     return this.all.has(id);
   }
 
+  /** Whether a recording is one of this device, or there is none of that name. */
+  isFree(id: string, device: string): boolean {
+    return !this.has(id) || this.find(id).of?.includes(device) === true;
+  }
+
   list(): KeptRecording[] {
     this.read();
     return [...this.all.values()].map(({ id, startedAt, isOver, parts, problem, writing }) => {
@@ -211,7 +220,7 @@ export class Recordings {
   begin(id: string, language: string | undefined): void {
     if (!ID_RE.test(id)) throw new Error('This is not the name of a recording');
     if (this.has(id)) throw new Error('There is a recording of this name already');
-    this.all.set(id, { id, startedAt: Date.now(), isOver: false, language, parts: [], stopper: new AbortController() });
+    this.all.set(id, { id, startedAt: Date.now(), isOver: false, of: [this.device()], language, parts: [], stopper: new AbortController() });
     this.tell();
   }
 
@@ -379,6 +388,7 @@ export class Recordings {
   /** All that was said. What an earlier try has written down is not asked for again. */
   async textOf(id: string, language?: string): Promise<string> {
     const recording = this.find(id);
+    recording.of = [...new Set([...recording.of ?? [], this.device()])];
     if (!recording.isOver) this.end(id);
     if (!this.has(id)) return '';
     // One that was stopped a moment ago may still be ending. Another try has a signal of its own.

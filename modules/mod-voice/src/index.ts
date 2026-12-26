@@ -220,10 +220,14 @@ export class VoiceService {
     /** The language chosen in the voice settings. */
     private readonly chosenLanguage?: () => unknown,
     private readonly socketFactory?: SpeechSocketFactory,
-    /** Where dictations are kept, and who is told what becomes of them. */
-    kept: { readonly dir?: string | undefined; readonly onChange?: ((recordings: readonly KeptRecording[]) => void) | undefined } = {},
+    /** Where dictations are kept, who is told what becomes of them, and which device calls. */
+    kept: {
+      readonly dir?: string | undefined;
+      readonly onChange?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+      readonly device?: (() => string) | undefined;
+    } = {},
   ) {
-    this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange);
+    this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device);
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
       if (raw === undefined) return undefined;

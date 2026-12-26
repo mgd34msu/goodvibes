@@ -1,6 +1,6 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
-import { officeKindOf } from '@goodvibes/documents';
+import { isArchive, officeKindOf } from '@goodvibes/documents';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
 import { officeTextIn } from '@goodvibes/documents/text-file';
@@ -55,15 +55,20 @@ async function pagesOf(bytes: Uint8Array, first: number, last: number, signal: A
   }
 }
 
-/** The text of a Word, Excel or PowerPoint file, unless it is something else or has none. */
-async function officeTextOf(path: string, { head, fitsWhole, whole }: FileToShow): Promise<string | undefined> {
-  const isOffice = fitsWhole && officeKindOf(path) !== undefined && head[0] === 0x50 && head[1] === 0x4b;
-  return isOffice ? officeTextIn(path, await whole()) : undefined;
+const expectMemoryFor = (sizeBytes: number): void => {
+  if (sizeBytes * IN_MEMORY > freeMemory()) throw new Error('There is not enough free memory to open it.');
+};
+
+/** The text of a Word, Excel or PowerPoint file, unless it is something else. */
+async function officeTextOf(path: string, { head, sizeBytes, whole }: FileToShow, signal: AbortSignal | undefined): Promise<string | undefined> {
+  if (officeKindOf(path) === undefined || !isArchive(head)) return undefined;
+  expectMemoryFor(sizeBytes);
+  return officeTextIn(path, await whole(), signal);
 }
 
 /** A PDF or a picture that is too large for one result: some of its pages, or a smaller one; or else why there is none. */
 async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: PageRange | undefined, isPdf: boolean, signal: AbortSignal | undefined): Promise<Pick<ToolRunOutput, 'output' | 'images' | 'summary'> | string> {
-  if (sizeBytes * IN_MEMORY > freeMemory()) throw new Error('There is not enough free memory to open it.');
+  expectMemoryFor(sizeBytes);
   const size = fileSizeText(sizeBytes);
   const bytes = await whole();
   if (!isPdf) {
@@ -98,7 +103,7 @@ export async function showFile(input: ReadInput, file: FileToShow, signal?: Abor
     const holdsPdf = Buffer.from(head.buffer, head.byteOffset, head.byteLength).includes('%PDF-');
     const type = mediaTypeOf(head) ?? (holdsPdf && /\.pdf$/i.test(path) ? PDF : undefined);
     if (type === undefined) {
-      const text = await officeTextOf(path, file);
+      const text = await officeTextOf(path, file, signal);
       const lines = text === undefined ? await file.lines() : linesOfText(text, rangeOf(input));
       if (lines) return showLines(input, lines, notes);
       if (!holdsPdf) return refused(`"${path}" (${fileSizeText(sizeBytes)}) holds no text that can be read. Use commands for it.`);

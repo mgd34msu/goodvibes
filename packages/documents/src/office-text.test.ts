@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test';
-import { officeText } from './index.ts';
+import { officeTextPieces, partsOf, type OfficeKind } from './index.ts';
+
+async function officeText(kind: OfficeKind, bytes: Uint8Array): Promise<string> {
+  let text = '';
+  for await (const piece of officeTextPieces(kind, partsOf(bytes))) text += piece;
+  return text;
+}
 
 /** An archive whose files are not compressed. */
 function archive(files: Readonly<Record<string, string>>): Uint8Array {

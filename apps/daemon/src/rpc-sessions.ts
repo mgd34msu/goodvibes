@@ -143,6 +143,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     resolveSessionCwd,
     runPreSessionHooks,
     runPreTurnHooksForSteer,
+    getActiveTurnSignal,
     markTriggerOrigin,
     isTriggerOrigin,
     deleteSessionProvenance,
@@ -1213,8 +1214,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
         const hookedContent = preSteerHook.prompt;
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? []);
-        assertNotStopped();
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], getActiveTurnSignal(p.sessionId)).finally(assertNotStopped);
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
           throw new Error(`Session not found: ${p.sessionId}`);

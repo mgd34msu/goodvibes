@@ -138,9 +138,15 @@ export function isEditInSummary(sink: EventSink, dataDir: string, sessionId: str
 }
 
 /** With the text of the files attached to messages that no turn has given to the model yet. `window` is how much the model takes, in tokens. */
-export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[], window?: number): Promise<ConversationMessage[]> {
+export async function withFileTexts(
+  dataDir: string,
+  sessionId: string,
+  messages: readonly ConversationMessage[],
+  window?: number,
+  signal?: AbortSignal,
+): Promise<ConversationMessage[]> {
   return Promise.all(messages.map(async (message) => {
-    const whole = await withAttachedTexts(dataDir, sessionId, message, window);
+    const whole = await withAttachedTexts(dataDir, sessionId, message, window, signal);
     return whole === message ? message : { ...whole, written: message.written ?? message.content };
   }));
 }

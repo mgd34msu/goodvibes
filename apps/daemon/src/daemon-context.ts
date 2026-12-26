@@ -639,6 +639,8 @@ export interface DaemonContext {
     readonly prompt: string;
     readonly reason?: string | undefined;
   }>;
+  /** Ends when the running reply of the session is stopped. */
+  readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
   readonly syncClusterDevices: () => void;

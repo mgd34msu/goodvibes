@@ -134,6 +134,7 @@ export {
   type PlacesNow,
   type ProjectPlaces,
 } from './project-places.ts';
+export { useAgentFolders, type ChosenAgentFolders } from './agent-settings.ts';
 export { START_FILES, START_FOLDERS } from './run-later.ts';
 export {
   buildSanitizedEnv,

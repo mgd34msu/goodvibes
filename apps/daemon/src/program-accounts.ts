@@ -38,6 +38,7 @@ import {
 import { claudeCompaction, claudeConfigDir } from '@goodvibes/driver-claude-code';
 import { accountEnv, AccountUnavailableError, codexHomeDir, expandHome, type AccountStart } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
+import type { ChosenAgentFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { saveWithKeys } from './save-with-keys.ts';
 
@@ -89,6 +90,7 @@ export class ProgramAccounts {
   private readonly resolved = new Map<string, string>();
   /** Those that could not be read the last time. */
   private readonly unread = new Set<string>();
+  private chosenFolders: ChosenAgentFolders;
 
   constructor(private readonly deps: ProgramAccountsDeps) {
     const rows = deps.sink.db
@@ -107,6 +109,17 @@ export class ProgramAccounts {
         console.warn(`[goodvibes-daemon] The settings of ${driverId} cannot be read and are left out.`);
       }
     }
+    this.chosenFolders = this.findChosenFolders();
+  }
+
+  /** The folders that the user has chosen for Claude Code and Codex: their settings are closed to commands. */
+  agentFolders(): ChosenAgentFolders {
+    return this.chosenFolders;
+  }
+
+  private findChosenFolders(): ChosenAgentFolders {
+    const [claude, codex] = (['claude-code', 'codex'] as const).map((driverId) => (this.rows.has(keyOf({ driverId })) ? this.folder({ driverId }) : undefined));
+    return { ...(claude ? { '.claude': claude } : {}), ...(codex ? { '.codex': codex } : {}) };
   }
 
   // --- What there is ---------------------------------------------------------------------------------
@@ -506,6 +519,7 @@ export class ProgramAccounts {
     }, () => secrets.setAll(secretChanges, place));
     if (stored) this.rows.set(keyOf(program), { program, stored });
     else this.rows.delete(keyOf(program));
+    this.chosenFolders = this.findChosenFolders();
   }
 }
 

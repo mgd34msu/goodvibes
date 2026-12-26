@@ -38,6 +38,7 @@ export {
   captureScreeningOperation,
   createClassicProtectedSourceOwner,
   createProtectedSourceOwner,
+  piecesToScreen,
   SOURCE_SCREENING_LIMITS,
   type CreateProtectedSourceOwnerOptions,
   type HostedSourceScreeningAuthority,

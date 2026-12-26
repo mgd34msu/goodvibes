@@ -1441,7 +1441,16 @@ export async function handleExtendedSubcommand(input: {
       }
       await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
       const { runSshHostCommand } = await import('./ssh-host-command.ts');
-      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
+      return runSshHostCommand({
+        client,
+        hostId: subArgs[1],
+        command: subArgs.slice(2).join(' '),
+        isJson: output !== 'text',
+        streams: input.streams,
+        out,
+        errOut,
+        confirm: isTty ? (prompt) => confirmDestructiveCliAction({ isTty, stdin, out, errOut, prompt }) : undefined,
+      });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

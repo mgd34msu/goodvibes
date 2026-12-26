@@ -68,6 +68,7 @@ import type {
   DaemonOptions,
 } from './daemon-context.ts';
 import { ensureSessionProvenanceSchema } from './daemon-migrations.ts';
+import { OWN_PACKAGE, packagesFolder } from './desktop-package.ts';
 import { createDaemonHandoffV2Service } from './handoff-v2.ts';
 import { ExternalProtocolsHandler } from './external-protocols.ts';
 import { createDaemonOidcAuthService } from './oidc-routes.ts';
@@ -1318,11 +1319,12 @@ export function createDaemonAutoUpdater(deps: {
   const { options, sink, live, bootRollback, dataDir, runningModules, isDaemonIdle, getStopDaemon } = deps;
   const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath
     ? resolveRuntimeBinaryPath(options.autoUpdate.binaryPath)
-    : resolveDefaultRollbackTargets(options)?.[0]?.path;
+    : resolveDefaultRollbackTargets(options, dataDir)?.[0]?.path;
   return new DaemonAutoUpdater({
     currentVersion: DAEMON_VERSION,
     ...(options.autoUpdate ?? {}),
     ...(defaultUpdaterBinaryPath ? { binaryPath: defaultUpdaterBinaryPath } : {}),
+    ...(OWN_PACKAGE && defaultUpdaterBinaryPath === OWN_PACKAGE.place ? { desktopApp: { package: OWN_PACKAGE, packages: packagesFolder(dataDir) } } : {}),
     releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
       if (sink.hasSetting('update.releasesUrl')) {
         const saved = sink.getSetting<unknown>('update.releasesUrl', null);

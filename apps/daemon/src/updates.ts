@@ -66,6 +66,7 @@ export class Updates {
       isNewer,
       ...(job ? { job } : {}),
       ...(problem ? { problem } : {}),
+      ...(this.host.updater.appPlace !== undefined ? { desktopApp: this.host.updater.appPlace } : {}),
     };
   }
 
@@ -220,6 +221,8 @@ export class Updates {
         return `${outcome.toVersion} is installed. GoodVibes uses it when it is started again.`;
       case 'paused':
         return 'A new version is installed. GoodVibes uses it when it is started again.';
+      case 'by-hand':
+        return `${outcome.version} is downloaded and checked. ${outcome.whatToDo}`;
       case 'error':
         throw new Error(outcome.error.replace(/\.$/, ''));
       case 'deferred-busy':
@@ -234,6 +237,7 @@ export class Updates {
       case 'downloading': return `Downloading ${version}`;
       case 'deferred-busy': return this.host.waitsFor();
       case 'applying': return `Installing ${version}`;
+      case 'awaiting-password': return `To install ${version}, enter your password in the window on this computer`;
       case 'restarting': return `Restarting with ${version}`;
       default: return 'Looking for a new version';
     }

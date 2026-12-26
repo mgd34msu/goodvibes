@@ -1,4 +1,5 @@
 import './whole-checkout.ts';
+import './own-appimage.ts';
 import './after-a-crash.ts';
 
 // An update of a release asks the new program for its version before it takes the place of the old one.
@@ -11,6 +12,15 @@ if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
 const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
 cleanLogOutput(endProgram);
+if (process.argv[2] === '--update-app') {
+  try {
+    await (await import('./update-desktop-app.ts')).updateDesktopApp(process.argv[3] === 'look');
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    endProgram(1);
+  }
+  endProgram(0);
+}
 const { resolveGoodVibesV4Home, waitBehindAnother } = await import('./supervised.ts');
 await waitBehindAnother(resolveGoodVibesV4Home());
 const { beginServiceStart } = await import('./service-start.ts');

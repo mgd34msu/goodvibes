@@ -63,7 +63,11 @@ async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: Hel
   if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir);
+    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why) => {
+      console.warn(`[goodvibes-daemon] ${why}`);
+      lock.noteService('waiting', why);
+    });
+    lock.noteService('starting');
   } catch (err) {
     problem('Could not look whether the last update has to be undone; continuing startup', err);
   }

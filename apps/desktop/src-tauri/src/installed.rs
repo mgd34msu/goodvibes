@@ -11,6 +11,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::outside;
+
 /// How often whatever has not answered yet is looked at.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// Whatever nobody holds up has nothing to wait for. In so many looks one after the other, that is
@@ -297,10 +299,9 @@ pub fn version_in(said: &str) -> Option<Version> {
     Some((parts.next()??, parts.next()??, parts.next()??, is_release))
 }
 
-/// Has the programs in a folder say their version. Only `goodvibes` is asked: a `goodvibes-daemon`
-/// of 4.4.0 and earlier would start the service instead.
-fn ask_version(folder: &Path, job: &Job, tell: &dyn Fn(Option<Version>)) {
-    let mut command = Command::new(folder.join("goodvibes"));
+/// Has a program say its version. None when it can't be started, or fails. `is_ended` when it is not to go on after that.
+fn ask_version(program: &Path, is_ended: bool, job: &Job, tell: &dyn Fn(Option<String>)) {
+    let mut command = outside::command(program);
     // The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in.
     command
         .arg("--version")
@@ -318,20 +319,36 @@ fn ask_version(folder: &Path, job: &Job, tell: &dyn Fn(Option<Version>)) {
     }
     let said = child.stdout.take().and_then(|out| {
         let mut lines = BufReader::new(out.take(LONGEST_ANSWER)).lines().map_while(Result::ok);
-        lines.find_map(|line| version_in(&line))
+        lines.find(|line| version_in(line).is_some())
     });
-    // It may have more to do, or have started something that still holds on to what it writes to.
-    tell(said);
-    job.end_program();
-    let _ = child.wait();
+    match said {
+        Some(line) => {
+            tell(line.split_whitespace().last().map(|word| word.trim_start_matches('v').to_string()));
+            // It may have more to do, or have started something that still holds on to what it writes to.
+            if is_ended {
+                job.end_program();
+            }
+            let _ = child.wait();
+        }
+        None => tell(child.wait().ok().filter(|status| status.success()).map(|_| String::new())),
+    }
+}
+
+/// What the app in a file says is its version. It is empty for one that ends well without a word, as
+/// those up to 4.4.0 do while this one runs. None for one that can't be started, or fails.
+pub(crate) fn version_of(app: PathBuf) -> Option<String> {
+    // An AppImage has its content mounted until it has ended by itself.
+    let ask = move |job: &Job, tell: &dyn Fn(Option<String>)| ask_version(&app, false, job, tell);
+    answers(vec![ask]).pop().flatten().flatten()
 }
 
 /// The newest one comes first, since an older version can't read data that a newer one has used.
 /// Where there are several of the same version, their order stays, and one that doesn't say its
-/// version comes last. `own_daemon` came with this app.
+/// version comes last. `own_daemon` came with this app, and has the version `own`.
 pub fn newest_first(
     candidates: Vec<(PathBuf, bool)>,
     own_daemon: Option<&Path>,
+    own: &str,
 ) -> Vec<(PathBuf, bool)> {
     let own_daemon = own_daemon.and_then(|program| fs::canonicalize(program).ok());
     let mut programs: Vec<(PathBuf, bool, PathBuf)> = Vec::new();
@@ -352,18 +369,19 @@ pub fn newest_first(
     folders.dedup();
     let questions = folders
         .iter()
-        .cloned()
         .map(|folder| {
-            move |job: &Job, tell: &dyn Fn(Option<Version>)| ask_version(&folder, job, tell)
+            // Only `goodvibes` is asked: a `goodvibes-daemon` of 4.4.0 and earlier would start the service instead.
+            let program = folder.join("goodvibes");
+            move |job: &Job, tell: &dyn Fn(Option<String>)| ask_version(&program, true, job, tell)
         })
         .collect();
     let versions: HashMap<PathBuf, Option<Version>> = folders
         .into_iter()
-        .zip(answers(questions).into_iter().map(Option::flatten))
+        .zip(answers(questions).into_iter().map(|said| version_in(&said.flatten()?)))
         .collect();
     programs.sort_by_key(|(_, _, file)| {
         Reverse(if Some(file) == own_daemon.as_ref() {
-            version_in(env!("CARGO_PKG_VERSION"))
+            version_in(own)
         } else {
             versions.get(&folder_of(file)).copied().flatten()
         })

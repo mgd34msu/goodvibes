@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -826,6 +826,14 @@ function namedArguments(command: readonly string[]): Readonly<Record<string, str
   });
 }
 
+/** What to say when the program of a server isn't there. Undefined when it is. */
+function whyNotFound({ command: [program = ''] = [], cwd, env }: McpServerConfig): string | undefined {
+  if (program.includes('/')) return existsSync(resolve(cwd, program)) ? undefined : `there is no program ${program}`;
+  return Bun.which(program, { cwd, PATH: buildSanitizedEnv(process.env, env)['PATH'] ?? '' })
+    ? undefined
+    : `GoodVibes finds no program "${program}" on this computer. Install it, or name it with its full path.`;
+}
+
 /** What a server said, without the keys GoodVibes itself calls that server with. */
 function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpServerConfig, token?: McpOAuthTokenRecord): string {
   return redactKnownValues(said, [
@@ -1120,7 +1128,8 @@ export class McpStdioPluginClient extends McpClientBase {
     } catch (err) {
       release?.();
       removeTmpDir();
-      throw err;
+      const notFound = whyNotFound(this.config);
+      throw notFound ? new Error(notFound) : err;
     }
     this.proc = proc;
     void this.drainStderr(proc.stderr);
@@ -1164,6 +1173,8 @@ export class McpStdioPluginClient extends McpClientBase {
       }),
     ]);
     clearTimeout(timer);
+    const notFound = exitCode ? whyNotFound(this.config) : undefined;
+    if (notFound) return notFound;
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;

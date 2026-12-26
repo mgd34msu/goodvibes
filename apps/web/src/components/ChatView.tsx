@@ -90,6 +90,7 @@ import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/d
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import {
@@ -2007,7 +2008,7 @@ export function ChatView(props: {
         </section>
       )}
 
-      <footer className="gv-composer-wrap">
+      <footer ref={keepNoticesAbove} className="gv-composer-wrap">
         <WakeBanner
           state={wakeState}
           detail={wakeDetail}

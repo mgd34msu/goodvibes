@@ -24,6 +24,15 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
+/** What has arrived and no session has yet. */
+const MOD_CHANNEL_WAITING_MESSAGES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT,
+    message_json TEXT NOT NULL
+  );
+`;
+
 export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -99,6 +108,14 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: MOD_CHANNEL_FETCHED_UPDATES_DDL,
     up(db: Database): void {
       db.exec(MOD_CHANNEL_FETCHED_UPDATES_DDL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_channels_profiles_v6_waiting_messages',
+    checksumSource: MOD_CHANNEL_WAITING_MESSAGES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CHANNEL_WAITING_MESSAGES_DDL);
     },
   },
 ];

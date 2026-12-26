@@ -23,7 +23,8 @@ export function pictureTypeOf(file: Uint8Array): string | undefined {
   if (start.startsWith('\xff\xd8\xff')) return 'image/jpeg';
   if (start.startsWith('GIF87a') || start.startsWith('GIF89a')) return 'image/gif';
   if (start.startsWith('RIFF') && start.endsWith('WEBP')) return 'image/webp';
-  if (start.startsWith('II*\0') || start.startsWith('MM\0*')) return 'image/tiff';
+  // With a plus it is the kind for files of more than 4 GB.
+  if (/^(?:II[*+]\0|MM\0[*+])/.test(start)) return 'image/tiff';
   // A text can begin with these letters; the size of the head after them cannot be one.
   if (start.startsWith('BM') && bytes.length >= 18 && [12, 40, 52, 56, 64, 108, 124].includes(viewOf(bytes).getUint32(14, true))) return 'image/bmp';
   if (start.startsWith('\0\0\x01\0') && viewOf(bytes).getUint16(4, true) > 0 && bytes[9] === 0) return 'image/x-icon';

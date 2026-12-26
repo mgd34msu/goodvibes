@@ -669,7 +669,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
@@ -821,7 +821,7 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
-        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
+        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length), ctx.signal);
         if (!file) return { ok: false, output: '', error: notAttached(input.path) };
         return 'file' in file
           ? showFile(input, largeFile(file, rangeOf(input), ctx.signal), ctx.signal)

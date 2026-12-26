@@ -24,7 +24,7 @@ export async function loadProgramAccount(
 ): Promise<ProgramAccountStatus | undefined> {
   for (;;) {
     // The service lets each request wait a while for the program.
-    const status = await call('drivers.auth.status', programParams(program)) as ProgramAccountStatus;
+    const status = await call('drivers.auth.status', programParams(program), { isShown: true }) as ProgramAccountStatus;
     if (isGone()) return undefined;
     onStatus(status);
     if (!status.isStarting) return status;

@@ -22,7 +22,7 @@ import { wrapAnsiLine } from '../width.ts';
 import { textRows } from './layout.ts';
 
 export const MAIL_FOLDERS = [
-  { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet. Email accounts are connected in the web app under Personal, Mail.' },
+  { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet. Email accounts are connected under Mailboxes.' },
   { id: 'sent', name: 'Sent', whenEmpty: 'No sent mail yet.' },
   { id: 'drafts', name: 'Drafts', whenEmpty: 'No drafts.' },
   { id: 'archive', name: 'Archived', whenEmpty: 'No archived mail.' },
@@ -49,6 +49,9 @@ export interface Mail {
   readonly subject: string;
   readonly body: string;
   readonly receivedAt: number;
+  readonly accountId?: string | undefined;
+  /** Of a draft that is an answer. */
+  readonly inReplyTo?: string | undefined;
   readonly attachments?: readonly MailFile[] | undefined;
   readonly isIncomplete?: boolean | undefined;
 }
@@ -59,7 +62,8 @@ export interface OpenedMail {
   isLoading: boolean;
   /** One of its files, shown here as text. */
   readonly shownFile?: { readonly name: string; readonly text: string } | undefined;
-  fileIndex: number;
+  /** Which of `openedRows` is selected. */
+  rowIndex: number;
   scroll: number;
 }
 
@@ -76,13 +80,37 @@ export interface OlderMails {
   error?: string | undefined;
 }
 
+/** The rows above the mails, from the top. */
+export const ROWS_ABOVE = ['new', 'mailboxes'] as const;
+export type RowAbove = (typeof ROWS_ABOVE)[number];
+
 export interface MailScreen {
   folder: MailFolder;
   mails: RowsView<Mail, readonly MailOnServer[]>;
   older?: OlderMails | undefined;
   query: string;
+  /** The row above the mails that is selected instead of a mail. */
+  above?: RowAbove | undefined;
+  /** How many mailboxes are not read at the moment. */
+  mailboxProblems: number;
   opened: OpenedMail | undefined;
   notice: { readonly text: string; readonly isError?: boolean | undefined } | undefined;
+  /** Whether something was written for this mail, or without an id as a new one, that is not sent yet. */
+  readonly hasUnsent: (mailId?: string) => boolean;
+}
+
+/** What can be done with an open mail, and its files. */
+export type OpenedRow =
+  | { readonly does: 'reply' | 'write on' | 'delete'; readonly label: string }
+  | { readonly does: 'open'; readonly file: MailFile };
+
+export function openedRows({ hasUnsent }: Pick<MailScreen, 'hasUnsent'>, { mail, shownFile, isLoading }: OpenedMail): readonly OpenedRow[] {
+  if (shownFile) return [];
+  const actions: readonly OpenedRow[] = mail.folder !== 'drafts'
+    ? [{ does: 'reply', label: hasUnsent(mail.id) ? 'Go on with your reply' : 'Reply' }]
+    // The text of a draft has to be here before it can be gone on with
+    : isLoading ? [] : [{ does: 'write on', label: 'Go on writing' }, { does: 'delete', label: 'Delete the draft…' }];
+  return [...actions, ...(mail.attachments ?? []).map((file) => ({ does: 'open', file }) as const)];
 }
 
 interface DrawOptions {
@@ -94,9 +122,10 @@ interface DrawOptions {
 
 const LIST_HINTS: readonly KitHint[] = [['↑↓', 'move'], ['⏎', 'open'], ['tab', 'folder'], ['ctrl+r', 'get new mail'], ['esc', 'close']];
 
-function openedHints({ mail, shownFile }: OpenedMail): readonly KitHint[] {
-  const files: readonly KitHint[] = mail.attachments?.length && !shownFile ? [['⏎', 'open file'], ['s', 'save file']] : [];
-  return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...files, ['esc', 'back']];
+function openedHints(screen: MailScreen, opened: OpenedMail): readonly KitHint[] {
+  const row = openedRows(screen, opened)[opened.rowIndex];
+  const forRow: readonly KitHint[] = !row ? [] : row.does === 'open' ? [['⏎', 'open file'], ['s', 'save file']] : [['⏎', 'choose']];
+  return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...forRow, ['esc', 'back']];
 }
 
 export function dayOrTime(at: number): string {
@@ -112,7 +141,7 @@ const noticeRows = ({ notice }: MailScreen, width: number): readonly string[] =>
 
 /** What stands above the text of an open mail, and which part of the text there is room for. */
 function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: DrawOptions) {
-  const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(opened), height: fitModalPresetHeight(rows, 'tall'), center: true });
+  const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened), height: fitModalPresetHeight(rows, 'tall'), center: true });
   const { mail, shownFile, isLoading } = opened;
   const body = layout.bottom - layout.top + 1;
   const head = shownFile ? [] : [
@@ -122,15 +151,15 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
     new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
     ...(mail.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
   ].flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, 4));
-  const files = shownFile ? [] : mail.attachments ?? [];
+  const choices = openedRows(screen, opened);
   // Many files leave room for the text; the list of them scrolls.
-  const fileRows = Math.min(files.length, Math.max(2, Math.floor(body / 3)));
+  const listRows = Math.min(choices.length, Math.max(2, Math.floor(body / 3)));
   const notices = noticeRows(screen, layout.innerWidth);
-  const used = head.length + fileRows + notices.length + (head.length + fileRows > 0 ? 1 : 0);
+  const used = head.length + listRows + notices.length + (head.length + listRows > 0 ? 1 : 0);
   const room = Math.max(1, body - used);
-  const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mailTextWithFiles(mail.body, files) : 'This mail has no text.');
+  const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mailTextWithFiles(mail.body, mail.attachments ?? []) : 'This mail has no text.');
   const lines = isLoading ? [text] : textRows(shownFile ?? mail, text, layout.innerWidth);
-  return { head, files, fileRows, notices, room, lines, maxScroll: Math.max(0, lines.length - room) };
+  return { head, choices, listRows, notices, room, lines, maxScroll: Math.max(0, lines.length - room) };
 }
 
 export function maxMailScroll(screen: MailScreen, opened: OpenedMail, size: { readonly cols: number; readonly rows: number }): number {
@@ -139,10 +168,10 @@ export function maxMailScroll(screen: MailScreen, opened: OpenedMail, size: { re
 
 function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOptions): SurfaceLayer {
   const tokens = resolveKitTokens(options.tokens, options.isLight);
-  const { head, files, fileRows, notices, room, lines, maxScroll } = openedParts(screen, opened, options);
+  const { head, choices, listRows, notices, room, lines, maxScroll } = openedParts(screen, opened, options);
   const frame = beginModal(options.cols, options.rows, {
     title: opened.shownFile?.name ?? (oneLine(opened.mail.subject) || '(no subject)'),
-    hints: openedHints(opened),
+    hints: openedHints(screen, opened),
     height: fitModalPresetHeight(options.rows, 'tall'),
     center: true,
     tokens,
@@ -154,21 +183,22 @@ function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOp
     frame.canvas.put(frame.l, y, clipText(line, width), { fg: tokens.textMuted });
     y += 1;
   }
-  if (fileRows > 0) {
-    const rows: KitRow[] = files.map((file, index) => ({
-      label: file.filename,
-      right: file.link ? 'kept online' : fileSizeText(file.sizeBytes),
-      selected: index === opened.fileIndex,
-      hitId: `mail-file:${index}`,
+  if (listRows > 0) {
+    const rows: KitRow[] = choices.map((row, index) => ({
+      ...(row.does === 'open'
+        ? { label: row.file.filename, right: row.file.link ? 'kept online' : fileSizeText(row.file.sizeBytes) }
+        : { label: row.label, danger: row.does === 'delete' }),
+      selected: index === opened.rowIndex,
+      hitId: `mail-row:${index}`,
     }));
-    drawList(frame.canvas, { rows, top: y, bottom: y + fileRows - 1, x0: frame.l, x1: frame.r });
-    y += fileRows;
+    drawList(frame.canvas, { rows, top: y, bottom: y + listRows - 1, x0: frame.l, x1: frame.r });
+    y += listRows;
   }
   for (const line of notices) {
     frame.canvas.put(frame.l, y, line, { fg: screen.notice?.isError ? tokens.error : tokens.success, bold: true });
     y += 1;
   }
-  if (head.length + fileRows > 0) y += 1;
+  if (head.length + listRows > 0) y += 1;
   const from = Math.min(opened.scroll, maxScroll);
   for (const line of lines.slice(from, from + room)) {
     frame.canvas.put(frame.l, y, line, { fg: tokens.text });
@@ -217,6 +247,20 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
       y += 1;
     }
   }
+  const { above: selectedAbove, mailboxProblems } = screen;
+  const problems = mailboxProblems > 0 ? { right: `${mailboxProblems} with a problem`, danger: true } : {};
+  const rowsAbove: Readonly<Record<RowAbove, KitRow>> = {
+    new: { label: screen.hasUnsent() ? 'Go on with the new mail' : 'New mail' },
+    mailboxes: { label: 'Mailboxes', ...problems },
+  };
+  drawList(frame.canvas, {
+    rows: ROWS_ABOVE.map((id) => ({ ...rowsAbove[id], selected: id === selectedAbove, hitId: `mail-above:${id}` })),
+    top: y,
+    bottom: y + ROWS_ABOVE.length - 1,
+    x0: frame.l,
+    x1: frame.r,
+  });
+  y += ROWS_ABOVE.length;
   const view = rowsInView(screen.mails, Math.max(1, frame.bottom - y + 1));
   const lines = olderLines(screen);
   const linesBefore = (index: number): readonly KitRow[] => lines.filter((line) => line.index === index).flatMap(({ text, isProblem }) => (
@@ -231,7 +275,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
       label: oneLine(mail.subject) || '(no subject)',
       desc: oneLine(isOwn ? mail.toAddr ?? '' : mail.fromAddr),
       right: [...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []), dayOrTime(mail.receivedAt)].join(' · '),
-      selected: index === selectedIndex,
+      selected: index === selectedIndex && selectedAbove === undefined,
       hitId: `mail:${index}`,
     }];
   });

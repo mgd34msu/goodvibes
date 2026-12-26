@@ -5,6 +5,7 @@
 import { Database } from 'bun:sqlite';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { inBackground } from '@goodvibes/sandbox/in-thread';
 import { count, fields, hasTokens, text, time, type Fields, type UsageEntry } from './entry.ts';
 import { isMissing, recordFile, type RecordFile } from './record-files.ts';
 import { progressOf, type RecordReader, type SaveProgress } from './readers.ts';
@@ -239,10 +240,10 @@ async function readDatabase(file: RecordFile, known: FileProgress | undefined, s
 async function readMessageFolder(file: RecordFile, store: UsageStore, save: SaveProgress): Promise<void> {
   const entries: UsageEntry[] = [];
   let unreadLines = 0;
-  for (const name of await readdir(file.path)) {
+  for (const name of await inBackground(() => readdir(file.path))) {
     if (!name.endsWith('.json')) continue;
     try {
-      const data = fields(JSON.parse(await readFile(join(file.path, name), 'utf8')));
+      const data = fields(JSON.parse(await inBackground(() => readFile(join(file.path, name), 'utf8'))));
       if (data?.['role'] !== 'assistant') continue;
       const entry = entryOf({
         id: text(data['id']) ?? basename(name, '.json'),
@@ -261,7 +262,7 @@ async function readMessageFolder(file: RecordFile, store: UsageStore, save: Save
 
 async function namesIn(folder: string): Promise<readonly string[]> {
   try {
-    return await readdir(folder);
+    return await inBackground(() => readdir(folder));
   } catch (err) {
     if (isMissing(err)) return [];
     throw err;

@@ -2,6 +2,7 @@
 import { existsSync } from 'node:fs';
 import type { PriceList } from '@goodvibes/driver-core/price-list';
 import type { OwnPrice } from '@goodvibes/contracts/usage';
+import { endThread, startThread } from '@goodvibes/sandbox';
 import type { UsageCalls, UsageMessage, UsageReply } from './usage-worker-entry.ts';
 
 export type { UsageEntry } from './entry.ts';
@@ -60,7 +61,7 @@ export class UsageHistoryThread {
 
   private start(): void {
     if (this.worker) return;
-    const worker = new Worker(workerFile(), { type: 'module' });
+    const worker = startThread(workerFile());
     worker.onmessage = ({ data }: MessageEvent<UsageReply>) => {
       const asked = this.asked.get(data.id);
       this.asked.delete(data.id);
@@ -68,7 +69,9 @@ export class UsageHistoryThread {
       else asked?.resolve(data.result as never);
       this.rest();
     };
-    worker.onerror = (event) => this.stop(event.message || 'The usage history stopped');
+    worker.onerror = (event) => {
+      if (this.worker === worker) this.stop(event.message || 'The usage history stopped');
+    };
     this.worker = worker;
     worker.postMessage({ open: this.path } satisfies UsageMessage);
     void this.post('usePrices', [this.prices.own, this.prices.list]).catch(() => {});
@@ -96,7 +99,7 @@ export class UsageHistoryThread {
 
   private stop(reason: string): void {
     clearTimeout(this.idle);
-    this.worker?.terminate();
+    if (this.worker) endThread(this.worker);
     this.worker = undefined;
     const asked = [...this.asked.values()];
     this.asked.clear();

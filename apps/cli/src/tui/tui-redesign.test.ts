@@ -1122,8 +1122,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
 
       ctrl!.feedInput('/checkpoint list\r');
-      await flushMicrotasks();
-      await flushMicrotasks();
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Git Checkpoints'); i += 1) await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Git Checkpoints');
       expect(gridText(ctrl!)).toContain('Turn 1');
       ctrl!.feedInput('\x1b');

@@ -1,5 +1,5 @@
 /** Installing and updating outside programs from the drivers screen. */
-import { beginProgramSetup, followProgramSetup, loadProgramSetups, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { beginProgramSetup, followProgramSetup, loadProgramSetups, withNewestVersion, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { DriverId, ProgramSetup } from '@goodvibes/contracts';
 import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -41,6 +41,7 @@ class Visit {
     for (const setup of await loadProgramSetups(this.call)) {
       this.show(setup);
       if (setup.job?.status === 'running') void this.follow(setup).catch((err) => this.say(err));
+      else if (setup.isLooking) void this.askForNewest(setup).catch(() => {});
     }
     const { drivers } = await this.client.call<{
       drivers: ReadonlyArray<{ id: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean }>;
@@ -51,6 +52,11 @@ class Visit {
       return now ? { ...driver, installed: now.installed, authenticated: now.authenticated, signInUnknown: now.signInUnknown } : driver;
     });
     this.actions.renderNow();
+  }
+
+  private async askForNewest(setup: ProgramSetup): Promise<void> {
+    const known = await withNewestVersion(this.call, setup, this.isOver);
+    if (known) this.show(known);
   }
 
   async follow(begun: ProgramSetup): Promise<void> {

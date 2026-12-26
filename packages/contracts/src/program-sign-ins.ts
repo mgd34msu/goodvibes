@@ -8,7 +8,6 @@ import type { DriverId } from './programs.ts';
 export const SIGN_IN_LIMIT_MS = 5 * 60_000;
 
 export const MAX_SIGN_IN_LINK_CHARS = 16_384;
-export const MAX_SIGN_IN_CODE_CHARS = 256;
 export const MAX_SIGN_IN_FIELDS = 16;
 export const MAX_SIGN_IN_ANSWER_CHARS = 16_384;
 

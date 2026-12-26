@@ -112,6 +112,8 @@ const LANDLOCK_BUN_LAUNCHER = [
   '};',
   'addPaths(cfg.ro, false);',
   'addPaths(cfg.rw, true);',
+  '// It ends with GoodVibes, however that ends.',
+  'libc.prctl(1, 9n, 0n, 0n, 0n);',
   'if (libc.prctl(38, 1n, 0n, 0n, 0n) !== 0) {',
   '  libc.close(rfd);',
   '  process.stderr.write("landlock-launcher: prctl(PR_SET_NO_NEW_PRIVS) failed\\n");',
@@ -646,6 +648,9 @@ export function buildLandlockWrappedCommand(
         return entries;
       });
     };
+    /** The project itself, or a folder in it, but not one of Git's. */
+    const isOfProject = (folder: string): boolean => isPathAtOrInside(folder, realCwd) && !(realHome && isPathAtOrInside(realHome, folder))
+      && !worktrees.has(folder) && !worktrees.has(join(folder, 'worktrees'));
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['databases', DATABASE_SOCKETS],
@@ -656,6 +661,7 @@ export function buildLandlockWrappedCommand(
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
+        ...(isOfProject(folder) ? [['project', ''] as const] : []),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
         ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),

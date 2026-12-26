@@ -45,10 +45,16 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
 console.log = () => {};
 console.error = () => {};
 
+/** The thread ends by itself once it listens no longer and nothing is being done for it. */
+function finish(answer: MediaAnswer): void {
+  self.postMessage(answer);
+  self.onmessage = null;
+}
+
 self.onmessage = ({ data }) => {
   if ('file' in data) return takePart(data);
   void done(data).then(
-    (result) => self.postMessage({ result }),
-    (err: unknown) => self.postMessage({ error: err instanceof Error ? err.message : String(err) }),
+    (result) => finish({ result }),
+    (err: unknown) => finish({ error: err instanceof Error ? err.message : String(err) }),
   );
 };

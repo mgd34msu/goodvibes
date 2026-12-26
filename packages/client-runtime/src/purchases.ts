@@ -32,7 +32,7 @@ export interface PurchaseAction {
 const FIRST = 10;
 const OLDER = 50;
 
-interface PurchasePage {
+export interface PurchasePage {
   /** The newest first; the ones that need something from the user are in it however old they are. */
   readonly windows: readonly Purchase[];
   /** The purchase the older ones come after. */

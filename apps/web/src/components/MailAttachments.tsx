@@ -7,6 +7,7 @@ import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMail } from '../lib/shown-pdf.ts';
 import { PictureFromService, readPage, type ServicePicture } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
@@ -29,15 +30,6 @@ type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
 /** So much of a long text is put on the page at once. */
 const TEXT_PIECE_CHARS = 400_000;
-
-function download(name: string, bytes: FileBytes): void {
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function TextOfFile({ text }: { readonly text: string }) {
   const [shown, setShown] = useState(TEXT_PIECE_CHARS);
@@ -105,7 +97,7 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
   readonly client: GoodVibesClient;
   readonly file: MailAttachment;
   readonly isDownloading: boolean;
-  readonly onDownload: () => void;
+  readonly onDownload: (bytes?: FileBytes) => void;
   readonly onClose: () => void;
 }) {
   const [bytes, setBytes] = useState<FileBytes>();
@@ -143,8 +135,8 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={staysThere ? isDownloading : !bytes}
-              onClick={() => (bytes ? download(file.filename, bytes) : onDownload())}
+              disabled={isDownloading || (!staysThere && !bytes)}
+              onClick={() => onDownload(bytes)}
             >
               <Download size={12} /> Download
             </button>
@@ -242,10 +234,11 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
   const [downloading, setDownloading] = useState<ReadonlySet<string>>(new Set());
   if (!attachments?.length || !client) return null;
 
-  const fetchAndDownload = async (file: MailAttachment): Promise<void> => {
+  const download = async (file: MailAttachment, read?: FileBytes): Promise<void> => {
     setDownloading((ids) => new Set(ids).add(file.id));
     try {
-      download(file.filename, await readMailFile(client, file.id));
+      const bytes = read ?? await readMailFile(client, file.id);
+      await saveFile(file.filename, new Blob([bytes], { type: 'application/octet-stream' }), onNotify);
     } catch (err) {
       onNotify(errMsg(err), 'error');
     } finally {
@@ -274,7 +267,7 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
                     aria-label={`Download ${a.filename}`}
                     title="Download"
                     disabled={downloading.has(a.id)}
-                    onClick={() => void fetchAndDownload(a)}
+                    onClick={() => void download(a)}
                   >
                     <Download size={12} />
                   </button>
@@ -289,7 +282,7 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
           client={client}
           file={opened}
           isDownloading={downloading.has(opened.id)}
-          onDownload={() => void fetchAndDownload(opened)}
+          onDownload={(bytes) => void download(opened, bytes)}
           onClose={() => setOpened(undefined)}
         />
       )}

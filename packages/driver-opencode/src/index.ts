@@ -155,7 +155,6 @@ const WORK_CHECK_MS = 5_000;
 /** How long until OpenCode is asked again what it waits for, when it could not be reached. */
 const REQUESTS_RETRY_MS = 1_000;
 const MAX_HANDLED_PERMISSIONS = 2_048;
-const MAX_OPENCODE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -214,7 +213,6 @@ interface OpenCodeTurnState {
 
 interface OpenCodeStreamResult {
   readonly text: string;
-  readonly truncated: boolean;
   /** Why the stream broke off. */
   readonly failure?: Error;
 }
@@ -739,7 +737,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
       onBegin?: (show: (event: OpenCodeEvent) => void) => Promise<void> | undefined,
     ): Promise<OpenCodeStreamResult> => {
       let full = '';
-      let outputTruncated = false;
       const over = new AbortController();
       const state: OpenCodeSseStreamState = streamState ?? {
         sawExplicitDelta: false,
@@ -748,15 +745,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       };
       const seenPartLen = state.seenPartLen ?? new Map<string, number>();
 
-      const appendFull = (chunkText: string): void => {
-        if (full.length + chunkText.length <= MAX_OPENCODE_OUTPUT_BYTES) {
-          full += chunkText;
-        } else if (!outputTruncated) {
-          const rem = Math.max(0, MAX_OPENCODE_OUTPUT_BYTES - full.length);
-          if (rem > 0) full += chunkText.slice(0, rem);
-          outputTruncated = true;
-        }
-      };
+      const appendFull = (chunkText: string): void => { full += chunkText; };
 
       const asRec = (v: unknown): Record<string, unknown> | null =>
         v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -1306,7 +1295,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         closing: AbortSignal.any([signal, over.signal]),
         quietLimitMs: onBegin && QUIET_LIMIT_MS,
       }).catch((err: unknown) => { failure = err instanceof Error ? err : new Error(String(err)); });
-      return { text: full, truncated: outputTruncated, ...(failure ? { failure } : {}) };
+      return { text: full, ...(failure ? { failure } : {}) };
     };
     /** Takes one event as if it had come over the stream. */
     const readOneEvent = async (
@@ -1318,7 +1307,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const { body } = new Response(`data: ${JSON.stringify({ type, properties: data })}\n\n`);
       return body
         ? parseOpenCodeSseStream(body, callbacks, signal, undefined, undefined, signal, streamState, false)
-        : { text: '', truncated: false };
+        : { text: '' };
     };
 
     const appendSystem = buildConciseHarnessAppendPrompt({
@@ -1627,7 +1616,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
           combinedSignal.addEventListener('abort', onOuterAbort, { once: true });
         }
         let streamedFromEventBus = '';
-        let eventBusOutputTruncated = false;
         let postSseActive = false;
         let eventBusReadySettled = false;
         let resolveEventBusReady!: () => void;
@@ -1656,11 +1644,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           seenPartText: new Map<string, string>(),
           seenPartLen: new Map<string, number>(),
         };
-        const addStreamed = ({ text, truncated }: OpenCodeStreamResult): void => {
-          const room = MAX_OPENCODE_OUTPUT_BYTES - streamedFromEventBus.length;
-          streamedFromEventBus += text.slice(0, room);
-          if (truncated || text.length > room) eventBusOutputTruncated = true;
-        };
+        const addStreamed = ({ text }: OpenCodeStreamResult): void => { streamedFromEventBus += text; };
         /** No stream was open for a while, and what happened since `missedFrom` has not been read yet. */
         let isBehind = false;
         /** The newest message that was told of before the gap. */
@@ -1818,7 +1802,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (text) {
             if (!streamedFromEventBus) {
               try { callbacks.onDelta(text); } catch { /* isolate observer callback error */ }
-            } else if (!eventBusOutputTruncated && text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
+            } else if (text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
               try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
             }
           }
@@ -1959,7 +1943,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
             let postAccum = '';
             let diverged = false;
             let prefixMatched = false;
-            let truncatedPrefixMatched = false;
             const dedupCallbacks: DriverTurnCallbacks = {
               ...callbacks,
               onDelta(chunk) {
@@ -1967,27 +1950,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   callbacks.onDelta(chunk);
                   return;
                 }
-                if (truncatedPrefixMatched) {
-                  return;
-                }
                 postAccum += chunk;
                 if (streamedFromEventBus.startsWith(postAccum)) {
                   if (postAccum.length === streamedFromEventBus.length) {
-                    if (eventBusOutputTruncated) {
-                      truncatedPrefixMatched = true;
-                    } else {
-                      prefixMatched = true;
-                    }
+                    prefixMatched = true;
                     postAccum = '';
                   }
                   return;
                 }
                 if (postAccum.startsWith(streamedFromEventBus)) {
-                  if (eventBusOutputTruncated) {
-                    truncatedPrefixMatched = true;
-                    postAccum = '';
-                    return;
-                  }
                   const tail = postAccum.slice(streamedFromEventBus.length);
                   prefixMatched = true;
                   postAccum = '';

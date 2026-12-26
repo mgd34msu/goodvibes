@@ -1,0 +1,262 @@
+/** Where the events of the calendar come from beside those written here: connected calendars, feeds, and calendar files. */
+import { useRef, useState, type RefObject } from 'react';
+import { Trash2 } from 'lucide-react';
+import {
+  CALENDAR_PROVIDERS, calendarAccountAgain, calendarAccountProblem, calendarSyncText, connectCalendar, EMPTY_CALENDAR_ACCOUNT, importIcs,
+  syncCalendar, syncedText, syncFeed, type CalendarAccount, type CalendarAccountDraft, type CalendarFeed, type Calendars, type CalendarSyncState,
+  type CalendarWithoutAccount, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { TokenFields } from './TokenFields.tsx';
+
+const PROVIDERS = Object.entries(CALENDAR_PROVIDERS) as ReadonlyArray<[CalendarAccount['provider'], string]>;
+
+/** What is typed in here and not sent yet. */
+export interface TypedCalendarSource {
+  readonly account: CalendarAccountDraft;
+  readonly feed: { readonly label: string; readonly url: string };
+  /** The text of a calendar file, and the calendar its events go to. */
+  readonly file: string;
+  readonly calendarId: string;
+}
+
+const NOTHING_TYPED: TypedCalendarSource = { account: EMPTY_CALENDAR_ACCOUNT, feed: { label: '', url: '' }, file: '', calendarId: '' };
+
+/** What of it is kept while another page is shown: no password, token, or address or text of a calendar. */
+export const withoutSecrets = (typed: TypedCalendarSource | undefined): TypedCalendarSource | undefined => typed && {
+  ...typed,
+  account: { ...typed.account, password: '', tokens: { ...typed.account.tokens, refreshToken: '', clientSecret: '', accessToken: '' } },
+  feed: { ...typed.feed, url: '' },
+  file: '',
+};
+
+const standing = (calendar: CalendarSyncState): { readonly state: string; readonly isProblem: boolean } =>
+  ({ state: calendarSyncText(calendar), isProblem: calendar.problem !== undefined });
+
+export function CalendarSources({ client, accounts, withoutAccount, feeds, unsaved, onNotify, onChanged }: Calendars & {
+  readonly client: GoodVibesClient | null;
+  /** Keeps what is typed while this is not shown. */
+  readonly unsaved: RefObject<TypedCalendarSource | undefined>;
+  readonly onNotify: Notify;
+  /** Events, connected calendars or feeds are others now. */
+  readonly onChanged: () => void;
+}) {
+  const [typed, setTypedState] = useState(unsaved.current ?? NOTHING_TYPED);
+  const [toRemove, setToRemove] = useState<CalendarFeed>();
+  const [isAddingFeed, setIsAddingFeed] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLDivElement>(null);
+  const typedRef = useRef(typed);
+  const setTyped = (part: Partial<TypedCalendarSource>): void => {
+    typedRef.current = { ...typedRef.current, ...part };
+    unsaved.current = typedRef.current;
+    setTypedState(typedRef.current);
+  };
+  const { run } = useClientCalls(client, onNotify, () => {
+    setTyped(NOTHING_TYPED);
+    setToRemove(undefined);
+  });
+  const { account, feed, file, calendarId } = typed;
+  const setAccount = (next: CalendarAccountDraft): void => setTyped({ account: next });
+  const setFeed = (next: TypedCalendarSource['feed']): void => setTyped({ feed: next });
+  const isCalDav = account.provider === 'caldav';
+  const accountProblem = calendarAccountProblem(account);
+
+  const done = (text: string): void => {
+    onChanged();
+    onNotify(text, 'success');
+  };
+  const sync = (calendar: CalendarAccount | CalendarWithoutAccount): void => {
+    const label = 'label' in calendar ? calendar.label : CALENDAR_PROVIDERS[calendar.provider];
+    void run((c) => syncCalendar(c, calendar), (events) => done(syncedText(label, events)));
+  };
+  const importFile = (text: string): void => {
+    void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), (events) => {
+      setTyped({ file: '', calendarId: '' });
+      done(syncedText('the file', events));
+    });
+  };
+  const disconnect = ({ id, label }: CalendarAccount): void => {
+    void run((c) => c.call('calendar.accounts.remove', { id }), () => done(`Disconnected ${label}`));
+  };
+
+  return (
+    <>
+      <div className="gv-section-label">Connected Calendars ({accounts.length + withoutAccount.length})</div>
+      <div ref={formRef} style={{ display: 'contents' }}>
+        <input
+          className="gv-input"
+          placeholder="Name, such as Work"
+          aria-label="Name of the calendar"
+          value={account.label}
+          onChange={(e) => setAccount({ ...account, label: e.target.value })}
+        />
+        <select
+          className="gv-input"
+          aria-label="Kind of calendar"
+          value={account.provider}
+          onChange={(e) => setAccount({ ...account, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? account.provider })}
+        >
+          {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <input
+          className="gv-input"
+          placeholder="Your email address or user name there"
+          aria-label="Email address or user name"
+          value={account.user}
+          onChange={(e) => setAccount({ ...account, user: e.target.value })}
+        />
+        {isCalDav ? (
+          <>
+            <input
+              className="gv-input"
+              placeholder="Address of the CalDAV server (https://…)"
+              aria-label="Address of the CalDAV server"
+              value={account.url}
+              onChange={(e) => setAccount({ ...account, url: e.target.value })}
+            />
+            <input
+              className="gv-input"
+              type="password"
+              autoComplete="new-password"
+              placeholder="Password"
+              aria-label="Password"
+              value={account.password}
+              onChange={(e) => setAccount({ ...account, password: e.target.value })}
+            />
+          </>
+        ) : <TokenFields provider={account.provider} tokens={account.tokens} onChange={(tokens) => setAccount({ ...account, tokens })} />}
+      </div>
+      {accountProblem && account.label.trim() && <div className="gv-muted" style={{ fontSize: 12 }} role="status">{accountProblem}.</div>}
+      <button
+        type="button"
+        className="gv-btn"
+        disabled={accountProblem !== undefined}
+        onClick={() => void run((c) => connectCalendar(c, account), () => {
+          setAccount(EMPTY_CALENDAR_ACCOUNT);
+          done(`Connected ${account.label.trim()}`);
+        })}
+      >
+        Connect Calendar
+      </button>
+      {accounts.map((acc) => (
+        <ConnectedRow key={acc.id} name={acc.label} detail={`${CALENDAR_PROVIDERS[acc.provider]} · ${acc.emailOrUser}`} {...standing(acc)}>
+          <button
+            type="button"
+            className="gv-btn"
+            aria-label={`Sign in again to ${acc.label}`}
+            onClick={() => {
+              setAccount(calendarAccountAgain(acc));
+              toSecretOf(formRef.current);
+            }}
+          >
+            Sign In Again
+          </button>
+          <button type="button" className="gv-btn" aria-label={`Sync ${acc.label}`} onClick={() => sync(acc)}>Sync</button>
+          <button type="button" className="gv-icon-btn" title="Disconnect" aria-label={`Disconnect ${acc.label}`} onClick={() => disconnect(acc)}>
+            <Trash2 size={12} />
+          </button>
+        </ConnectedRow>
+      ))}
+      {withoutAccount.map((calendar) => (
+        <ConnectedRow key={calendar.provider} name={CALENDAR_PROVIDERS[calendar.provider]} detail="set up in the settings" {...standing(calendar)}>
+          <button type="button" className="gv-btn" aria-label={`Sync ${CALENDAR_PROVIDERS[calendar.provider]}`} onClick={() => sync(calendar)}>Sync</button>
+        </ConnectedRow>
+      ))}
+
+      <div className="gv-section-label" data-testid="calendar-subscriptions-panel">Calendar Feeds ({feeds.length})</div>
+      <input
+        className="gv-input"
+        aria-label="Name of the feed"
+        placeholder="Name, such as Team Holidays"
+        value={feed.label}
+        onChange={(e) => setFeed({ ...feed, label: e.target.value })}
+      />
+      <input
+        className="gv-input"
+        type="url"
+        aria-label="Address of the feed"
+        placeholder="Address of the feed (https://…), which is stored encrypted"
+        value={feed.url}
+        onChange={(e) => setFeed({ ...feed, url: e.target.value })}
+      />
+      <button
+        type="button"
+        className="gv-btn"
+        disabled={isAddingFeed || !feed.label.trim() || !feed.url.trim()}
+        onClick={() => {
+          setIsAddingFeed(true);
+          void run((c) => c.call('calendar.subscriptions.add', { label: feed.label.trim(), url: feed.url.trim() }), () => {
+            setFeed(NOTHING_TYPED.feed);
+            done(`Following ${feed.label.trim()}`);
+          }).finally(() => setIsAddingFeed(false));
+        }}
+      >
+        Follow Feed
+      </button>
+      {feeds.map((followed) => (
+        <ConnectedRow key={followed.id} name={followed.label} detail={followed.maskedUrl} {...standing(followed)}>
+          <button
+            type="button"
+            className="gv-btn"
+            aria-label={`Sync ${followed.label}`}
+            onClick={() => void run((c) => syncFeed(c, followed), (events) => done(syncedText(followed.label, events)))}
+          >
+            Sync
+          </button>
+          <button type="button" className="gv-icon-btn" title="Stop following" aria-label={`Stop following ${followed.label}`} onClick={() => setToRemove(followed)}>
+            <Trash2 size={12} />
+          </button>
+        </ConnectedRow>
+      ))}
+
+      <div className="gv-section-label" data-testid="calendar-import-ics-panel">Import a Calendar File</div>
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".ics,text/calendar"
+        hidden
+        aria-label="Calendar file"
+        onChange={(e) => {
+          const chosen = e.target.files?.[0];
+          e.target.value = '';
+          if (chosen) void chosen.text().then(importFile, (err: unknown) => onNotify(errMsg(err), 'error'));
+        }}
+      />
+      <button type="button" className="gv-btn" onClick={() => fileRef.current?.click()}>Choose File</button>
+      <textarea
+        className="gv-input gv-mono"
+        rows={3}
+        aria-label="Text of a calendar file"
+        placeholder="Or paste the text of an .ics file, which begins with BEGIN:VCALENDAR"
+        value={file}
+        onChange={(e) => setTyped({ file: e.target.value })}
+      />
+      <input
+        className="gv-input"
+        aria-label="Calendar the events go to"
+        placeholder="Calendar the events go to (optional)"
+        value={calendarId}
+        onChange={(e) => setTyped({ calendarId: e.target.value })}
+      />
+      <button type="button" className="gv-btn" disabled={!file.trim()} onClick={() => importFile(file)}>Import Text</button>
+
+      <ConfirmDialog
+        open={toRemove !== undefined}
+        title="Stop Following?"
+        message={`The events of "${toRemove?.label ?? ''}" go from your calendar here, and the address of the feed is deleted.`}
+        confirmLabel="Stop Following"
+        danger
+        onCancel={() => setToRemove(undefined)}
+        onConfirm={() => {
+          if (!toRemove) return;
+          setToRemove(undefined);
+          void run((c) => c.call('calendar.subscriptions.remove', { id: toRemove.id }), () => done(`Stopped following ${toRemove.label}`));
+        }}
+      />
+    </>
+  );
+}

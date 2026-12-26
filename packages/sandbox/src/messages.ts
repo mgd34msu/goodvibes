@@ -1,11 +1,17 @@
-/** The messages of an MCP server, put together from the pieces they come in. */
+/** The messages of a program or a server, put together from the pieces they come in. */
 import { freemem, totalmem } from 'node:os';
+import { sizeText } from './free-space.ts';
+import { boundedPieces, TooLargeError } from './ssrf.ts';
 
 /** What is known of a message that was not kept. */
 export interface TooLargeMessage {
   readonly chars: number;
   /** The request it answers; missing when it is no answer. */
   readonly answers?: number | undefined;
+  /** What it is about, for one that is no answer. */
+  readonly method?: string | undefined;
+  /** The id under which it wants an answer. */
+  readonly asks?: number | string | undefined;
 }
 
 export type RoomFor = (chars: number) => boolean;
@@ -22,6 +28,48 @@ const freeMemory = (): number => (process.platform === 'darwin' ? Math.max(freem
 
 const hasRoomFor: RoomFor = (chars) => chars < LONGEST_TEXT && chars * COPIES < freeMemory();
 
+/** Whether a text of this length can be kept and read. */
+export const hasRoom: RoomFor = (chars) => chars <= ALWAYS_KEPT || hasRoomFor(chars);
+
+/** Counts what is kept of something that goes on and on, and fails when the free memory has no room for more. */
+export class KeptInMemory {
+  private chars = 0;
+  private looksAgainAt = ALWAYS_KEPT;
+
+  /** `what` begins the sentence that says why it failed. */
+  constructor(private readonly what: string) {}
+
+  add(chars: number): void {
+    this.chars += chars;
+    if (this.chars <= this.looksAgainAt) return;
+    this.looksAgainAt = this.chars + ALWAYS_KEPT;
+    if (!hasRoomFor(this.chars)) throw new TooLargeError(`${this.what} is too large for the free memory of this computer (more than ${sizeText(this.chars)}).`);
+  }
+
+  /** Nothing of it is kept any more. */
+  clear(): void {
+    this.chars = 0;
+    this.looksAgainAt = ALWAYS_KEPT;
+  }
+}
+
+/** The whole text of an answer; `what` names it when there is no room for it. */
+export async function readFittingText(resp: Response, what: string): Promise<string> {
+  const kept = new KeptInMemory(what);
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    for await (const piece of boundedPieces(resp, Number.POSITIVE_INFINITY, what)) {
+      kept.add(piece.byteLength);
+      text += decoder.decode(piece, { stream: true });
+    }
+  } catch (err) {
+    await resp.body?.cancel().catch(() => {});
+    throw err;
+  }
+  return text + decoder.decode();
+}
+
 export class IncomingMessage {
   private parts: string[] = [];
   private chars = 0;
@@ -32,7 +80,11 @@ export class IncomingMessage {
 
   /** What is known of it so far, once it is too large. */
   get tooLarge(): TooLargeMessage | undefined {
-    return this.head && { chars: this.chars, answers: this.head.answers };
+    return this.head && { chars: this.chars, ...this.head.about() };
+  }
+
+  get isEmpty(): boolean {
+    return this.chars === 0;
   }
 
   add(piece: string): void {
@@ -61,21 +113,30 @@ export class IncomingMessage {
   }
 }
 
-/** Finds which request a message answers without keeping the message: reads the names and the `id` at the top of its JSON. */
+/** How much is read of a name and of a value at the top of a message. */
+const MAX_NAME_CHARS = 16;
+const MAX_VALUE_CHARS = 256;
+
+/** Finds what a message is about without keeping the message: reads the names, the `id` and the `method` at the top of its JSON. */
 class MessageHead {
   private depth = 0;
   private isInText = false;
   private isEscaped = false;
-  /** The text or number that is being read, as far as it can matter. */
+  /** The name or value that is being read, as far as it can matter; a value as it is written. */
   private word = '';
   private name = '';
   private isName = true;
-  private id = '';
+  private id: unknown;
+  private method: unknown;
   private isAnswer = false;
 
-  get answers(): number | undefined {
-    const id = Number(this.id);
-    return this.isAnswer && this.id !== '' && Number.isFinite(id) ? id : undefined;
+  about(): Omit<TooLargeMessage, 'chars'> {
+    const { id, method, isAnswer } = this;
+    if (isAnswer) return typeof id === 'number' ? { answers: id } : {};
+    return {
+      ...(typeof method === 'string' ? { method } : {}),
+      ...(typeof method === 'string' && (typeof id === 'number' || typeof id === 'string') ? { asks: id } : {}),
+    };
   }
 
   read(piece: string): void {
@@ -83,6 +144,7 @@ class MessageHead {
     for (let at = 0; at < piece.length;) {
       if (this.isEscaped) {
         this.isEscaped = false;
+        this.keep(piece, at, at + 1);
         at += 1;
         continue;
       }
@@ -91,21 +153,30 @@ class MessageHead {
         if (nextEscape !== -1 && nextEscape < at) nextEscape = piece.indexOf('\\', at);
         const escape = nextEscape !== -1 && (end === -1 || nextEscape < end) ? nextEscape : -1;
         const stop = escape !== -1 ? escape : end === -1 ? piece.length : end;
-        if (this.depth === 1 && this.isName && this.word.length < 16) this.word += piece.slice(at, Math.min(stop, at + 16));
+        // An escape sign belongs to what is kept, and so does the end of a value
+        this.keep(piece, at, escape !== -1 || (end !== -1 && !this.isName) ? stop + 1 : stop);
         at = stop + 1;
         if (escape !== -1) this.isEscaped = true;
         else if (end !== -1) this.isInText = false;
         continue;
       }
-      this.readSign(piece[at]!);
+      this.readSign(piece, at);
       at += 1;
     }
   }
 
-  private readSign(sign: string): void {
+  private keep(piece: string, from: number, to: number): void {
+    if (this.depth !== 1) return;
+    const room = (this.isName ? MAX_NAME_CHARS : MAX_VALUE_CHARS) - this.word.length;
+    if (room > 0) this.word += piece.slice(from, Math.min(to, from + room));
+  }
+
+  private readSign(piece: string, at: number): void {
+    const sign = piece[at]!;
     if (sign === '"') {
       this.isInText = true;
-      if (this.depth === 1 && this.isName) this.word = '';
+      if (this.isName) this.word = '';
+      else this.keep(piece, at, at + 1);
     } else if (sign === '{' || sign === '[') {
       this.depth += 1;
     } else if (sign === '}' || sign === ']') {
@@ -118,16 +189,24 @@ class MessageHead {
       if (this.name === 'result' || this.name === 'error') this.isAnswer = true;
     } else if (this.depth === 1 && sign === ',') {
       this.endValue();
-    } else if (this.depth === 1 && !this.isName && this.word.length < 32) {
-      this.word += sign;
+    } else if (!this.isName) {
+      this.keep(piece, at, at + 1);
     }
   }
 
   private endValue(): void {
-    if (this.name === 'id' && !this.isName) this.id = this.word.trim();
+    if (!this.isName && (this.name === 'id' || this.name === 'method')) this[this.name] = this.value();
     this.name = '';
     this.word = '';
     this.isName = true;
+  }
+
+  private value(): unknown {
+    try {
+      return JSON.parse(this.word);
+    } catch {
+      return undefined;
+    }
   }
 }
 

@@ -137,7 +137,6 @@ describe('tui session sync', () => {
       modeOverride: 'ask',
       autonomyLevel: 'low',
     };
-    const pendingShellContext: string[] = ['<shell_context command="pwd" exitCode="0">/tmp</shell_context>'];
     const modeEvents: Array<PermissionMode | undefined> = [];
     const autonomyEvents: Array<AutonomyLevel | undefined> = [];
     const sessionEvents: string[] = [];
@@ -176,7 +175,6 @@ describe('tui session sync', () => {
         hostState.sessionId = id;
         hostState.modeOverride = undefined;
         hostState.autonomyLevel = undefined;
-        pendingShellContext.length = 0;
       },
       onModeOverrideChanged: (mode) => {
         modeEvents.push(mode);
@@ -225,7 +223,6 @@ describe('tui session sync', () => {
     expect(hostState.modeOverride).toBe('just-vibes');
 
     // 5. Command Palette -> `__modal:sessions` -> switch to `sess-r6-2`
-    expect(pendingShellContext.length).toBe(1);
     ctrl!.feedInput('\x0b');
     ctrl!.feedInput('Switch Session\r');
     await flushMicrotasks();
@@ -235,7 +232,6 @@ describe('tui session sync', () => {
     expect(hostState.sessionId).toBe(sess2.id);
     expect(hostState.modeOverride).toBeUndefined();
     expect(hostState.autonomyLevel).toBeUndefined();
-    expect(pendingShellContext.length).toBe(0);
     expect(modeEvents).toContain('plan');
     expect(autonomyEvents).toContain('off');
 

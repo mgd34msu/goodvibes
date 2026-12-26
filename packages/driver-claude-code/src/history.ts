@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import type { StoredConversation, StoredConversations } from '@goodvibes/driver-core';
-import { rest } from '@goodvibes/sandbox';
+import { endThread, rest, startThread } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
 
@@ -45,7 +45,7 @@ function askWorker<K extends keyof HistoryQuestions>(
   timeoutMs: number,
   onPart?: (messages: StoredConversation['messages']) => void,
 ): Promise<HistoryQuestions[K]['answer']> {
-  const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
+  const worker = startThread(workerFile(), { env: { ...env } });
   return new Promise<HistoryQuestions[K]['answer']>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Claude Code\'s stored conversations could not be read in time')), timeoutMs);
     const done = (act: () => void): void => {
@@ -65,7 +65,7 @@ function askWorker<K extends keyof HistoryQuestions>(
     };
     worker.onerror = (event) => done(() => reject(new Error(event.message || 'Claude Code\'s stored conversations could not be read')));
     worker.postMessage({ kind, ...request });
-  }).finally(() => worker.terminate());
+  }).finally(() => { void endThread(worker); });
 }
 
 export async function readClaudeHistory(

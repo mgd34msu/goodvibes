@@ -22,7 +22,7 @@ import {
   fetchSafePublicText,
   hasOsContainmentBackend,
   isPathAtOrInside,
-  LongOutput,
+  JoinedOutput,
   openFolder,
   openInPlace,
   openOrMakeFolder,
@@ -36,7 +36,6 @@ import {
   temporaryPath,
   thoseInPlace,
   TO_READ,
-  wholeCharacters,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
@@ -370,9 +369,7 @@ interface BackgroundProcessRecord {
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
-  readonly output: LongOutput;
-  /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
-  readonly begunLines: Buffer[];
+  readonly output: JoinedOutput;
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
@@ -2477,8 +2474,7 @@ export function createBuiltinCoreTools(options?: {
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
         await rec.output.settled();
-        const output = rec.output.text() + rec.begunLines.map((line) => line.toString('utf8')).join('');
-        return { ok: true, output: output || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        return { ok: true, output: rec.output.text() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2561,7 +2557,7 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      const output = new LongOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
+      const output = new JoinedOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
         ? undefined
         : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
       const rec: BackgroundProcessRecord = {
@@ -2573,7 +2569,6 @@ export function createBuiltinCoreTools(options?: {
         proc,
         streamAbort,
         output,
-        begunLines: [],
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
@@ -2581,17 +2576,8 @@ export function createBuiltinCoreTools(options?: {
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
       const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
-        const begun = (): Buffer => rec.begunLines[index] ?? Buffer.alloc(0);
-        await readPieces(stream, (piece) => {
-          const all = Buffer.concat([begun(), piece]);
-          const lines = all.lastIndexOf('\n') + 1;
-          const end = all.length - lines > 8192 ? wholeCharacters(all) : lines;
-          rec.begunLines[index] = all.subarray(end);
-          return output.add(all.subarray(0, end));
-        }, streamAbort.signal);
-        const last = begun();
-        rec.begunLines[index] = Buffer.alloc(0);
-        await output.add(last);
+        await readPieces(stream, (piece) => output.addFrom(index, piece), streamAbort.signal);
+        await output.endOf(index);
       };
       const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {

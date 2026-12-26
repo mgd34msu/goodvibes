@@ -1,8 +1,8 @@
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
-import { removeTreeSync } from './fs-safety.ts';
 import { askGit, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
+import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
 /**
  * What every Git of a command reports, for those that are called past the `git` of `git-command.ts`: by their full path,
@@ -44,6 +44,14 @@ const namesIn = (path: string): string[] => {
 };
 
 const codeOf = (err: unknown): unknown => (err instanceof Error && 'code' in err ? err.code : undefined);
+
+const openIfPossible = (path: string, rights: number): void => {
+  try {
+    openForOwner(path, rights);
+  } catch {
+    // It has gone just now, or it can't be read either.
+  }
+};
 
 interface Report {
   readonly command: string;
@@ -409,6 +417,7 @@ class Entrance {
   takeBack(gate: string, fd: number): void {
     const path = this.nextPath();
     renameSync(gate, path);
+    openIfPossible(path, 0o600);
     this.free.push({ path, fd });
   }
 
@@ -465,6 +474,8 @@ export class GitReports {
   /** Without it, no Git waits: what one could not save is saved a little later. */
   private entrance: Entrance | undefined;
   private open: number | null = null;
+  /** Reports that have been read and could not be deleted. */
+  private readonly done = new Set<string>();
   private readonly notes = new Set<string>();
 
   constructor(private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[]) {
@@ -515,25 +526,34 @@ export class GitReports {
 
   /** Reads what the Gits that have ended have left, and saves what they could not. */
   read(isLast = false): void {
+    // It is GoodVibes' own, so a command that closes it only keeps its Gits from being heard.
+    openIfPossible(this.folder, OWNER);
     for (const name of namesIn(this.folder)) {
+      if (this.done.has(name)) continue;
       const path = join(this.folder, name);
+      let report: Report | undefined;
       try {
+        openIfPossible(path, 0o600);
         const text = readFileAt(path).text.toString();
         if (!/^atexit /m.test(text) && isRunning(name) && !isLast) continue;
-        const report = readReport(name, text);
+        report = readReport(name, text);
         if (report) this.save(report);
       } catch (err) {
-        // Another program is changing the settings now.
-        if (codeOf(err) === 'EEXIST' && !isLast) continue;
+        // Another program is changing the settings now, or the command has closed a folder on the way to them.
+        if ((codeOf(err) === 'EEXIST' || isRefused(err)) && !isLast) continue;
         if (codeOf(err) === 'EEXIST') this.notes.add('What a Git has set for a branch could not be saved: another program is changing the settings.');
+        // The worktree it was in can be gone since.
+        else if (report?.isRefused && codeOf(err) !== 'ENOENT') this.notes.add(`What a Git has set for a branch could not be saved (${err instanceof Error ? err.message : String(err)}).`);
       }
-      removeTreeSync(path);
+      if (!removeIfPossible(path)) this.done.add(name);
     }
   }
 
   private save(report: Report): void {
     const place = this.placeOf(report.worktree);
+    place?.repository.giveBackRights();
     const wish = place && wishOf(report, place);
+    place?.repository.checkIsOpen();
     if (!wish) return;
     const branches = place.repository.change(wish.edit);
     if (branches.length > 0) place.repository.look();
@@ -568,7 +588,7 @@ export class GitReports {
         this.closeGate();
       }
     }
-    for (const path of [this.folder, this.gate]) removeTreeSync(path);
+    for (const path of [this.folder, this.gate]) removeIfPossible(path);
     return [...this.notes];
   }
 }

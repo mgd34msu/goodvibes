@@ -262,6 +262,14 @@ export function writeFileAtomic(
   writeWholeIn(new FolderByPath(dir), basename(filePath), typeof content === 'string' ? Buffer.from(content, 'utf8') : content, mode);
 }
 
+/** The first bytes of an open file. With the size it had when it was opened, whoever goes on writing to it can't make this longer. */
+export function readStart(fd: number, bytes: number): Buffer {
+  const start = Buffer.alloc(bytes);
+  let length = 0;
+  for (let more = -1; more !== 0 && length < bytes; length += more) more = readSync(fd, start, length, bytes - length, length);
+  return start.subarray(0, length);
+}
+
 /** How often a deletion begins anew while another program is at work in the folder. */
 export const DELETION_ROUNDS = 1000;
 

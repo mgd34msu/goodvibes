@@ -11,11 +11,12 @@ import {
   type ProgramModels,
   type ProgramRef,
 } from '@goodvibes/contracts/programs';
+import type { GoodVibesRpcCallOptions } from './rpc-error.ts';
 
 export type ProgramRpcCall = (
   method: string,
   params: Record<string, unknown>,
-  options?: { readonly timeoutMs?: number | undefined; readonly idempotencyKey?: string | undefined },
+  options?: Pick<GoodVibesRpcCallOptions, 'timeoutMs' | 'idempotencyKey' | 'isShown'>,
 ) => Promise<unknown>;
 
 /** What names a program in a request. */

@@ -42,12 +42,36 @@ sub tree_in {
   return $f->{all}{$id} = $t;
 }
 
+# Nothing if it is longer than that.
 sub small_text {
-  my ($path) = @_;
-  -f $path && sysopen my $in, $path, 04000 or return;
-  my $text = '';
-  sysread $in, $text, 1 << 20;
+  my ($path, $most) = @_;
+  my $in;
+  for my $is_open (0, 1) {
+    $! = 0;
+    last if -f $path && sysopen $in, $path, 04000;
+    return if $is_open || $! != 13 || !open_to_read($path);
+  }
+  my ($text, $size) = ('', -s $in || 0);
+  return if $size > ($most // 1 << 20);
+  1 while sysread $in, $text, $size - length $text, length $text;
   return $text;
+}
+# What was there before is as long as it is.
+sub whole_text { return small_text($_[0], 9 ** 9 ** 9) }
+# A command can take the rights on what it may read away from everybody. Then nobody could say whose worktree that is. Only
+# for what has been changed since this command began.
+sub open_to_read {
+  my ($path) = @_;
+  my $done = 0;
+  for ($path =~ s{/[^/]*\z}{}r, $path) {
+    my $open = syscall($n{openat}, -100, $_, 0x280000 | $n{nofollow}, 0);
+    return $done if $open < 0;
+    my @s = stat "/proc/self/fd/$open";
+    my $more = @s ? (-d _ ? 0500 : -f _ ? 0400 : 0) & ~$s[2] : 0;
+    $done += chmod(($s[2] | $more) & 07777, "/proc/self/fd/$open") if $more && $s[10] >= $^T - 1;
+    syscall($n{close}, $open);
+  }
+  return $done;
 }
 # Where the files of a worktree are, as its folder says: the path of their .git.
 sub place_in_text {
@@ -127,15 +151,29 @@ sub settings_in {
   }
   return @all;
 }
+# The settings of the repository and of the worktrees the command has not made.
+sub settings_files {
+  my ($f) = @_;
+  my $trees = tree_at($f);
+  opendir my $all, $trees or return;
+  return "$trees/../config.worktree", map { $f->{all}{$_} && $f->{all}{$_}{made} ? () : "$trees/$_/config.worktree" } readdir $all;
+}
+# What the command wants to have in one of the three files, unless it is longer than everything Git could write there.
+sub wished_text {
+  my ($t, $name, $path) = @_;
+  my $most = 0;
+  if ($name eq 'config.worktree' && (-s $path || 0) > 1 << 20) {
+    for (settings_files($t->{above})) { my $size = -s $_ || 0; $most = $size if $size > $most }
+  }
+  return small_text($path, $most + (1 << 20));
+}
 # Whether settings for a new worktree are among those of the repository or its other worktrees. Git takes them along. And
 # it notes there that only some of the files are to be there.
 sub are_known_settings {
   my ($t, $text) = @_;
-  my ($f, %known) = ($t->{above});
-  my $trees = tree_at($f);
-  opendir my $all, $trees or return 0;
-  for my $path ("$trees/../config.worktree", map { $f->{all}{$_} && $f->{all}{$_}{made} ? () : "$trees/$_/config.worktree" } readdir $all) {
-    my $its = small_text($path) // next;
+  my %known;
+  for my $path (settings_files($t->{above})) {
+    my $its = whole_text($path) // next;
     return 1 if $its eq $text;
     $known{"$_->[0]\n$_->[1]"} = 1 for settings_in($its);
   }
@@ -195,10 +233,10 @@ sub settle_trees {
     for my $name (sort keys %{$t->{wish}}) {
       my $wish = $t->{wish}{$name};
       next if !$is_last && is_written_to($wish);
-      my $text = small_text($wish) // '';
+      my $text = wished_text($t, $name, $wish) // '';
       my $done = $text ne '' && take_over($t, $name, $text);
       next unless $done || $is_last;
-      tell_kept(tree_path($t) . "/$name was not changed: only what git worktree writes there is saved.") if !$done && $text ne '';
+      tell_kept(tree_path($t) . "/$name was not changed: only what git worktree writes there is saved.") if !$done && -s $wish;
       delete $t->{wish}{$name};
     }
     push @left, $t if %{$t->{wish}};
@@ -213,7 +251,7 @@ sub finish_trees {
     my @s = lstat(tree_at($t->{above}) . "/$t->{tree}") or next;
     next if "$s[0] $s[1]" ne $t->{number};
     for (sort keys %{$t->{gone}}) { tell_kept("$path/$_ is still there: it is only deleted together with its folder.") if lstat "$at/$_" }
-    next unless $t->{made} && defined(my $text = small_text("$at/config.worktree"));
+    next unless $t->{made} && defined(my $text = whole_text("$at/config.worktree"));
     # Where another worktree has its files is no setting for this one. Git leaves that out as well.
     my ($section, $rest) = ('', '');
     for (split /(?<=\n)/, $text) { $section = $_ if /\A\s*\[/; $rest .= $_ unless $section =~ /\A\s*\[core\]/i && /\A\s*(?:\[core\]\s*)?(?:bare|worktree)\s*(?:=|\n)/i }
@@ -270,7 +308,7 @@ sub move_in_tree {
   return unless $f->{never}{$to};
   lstat $path or return 2;
   return 1 if !-f _ || $flags || !may_wish($f, $to);
-  my $text = small_text($path) // return 1;
+  my $text = wished_text($f, $to, $path) // return 1;
   take_over($f, $to, $text) or return 1;
   delete $f->{gone}{$to};
   unlink $path;
@@ -285,7 +323,7 @@ sub open_in_tree {
   return 17 if $is_there && $flags & 0200;
   return 2 if !$is_there && !($flags & 0100);
   $t->{asked}{$name} = 1;
-  $t->{wish}{$name} //= make_scratch($t, $name, small_text($path) // '') // return 5;
+  $t->{wish}{$name} //= make_scratch($t, $name, whole_text($path) // '') // return 5;
   my $scratch = $t->{wish}{$name};
   my $open = syscall($n{openat}, -100, $scratch, $flags & ~(0300 | $n{nofollow}) | 0x80000, 0);
   return $! + 0 if $open < 0;
@@ -328,7 +366,28 @@ const treeIn = (f, id) => {
   return t;
 };
 
-const smallText = (path) => { const s = stat(path); return s?.isFile && s.size <= 1 << 20 ? readText(path) : null; };
+const smallText = (path, most = 1 << 20, isOpen = false) => {
+  error = 0;
+  const s = stat(path);
+  const text = s?.isFile && s.size <= most ? readText(path) : null;
+  return text === null && error === 13 && !isOpen && openToRead(path) ? smallText(path, most, true) : text;
+};
+const wholeText = (path) => smallText(path, Infinity);
+// A command can take the rights on what it may read away from everybody. Then nobody could say whose worktree that is. Only
+// for what has been changed since this command began.
+const helperBegan = Math.floor(Date.now() / 1000);
+const openToRead = (path) => {
+  let isDone = false;
+  for (const at of [path.slice(0, path.lastIndexOf("/")), path]) {
+    const open = call("openat", -100, at, 0x280000 | n.nofollow, 0);
+    if (open < 0) break;
+    const s = stat("/proc/self/fd/" + open);
+    const more = (s?.isFolder ? 0o500 : s?.isFile ? 0o400 : 0) & ~(s?.permissions ?? 0);
+    if (more && s.touched >= helperBegan - 1) isDone = does("chmod", "/proc/self/fd/" + open, s.permissions | more) || isDone;
+    call("close", open);
+  }
+  return isDone;
+};
 const placeInText = (t, text = smallText(treeAt(t) + "/gitdir")) => wholePath(t.above, t.tree, text);
 const wholePath = (f, id, text) => {
   let path = /^([^\n]*\/\.git)\n?$/.exec(text ?? "")?.[1];
@@ -382,11 +441,18 @@ const settingsIn = (text) => {
     return [section, line];
   });
 };
+const settingsFiles = (f) => {
+  const at = treeAt(f);
+  return [at + "/../config.worktree", ...namesIn(at).filter((id) => !f.all.get(id)?.made).map((id) => at + "/" + id + "/config.worktree")];
+};
+const wishedText = (t, name, path) => {
+  const isLong = name === "config.worktree" && (stat(path)?.size ?? 0) > 1 << 20;
+  return smallText(path, (1 << 20) + (isLong ? Math.max(...settingsFiles(t.above).map((file) => stat(file)?.size ?? 0)) : 0));
+};
 const areKnownSettings = (t, text) => {
-  const at = treeAt(t.above);
   const known = new Set();
-  for (const path of [at + "/../config.worktree", ...namesIn(at).filter((id) => !t.above.all.get(id)?.made).map((id) => at + "/" + id + "/config.worktree")]) {
-    const its = smallText(path);
+  for (const path of settingsFiles(t.above)) {
+    const its = wholeText(path);
     if (its === null) continue;
     if (its === text) return true;
     for (const [section, line] of settingsIn(its)) known.add(section + "\n" + line);
@@ -435,10 +501,10 @@ const settleTrees = (isLast = false) => {
   for (const t of [...pending]) {
     for (const [name, wish] of [...t.wish]) {
       if (!isLast && isWrittenTo(wish)) continue;
-      const text = smallText(wish) ?? "";
+      const text = wishedText(t, name, wish) ?? "";
       const isDone = text !== "" && takeOver(t, name, text);
       if (!isDone && !isLast) continue;
-      if (!isDone && text !== "") tellKept(treePath(t) + "/" + name + " was not changed: only what git worktree writes there is saved.");
+      if (!isDone && stat(wish)?.size) tellKept(treePath(t) + "/" + name + " was not changed: only what git worktree writes there is saved.");
       t.wish.delete(name);
     }
     if (!t.wish.size) pending.delete(t);
@@ -452,7 +518,7 @@ const finishTrees = () => {
     const s = lstat(treeAt(t.above) + "/" + t.tree);
     if (!s || folderKey(s) !== t.key) continue;
     for (const name of t.gone) if (lstat(at + "/" + name)) tellKept(path + "/" + name + " is still there: it is only deleted together with its folder.");
-    const text = t.made ? smallText(at + "/config.worktree") : null;
+    const text = t.made ? wholeText(at + "/config.worktree") : null;
     if (text === null) continue;
     // Where another worktree has its files is no setting for this one. Git leaves that out as well.
     let section = "";
@@ -508,7 +574,7 @@ const moveInTree = (f, from, to, flags) => {
   if (f.trees !== undefined || f.never.has(from) || ((!from.endsWith(".lock") || s?.isFolder) && isKept(f.inside ?? f))) return 1;
   if (!f.never.has(to)) return;
   if (!s) return 2;
-  if (!s.isFile || flags || !mayWish(f, to) || !takeOver(f, to, smallText(path) ?? "")) return 1;
+  if (!s.isFile || flags || !mayWish(f, to) || !takeOver(f, to, wishedText(f, to, path) ?? "")) return 1;
   f.gone.delete(to);
   call("unlink", path);
   return 0;
@@ -521,7 +587,7 @@ const openInTree = (id, t, name, flags) => {
   if (isThere && flags & 0o200) return 17;
   if (!isThere && !(flags & 0o100)) return 2;
   t.asked.add(name);
-  const wish = t.wish.get(name) ?? makeScratch(t, name, smallText(path) ?? "");
+  const wish = t.wish.get(name) ?? makeScratch(t, name, wholeText(path) ?? "");
   if (wish === null) return 5;
   t.wish.set(name, wish);
   const open = call("openat", -100, wish, flags & ~(0o300 | n.nofollow) | 0x80000, 0);

@@ -14,6 +14,7 @@ import {
   ModuleRegistry,
   rebuildTableSafely,
   runSchemaMigrations,
+  runStatements,
   SchemaMigrationChecksumError,
   SchemaMigrationIntegrityError,
   SchemaVersionAheadError,
@@ -1014,6 +1015,44 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('an update of which a statement in the middle fails leaves nothing behind and says which one it was', () => {
+    const db = new Database(':memory:');
+    try {
+      const update = (version: number, sql: string): SchemaMigrationSpec =>
+        ({ version, name: `demo_v${version}`, checksumSource: sql, up: (to) => runStatements(to, sql) });
+      const updates = [
+        update(1, `
+          -- both; of them
+          CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE log (line TEXT); /* what; was written */
+          CREATE TRIGGER noted AFTER INSERT ON notes BEGIN
+            INSERT INTO log VALUES ('a; ' || new.body);
+            INSERT INTO log SELECT CASE WHEN new.id > 1 THEN 'later;' ELSE 'first' END;
+          END;
+          INSERT INTO notes VALUES (1, 'it''s; "one"');;
+        `),
+        update(2, `
+          ALTER TABLE log RENAME TO old_log;
+          INSERT INTO notes SELECT 1, 'kept private';
+          DROP TABLE old_log;
+        `),
+      ];
+      runSchemaMigrations(db, 'demo', updates.slice(0, 1));
+      const isAsBefore = (): void => {
+        expect(db.query('SELECT line FROM log').values()).toEqual([['a; it\'s; "one"'], ['first']]);
+        expect(getSchemaVersion(db, 'demo')).toBe(1);
+        expect(db.inTransaction).toBe(false);
+      };
+      isAsBefore();
+      expect(() => runSchemaMigrations(db, 'demo', updates)).toThrow(
+        'The database update demo 2 (demo_v2) failed: UNIQUE constraint failed: notes.id (in INSERT INTO notes)',
+      );
+      isAsBefore();
+    } finally {
+      db.close();
     }
   });
 

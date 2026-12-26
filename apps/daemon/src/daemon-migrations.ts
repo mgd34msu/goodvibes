@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { basename, dirname } from 'node:path';
 import { acpSelection, DRIVER_IDS, HOME_FIELD, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
-import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type EventSink, type SchemaMigrationResult, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
 import type { StoredAccount } from './program-accounts.ts';
 
@@ -470,7 +470,7 @@ function giveMcpServersTheirProject(db: Database): void {
 }
 
 export function ensurePhoneCommandsSchema(db: Database): void {
-  db.exec(DAEMON_PHONE_COMMANDS_DDL);
+  runStatements(db, DAEMON_PHONE_COMMANDS_DDL);
 }
 
 export function ensureSessionProvenanceSchema(db: Database): void {
@@ -478,17 +478,17 @@ export function ensureSessionProvenanceSchema(db: Database): void {
 }
 
 export function ensureTurnPipelineSchema(db: Database): void {
-  db.exec(DAEMON_TURN_PIPELINE_DDL);
+  runStatements(db, DAEMON_TURN_PIPELINE_DDL);
 }
 
 export function ensureChannelSessionBindingsSchema(db: Database): void {
-  db.exec(CHANNEL_SESSION_BINDINGS_DDL);
+  runStatements(db, CHANNEL_SESSION_BINDINGS_DDL);
   const columns = db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all();
   if (!columns.some(({ name }) => name === 'sender_key')) db.exec('ALTER TABLE channel_session_bindings ADD COLUMN sender_key TEXT');
 }
 
 export function ensureRoomsSchema(db: Database): void {
-  db.exec(DAEMON_ROOMS_V2_DDL);
+  runStatements(db, DAEMON_ROOMS_V2_DDL);
 }
 
 /**
@@ -632,6 +632,12 @@ const OWN_DEVICE_ROOMS_SQL = `
   UPDATE rooms SET created_by = 'owner' WHERE created_by GLOB 'device:*';
 `;
 
+function makeEverythingTheOwners(db: Database): void {
+  unlockSessionsOfOwnSignIns(db);
+  runStatements(db, OWN_MACHINES_SQL);
+  runStatements(db, OWN_DEVICE_ROOMS_SQL);
+}
+
 /** The channel or Home Assistant entry a message of the user left among a session's outside text. */
 function isOwnChannelExposure(surface: string, origin: string): boolean {
   return surface === 'channel'
@@ -772,11 +778,7 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     version: 3,
     name: 'daemon_one_owner_v3',
     checksumSource: DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE,
-    up(db) {
-      unlockSessionsOfOwnSignIns(db);
-      db.exec(OWN_MACHINES_SQL);
-      db.exec(OWN_DEVICE_ROOMS_SQL);
-    },
+    up: makeEverythingTheOwners,
   },
   {
     version: 4,
@@ -800,7 +802,7 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_program_conversations_v7',
     checksumSource: `${DAEMON_PROGRAM_CONVERSATIONS_DDL}\n${KNOWN_PROGRAM_CONVERSATIONS_SQL}`,
     up(db) {
-      db.exec(DAEMON_PROGRAM_CONVERSATIONS_DDL);
+      runStatements(db, DAEMON_PROGRAM_CONVERSATIONS_DDL);
       db.exec(KNOWN_PROGRAM_CONVERSATIONS_SQL);
     },
   },
@@ -821,7 +823,7 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       const off = whereProgramsWereOff(db);
       keepNamedAccounts(db);
       turnOffWhereProgramsWereOff(db, off);
-      db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
+      runStatements(db, DAEMON_ONE_ACCOUNT_EACH_SQL);
       goOnWithNamedAccounts(db);
       changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
     },
@@ -866,10 +868,17 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_shared_chats_v14',
     checksumSource: DAEMON_SHARED_CHATS_DDL,
     up(db) {
-      db.exec(DAEMON_SHARED_CHATS_DDL);
+      runStatements(db, DAEMON_SHARED_CHATS_DDL);
       // What was said before is looked up by the sender.
       ensureChannelSessionBindingsSchema(db);
     },
+  },
+  {
+    // 4.4.0 took the third update for done when a statement of it had failed.
+    version: 15,
+    name: 'daemon_one_owner_again_v15',
+    checksumSource: DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE,
+    up: makeEverythingTheOwners,
   },
 ];
 

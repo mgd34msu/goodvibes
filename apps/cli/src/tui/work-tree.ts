@@ -14,6 +14,7 @@ import {
   type FoldedCode,
   type FullTable,
   type Line,
+  type OfferedWay,
 } from './cell-grid.ts';
 import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
 import { isRowGroup, type RowGroup } from './row-group.ts';
@@ -397,7 +398,7 @@ export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way';
   readonly startRow: number;
   readonly endRow: number;
   /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
@@ -417,6 +418,8 @@ export interface PaintedWorkTreeBlock {
   readonly table?: FullTable | undefined;
   /** The long code in a reply that this row ends. */
   readonly code?: FoldedCode | undefined;
+  /** What this row under a failed reply does about it. */
+  readonly offers?: OfferedWay | undefined;
   readonly opensItself?: boolean | undefined;
   /** The row that says how much of an opened call is not shown. */
   readonly moreRow?: number | undefined;
@@ -893,6 +896,7 @@ export interface WorkTreeKeyAction {
   readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
   readonly openTable?: FullTable | undefined;
+  readonly takeWay?: OfferedWay | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
   readonly redrawReplies?: boolean | undefined;
   readonly scrollToRow?: number | undefined;
@@ -961,12 +965,9 @@ export class WorkTreeFocusController {
 
   enterFocus(blocks: readonly PaintedWorkTreeBlock[], anchorRow?: number): boolean {
     if (blocks.length === 0) return false;
-    if (anchorRow !== undefined) {
-      const candidate = [...blocks].reverse().find((b) => b.startRow <= anchorRow);
-      this.focusedId = (candidate ?? blocks[blocks.length - 1]!).id;
-    } else {
-      this.focusedId = blocks[blocks.length - 1]!.id;
-    }
+    const last = (anchorRow === undefined ? undefined : blocks.findLast((b) => b.startRow <= anchorRow)) ?? blocks.at(-1)!;
+    // Of what can be done about a failed reply, the first thing is the likeliest.
+    this.focusedId = ((last.offers && blocks.find((b) => b.offers)) ?? last).id;
     this.revision += 1;
     return true;
   }
@@ -1053,12 +1054,17 @@ export class WorkTreeFocusController {
       return { handled: false };
     }
 
+    const current = this.findFocused(blocks);
+    if (key.name === 'return' && !current) {
+      // It was meant for the row, not for what is in the message box.
+      this.leaveFocus();
+      return { handled: true, statusNotice: 'This is no longer in the chat' };
+    }
     if (blocks.length === 0) {
       this.leaveFocus();
       return key.name === 'escape' ? { handled: true } : { handled: false, passThrough: true };
     }
 
-    const current = this.findFocused(blocks);
     const idx = current ? blocks.indexOf(current) : -1;
 
     if (key.name === 'escape') {
@@ -1102,6 +1108,9 @@ export class WorkTreeFocusController {
       if (!next) return { handled: true, statusNotice: 'Nothing failed here' };
       this.select(next.id);
       return { handled: true, scrollToRow: next.startRow };
+    }
+    if (current?.offers && (key.name === 'return' || key.name === 'right')) {
+      return key.name === 'return' ? { handled: true, takeWay: current.offers } : { handled: true };
     }
     if (current?.table && (key.name === 'return' || key.name === 'right')) {
       return key.name === 'return' ? { handled: true, openTable: current.table } : { handled: true };

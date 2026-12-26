@@ -21,7 +21,6 @@ import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usa
 import {
   autonomyLevelToPermissionMode,
   costText,
-  endedForSignIn,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
   partsOf,
@@ -76,7 +75,6 @@ import {
 } from './composer.ts';
 import { DraftImages, withoutImages } from './draft-images.ts';
 import {
-  renderTurnFailureLines,
   TerminalInputDecoder,
   TuiCompositor,
   userMessageRows,
@@ -87,11 +85,13 @@ import {
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import { failedReplyRows } from './failure-card.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import { LiveDrafts, type EnteredMessage, type UnsentText } from './live-draft.ts';
 import type { McpForm } from './mcp-form.ts';
+import { keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
   ChangedFileEntry,
@@ -828,6 +828,8 @@ export interface TuiSessionState {
   readonly questionProgress: QuestionProgress;
   /** The reply whose suggestion for the next message the user has put aside. */
   dismissedSuggestion: string | undefined;
+  /** The failed reply that is being tried again, until that has begun. */
+  retriedReply: string | undefined;
   readonly pluginStatusItems: Map<string, string>;
   readonly pluginWidgets: Map<string, string>;
   /** The usage history as the machines last gave it, also while its screen is closed. */
@@ -1144,6 +1146,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pendingPluginPrompts: [],
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
+    retriedReply: undefined,
     pluginStatusItems: new Map(),
     pluginWidgets: new Map(),
     usage: new UsageHistories(),
@@ -1943,9 +1946,18 @@ function showNextLinks(s: TuiSessionState, hiding: readonly HidingGroup[], { foc
   return isAbove || isBelow;
 }
 
+/** The reply that failed, while it is the last of the chat and nothing goes on there since: something can be done about it. */
+function replyToMendNow(s: TuiSessionState): string | undefined {
+  const last = activeMessages(s).at(-1);
+  if (last?.role !== 'assistant' || last.deliveryState !== 'failed' || last.id === s.retriedReply || isTurnRunning(s)) return undefined;
+  return s.entered.some(({ sessionId }) => sessionId === s.activeSessionId) ? undefined : last.id;
+}
+
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {
   const hiding: HidingGroup[] = [];
-  const canSelect = (row: TranscriptRow): row is Line => isLine(row) && (row[0]?.opens ?? row[0]?.folds) !== undefined;
+  const failedReply = replyToMendNow(s);
+  const canSelect = (row: TranscriptRow): row is Line =>
+    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
   if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
@@ -1974,7 +1986,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
     group.select(selected, selectedLook);
   };
   const pushSelectable = (line: Line): void => {
-    const source = (line[0]!.opens ?? line[0]!.folds)!.id;
+    const { opens, folds, offers } = line[0]!;
+    const source = (opens ?? folds)?.id ?? `${offers?.replyId}:${offers?.way}`;
     const nth = (timesSeen.get(source) ?? 0) + 1;
     timesSeen.set(source, nth);
     const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
@@ -1991,6 +2004,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const pushText = (count: number): void => {
     for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
       const row = s.transcriptLines[textRow]!;
+      const offers = isLine(row) ? row[0]?.offers : undefined;
+      if (offers && offers.replyId !== failedReply) continue;
       if (canSelect(row)) {
         pushSelectable(row);
         continue;
@@ -2216,7 +2231,7 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
       case 'lines': return block.lines;
       case 'markdown': return renderMarkdownBlock(s, block);
       case 'card': return cardRows(s, block);
-      case 'end': return drawReplyEnd(s, block.end);
+      case 'end': return drawReplyEnd(s, block);
       case 'tree': return [];
     }
   })();
@@ -2224,19 +2239,24 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
   return rows;
 }
 
-function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): readonly string[] {
+function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } }: Extract<TranscriptBlock, { kind: 'end' }>): readonly TranscriptRow[] {
   const theme = getTuiTheme(s);
+  const failedRows = (reason: string): readonly TranscriptRow[] => {
+    const asked = activeMessages(s).findLast((m) => m.role === 'user');
+    return failedReplyRows({
+      id: endOf,
+      reason,
+      isOfProgram: programOf(getActiveSession(s)) !== undefined,
+      canRetry: asked !== undefined && !asked.ownTurn,
+      key: keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up'),
+    }, theme, s.deps.noColor, s.getSize().cols);
+  };
   const cost = usage && costText(usage);
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
     ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
-    ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor, endedForSignIn(error) ? programToSignInTo(s) : undefined) : ['']),
+    ...(state === 'failed' && error ? failedRows(error) : ['']),
   ];
-}
-
-function programToSignInTo(s: TuiSessionState): string | undefined {
-  const program = programOf(getActiveSession(s));
-  return program?.acpAgentId ?? program?.driverId;
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

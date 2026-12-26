@@ -660,6 +660,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                   handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
                 } else {
                   tui.activeWorkspaceModal.selectedIndex = idx;
+                  tui.activeWorkspaceModal.isTouched = true;
                   actions.renderNow();
                 }
               }
@@ -955,6 +956,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         if (wm.readFrom !== undefined) return;
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
+        wm.isTouched = true;
         actions.renderNow();
       } else if (wm.kind === 'import') {
         searchImport(wm, wm.query + singleLinePaste);

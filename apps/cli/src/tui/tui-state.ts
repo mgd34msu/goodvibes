@@ -297,6 +297,10 @@ export type ActiveWorkspaceModal =
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
       selectedIndex: number;
+      /** The person has moved the selection or typed in the filter. */
+      isTouched?: boolean | undefined;
+      /** Since when another item stands under the selection, when the person didn't put it there. */
+      cameUnderAt?: number | undefined;
       /** The selected item is open to be read whole, from this row on. */
       readFrom?: number | undefined;
       statusNotice?: string | undefined;

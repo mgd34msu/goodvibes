@@ -474,6 +474,11 @@ export class MultiEnvironmentConnectionPool {
     return this.entries.get(envId)?.client ?? null;
   }
 
+  /** The key a connection was opened with, also when its client has given it up since. */
+  getToken(envId: string): string | undefined {
+    return this.entries.get(envId)?.token;
+  }
+
   listEnvironments(): readonly EnvironmentPoolRecord[] {
     const out: EnvironmentPoolRecord[] = [];
     for (const entry of this.entries.values()) {

@@ -5,7 +5,7 @@ import { forgetAllDrafts } from '../lib/kept-drafts.ts';
 import { forgetKeptForms } from '../lib/kept-form.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAnswers } from '../lib/pooled-machines.ts';
-import { forgetAllRelayPairings, tellOtherTabs } from '../lib/relay-pairings.ts';
+import { forgetAllPairings, tellOtherTabs } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from '../lib/safe-browser.ts';
 import { endSignIns } from '../lib/sign-out.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
@@ -46,7 +46,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   forgetAllUnsentMails();
   forgetBegunCommits();
   forgetKeptForms();
-  forgetAllRelayPairings();
+  forgetAllPairings();
   forgetAnswers();
   if (!hooks.isToldByOtherTab) tellOtherTabs();
 

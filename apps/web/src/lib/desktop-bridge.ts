@@ -298,7 +298,7 @@ export async function resolveDaemonConnection(opts?: {
 
   // Scrub any legacy persisted bearer token immediately: raw long-lived daemon bearer
   // tokens must never live in plaintext sessionStorage (same-origin uses HttpOnly `gv_session`
-  // cookies; cross-origin keeps tokens strictly in closure memory inside `GoodVibesClient`).
+  // cookies; `relay-pairings.ts` keeps the others encrypted).
   safeRemoveSessionStorage('gv_ws_token');
   const storedWs = safeGetSessionStorage('gv_ws_url');
   if (storedWs) {

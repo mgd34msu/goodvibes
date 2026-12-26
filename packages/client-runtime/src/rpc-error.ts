@@ -53,9 +53,12 @@ export interface GoodVibesRpcCallOptions {
    * breaks before the answer is in, the call goes out again by itself as soon as there is a connection.
    */
   readonly idempotencyKey?: string | undefined;
+  /** Ends the call after this time. Without it a call lasts as long as the service works on it. */
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: unknown;
   readonly signal?: AbortSignal | undefined;
+  /** The caller shows how it goes on and what stops it, so that it isn't among `state.waitingCalls`. */
+  readonly isShown?: boolean | undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

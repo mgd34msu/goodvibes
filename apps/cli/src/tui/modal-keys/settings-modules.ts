@@ -483,8 +483,8 @@ export function handleSessionsModalKey(
   }
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
-    tui.lineChain = tui.lineChain
-      .then(() => actions.executeSlashLine('/new'))
+    void tui.lines
+      .add(() => actions.executeSlashLine('/new'))
       .catch((err) => {
         if (!tui.closed) actions.setTransientStatus(`New session error: ${err instanceof Error ? err.message : String(err)}`);
       });

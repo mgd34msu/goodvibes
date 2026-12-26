@@ -17,7 +17,7 @@ export const MAX_RPC_CALL_BYTES = 32 * 1024 * 1024;
 
 export const MAX_RPC_PARTS = 4096;
 
-/** How long a call that may be repeated waits for its connection to come back, and so how long its parts are kept. */
+/** How long a call waits for its connection to come back, and so how long its parts and its answer are kept. */
 export const RPC_RESEND_WITHIN_MS = 10 * 60_000;
 
 /**
@@ -28,6 +28,23 @@ export const STREAM_FILES_CHARS = 256 * 1024;
 
 /** The same over a WebSocket. */
 export const SOCKET_FILES_CHARS = 4 * 1024 * 1024;
+
+export type RpcOutcome =
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number };
+
+/**
+ * What the service says about a call when its client asks after it (`calls.follow`), because the answer takes long or
+ * the connection broke. The client gives each call an id of its own for this.
+ */
+export type CallFate =
+  | { readonly state: 'running'; readonly canStop: boolean }
+  | { readonly state: 'done'; readonly outcome: RpcOutcome }
+  /**
+   * The service has no such call. One that only reads (`canRepeat`) may have ended. Any other never arrived when it was
+   * made less than `knowsForMs` ago, which is how far back the service knows of all calls.
+   */
+  | { readonly state: 'unknown'; readonly canRepeat: boolean; readonly knowsForMs: number };
 
 export interface RpcParts {
   readonly id: string;

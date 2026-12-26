@@ -11,20 +11,17 @@ import {
 } from '@goodvibes/contracts/programs';
 import { programParams, type ProgramRpcCall } from './program-models.ts';
 
-/** A password manager may first ask to be unlocked. */
-const ACCOUNTS_TIMEOUT_MS = 60_000;
-
 /** `readAgain`: also try the references into a password manager that could not be read. */
 export async function loadProgramAccounts(call: ProgramRpcCall, readAgain = false): Promise<ProgramAccountList> {
-  return await call('drivers.accounts.list', readAgain ? { readAgain } : {}, { timeoutMs: ACCOUNTS_TIMEOUT_MS }) as ProgramAccountList;
+  return await call('drivers.accounts.list', readAgain ? { readAgain } : {}) as ProgramAccountList;
 }
 
 export async function changeProgramAccount(call: ProgramRpcCall, program: ProgramRef, change: AccountChange): Promise<ProgramAccountSettings> {
-  return await call('drivers.accounts.change', { ...programParams(program), change }, { timeoutMs: ACCOUNTS_TIMEOUT_MS }) as ProgramAccountSettings;
+  return await call('drivers.accounts.change', { ...programParams(program), change }) as ProgramAccountSettings;
 }
 
 export async function resetProgramAccount(call: ProgramRpcCall, program: ProgramRef): Promise<void> {
-  await call('drivers.accounts.reset', programParams(program), { timeoutMs: ACCOUNTS_TIMEOUT_MS });
+  await call('drivers.accounts.reset', programParams(program));
 }
 
 /** What is said before everything that was set goes. */
@@ -33,13 +30,13 @@ export const ACCOUNT_RESET_NOTE = 'Its name, settings, variables, stored keys an
 // --- ACP agents --------------------------------------------------------------------------------------
 
 export async function loadPublicAgents(call: ProgramRpcCall): Promise<readonly PublicAgent[]> {
-  const { agents } = await call('acp.agents.public', {}, { timeoutMs: ACCOUNTS_TIMEOUT_MS }) as { agents: readonly PublicAgent[] };
+  const { agents } = await call('acp.agents.public', {}) as { agents: readonly PublicAgent[] };
   return agents;
 }
 
 /** Returns the id the agent is added under. */
 export async function addPublicAgent(call: ProgramRpcCall, id: string): Promise<string> {
-  await call('acp.agents.install', { registryUrl: PUBLIC_AGENTS_URL, agentId: id }, { timeoutMs: ACCOUNTS_TIMEOUT_MS });
+  await call('acp.agents.install', { registryUrl: PUBLIC_AGENTS_URL, agentId: id });
   return id;
 }
 

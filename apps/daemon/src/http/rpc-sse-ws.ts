@@ -1219,6 +1219,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
                   idempotencyKey,
                   (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
                   toPrincipalIdempotencyScope(livePrincipal),
+                  typeof rec['callId'] === 'string' && rec['callId'].length <= 256 ? rec['callId'] : undefined,
                 );
                 // A step run for another machine ends when that machine drops the request.
                 return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();

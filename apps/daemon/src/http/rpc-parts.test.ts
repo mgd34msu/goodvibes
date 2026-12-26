@@ -35,7 +35,7 @@ describe('calls that go in parts', () => {
       const partBytes = Number(new Headers(init.headers).get(RPC_ANSWER_PART_HEADER));
       return Response.json({ parts: rpcParts.hold(new TextEncoder().encode(JSON.stringify({ ok: true, result: params })), partBytes) });
     };
-    const call = { method: 'turn.send', params, repeatable: false, timeoutMs: 0 };
+    const call = { method: 'turn.send', params, repeatable: false };
     const relay = {};
 
     await expect(postRpc(send, call, relay)).rejects.toThrow('the line broke');

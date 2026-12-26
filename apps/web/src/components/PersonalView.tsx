@@ -3,7 +3,7 @@ import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User, X } 
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
-import { CALENDAR_SYNC_TIMEOUT_MS, importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
+import { importIcs, loadCalendarEvents } from '../lib/calendar-load.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { CardCvvField } from './CardCvvField.tsx';
@@ -718,7 +718,7 @@ export function PersonalView(props: {
                     type="button"
                     className="gv-btn"
                     onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
+                      (c) => c.call<{ synced?: number }>('calendar.syncGoogle', {}),
                       async (res) => {
                         await loadTab();
                         onNotify(`Synced Google Calendar (${res.synced ?? 0} events)`, 'success');
@@ -741,7 +741,6 @@ export function PersonalView(props: {
                               ? 'calendar.syncGoogle'
                               : acc.provider === 'msgraph-oauth' ? 'calendar.syncMicrosoftGraph' : 'calendar.syncCalDav',
                             { accountId: acc.id },
-                            { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS },
                           ),
                           async (res) => {
                             await loadTab();
@@ -820,7 +819,7 @@ export function PersonalView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }),
+                          (c) => c.call<{ imported?: number; skipped?: boolean }>('calendar.subscriptions.sync', { subscriptionId: sub.id }),
                           async (res) => {
                             await loadTab('calendar');
                             onNotify(
@@ -1090,7 +1089,6 @@ export function PersonalView(props: {
                         (c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }> }>(
                           'email.sync',
                           { limit: 15 },
-                          { timeoutMs: 120_000 },
                         ),
                         async (res) => {
                           await loadTab();
@@ -1144,7 +1142,7 @@ export function PersonalView(props: {
                         body: mailBody,
                         ...(mailSender?.id ? { accountId: mailSender.id } : {}),
                         ...(answeredMail ? { repliesTo: answeredMail.id } : {}),
-                      }, { timeoutMs: 0 });
+                      });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null); setAnsweredMail(null);
                       await loadTab();

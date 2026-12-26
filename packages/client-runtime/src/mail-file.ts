@@ -8,8 +8,6 @@ export async function readMailFile(client: Pick<GoodVibesClient, 'call'>, attach
     const piece: { readonly contentBase64: string; readonly nextOffset?: number } = await client.call(
       'email.attachments.get',
       { attachmentId, ...(offset === undefined ? {} : { offset }) },
-      // A large file from a slow mail account takes as long as it takes.
-      { timeoutMs: 0 },
     );
     const text = atob(piece.contentBase64);
     const bytes = new Uint8Array(text.length);

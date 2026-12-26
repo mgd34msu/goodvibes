@@ -105,6 +105,7 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
@@ -391,6 +392,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
     };
   };
+  const stopNotingWaiting = noteWaiting(activeClient, (text) => {
+    writeInlineErr(`\n${text}`);
+    repaintPromptFn?.();
+  });
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -1745,7 +1750,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           ? '\n[Interrupted active turn]\n'
           : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
         safePrompt();
-      } else {
+      } else if (!stopWaiting(activeClient)) {
         rl.close();
       }
     };
@@ -1830,7 +1835,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
         });
       } catch (err) {
-        writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        writeInlineErr(`${failureText(err)}\n`);
       }
       safePrompt();
     };
@@ -1840,6 +1845,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (loopResolved) return;
       loopResolved = true;
       unsubInlineEvents();
+      stopNotingWaiting();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});

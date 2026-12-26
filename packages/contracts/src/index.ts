@@ -541,6 +541,8 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     method: z.string().min(1).max(256),
     params: z.unknown().optional(),
     idempotencyKey: z.string().max(256).optional(),
+    /** The client's own name for this call, with which it can ask after it (`calls.follow`). */
+    callId: z.string().max(256).optional(),
     stepUpAssertion: z.string().max(4096).optional(),
   }),
   z.object({
@@ -628,6 +630,12 @@ export interface RpcAuthPolicy {
   readonly stepUp?: RpcStepUpMode | undefined;
 }
 
+/** What a handler can know about the call it works on. */
+export interface RpcCall {
+  /** Aborted when the person stops the call. Only a call whose handler has asked for it can be stopped. */
+  readonly signal: AbortSignal;
+}
+
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly method: string;
   readonly riskClass: RiskClass;
@@ -635,7 +643,7 @@ export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly authPolicy?: RpcAuthPolicy | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
-  readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
+  readonly handler: (input: TInput, call?: RpcCall) => Promise<TOutput> | TOutput;
 }
 
 export interface ModuleManifest {

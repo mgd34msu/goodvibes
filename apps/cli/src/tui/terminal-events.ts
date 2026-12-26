@@ -73,6 +73,7 @@ import {
   scrollToTreeRow,
   showKeptNote,
   shownBackgroundWork,
+  shownWaiting,
   stopActiveSession,
   syncMessages,
   treeBlockAt,
@@ -1174,6 +1175,11 @@ export function handleTerminalEvent(
     if (tui.workTreeFocus.isFocused()) {
       tui.workTreeFocus.leaveFocus();
       actions.renderNow();
+      return;
+    }
+    const waiting = shownWaiting(tui)?.stops;
+    if (waiting) {
+      for (const callId of waiting.callIds) tui.client.stopCall(callId);
       return;
     }
     const suggestion = offeredNextMessage(tui);

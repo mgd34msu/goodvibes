@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -2167,6 +2167,8 @@ export function createMemoryModule(
       usageTracker?.dispose();
       const s = getStore();
       const isActive = (): boolean => !disposed && gen === generation && !activeDisposeController.signal.aborted;
+      const untilStopped = (call: RpcCall | undefined): AbortSignal =>
+        call ? AbortSignal.any([activeDisposeController.signal, call.signal]) : activeDisposeController.signal;
       const assertActive = (): MemoryStore => {
         if (!isActive()) {
           throw new Error('Memory module disposed');
@@ -2287,7 +2289,7 @@ export function createMemoryModule(
         riskClass: 'write',
         description: 'Re-embed stale or unindexed memory records',
         inputSchema: z.object({ limit: z.number().int().positive().max(2000).optional() }).optional(),
-        handler: async (p) => assertActive().reindexStale(p?.limit ?? 500, activeDisposeController.signal),
+        handler: async (p, call) => assertActive().reindexStale(p?.limit ?? 500, untilStopped(call)),
       });
       ctx.registerRpc({
         method: 'memory.usageStats',
@@ -2301,11 +2303,11 @@ export function createMemoryModule(
         riskClass: 'read',
         description: 'List memories prioritized for owner review',
         inputSchema: z.object({ limit: z.number().int().positive().max(100).optional() }).optional(),
-        handler: async (p) => ({
+        handler: async (p, call) => ({
           records: await assertActive().reviewQueue({
             limit: p?.limit ?? 20,
             judgmentPort: options?.judgmentPort?.(),
-            signal: activeDisposeController.signal,
+            signal: untilStopped(call),
           }),
         }),
       });
@@ -2317,13 +2319,13 @@ export function createMemoryModule(
           scope: z.enum(['global', 'project', 'session']).optional(),
           dryRun: z.boolean().optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const activeStore = assertActive();
           const result = await activeStore.consolidateAsync({
             scope: p?.scope,
             dryRun: p?.dryRun,
             judgmentPort: options?.judgmentPort?.(),
-            signal: activeDisposeController.signal,
+            signal: untilStopped(call),
           });
           return { ...result, summary: formatConsolidationReceipt(result.receipt) };
         },

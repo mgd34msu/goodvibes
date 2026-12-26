@@ -83,7 +83,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | --- | --- |
 | `Ctrl+K` or `Ctrl+P` | Open Command Palette |
 | `Esc` or `Ctrl+C` (while a reply runs) | Stop the reply; again ends another program at once |
-| `Esc` (after the reply) | Stop what another program still does in the background |
+| `Esc` (after the reply) | Stop what another program still does in the background, or what GoodVibes works on for more than a few seconds, such as an MCP server that starts slowly. The line above the message box says what that is |
 | `Shift+Tab` | Cycle Autonomy Slider / permission mode |
 | `Ctrl+R` | Reverse history search |
 | `Ctrl+F` | Search transcript |

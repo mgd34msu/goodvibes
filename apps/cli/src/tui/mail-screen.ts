@@ -78,7 +78,7 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   try {
     const { synced, mailboxes, failed } = await tui.client.call<{
       synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>;
-    }>('email.sync', { limit: 15 }, { timeoutMs: 120_000 });
+    }>('email.sync', { limit: 15 });
     await loadMails(tui, actions, screen);
     say(tui, actions, screen, [
       mailboxes === 0 ? 'No email account is connected. Connect one in the web app under Personal, Mail.'

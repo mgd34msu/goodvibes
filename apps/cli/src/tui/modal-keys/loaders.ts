@@ -1,9 +1,10 @@
 import { relative, resolve } from 'node:path';
 import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  firstChars,
   hookEndText,
-  parseDiffLines,
   hookText,
+  parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   takesTime,
@@ -34,7 +35,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
-import { dayOrTime } from '../modals/mail.ts';
+import { dayOrTime, oneLine } from '../modals/mail.ts';
 import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
@@ -267,11 +268,14 @@ export interface MemoryEntry {
   readonly content: string;
 }
 
+/** How a text begins, for the row of a list. */
+const beginningOf = (text: string): string => oneLine(firstChars(text, 200));
+
 export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
   return {
     id: m.id,
     label: m.title,
-    desc: m.id,
+    beginning: beginningOf(m.content),
     status: 'ok',
     detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
   };
@@ -369,13 +373,13 @@ async function readResourceInspector(
         items: list.map((n) => ({
           id: n.id,
           label: n.title,
-          desc: n.id,
+          beginning: beginningOf(n.body),
           right: `version ${n.revision}`,
           status: 'ok' as const,
           detailLines: [
             ...(n.body ? [n.body, ''] : []),
             ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
-            ...(n.links ?? []).map((link) => (link.direction === 'outgoing' ? `${link.relation} → ${link.title}` : `← ${link.relation} ${link.title}`)),
+            ...(n.links ?? []).map(({ title, relation, direction }) => (direction === 'outgoing' ? `${relation.replaceAll('_', ' ')} ${title}` : `${title} ${relation.replaceAll('_', ' ')} this`)),
             `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
             ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
             `ID: ${n.id}`,
@@ -413,7 +417,7 @@ async function readResourceInspector(
             id: s.id,
             project: s.project ?? '',
             label: s.name,
-            desc: `${s.id}, ${where}`,
+            desc: `for ${where}`,
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [

@@ -255,6 +255,8 @@ interface Turn extends TokenCounts {
   heldUsage: TokenCounts | undefined;
   separatorDue: boolean;
   segmentHasText: boolean;
+  /** Claude has said all it had to say: its last message has ended, and not to call a tool. */
+  isAnswered: boolean;
   /** When each tool call started, by its id. */
   readonly toolCallStarts: Map<string, number>;
   /** Calls that change Claude's task list, until they have ended. */
@@ -1556,6 +1558,11 @@ export class ClaudeConversation implements DriverSession {
     if ((kind === 'message_start' || kind === 'message_stop') && !frame['parent_tool_use_id']) {
       const messageId = asPlainRecord(event?.['message'])?.['id'];
       turn.moves.isWriting(kind === 'message_start' && typeof messageId === 'string' ? messageId : undefined);
+      if (kind === 'message_start') turn.isAnswered = false;
+      return;
+    }
+    if (kind === 'message_delta' && !frame['parent_tool_use_id']) {
+      turn.isAnswered = asPlainRecord(event?.['delta'])?.['stop_reason'] === 'end_turn';
       return;
     }
     if (kind === 'content_block_start') {
@@ -1774,6 +1781,7 @@ export class ClaudeConversation implements DriverSession {
     if (!isFailed && !stopping) this.sayNormalSpeed(turn, frame, usage?.['speed']);
     if (stopping) {
       stopping.usage = turnUsage;
+      if (!isFailed && !isCutOff && frame['subtype'] === 'success') turn.isAnswered = true;
       void this.closeStopped(turn);
       return;
     }
@@ -1898,6 +1906,7 @@ export class ClaudeConversation implements DriverSession {
         heldUsage: undefined,
         separatorDue: false,
         segmentHasText: false,
+        isAnswered: false,
         toolCallStarts: new Map(),
         taskCalls: new Map(),
         mcpCalls: new Map(),
@@ -1961,7 +1970,8 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private stoppedResult(turn: Turn, { failure, usage }: Stopping): DriverTurnResult | Error {
-    return failure ?? { content: turn.output, cancelled: true, ...(usage ? { usage } : {}) };
+    const isComplete = turn.isAnswered && turn.pendingSteers.size === 0;
+    return failure ?? { content: turn.output, cancelled: true, ...(isComplete ? { isComplete } : {}), ...(usage ? { usage } : {}) };
   }
 
   /** Closes the program of a stopped turn, and ends the turn once it is gone. */

@@ -649,6 +649,8 @@ export async function readSseLines(
   options?: {
     /** The last event has come. */
     readonly isFinished?: (() => boolean) | undefined;
+    /** The answer is all there, though more may be said about it: it then doesn't matter that the line breaks or is cut. */
+    readonly isWhole?: (() => boolean) | undefined;
   },
 ): Promise<{ readonly sawDone: boolean }> {
   const reader = stream.getReader();
@@ -656,6 +658,7 @@ export async function readSseLines(
   /** The line that has begun and not ended yet. */
   let begun: string[] = [];
   let isAfterCr = false;
+  let isReading = false;
   let finished = false;
   let sawDone = false;
   const dataLines: string[] = [];
@@ -849,7 +852,9 @@ export async function readSseLines(
   };
   try {
     while (true) {
+      isReading = true;
       const { value, done } = await reader.read();
+      isReading = false;
       if (done) {
         finished = true;
         await takeText(decoder.decode());
@@ -871,6 +876,7 @@ export async function readSseLines(
     if (!finished) {
       await reader.cancel().catch(() => {});
     }
+    if (isReading && options?.isWhole?.()) return { sawDone };
     throw err;
   } finally {
     reader.releaseLock();

@@ -34,9 +34,9 @@ export {
   removeTreeSync,
   syncDirectoryBestEffort,
   verifyHomeCustody,
-  writeAllSync,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { openFolder, openInPlace, openOrMakeFolder, TO_READ, writeAllSync, writeInPlace, type HeldFolder } from './held-folder.ts';
 export { endWithout } from './busy-threads.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {

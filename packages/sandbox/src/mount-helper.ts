@@ -204,11 +204,12 @@ sub make_mounts {
       next if $made >= 0 && syscall($n{move_mount}, $made, $itself, -100, $path, 4) == 0;
       ($kind, $source) = ('ro', "$host/real$path");
     }
+    my $may_be_gone = $kind =~ s/-try\z//;
     if (attach($kind, $source, $path) != 0) {
-      $kind eq 'tmpfs' || $kind eq 'bind-try' || -e $source or failed($source);
-      place($path, $kind eq 'tmpfs' || -d $source, $kind eq 'bind-try');
+      $kind eq 'tmpfs' || $may_be_gone || -e $source or failed($source);
+      place($path, $kind eq 'tmpfs' || -d $source, $may_be_gone);
       if (attach($kind, $source, $path) != 0) {
-        $kind eq 'bind-try' or failed($path);
+        $may_be_gone or failed($path);
         # Gone again. If it comes back, it is shown then.
         rmdir $path or unlink $path;
         next;
@@ -1054,12 +1055,14 @@ const makeMounts = (mounts) => {
       if (made >= 0 && does("move_mount", made, "", -100, path, 4)) continue;
       [kind, source] = ["ro", host + "/real" + path];
     }
+    const mayBeGone = kind.endsWith("-try");
+    if (mayBeGone) kind = kind.slice(0, -4);
     if (!attach(kind, source, path)) {
       const there = kind === "tmpfs" ? null : stat(source);
-      if (!there && kind !== "tmpfs" && kind !== "bind-try") failed(source);
-      place(path, !there || there.isFolder, kind === "bind-try");
+      if (!there && kind !== "tmpfs" && !mayBeGone) failed(source);
+      place(path, !there || there.isFolder, mayBeGone);
       if (!attach(kind, source, path)) {
-        if (kind !== "bind-try") failed(path);
+        if (!mayBeGone) failed(path);
         // Gone again. If it comes back, it is shown then.
         takeMark(path);
         continue;

@@ -102,6 +102,7 @@ import {
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -1312,13 +1313,7 @@ export function ChatView(props: {
         redactForExport: true,
       });
       const blob = new Blob([res.content], { type: format === 'json' ? 'application/json' : 'text/markdown' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported ${format.toUpperCase()} transcript`, 'success');
+      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, `Exported ${format.toUpperCase()} transcript`);
     } catch (err) {
       notifyRpcErr(err);
     }

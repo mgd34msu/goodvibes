@@ -27,7 +27,7 @@ import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
-import { OwnReply, type OwnReplyListeners } from './own-reply.ts';
+import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
 import { a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, removeFiles, type ReadyMessage, type SentMessage } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -83,6 +83,7 @@ interface TurnCompletionOutcome {
   readonly status: 'completed' | 'failed' | 'canceled';
   readonly content: string;
   readonly error?: string | undefined;
+  readonly tokens?: ReplyTokens | undefined;
 }
 
 const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
@@ -991,10 +992,10 @@ export class ExternalProtocolsHandler {
       };
       const onChange = (changed: OwnReply): void => {
         listeners.onChange?.(changed);
-        const { status, content, error } = changed;
+        const { status, content, error, tokens } = changed;
         if (status === 'queued' || status === 'running') return;
         signal.removeEventListener('abort', onAbort);
-        resolvePromise({ status, content, error });
+        resolvePromise({ status, content, error, tokens });
       };
       signal.addEventListener('abort', onAbort, { once: true });
       try {
@@ -1162,6 +1163,7 @@ export class ExternalProtocolsHandler {
       );
     }
     const safeContent = this.textFor(activePrincipal, outcome.content);
+    const { tokens } = outcome;
     return helpers.withCors(
       Response.json(
         {
@@ -1177,11 +1179,14 @@ export class ExternalProtocolsHandler {
               finish_reason: 'stop',
             },
           ],
-          usage: {
-            prompt_tokens: Math.ceil(prompt.length / 4),
-            completion_tokens: Math.ceil(safeContent.length / 4),
-            total_tokens: Math.ceil((prompt.length + safeContent.length) / 4),
-          },
+          ...(tokens ? {
+            usage: {
+              prompt_tokens: tokens.input,
+              completion_tokens: tokens.output,
+              total_tokens: tokens.input + tokens.output,
+              ...(tokens.cached !== undefined ? { prompt_tokens_details: { cached_tokens: tokens.cached } } : {}),
+            },
+          } : {}),
         },
         { status: 200, headers: { 'cache-control': 'no-store' } },
       ),

@@ -96,7 +96,8 @@ export interface EmailTransportOptions {
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
-export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
+/** The first dot of the host with something in front is found without going back, for others write these headers. */
+export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\][^\s@<>(),;:"\\.]*\.[^\s@<>(),;:"\\]+$/;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_EMAIL = 10;
 export const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -182,42 +183,49 @@ export interface Mailbox {
   readonly header: string;
 }
 
-/** Names in quotes and names written in other letters: no sign in them means anything for the header around them. */
-const WRITTEN_NAME = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=/;
-const WRITTEN_NAMES = new RegExp(WRITTEN_NAME, 'gi');
-const HEADER_PIECES = new RegExp(`${WRITTEN_NAME.source}|\\\\.|[^]`, 'gi');
+/**
+ * What an address header consists of: names in quotes and names written in other letters, in which no sign means anything
+ * for the header around them, and single signs.
+ */
+const HEADER_PIECES = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=|\\.|[^]/gi;
 
 /**
  * The entries of an address header, one per person. `Example, Ann <ann@x.example>` is one, for the comma belongs to the
- * name, and of a group (`Team: a@x.example, b@y.example;`) there is one per member.
+ * name, and of a group (`Team: a@x.example, b@y.example;`) there is one per member. Others write these headers, so an
+ * entry is never looked through a second time.
  */
 function splitAddresses(header: string): string[] {
   const entries: string[] = [];
   let entry = '';
+  let isBlank = true;
+  let hasAddress = false;
   let isInAngles = false;
   let commentDepth = 0;
-  const end = (separator: string): void => {
-    if (!entry.replace(WRITTEN_NAMES, '').includes('@') && separator === ',' && entry.trim()) {
-      entry += separator;
-      return;
-    }
-    if (entry.trim()) entries.push(entry.trim());
+  const begin = (): void => {
     entry = '';
+    isBlank = true;
+    hasAddress = false;
   };
-  for (const piece of header.match(HEADER_PIECES) ?? []) {
+  const end = (): void => {
+    if (!isBlank) entries.push(entry.trim());
+    begin();
+  };
+  for (const [piece] of header.matchAll(HEADER_PIECES)) {
     if (piece === '(') commentDepth += 1;
     else if (commentDepth > 0) commentDepth -= piece === ')' ? 1 : 0;
     else if (piece === '<' || piece === '>') isInAngles = piece === '<';
-    else if (!isInAngles && (piece === ',' || piece === ';')) {
-      end(piece);
+    else if (!isInAngles && (piece === ';' || (piece === ',' && (hasAddress || isBlank)))) {
+      end();
       continue;
     } else if (!isInAngles && piece === ':') {
-      entry = '';
+      begin();
       continue;
     }
     entry += piece;
+    isBlank &&= piece.trim() === '';
+    hasAddress ||= piece === '@' || piece === '\\@';
   }
-  end('');
+  end();
   return entries;
 }
 

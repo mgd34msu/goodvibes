@@ -22,6 +22,7 @@ import {
   type OpenCodeGeneration,
   type OpenCodeServer,
 } from './session-controls.ts';
+import { withoutPlace } from './session-servers.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { callLabel, callResult, errorText } from './v2.ts';
 
@@ -208,7 +209,7 @@ function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string
   const state = record(part['state']);
   const { status } = state;
   const input = record(state['input']);
-  const tool = words(part['tool']) ?? 'tool';
+  const tool = withoutPlace(words(part['tool']) ?? 'tool');
   const startedAt = time(record(state['time'])['start']) ?? createdAt;
   const endedAt = time(record(state['time'])['end']);
   if (tool === 'todowrite') {
@@ -341,7 +342,7 @@ function putSecondCall(
 ): void {
   const state = record(part['state']);
   const input = record(state['input']);
-  const name = words(part['name']) ?? 'tool';
+  const name = withoutPlace(words(part['name']) ?? 'tool');
   const times = record(part['time']);
   const startedAt = time(times['ran']) ?? time(times['created']) ?? createdAt;
   if (name === 'todowrite') {

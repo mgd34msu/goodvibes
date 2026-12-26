@@ -63,13 +63,25 @@ export async function refreshList<T>({ readPage, idOf, shown, isAsShown, show }:
   }
 }
 
-/** The page that `cursor` asks for. Without one, the whole list. */
+/** The page that `cursor` asks for, or the next one with something in it: a service can leave out all that is on a page. */
+async function readFilledPage<T>(cursor: string, readPage: ReadListPage<T>): Promise<ListPage<T>> {
+  const asked = new Set([cursor]);
+  for (;;) {
+    const page = await readPage(cursor);
+    if (page.items.length > 0 || !page.nextCursor) return page;
+    if (asked.has(page.nextCursor)) return { items: [] };
+    cursor = page.nextCursor;
+    asked.add(cursor);
+  }
+}
+
+/** The page that `cursor` asks for; it is empty only when nothing comes after it. Without a cursor, the whole list. */
 export async function readListPage<T>(
   cursor: string | undefined,
   readPage: ReadListPage<T>,
   idOf: (item: T) => string | number,
 ): Promise<ListPage<T>> {
-  if (cursor !== undefined) return readPage(cursor);
+  if (cursor !== undefined) return readFilledPage(cursor, readPage);
   const items: T[] = [];
   for await (const page of eachListPage(readPage, idOf)) items.push(...page.items);
   return { items };

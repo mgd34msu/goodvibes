@@ -58,6 +58,7 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
+import { joinGivenServer, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
@@ -73,6 +74,7 @@ import {
   assertLoopbackBaseUrl,
   buildOpenCodePermissionRules,
   discardBody,
+  encodeOpenCodeDirectoryHeader,
   encodeSafePathSegment,
   extractOpenCodeRateLimitHeaders,
   forkOpenCodeSessionHttp,
@@ -91,25 +93,30 @@ import {
   steerOpenCodeSessionHttp,
   updateOpenCodePartTextState,
   type OpenCodeGeneration,
+  type OpenCodePermissionRule,
   type OpenCodeServer,
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
-import { giveSessionServers } from './session-servers.ts';
+import { giveSessionServers, withoutPlace } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
   listOpenCodeV2Models,
   openCodeV2Rules,
   openCodeV2Session,
   setOpenCodeV2Agent,
+  type OpenCodeV2Rule,
 } from './v2.ts';
 
 export {
   allocateLoopbackPort,
   assertLoopbackBaseUrl,
+  encodeOpenCodeDirectoryHeader,
   extractOpenCodeRateLimitHeaders,
   updateOpenCodePartTextState,
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
+
+export { takeLeftServersAway } from './given-mcp.ts';
 
 export type OpenCodeFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -146,11 +153,6 @@ const MAX_OPENCODE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-/** Encode `x-opencode-directory` safely for Fetch ByteString headers (ASCII stays verbatim; non-ASCII/control bytes percent-encode). */
-export function encodeOpenCodeDirectoryHeader(cwd: string): string {
-  return /[^\x20-\x7E]/.test(cwd) ? encodeURIComponent(cwd) : cwd;
 }
 
 /** The questions of a `question.asked` event; OpenCode takes a typed answer unless it says not to. */
@@ -411,6 +413,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (proc) {
         await stopChildGracefully(proc, { graceMs: isForced ? FORCED_STOP_GRACE_MS : PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 });
       }
+      await inGiven?.leave();
       childExitAbort.abort();
     };
 
@@ -422,6 +425,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let addingServers: Promise<readonly string[]> = Promise.resolve([]);
     /** A server given to us by URL is taken to be 1.x. */
     let generation: OpenCodeGeneration = 'v1';
+    /** The conversation among the others in a server the user runs. */
+    let inGiven: GivenServerConversation | undefined;
+    const rules = (): readonly OpenCodePermissionRule[] => inGiven?.v1Rules() ?? permPolicy.permission;
+    const v2Rules = (): readonly OpenCodeV2Rule[] => inGiven?.v2Rules() ?? openCodeV2Rules(permPolicy);
     try {
       if (!baseUrl) {
         const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
@@ -499,14 +506,22 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         generation = ready;
       }
-      // A server the user runs has one list of MCP servers for all its conversations, those outside GoodVibes too.
-      if (!given && !permPolicy.isNonOwner) {
-        addingServers = giveSessionServers({ baseClean, headers, fetchImpl: startFetch }, {
-          generation,
-          directory: sessionOpts.cwd,
-          servers: sanitizeMcpServers(sessionOpts.mcpServers),
-          signal: startSignal,
-        });
+      const servers = permPolicy.isNonOwner ? [] : sanitizeMcpServers(sessionOpts.mcpServers);
+      const joinGiven = async (rulesBefore?: unknown): Promise<GivenServerConversation | undefined> => given && joinGivenServer({
+        list: { server: { baseClean, headers, fetchImpl }, generation, directory: sessionOpts.cwd },
+        conversationId: sessionOpts.sessionId,
+        policy: permPolicy,
+        stateDir: this.options.stateDir,
+        servers,
+        rulesBefore,
+        signal: startSignal,
+      });
+      if (!given) {
+        addingServers = giveSessionServers(
+          { server: { baseClean, headers, fetchImpl: startFetch }, generation, directory: sessionOpts.cwd },
+          servers,
+          startSignal,
+        );
         // A start that fails before it is waited for says why itself.
         addingServers.catch(() => {});
       }
@@ -528,13 +543,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode session'));
             const session = asRecord(foundRec?.['data']) ?? foundRec;
             if (session?.['id'] === resumeId) {
+              inGiven = await joinGiven(session[generation === 'v2' ? 'permissions' : 'permission']);
               const updated = await startFetch(resumeUrl, {
                 method: 'PATCH',
                 redirect: 'error',
                 headers,
-                body: JSON.stringify(generation === 'v2'
-                  ? { permissions: openCodeV2Rules(permPolicy) }
-                  : { permission: permPolicy.permission }),
+                body: JSON.stringify(generation === 'v2' ? { permissions: v2Rules() } : { permission: rules() }),
                 signal: AbortSignal.timeout(15_000),
               });
               await updated.body?.cancel().catch(() => {});
@@ -550,6 +564,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           // Not reopened: a new conversation is made below, with the history as text.
         }
       }
+      inGiven ??= await joinGiven();
       if (reopened && resumeId) {
         remoteSessionId = resumeId;
       } else if (generation === 'v2') {
@@ -557,7 +572,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
           cwd: sessionOpts.cwd,
           title: `GoodVibes ${sessionOpts.sessionId}`,
           model: sessionOpts.model,
-          policy: permPolicy,
+          isReadOnly: permPolicy.isReadOnly,
+          rules: v2Rules(),
         });
       } else {
         const createResp = await startFetch(`${baseClean}/session`, {
@@ -566,7 +582,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           headers,
           body: JSON.stringify({
             title: `GoodVibes ${sessionOpts.sessionId}`,
-            permission: permPolicy.permission,
+            permission: rules(),
             ...createModel(sessionOpts.model),
           }),
           signal: AbortSignal.timeout(15_000),
@@ -592,8 +608,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         remoteSessionId = rawCreatedId ?? rawDataId ?? sessionOpts.sessionId;
       }
       encodedRemoteSessionId = encodeSafePathSegment(remoteSessionId, 'sessionId');
-      serversTaken = await addingServers;
+      serversTaken = inGiven ? await inGiven.open(() => remoteSessionId, startSignal) : await addingServers;
     } catch (err) {
+      void inGiven?.leave();
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
         proc = null;
@@ -951,7 +968,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         if (partRec?.['type'] === 'tool') {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
-          const toolName = firstNonEmptyString(partRec['tool']) ?? 'opencode_tool';
+          const toolName = withoutPlace(firstNonEmptyString(partRec['tool']) ?? 'opencode_tool');
           const st = firstNonEmptyString(stateRec?.['status']) ?? 'running';
           const helperSession = toolName === 'task' ? firstNonEmptyString(asRec(stateRec?.['metadata'])?.['sessionId']) : undefined;
           if (helperSession) {
@@ -1035,9 +1052,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const rawToolField = isPropPerm
             ? firstNonEmptyString(propsRec?.['toolName'], propsRec?.['tool'])
             : firstNonEmptyString(permRec?.['toolName']);
-          const rawPermTypeField = isPropPerm
-            ? firstNonEmptyString(propsRec?.['permission'], propsRec?.['type'])
-            : undefined;
+          const askedFor = isPropPerm ? firstNonEmptyString(propsRec?.['permission'], propsRec?.['type']) : undefined;
+          const rawPermTypeField = askedFor === undefined ? undefined : withoutPlace(askedFor);
           const permTokens = isPropPerm
             ? [propsRec?.['permission'], propsRec?.['type']]
                 .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
@@ -1472,6 +1488,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         serverExited: childExitAbort.signal,
         assertServerAlive: assertChildAlive,
         stopServer: endServer,
+        ...(inGiven ? { beforeTurn: inGiven.ensure.bind(inGiven) } : {}),
         systemAppend: appendSystem,
         handoffPrefix,
         startedAnew,
@@ -2125,7 +2142,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             baseClean,
             encodedRemoteSessionId,
             messageId: first.nativeId,
-            permission: permPolicy.permission,
+            permission: rules(),
             headers,
             fetchImpl,
           });
@@ -2161,6 +2178,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return {
       ...session,
       sendTurn: async (prompt, callbacks, signal) => {
+        if (inGiven) await doneOrAborted(inGiven.ensure(), signal);
         await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
         if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
         // The message waits until OpenCode has done what it began by itself, and shows that first.

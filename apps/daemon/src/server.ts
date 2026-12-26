@@ -173,6 +173,7 @@ import { completeServiceEntry } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -265,6 +266,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
       removeUnfinishedFiles(dataDir);
       rmSync(discoveryPath, { force: true });
+      cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -1915,6 +1917,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     if (!options.checkStartOnly) {
       cleanupRefs.homeLock?.noteService('running');
       void sink.checkIntegrity();
+      if (cleanupRefs.writtenFolders) {
+        clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
+          console.warn(`[goodvibes-daemon] What an earlier start left half written is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
       if (isDaemonSupervised()) {
         completeServiceEntry().catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);

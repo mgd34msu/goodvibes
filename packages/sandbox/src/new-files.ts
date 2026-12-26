@@ -156,6 +156,27 @@ function withRealFolder<T>(path: string, use: (at: string) => T): T {
   });
 }
 
+/** A file takes the place of another one in two steps. After a crash between the two, it still has the name that it had for that. */
+function removeSecondNames({ path, target }: StandInFolder): void {
+  const names = namesIn(path);
+  if (names.length === 0) return;
+  try {
+    withRealFolder(target, (real) => {
+      for (const name of names) {
+        for (const at of [path, real]) {
+          const second = join(at, `.${name}.from-command`);
+          const st = lstatOrNull(second);
+          if (!st?.isFile()) continue;
+          const files = [join(path, name), join(real, name)].map(lstatOrNull);
+          if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
+        }
+      }
+    });
+  } catch {
+    // The folder can't be reached. Whoever carries the files over says so.
+  }
+}
+
 /** Carries one entry over for good. Nothing of the person's is replaced: with a name taken twice, both are kept. */
 function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[]): void {
   const source = join(from.at, name);
@@ -884,6 +905,7 @@ export class StandInFolders {
         }
       }
     }
+    for (const folder of folders) removeSecondNames(folder);
     const left = new StandInFolders(dir, null, folders);
     left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
     if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));

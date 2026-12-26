@@ -6,6 +6,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, HeldHomeLock, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { RelayReachabilityController } from '@goodvibes/mod-remote-access';
+import type { WrittenFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   stopAllBackgroundProcesses,
@@ -37,6 +38,7 @@ const MODULES_END_WITHIN_MS = 60_000;
 
 export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
+  writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
   projectPlaces: ProjectPlaces | null;
   secrets: EncryptedSecretsStore | null;
@@ -73,6 +75,7 @@ export interface DaemonCleanupRefs {
 export function createEmptyCleanupRefs(): DaemonCleanupRefs {
   return {
     homeLock: null,
+    writtenFolders: null,
     sink: null,
     projectPlaces: null,
     secrets: null,
@@ -344,6 +347,7 @@ export function createDaemonStopper(deps: {
           }
         } catch { /* ignore */ }
       }
+      try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
       try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
     })();
     return stopPromise;
@@ -480,5 +484,6 @@ export async function cleanupFailedStartup(deps: {
   cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
+  try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
   try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
 }

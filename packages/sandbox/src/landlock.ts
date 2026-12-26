@@ -6,7 +6,7 @@ import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
-import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
+import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -208,6 +208,8 @@ export function buildLandlockWrappedCommand(
     readonly homeDir?: string | undefined;
     /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
     readonly around?: readonly string[] | undefined;
+    /** The file of GoodVibes itself, for a command that it runs as Bun. It can lie in a folder that is closed. */
+    readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -413,7 +415,7 @@ export function buildLandlockWrappedCommand(
   };
 
   const effectiveArgv = [...argv];
-  if (effectiveArgv[0] === 'bun' && process.execPath && existsSync(process.execPath)) {
+  if (effectiveArgv[0] === 'bun' && !IS_COMPILED && process.execPath && existsSync(process.execPath)) {
     effectiveArgv[0] = resolveRealOrParent(process.execPath);
   }
   const effectiveBin = effectiveArgv[0];
@@ -631,6 +633,7 @@ export function buildLandlockWrappedCommand(
   }
 
   if (options.ownHome) rwSet.add(options.ownHome);
+  if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);

@@ -134,7 +134,9 @@ export function buildSeatbeltProfile(
     readonly programFolders?: readonly string[] | undefined;
     /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
     readonly around?: readonly string[] | undefined;
-    /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
+    /** The file of GoodVibes itself, for a command that it runs as Bun: it can lie in GoodVibes' own folder, which stays closed otherwise. */
+    readonly ownProgram?: string | undefined;
+    /** The folder of `gitIdentityFolder`: it lies in there as well. */
     readonly gitIdentity?: string | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
@@ -475,7 +477,7 @@ export function buildSeatbeltProfile(
     ...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []),
     ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? [])]),
   ];
-  const ownReadable = [...ownWritable, ...variantsOf(extra?.gitCommand?.readable ?? [])];
+  const ownReadable = [...ownWritable, ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? [])])];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable

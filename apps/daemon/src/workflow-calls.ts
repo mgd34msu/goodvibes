@@ -1,18 +1,10 @@
 /** The workflows agents have called: a call is over when the run is, also when a restart comes in between. */
-import type { WorkflowRunView } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
 
 /** The tool GoodVibes' own agent calls them with. */
 const RUN_WORKFLOW = 'workflows_run';
-
-/** Whether nothing of a run is at work: it waits for an answer of the user, for a free place or for another machine. */
-export function onlyWaits({ status, steps }: WorkflowRunView): boolean {
-  if (status === 'waiting_approval') return true;
-  return status === 'running' && steps.some((step) => step.waitsOn !== undefined)
-    && steps.every((step) => step.status !== 'running' || step.waitsOn !== undefined);
-}
 
 export class WorkflowCalls {
   constructor(
@@ -27,7 +19,7 @@ export class WorkflowCalls {
   tellCutOff(sessionId: string): string | undefined {
     const forAgent = this.live.workflowsEngine?.openCalls(sessionId)[0]?.forAgent;
     // A step that only calls the tool has no agent that could read it.
-    if (forAgent === undefined || !this.sink.listMessages(sessionId).some(({ role }) => role === 'user')) return undefined;
+    if (forAgent === undefined || !this.sink.lastMessage(sessionId, ({ role }) => role === 'user')) return undefined;
     answerCutOffCalls(this.sink, sessionId, ({ toolName, status }) => toolName === RUN_WORKFLOW && (status === 'running' || status === 'cancelled'), forAgent);
     return this.sink.getSession(sessionId)?.driverId === 'native' ? undefined : forAgent;
   }

@@ -215,6 +215,7 @@ import { DaemonUsageHistory } from './usage-history.ts';
 import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
+import { SessionWaits } from './session-waits.ts';
 import { WorkflowCalls } from './workflow-calls.ts';
 
 export {
@@ -805,6 +806,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     cleanupRefs.deviceRequests = deviceRequests;
     const workflowCalls = new WorkflowCalls(live, sink);
+    const sessionWaits = new SessionWaits(sink, (sessionId) => engine.isCutOffByPause(sessionId));
     const failedBootModules = new FailedModules(() => {
       const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
       sink.setFailedModules(failedModules);
@@ -1690,6 +1692,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       lentDevices,
       deviceRequests,
       workflowCalls,
+      sessionWaits,
       failedBootModules,
       activePreviewTunnels,
       activeRemotePowerIds,
@@ -2066,6 +2069,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      sink.chatChanges.settleAll().catch((err: unknown) => {
+        logProblem('What is left to delete of chats, and to put into the index of the search, is done after the next start', err, dataDir);
+      });
       void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {

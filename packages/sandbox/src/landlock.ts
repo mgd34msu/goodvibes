@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import { ContainmentUnavailableError } from './backends.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
@@ -385,9 +386,7 @@ export function buildLandlockWrappedCommand(
     ) {
       return false;
     }
-    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-      if (!realHome || escapesRelative(relative(realHome, norm))) return false;
-    }
+    if (isClosedInOtherHome(norm, realHome)) return false;
     if (
       FORBIDDEN_SYSTEM_ROOTS.has(norm)
       || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
@@ -470,12 +469,8 @@ export function buildLandlockWrappedCommand(
     ) {
       return true;
     }
-    if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-      const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
-      if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
-        return true;
-      }
-    }
+    const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+    if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
     if (overlapsDenied(norm)) {
       return true;
     }

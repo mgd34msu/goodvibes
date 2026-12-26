@@ -191,6 +191,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'runPreSessionHooks'
   | 'delegationDepth'
   | 'whenToolsReady'
+  | 'sessionWaits'
 > & {
   readonly tools: Pick<DaemonContext['tools'], 'answerForModel'>;
   readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;

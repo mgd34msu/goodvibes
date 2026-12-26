@@ -184,7 +184,8 @@ export interface UseClientPoolResult {
       readonly label?: string | undefined;
     },
   ) => void;
-  readonly handleSwitchPoolEnvironment: (envId: string) => void;
+  /** False when the page stays where it is, which is said on the screen then. */
+  readonly handleSwitchPoolEnvironment: (envId: string) => boolean;
   readonly ensurePool: () => MultiEnvironmentConnectionPool;
   /** Goes to a host by its id or name. False when the window stays where it is, which is said on the screen then. */
   readonly handleSwitchHost: (hostId: string) => Promise<boolean>;
@@ -1231,27 +1232,27 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
-  const handleSwitchPoolEnvironment = useCallback((envId: string) => {
+  const handleSwitchPoolEnvironment = useCallback((envId: string): boolean => {
     const pool = poolRef.current;
-    if (!pool || pool.isDisposed) return;
+    if (!pool || pool.isDisposed) return false;
     const rawClient = pool.getClient(envId);
     const records = pool.listEnvironments();
     const record = records.find((e) => e.environmentId === envId);
     const machine = listMachines(records, envId).find(({ environmentId }) => environmentId === envId);
     if (!rawClient || !record) {
       notify('This connection is not in the list any more. Connect to the computer again.', 'error');
-      return;
+      return false;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
       notify(`${machine?.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
-      return;
+      return false;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
     if (primaryRoute) {
       const validatedPrimary = validateDaemonWsUrl(primaryRoute.url);
       if (!validatedPrimary.ok) {
         notify(validatedPrimary.error, 'error');
-        return;
+        return false;
       }
       // Keep manualRemoteOverrideRef active for ANY secondary host (envId !== 'default') or
       // any non-default loopback port/URL, only clearing when returning to the default local daemon.
@@ -1288,13 +1289,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
+    return true;
   }, [activeEnvIdRef, beginAnew, notify]);
 
   const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
-    const goTo = (envId: string): true => {
-      if (rawClientRef.current === null || rawClientRef.current !== poolRef.current?.getClient(envId)) handleSwitchPoolEnvironment(envId);
-      return true;
-    };
+    const goTo = (envId: string): boolean =>
+      (rawClientRef.current !== null && rawClientRef.current === poolRef.current?.getClient(envId)) || handleSwitchPoolEnvironment(envId);
     try {
       if (isTauriDesktop()) {
         const { openChosenHost, readHosts } = await loadPart(() => import('../lib/desktop-hosts.ts'));

@@ -12,7 +12,7 @@ import {
   type SessionNote,
   type WorkflowRunView,
 } from '@goodvibes/contracts';
-import { listMessagesTreeAwareInDb } from './session-tree-and-durable.ts';
+import { newestMessagesInDb } from './session-tree-and-durable.ts';
 
 type Parts = readonly MessagePart[];
 
@@ -76,7 +76,8 @@ export class TranscriptProjection {
       seen.add(at.id);
     }
     // The branch can start from messages that were stored before sessions had any.
-    return listMessagesTreeAwareInDb(this.db, sessionId).findLast((m) => m.role === 'assistant')?.id;
+    for (const message of newestMessagesInDb(this.db, sessionId)) if (message.role === 'assistant') return message.id;
+    return undefined;
   }
 
   /** The reply that lists a workflow run, which can go on after it, or after its session went to another branch. */

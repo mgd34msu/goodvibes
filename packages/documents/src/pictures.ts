@@ -2,6 +2,7 @@
 import { inMediaWorker } from './media-worker.ts';
 import { isLost, namedPages, type LostPage } from './pages.ts';
 import { doesWebpMove, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
+import { ANY_SIZE, MOST_KEPT } from './pixels.ts';
 import { turned } from './turned-pictures.ts';
 
 export { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from './picture-types.ts';
@@ -34,24 +35,46 @@ function isSeeThrough({ mimeType, bytes }: Picture): boolean {
 const png = async (image: Bun.Image): Promise<Picture> => ({ mimeType: 'image/png', bytes: await image.png().bytes() });
 const jpeg = async (image: Bun.Image): Promise<Picture> => ({ mimeType: 'image/jpeg', bytes: await image.jpeg({ quality: 90 }).bytes() });
 
-async function converted(type: string | undefined, bytes: Uint8Array, signal?: AbortSignal): Promise<readonly PicturePage[]> {
+/** How large a picture is that `Bun.Image` reads. A large one is read in the process for pictures, not in the memory of the service. */
+async function sizeOf(bytes: Uint8Array): Promise<{ readonly longest: number; readonly pixels: number; readonly isLarge: boolean }> {
+  const { width, height } = await new Bun.Image(bytes, ANY_SIZE).metadata();
+  return { longest: Math.max(width, height), pixels: width * height, isLarge: width * height > MOST_KEPT };
+}
+
+async function converted(type: string | undefined, bytes: Uint8Array, { maxSide = Infinity }: PictureLimits, signal?: AbortSignal): Promise<readonly PicturePage[]> {
   if (type === 'image/webp' || type === 'image/gif' || type === 'image/bmp') {
-    const picture = await turned(new Bun.Image(bytes), orientationOf(type, bytes)).then(isPhoto(type, bytes) ? jpeg : png).catch(() => undefined);
+    const size = await sizeOf(bytes).catch(() => undefined);
+    const picture = size && !size.isLarge
+      ? await turned(new Bun.Image(bytes), orientationOf(type, bytes))
+        .then((image) => (size.longest > maxSide ? image.resize(maxSide, maxSide, { fit: 'inside' }) : image))
+        .then(isPhoto(type, bytes) ? jpeg : png)
+        .catch(() => undefined)
+      : undefined;
     if (picture) return [picture];
   }
-  return inMediaWorker('pictures', { mimeType: type ?? '', bytes }, signal);
+  return inMediaWorker('pictures', { mimeType: type ?? '', bytes, maxSide }, signal);
 }
 
 /** The picture upright, and as large as the limits let it be. */
-async function within(picture: Picture, limits: PictureLimits): Promise<Picture> {
+async function within(picture: Picture, limits: PictureLimits, signal: AbortSignal | undefined): Promise<PicturePage> {
   const { maxSide = Infinity, maxBytes = Infinity } = limits;
   const orientation = orientationOf(picture.mimeType, picture.bytes);
   const isDrawnAnew = limits.isDrawnAnew || orientation !== 1;
   if (!isDrawnAnew && maxSide === Infinity && picture.bytes.length <= maxBytes) return picture;
-  const { width, height } = await new Bun.Image(picture.bytes).metadata();
-  const longest = Math.max(width, height);
+  const { longest, pixels, isLarge } = await sizeOf(picture.bytes);
   let side = Math.min(longest, maxSide);
   if (!isDrawnAnew && side === longest && picture.bytes.length <= maxBytes) return picture;
+  if (isLarge) {
+    const most = Math.min(side, Math.floor(longest * Math.sqrt(MOST_KEPT / pixels)));
+    try {
+      const [smaller] = await inMediaWorker('pictures', { ...picture, maxSide: most }, signal);
+      return !smaller || isLost(smaller) ? smaller ?? { problem: 'It is damaged.' } : within(smaller, limits, signal);
+    } catch (err) {
+      signal?.throwIfAborted();
+      // No provider takes one that is so large.
+      return { problem: err instanceof Error ? err.message : String(err) };
+    }
+  }
   const drawnAs = async (draw: typeof png): Promise<Picture> => {
     // A JPEG is turned when it is read.
     const image = await turned(new Bun.Image(picture.bytes), picture.mimeType === 'image/jpeg' ? 1 : orientation);
@@ -101,10 +124,11 @@ export async function picturesWithin(bytes: Uint8Array, limits: PictureLimits, s
   const isTaken = type === 'image/png' || type === 'image/jpeg'
     || (type === 'image/gif' && alsoTakes.includes(type))
     || (type === 'image/webp' && alsoTakes.includes(type) && (!doesWebpMove(bytes) || alsoTakes.includes('image/gif')));
-  const pictures = isTaken ? [{ mimeType: type, bytes }] : await converted(type, bytes, signal);
+  const pictures = isTaken ? [{ mimeType: type, bytes }] : await converted(type, bytes, limits, signal);
   const pages = await Promise.all(pictures.map((picture): PicturePage | Promise<PicturePage> => (isLost(picture) ? picture
     // The provider may still read it.
-    : within(picture, limits).catch(() => (limits.isDrawnAnew ? { problem: 'It is damaged.' } : picture)))));
+    : within(picture, limits, signal).catch(() => (limits.isDrawnAnew ? { problem: 'It is damaged.' } : picture)))));
+  signal?.throwIfAborted();
   const lost = pages.filter(isLost);
   if (lost.length === pages.length) throw new Error(problemOf(lost));
   return pages;

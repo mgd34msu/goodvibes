@@ -1517,6 +1517,7 @@ export function keepSessionView(s: TuiSessionState): void {
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
 export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []): readonly string[] {
   s.live.flush();
+  s.unsentMails.flush();
   keepSessionView(s);
   const sessionIds = [...new Set([...before, ...s.entered.map(({ sessionId }) => sessionId)])];
   for (const sessionId of sessionIds) if (sessionId !== s.activeSessionId) keepDraft(s, sessionId, writtenIn(s, sessionId));
@@ -1612,6 +1613,7 @@ export function noteUnsent(s: TuiSessionState): void {
 export function noteUnsentNow(s: TuiSessionState): void {
   noteUnsent(s);
   s.live.flush();
+  s.unsentMails.flush();
   s.files.finish();
 }
 

@@ -235,7 +235,8 @@ export async function readJpeg(Decoder: JpegDecoder, bytes: Uint8Array, colours:
   const height = view.getUint16(5);
   const width = view.getUint16(7);
   const perPixel = view.getUint8(9);
-  checkSize(width, height);
+  // The numbers its blocks are made of have two bytes each, and stay until the pixels are made.
+  checkSize(width, height, width * height * perPixel * (bits > 8 ? 4 : 3));
   const exact: ExactFrame = { frame, width, height, perPixel, bits };
   if (marker === EXACT) return { width, height, perPixel, bits, numbers: exactNumbers(segments, bytes, exact), isRgb: false };
   if (marker === EXACT_ARITHMETIC) throw ofUnknownKind('a JPEG with exact numbers in arithmetic coding');

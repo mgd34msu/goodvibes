@@ -7,7 +7,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, futimesSync, lstatSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { openFolder, openInPlace, TO_READ, writeAllSync, type HeldFolder } from '@goodvibes/sandbox';
+import { openFolder, openInPlace, TO_READ, writeAllSync, writeOut, type HeldFolder } from '@goodvibes/sandbox';
 import { discoverRepoLayout, keepsFilesAsUsual, readHashSize, sharedGitFolder } from './hardening.ts';
 import { readAndClose } from './held-files.ts';
 
@@ -89,6 +89,7 @@ function put(gitFolder: string, folders: readonly string[], name: string, unfini
       try {
         try {
           writeAllSync(fd, bytes);
+          writeOut(fd);
         } finally {
           closeSync(fd);
         }

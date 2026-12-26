@@ -14,51 +14,69 @@ import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { sessionFolderHere, type TuiSessionState } from './tui-state.ts';
 import { closeFiles, openFiles } from './typed-file.ts';
+import { mailKey } from './unsent-mails.ts';
 
 type Page = { readonly at: 'mail' | 'from' | 'add-file' };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 
-/** Mails that are neither sent nor discarded, by the machine they are written on and what they belong to. */
+/** What goes on with the mails in `tui.unsentMails`. */
 interface Unsent {
-  readonly mails: Map<string, UnsentMail>;
   /** Those that are just being sent or saved. */
   readonly onTheWay: Set<string>;
+  /** The drafts that are just being deleted, together with what was typed into them. */
+  readonly beingDeleted: Set<string>;
   readonly files: FilesOfMails;
   /** The form that was opened last. It shows how the files change. */
   form?: MailFormScreen | undefined;
 }
 
-const unsentMails = new WeakMap<TuiSessionState, Unsent>();
+const unsentOfTerminal = new WeakMap<TuiSessionState, Unsent>();
 
 function unsentOf(tui: TuiSessionState): Unsent {
-  const known = unsentMails.get(tui);
+  const known = unsentOfTerminal.get(tui);
   if (known) return known;
   const unsent: Unsent = {
-    mails: new Map(),
     onTheWay: new Set(),
+    beingDeleted: new Set(),
     files: new FilesOfMails((change) => {
       if (unsent.form) unsent.form.during(change);
       else change();
     }),
   };
-  unsentMails.set(tui, unsent);
+  unsentOfTerminal.set(tui, unsent);
   return unsent;
 }
 
-const keptAs = (tui: TuiSessionState, id: string): string => `${tui.deps.getActiveHostSummary?.()?.id ?? ''} ${id}`;
+const computerOf = (tui: TuiSessionState): string => tui.deps.getActiveHostSummary?.()?.id ?? '';
+
+/** An older service doesn't say who it is. It goes by the computer it is reached as. */
+const keptAs = (tui: TuiSessionState, id: string): string => mailKey(tui.client.getState().serviceId ?? computerOf(tui), id);
 
 function inWorkOf(tui: TuiSessionState, id: string): MailInWork {
   const key = keptAs(tui, id);
-  const { mails } = unsentOf(tui);
-  return { key, read: () => mails.get(key), keep: (mail) => mails.set(key, mail) };
+  const { unsentMails } = tui;
+  return { key, id, read: () => unsentMails.get(key), keep: (mail) => unsentMails.keep(key, mail), forget: () => unsentMails.forget(key) };
 }
 
 /** A new mail is kept under this name, others under the id of the mail or draft. */
 export const NEW_MAIL = 'new';
 
 /** What was written for a mail or draft, or as a new mail, and is neither sent nor discarded. */
-export const unsentMail = (tui: TuiSessionState, id: string): UnsentMail | undefined => unsentOf(tui).mails.get(keptAs(tui, id));
+export const unsentMail = (tui: TuiSessionState, id: string): UnsentMail | undefined => tui.unsentMails.get(keptAs(tui, id));
+
+/** What was typed into a draft and left there isn't lost when that draft is sent or deleted elsewhere. To be called while no form is open. */
+export async function keepTypedMails(tui: TuiSessionState, tell: (text: string) => void): Promise<void> {
+  const { onTheWay, beingDeleted, files } = unsentOf(tui);
+  tui.unsentMails.takeOver();
+  const { serviceId } = tui.client.getState();
+  if (serviceId !== undefined) tui.unsentMails.goOnAs(serviceId, computerOf(tui));
+  const start = keptAs(tui, '');
+  const typed = tui.unsentMails.keys()
+    .filter((key) => key.startsWith(start) && key !== keptAs(tui, NEW_MAIL) && !onTheWay.has(key) && !beingDeleted.has(key))
+    .map((key) => inWorkOf(tui, key.slice(start.length)));
+  await files.keepTyped(tui.client, typed, tell);
+}
 
 export interface MailFormStart {
   /** The id of the mail that is answered or the draft that is gone on with, or `NEW_MAIL`. */
@@ -88,6 +106,9 @@ class MailFormScreen extends PagesScreen<Page> {
   });
   private readonly inWork: MailInWork;
   private readonly unsent: Unsent;
+  /** The part of the mail that the open input line is for, and what was last typed there without Enter. */
+  private typedInto: 'to' | 'subject' | 'body' = 'body';
+  private typed: string | undefined;
 
   constructor(tui: TuiSessionState, renderNow: () => void, private readonly start: MailFormStart) {
     super(tui, renderNow, { at: 'mail' });
@@ -154,14 +175,14 @@ class MailFormScreen extends PagesScreen<Page> {
 
   /** Hands the mail to the service. What is written stays when that fails. */
   private hand(done: string, call: (client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined) => Promise<MailHandedIn>): void {
-    const { mails, onTheWay, files } = this.unsent;
+    const { onTheWay, files } = this.unsent;
     onTheWay.add(this.key);
     this.renderNow();
     const spendAgain = this.tui.onePress.spend();
     void call(this.client, this.mail, this.sender).finally(spendAgain).then(({ remark }) => {
       onTheWay.delete(this.key);
       files.forget(this.inWork);
-      mails.delete(this.key);
+      this.inWork.forget();
       this.leave(true);
       this.start.tell(done);
       void remark?.then((text) => {
@@ -188,9 +209,8 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   private discard(): void {
-    const { files, mails } = this.unsent;
-    files.discard(this.client, this.inWork);
-    mails.delete(this.key);
+    this.unsent.files.discard(this.client, this.inWork);
+    this.inWork.forget();
     this.leave(true);
   }
 
@@ -213,20 +233,32 @@ class MailFormScreen extends PagesScreen<Page> {
     if (this.page.at === 'add-file') this.picker.look();
   }
 
+  /** What stands in an input line is part of the mail only with Enter. It is written down all the same, for when the app ends before that. */
+  private noteTyped(): void {
+    const { editor } = this.screen;
+    const typed = editor && editor.text !== editor.before ? editor.text : undefined;
+    if (typed === this.typed) return;
+    this.typed = typed;
+    this.tui.unsentMails.writeDown(this.key, typed === undefined ? undefined : { ...this.mail, [this.typedInto]: typed });
+  }
+
   override press(ev: ModalKeyEvent, nav: ModalNav): void {
     super.press(ev, nav);
     this.look();
+    this.noteTyped();
   }
 
   override type(text: string): void {
     if (this.page.at === 'add-file' && this.picker.drop(text)) return;
     super.type(text);
     this.look();
+    this.noteTyped();
   }
 
   override escape(): void {
     super.escape();
     this.look();
+    this.noteTyped();
   }
 
   private addFiles(paths: readonly string[]): void {
@@ -244,6 +276,7 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   private writeMessage(): void {
+    this.typedInto = 'body';
     this.write({ label: 'Message', before: this.mail.body, save: (_, body) => this.change({ body }) });
   }
 
@@ -266,7 +299,10 @@ class MailFormScreen extends PagesScreen<Page> {
       id: part,
       label,
       detail: mail[part] || 'missing',
-      run: () => this.edit({ label, help, before: mail[part], save: (_, text) => this.change({ [part]: text.trim() }) }),
+      run: () => {
+        this.typedInto = part;
+        this.edit({ label, help, before: mail[part], save: (_, text) => this.change({ [part]: text.trim() }) });
+      },
     });
     return {
       title: this.title,
@@ -349,10 +385,11 @@ class DraftDeletion extends PagesScreen<'delete'> {
   private remove(): void {
     this.attempt(async () => {
       const inWork = inWorkOf(this.tui, this.draft.id);
-      const remark = await deleteDraft(this.client, this.draft.id);
-      const { files, mails } = unsentOf(this.tui);
+      const { files, beingDeleted } = unsentOf(this.tui);
+      beingDeleted.add(inWork.key);
+      const remark = await deleteDraft(this.client, this.draft.id).finally(() => beingDeleted.delete(inWork.key));
       files.discard(this.client, inWork);
-      mails.delete(inWork.key);
+      inWork.forget();
       this.leave(true);
       this.start.tell(remark ?? 'Deleted the draft');
     });

@@ -701,7 +701,7 @@ export function populateOptInCatalog(deps: {
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     onWorkflowRunRead: turnPipeline.noteRunRead,
     isReplyInterrupted: (sessionId) => engine.isTurnInterrupted(sessionId),
-    whileOthersWork: (sessionId, wait) => engine.whileOthersWork(sessionId, wait),
+    whileOthersWork: (sessionId, wait) => daemonCtx.sessionWaits.whileWorkflowRuns(sessionId, () => engine.whileOthersWork(sessionId, wait)),
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
@@ -1423,7 +1423,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (takenBack) {
                       sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
                       if (res?.driverRolledBack && liveDs) {
-                        liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
+                        liveDs.seenThrough = sink.lastMessage(sessionId)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
                       }
                     }

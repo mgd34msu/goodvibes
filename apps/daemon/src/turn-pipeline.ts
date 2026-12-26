@@ -14,14 +14,12 @@ import {
   type AutonomyLevel,
   type Cost,
   type DriverId,
-  type EventEnvelope,
   type OptionValue,
   type PermissionMode,
   type RiskClass,
   type ToolActivitySummary,
   type TurnUsage,
   nameProgramWork,
-  PLACE_WAIT,
   sameValues,
   unrefTimer,
   waitRowId,
@@ -99,6 +97,7 @@ import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
+import type { SessionWaits } from './session-waits.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
@@ -112,7 +111,6 @@ import {
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
-import { onlyWaits } from './workflow-calls.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -211,104 +209,38 @@ export interface ApprovalAwareStepTimeout {
   readonly cancel: () => void;
   readonly isPaused: () => boolean;
   readonly getRemainingMs: () => number;
-  readonly onEnvelope: (envelope: EventEnvelope) => void;
 }
 
+/** A step's own time limit. It stands still while the step waits for the user, for a place, or for something that does. */
 export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTimeout>>(options: {
-  readonly sink: Pick<DaemonContext['sink'], 'subscribe' | 'getSession' | 'isClosed'>;
+  readonly waits: Pick<SessionWaits, 'of' | 'onChange'>;
   readonly sessionId: string;
   readonly timeoutMs: number;
   readonly onTimeout: () => void;
-  readonly isStopped?: (() => boolean) | undefined;
-  /** Whether the user has paused the session. */
-  readonly isPaused?: (() => boolean) | undefined;
   readonly clock?: PausableTimerClock<THandle> | undefined;
-  /** When true, caller forwards envelopes via `onEnvelope` instead of creating a separate `sink.subscribe`. */
-  readonly manualFeed?: boolean | undefined;
 }): ApprovalAwareStepTimeout {
-  const pendingApprovalIds = new Set<string>();
-  let sessionWaitingApproval = false;
-  let waitsForPlace = false;
-  /** The workflows it called, with whether each only waits. */
-  const calledRuns = new Map<string, boolean>();
-  let disposed = false;
-
-  const isClosedOrStopped = (): boolean =>
-    disposed || Boolean(options.isStopped?.()) || options.sink.isClosed();
-
   const stepTimeout = createPausableStepTimeout(
     options.timeoutMs,
     () => {
-      if (disposed) return;
-      disposed = true;
-      unsub();
+      stopFollowing();
       options.onTimeout();
     },
     options.clock,
   );
-
-  const syncApprovalPause = (): void => {
-    if (disposed) return;
-    const liveStatus = !isClosedOrStopped()
-      ? options.sink.getSession(options.sessionId)?.status
-      : undefined;
-    const waitsForWorkflows = calledRuns.size > 0 && [...calledRuns.values()].every(Boolean);
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || waitsForPlace || waitsForWorkflows || liveStatus === 'waiting_approval' || options.isPaused?.()) {
-      stepTimeout.pause();
-    } else {
-      stepTimeout.resume();
-    }
+  const follow = (): void => {
+    if (options.waits.of(options.sessionId)) stepTimeout.pause();
+    else stepTimeout.resume();
   };
-
-  const onEnvelope = (envelope: EventEnvelope): void => {
-    if (disposed) return;
-    const ev = envelope.event;
-    if (ev.type === 'approval.requested' && ev.approval.sessionId === options.sessionId) {
-      if (ev.approval.status === 'pending') {
-        pendingApprovalIds.add(ev.approval.id);
-      }
-      syncApprovalPause();
-    } else if (ev.type === 'approval.resolved' && ev.approval.sessionId === options.sessionId) {
-      pendingApprovalIds.delete(ev.approval.id);
-      const liveStatus = !isClosedOrStopped()
-        ? options.sink.getSession(options.sessionId)?.status
-        : undefined;
-      if (liveStatus !== 'waiting_approval') {
-        sessionWaitingApproval = false;
-      }
-      syncApprovalPause();
-    } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
-      sessionWaitingApproval = ev.session.status === 'waiting_approval';
-      syncApprovalPause();
-    } else if (ev.type === 'turn.tool_call' && ev.sessionId === options.sessionId && ev.tool.callId === waitRowId(ev.turnId, PLACE_WAIT)) {
-      waitsForPlace = ev.tool.status === 'running';
-      syncApprovalPause();
-    } else if (ev.type === 'workflow.updated' && ev.sessionId === options.sessionId) {
-      if (ev.run.finishedAt === undefined) calledRuns.set(ev.run.runId, onlyWaits(ev.run));
-      else calledRuns.delete(ev.run.runId);
-      syncApprovalPause();
-    } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
-      // The new turn waits for a workflow again when it calls it again.
-      calledRuns.clear();
-      syncApprovalPause();
-    }
-  };
-
-  const unsub = options.manualFeed ? () => {} : options.sink.subscribe(onEnvelope);
-
-  // Sync initial session status in case the session is already parked in waiting_approval
-  syncApprovalPause();
+  const stopFollowing = options.waits.onChange(follow);
+  follow();
 
   return {
     cancel(): void {
-      if (disposed) return;
-      disposed = true;
+      stopFollowing();
       stepTimeout.cancel();
-      unsub();
     },
     isPaused: () => stepTimeout.isPaused(),
     getRemainingMs: () => stepTimeout.getRemainingMs(),
-    onEnvelope,
   };
 }
 
@@ -1128,8 +1060,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             exposure.inherit(child.id, req.parentSessionId);
             policy.taintLedger.inherit(child.id, req.parentSessionId);
             narrowSessionCeiling(req.parentSessionId, child.id);
-            const msgs = sink.listMessages(req.childSessionId);
-            const last = msgs.findLast((m) => m.role === 'assistant');
+            const last = sink.lastMessage(req.childSessionId, (m) => m.role === 'assistant');
             const status: 'completed' | 'failed' | 'cancelled' =
               last?.deliveryState === 'failed'
                 ? 'failed'
@@ -1167,7 +1098,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
         // The reply of an agent on another machine is no turn of this one.
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
-        return engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
+        return daemon.sessionWaits.whileAgentWorks(req.parentSessionId, child.id, () => engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
           let settled = false;
           const finish = (res: { sessionId: string; status: string; content: string }): void => {
             if (settled) return;
@@ -1243,7 +1174,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               content: last.content,
             });
           }
-        }));
+        })));
       },
     });
     tools.registerAll(
@@ -1958,7 +1889,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
+            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, await storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
             : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
@@ -2446,21 +2377,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
           if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
+          const program = cached!;
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
-          const transcript = sink.listMessages(ctx.session.id);
-          const inTranscript = new Set(transcript.map((m) => m.id));
-          const handed = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => inTranscript.has(m.id));
+          const isStored = (id: string | undefined): id is string => id !== undefined && sink.getMessage(id)?.sessionId === ctx.session.id;
+          const waiting = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => isStored(m.id));
+          const sought = new Set([...waiting.map((m) => m.id), program.seenThrough].filter(isStored));
+          const recent = sink.newestMessages(ctx.session.id, ({ id }) => {
+            sought.delete(id);
+            return sought.size === 0;
+          });
+          const handed = waiting.filter((m) => !sought.has(m.id));
           const missed = handed.filter((m) => m.id !== ctx.userMessageId);
           let attachments: readonly AttachmentRecord[] = ctx.attachments ?? [];
           let userRequest = ctx.prompt;
-          const program = cached!;
           const currentInstructions = instructionsHash(program.systemPrompt);
           // What was said without the program, with another one or before a restart.
-          const seen = transcript.findIndex((m) => m.id === program.seenThrough);
+          const seen = recent.findIndex((m) => m.id === program.seenThrough);
           const unseen = seen < 0
             ? []
-            : transcript.slice(seen + 1).filter((m) =>
+            : recent.slice(seen + 1).filter((m) =>
                 m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && (m.content.trim() || m.attachments?.length)
                 && !handed.some((h) => h.id === m.id));
           const hasMissedMessage = unseen.some((m) => m.role === 'user' && !m.ownTurn);
@@ -2569,9 +2505,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             assistantMessageId: ctx.assistantMessageId,
             ...(driver.id === 'native' ? {
               userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
-              lastModel: transcript.findLast((m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
+              lastModel: sink.lastMessage(ctx.session.id, (m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
             } : {}),
-            title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
+            title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, () => sink.listMessages(ctx.session.id)),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
             onTyped: (message) => {
@@ -2956,6 +2892,23 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (isNowExposed) noteReadOutside(sink, runId, undefined);
   };
 
+  /** Has a run say what the session of a step waits for, until the step is over. */
+  const tellWaits = (context: WorkflowStepRunContext | undefined, sessionId: string): (() => void) => {
+    let told: string | undefined;
+    const tell = (waitsOn: string | undefined): void => {
+      if (waitsOn === told) return;
+      told = waitsOn;
+      context?.onWaiting?.(waitsOn);
+    };
+    const look = (): void => tell(daemon.sessionWaits.of(sessionId)?.text);
+    const stop = daemon.sessionWaits.onChange(look);
+    look();
+    return () => {
+      stop();
+      tell(undefined);
+    };
+  };
+
   // Real daemon session step runner for `mod-workflows`
   const runWorkflowStepInDaemon = async (
     step: WorkflowStepDef,
@@ -3011,8 +2964,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     return new Promise<string>((resolveStep, rejectStep) => {
       let settled = false;
+      const stopTelling = tellWaits(context, sess.id);
       const cleanup = (): void => {
         stepTimeout.cancel();
+        stopTelling();
         unsub();
         effectiveCallerSignal?.removeEventListener('abort', onAbort);
         daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
@@ -3037,7 +2992,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(`Workflow step "${step.name}" ${why}`));
       };
-      const stepTimeout = ownTimeoutMs === undefined
+      const hangWatch = ownTimeoutMs === undefined
         ? watchForHang({
             sessionId: sess.id,
             getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
@@ -3045,21 +3000,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             isPaused: (id) => engine.isCutOffByPause(id),
             onHang: () => stopStep(TURN_HUNG),
           })
-        : createApprovalAwareStepTimeout({
-            sink,
-            sessionId: sess.id,
-            timeoutMs: ownTimeoutMs,
-            isStopped: () => live.daemonStopped,
-            isPaused: () => engine.isCutOffByPause(sess.id),
-            clock: stepClock,
-            manualFeed: true,
-            onTimeout: () => stopStep('timed out'),
-          });
+        : undefined;
+      const stepTimeout = hangWatch ?? createApprovalAwareStepTimeout({
+        waits: daemon.sessionWaits,
+        sessionId: sess.id,
+        timeoutMs: ownTimeoutMs!,
+        clock: stepClock,
+        onTimeout: () => stopStep('timed out'),
+      });
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
         if (settled) return;
-        stepTimeout.onEnvelope(envelope);
+        hangWatch?.onEnvelope(envelope);
         const ev = envelope.event;
         if (envelope.sessionId !== sess.id && !(ev.type === 'session.deleted' && ev.sessionId === sess.id)) return;
         if (ev.type === 'turn.completed') {
@@ -3101,6 +3054,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const runWorkflowToolInDaemon: WorkflowToolRunner = async (step, context) => {
+    let stopTelling = (): void => {};
+    const onSession = (sessionId: string): void => {
+      context.onSession?.(sessionId);
+      stopTelling = tellWaits(context, sessionId);
+    };
+    try {
+      return await callToolOfStep(step, { ...context, onSession });
+    } finally {
+      stopTelling();
+    }
+  };
+
+  const callToolOfStep: WorkflowToolRunner = async (step, context) => {
     const callerSignal = context.signal ?? stepCallStorage.getStore()?.signal;
     const combinedSignal = callerSignal
       ? AbortSignal.any([callerSignal, daemonShutdownAbort.signal])

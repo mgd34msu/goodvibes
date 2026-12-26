@@ -15,6 +15,7 @@ import {
   StartedFromSchema,
   unrefTimer,
   userTimeZone,
+  waitsForAnswer,
   withoutMiddle,
   type GoodVibesModule,
   type ProjectResolver,
@@ -304,7 +305,7 @@ export interface WorkflowStepRunContext {
   readonly onSession?: ((sessionId: string) => void) | undefined;
   /** The session a restart interrupted this step in: go on there, what is done stays done. */
   readonly continueIn?: string | undefined;
-  /** A step on another machine waits for an answer there (the notice to show), or no longer does. */
+  /** The step only waits, for the user or for something else (the notice to show), or no longer does. */
   readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
   /** What the machine that sent this step here says it goes on from. */
   readonly startedFrom?: Readonly<Record<string, unknown>> | undefined;
@@ -503,6 +504,14 @@ function safeParseJsonValue<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+interface WorkingRun {
+  /** Has it look again at what its steps wait for. */
+  readonly lookAgain: () => void;
+  readonly record: () => WorkflowRunRecord;
+  /** Takes the user's answer while other steps of it go on. */
+  readonly answer: (step: WorkflowStepResult) => WorkflowRunRecord;
+}
+
 export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
   /** The names of the deleted workflows, for whatever still wants to start one. */
@@ -521,8 +530,8 @@ export class WorkflowEngine {
   private readonly rests = new Map<string, string>();
   /** The runs that somebody waits for here, with the step if it is one. */
   private readonly calls = new Map<string, CallingStep | undefined>();
-  /** Has a run look again at what its steps wait for. */
-  private readonly wakers = new Map<string, () => void>();
+  /** The runs that are being worked on. */
+  private readonly working = new Map<string, WorkingRun>();
   /** Settles when a run is over, or with nothing when the engine stops. */
   private readonly ends = new Map<string, PromiseWithResolvers<WorkflowRunRecord | null>>();
   private readonly maxRecursionDepth: number;
@@ -531,7 +540,7 @@ export class WorkflowEngine {
   private disposed = false;
   /** The sessions the steps of each unfinished run work in. */
   private readonly stepSessions = new Map<string, Map<string, string>>();
-  /** The steps of a run that wait for something on another machine, with the notice for each. */
+  /** The steps of a run that only wait, with the notice for each. */
   private readonly stepWaits = new Map<string, Map<string, string>>();
   private readonly unreported = new Map<string, () => WorkflowRunRecord>();
   /** Called with a run a session started whenever it moves on. */
@@ -1225,12 +1234,13 @@ export class WorkflowEngine {
     if (run) this.report(run);
   }
 
-  private tellStatus({ runId, workflowId, status }: WorkflowRunRecord, waitsOn: string | undefined): void {
-    const now = `${status} ${waitsOn ?? ''}`;
+  private tellStatus({ runId, workflowId, status, results }: WorkflowRunRecord, waitsOn: string | undefined): void {
+    const asked = results.filter((r) => r.status === 'waiting_approval').map((r) => r.stepId);
+    const now = `${status} ${asked.join()} ${waitsOn ?? ''}`;
     if (this.toldStatus.get(runId) === now) return;
     if (isTerminalWorkflowRunStatus(status) && !waitsOn) this.toldStatus.delete(runId);
     else this.toldStatus.set(runId, now);
-    this.onRunStatus?.({ runId, workflowId, status });
+    this.onRunStatus?.({ runId, workflowId, status: status === 'running' && asked.length > 0 ? 'waiting_approval' : status });
   }
 
   private report(record: WorkflowRunRecord): void {
@@ -1703,7 +1713,7 @@ export class WorkflowEngine {
   private lookAtCaller(caller: CallingStep | undefined): void {
     if (!caller) return;
     const waits = [...this.calls].flatMap(([runId, by]) => (by?.runId === caller.runId && by.stepId === caller.stepId ? [this.rests.get(runId)] : []));
-    if (this.noteStepWait(caller.runId, caller.stepId, waits.includes(undefined) ? undefined : waits[0])) this.wakers.get(caller.runId)?.();
+    if (this.noteStepWait(caller.runId, caller.stepId, waits.includes(undefined) ? undefined : waits[0])) this.working.get(caller.runId)?.lookAgain();
   }
 
   private async executeDag(
@@ -1819,19 +1829,38 @@ export class WorkflowEngine {
     const progress = (): WorkflowRunRecord => ({
       runId,
       workflowId: def.id,
+      ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
       ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
+      ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
       status: 'running',
       startedAt,
       results: ordered.map((s) => stepState.get(s.id)!),
+      ...(inputs ? { inputs } : {}),
+      ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
     });
     let news = Promise.withResolvers<void>();
-    /** What a step waits for has changed. */
-    const lookAgain = (): void => {
-      this.report(progress());
+    const wake = (): void => {
       news.resolve();
       news = Promise.withResolvers<void>();
     };
-    this.wakers.set(runId, lookAgain);
+    /** What a step waits for has changed. */
+    const lookAgain = (): void => {
+      this.report(progress());
+      wake();
+    };
+    this.working.set(runId, {
+      lookAgain,
+      record: progress,
+      answer: (step) => {
+        pendingApprovals.delete(step.stepId);
+        finishStep(step);
+        this.persistPendingApprovals(runId, pendingApprovals);
+        const run = progress();
+        this.upsertInMemoryRun(run);
+        wake();
+        return run;
+      },
+    });
     const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
       if (this.disposed) return;
       stepState.set(res.stepId, res);
@@ -2062,20 +2091,7 @@ export class WorkflowEngine {
               // Persist pending_approvals_json immediately on mod_workflow_runs so a crash/restart
               // while sibling parallel branches are still running never drops the approval gate.
               this.persistPendingApprovals(runId, pendingApprovals);
-              if (!this.disposed) {
-                this.upsertInMemoryRun({
-                  runId,
-                  workflowId: def.id,
-                  ...(opts?.projectId !== undefined ? { projectId: opts.projectId } : {}),
-                  ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
-                  ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
-                  status: 'running',
-                  startedAt,
-                  results: ordered.map((s) => stepState.get(s.id)!),
-                  ...(inputs ? { inputs } : {}),
-                  pendingApprovals: [...pendingApprovals.values()],
-                });
-              }
+              if (!this.disposed) this.upsertInMemoryRun(progress());
             } catch (err) {
               pendingApprovals.delete(step.id);
               const errMsg = err instanceof Error ? err.message : String(err);
@@ -2166,7 +2182,7 @@ export class WorkflowEngine {
       if (this.activeControllers.get(runId) === controller) {
         this.activeControllers.delete(runId);
       }
-      this.wakers.delete(runId);
+      this.working.delete(runId);
       this.leavePlace(runId);
       if (opts?.signal) opts.signal.removeEventListener('abort', onExternalAbort);
       for (const cleanupParent of parentSignalCleanups) {
@@ -2240,14 +2256,10 @@ export class WorkflowEngine {
     };
     if (!this.disposed) {
       this.persistRunHeader(record, finalStatus === 'waiting_approval', maxConcurrency);
-      this.setRest(runId, finalStatus === 'waiting_approval' ? this.waitsForAnswer(def.name) : undefined);
+      this.setRest(runId, finalStatus === 'waiting_approval' ? waitsForAnswer(def.name) : undefined);
       this.upsertInMemoryRun(record);
     }
     return record;
-  }
-
-  private waitsForAnswer(workflowName: string): string {
-    return `Waits for your answer in the workflow "${workflowName}"`;
   }
 
   /** Settles when a run is over, however often it waits for an answer until then; with nothing when the engine stops. */
@@ -2322,7 +2334,7 @@ export class WorkflowEngine {
       .find((run) => !this.calls.has(run.run_id) && inputsInOrder(safeParseJsonValue(run.context_json, {})) === wanted);
     const run = found && this.getRunDetail(found.run_id);
     if (run?.status === 'waiting_approval') {
-      this.setRest(run.runId, this.waitsForAnswer(this.resolveRunDefinitionBestEffort(run.runId, workflowId)?.name ?? workflowId));
+      this.setRest(run.runId, waitsForAnswer(this.resolveRunDefinitionBestEffort(run.runId, workflowId)?.name ?? workflowId));
     }
     return run ?? undefined;
   }
@@ -2429,14 +2441,13 @@ export class WorkflowEngine {
     opts?: WorkflowRunOptions,
   ): { readonly run: WorkflowRunRecord; readonly over: Promise<WorkflowRunRecord> } {
     if (this.disposed) throw new Error('WorkflowEngine is disposed');
-    if (this.activeRunPromises.has(input.runId) || this.activeControllers.has(input.runId)) {
-      throw new Error(`Workflow run "${input.runId}" is already executing`);
-    }
-    this.loadFromDb();
-    const existing = this.getRunDetail(input.runId);
+    const working = this.working.get(input.runId);
+    if (!working) this.loadFromDb();
+    const existing = working?.record() ?? this.getRunDetail(input.runId);
     if (!existing) throw new Error(`Workflow run not found: ${input.runId}`);
-    if (existing.status !== 'waiting_approval') {
-      throw new Error(`Workflow run "${input.runId}" is not waiting for approval (status: ${existing.status})`);
+    const status = working && this.activeControllers.get(input.runId)?.signal.aborted ? 'cancelled' : existing.status;
+    if (status !== 'waiting_approval' && status !== 'interrupted' && !(working && status === 'running')) {
+      throw new Error(`Workflow run "${input.runId}" is not waiting for approval (status: ${status})`);
     }
     const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
     if (!def) throw this.noWorkflow(existing.workflowId);
@@ -2451,13 +2462,6 @@ export class WorkflowEngine {
     if (!targetStep || targetStep.status !== 'waiting_approval') {
       throw new Error(`Step "${input.stepId}" is not awaiting approval on run "${input.runId}"`);
     }
-    const effectiveCallerSessionId = opts?.callerSessionId ?? existing.callerSessionId;
-    const effectiveParentRunId = opts?.parentRunId ?? existing.parentRunId;
-    const frame = this.assertExecutionAllowed(existing.workflowId, {
-      callerSessionId: effectiveCallerSessionId,
-      parentRunId: effectiveParentRunId,
-      selfRunId: existing.runId,
-    });
 
     const stepDef = ordered.find((s) => s.id === input.stepId);
     const declaredChoices = stepDef?.choices?.filter((c) => c.trim().length > 0);
@@ -2503,6 +2507,33 @@ export class WorkflowEngine {
           ...(targetStep.startedAt !== undefined ? { startedAt: targetStep.startedAt } : {}),
           finishedAt: decidedAt,
         };
+
+    if (working) {
+      const run = working.answer(resolvedStep);
+      return { run, over: this.activeRunPromises.get(input.runId) ?? Promise.resolve(run) };
+    }
+    if (status === 'interrupted') {
+      // A restart cut it off. It finds the answer when it goes on.
+      const { pendingApprovals: asked = [], ...rest } = existing;
+      const stillAsked = asked.filter(({ stepId }) => stepId !== input.stepId);
+      const run: WorkflowRunRecord = {
+        ...rest,
+        results: existing.results.map((r) => (r.stepId === input.stepId ? resolvedStep : r)),
+        ...(stillAsked.length > 0 ? { pendingApprovals: stillAsked } : {}),
+      };
+      this.persistStepState(input.runId, resolvedStep);
+      this.persistPendingApprovals(input.runId, new Map(stillAsked.map((each) => [each.stepId, each])));
+      this.upsertInMemoryRun(run);
+      return { run, over: Promise.resolve(run) };
+    }
+
+    const effectiveCallerSessionId = opts?.callerSessionId ?? existing.callerSessionId;
+    const effectiveParentRunId = opts?.parentRunId ?? existing.parentRunId;
+    const frame = this.assertExecutionAllowed(existing.workflowId, {
+      callerSessionId: effectiveCallerSessionId,
+      parentRunId: effectiveParentRunId,
+      selfRunId: existing.runId,
+    });
 
     stepState.set(input.stepId, resolvedStep);
     this.persistStepState(input.runId, resolvedStep);

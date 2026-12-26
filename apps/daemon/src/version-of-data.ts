@@ -15,21 +15,28 @@ const LAST_WITH: ReadonlyMap<number, string> = new Map([[0, '4.0.0'], [3, '4.1.1
 const noted = (db: Database): readonly string[] =>
   db.query<{ key: string }, [string]>('SELECT key FROM runtime_meta WHERE key GLOB ?').all(`${USED_BY}*`).map(({ key }) => key.slice(USED_BY.length));
 
-/** Nothing when it can't be told. */
-export function versionOfData(path: string): string | undefined {
+function readFrom<T>(path: string, read: (db: Database) => T): T | undefined {
   let db: Database | undefined;
   try {
     db = new Database(path, { readonly: true });
-    const known = LAST_WITH.get(getSchemaVersion(db, 'core'));
-    if (known !== undefined) return known;
-    const [version, ...others] = noted(db);
-    return others.length === 0 ? version : undefined;
+    return read(db);
   } catch {
     return undefined;
   } finally {
     db?.close();
   }
 }
+
+/** Nothing when it can't be told. */
+export const versionOfData = (path: string): string | undefined => readFrom(path, (db) => {
+  const known = LAST_WITH.get(getSchemaVersion(db, 'core'));
+  if (known !== undefined) return known;
+  const [version, ...others] = noted(db);
+  return others.length === 0 ? version : undefined;
+});
+
+/** Only where the database says it itself. After going back it names the later version as well. */
+export const versionsNotedIn = (path: string): readonly string[] => readFrom(path, noted) ?? [];
 
 /** `version` works with this database from now on. */
 export function noteVersionOfData(db: Database, version: string): void {

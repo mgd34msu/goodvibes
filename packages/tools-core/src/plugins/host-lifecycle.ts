@@ -95,7 +95,7 @@ import {
   readBundleManifestFromSnapshot,
   resolvePluginEntryFileFromSnapshot,
 } from './status-mappers.ts';
-import { leftOutLines, pageWithStyleSheet } from './style-sheets.ts';
+import { leftOutLines } from './style-sheets.ts';
 import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
@@ -1445,10 +1445,8 @@ export async function performPluginReload(
                 }
                 guard.enforce('runtime', 'register.panel');
                 const rendered = await panel.renderStructured(width, height);
-                const page = rendered.structured?.uiHtml;
                 const css = newInstance?.css;
-                if (css === undefined || page === undefined || page.trim().length === 0) return rendered;
-                return { ...rendered, structured: { ...rendered.structured, uiHtml: pageWithStyleSheet(page, css) } };
+                return css !== undefined && rendered.structured?.uiHtml?.trim() ? { ...rendered, styleSheet: css } : rendered;
               },
               ...(panel.onAction
                 ? {

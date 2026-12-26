@@ -128,6 +128,14 @@ export function emitPluginChangedEvent(
 }
 
 /**
+ * Another one for another content. An app fetches a plugin's style sheet once, and the page of a panel without it each
+ * time it is made.
+ */
+export function styleSheetVersion(styleSheet: string): string {
+  return Bun.hash(styleSheet).toString(36);
+}
+
+/**
  * Sanitize a `PluginPanelRenderResult` for JSON-RPC return (`plugins.renderPanel`):
  * preserves all declarative widget fields (`metrics`, `table`, `markdown`, `progress`,
  * `form`, `tabs`, `sections`, `actions`, `title`, `text`) while stripping raw `uiHtml`
@@ -158,6 +166,7 @@ export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, t
       ? {
           hasUiHtml: true,
           uiHtmlUrl: `/api/plugins/panel-html/${encodeURIComponent(rendered.pluginId)}/${encodeURIComponent(rendered.id)}`,
+          ...(rendered.styleSheet !== undefined ? { styleSheetVersion: styleSheetVersion(rendered.styleSheet) } : {}),
         }
       : {}),
     width: rendered.width,

@@ -425,6 +425,17 @@ function formatPluginToolOutput(raw: unknown): string {
   }
 }
 
+/** The page of its own that a panel has, and the plugin's style sheet for it. */
+export interface PanelPage {
+  readonly html: string;
+  readonly styleSheet?: string | undefined;
+}
+
+function pageOf({ structured, styleSheet }: PluginPanelRenderResult): PanelPage | undefined {
+  const html = structured?.uiHtml;
+  return html?.trim() ? { html, ...(styleSheet !== undefined ? { styleSheet } : {}) } : undefined;
+}
+
 /**
  * Daemon-level host bridging `PluginRuntimeHost` (QuickJS-WASM sandboxed third-party plugins
  * and non-plugin skill/hook-pack/policy-pack bundles) into `ToolRegistry`, inspectable daemon
@@ -454,7 +465,9 @@ export class DaemonPluginHost {
   private readonly channelPlugins = new Map<string, PluginRuntimeChannelRegistration>();
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
   /** Pages of panels that were made and not fetched yet. */
-  private readonly madePages = new Map<string, string>();
+  private readonly madePages = new Map<string, PanelPage>();
+  /** By plugin, of those whose panels have made a page. */
+  private readonly styleSheets = new Map<string, string>();
   readonly panelTables = new PanelTables();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
   private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
@@ -912,6 +925,7 @@ export class DaemonPluginHost {
           const lowerPanelId = id.trim().toLowerCase();
           this.panels.delete(`${pluginId}:${lowerPanelId}`);
           this.madePages.delete(`${pluginId}:${lowerPanelId}`);
+          this.styleSheets.delete(pluginId);
           this.panelTables.drop(pluginId);
           if (lowerPanelId !== id) {
             this.panels.delete(`${pluginId}:${id}`);
@@ -2255,9 +2269,10 @@ export class DaemonPluginHost {
       }),
     );
     const key = `${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`;
-    const html = rendered.structured?.uiHtml;
-    if (html?.trim()) this.madePages.set(key, html);
+    const page = pageOf(rendered);
+    if (page) this.madePages.set(key, page);
     else this.madePages.delete(key);
+    if (page?.styleSheet !== undefined) this.styleSheets.set(rendered.pluginId, page.styleSheet);
     return rendered;
   }
 
@@ -2265,17 +2280,22 @@ export class DaemonPluginHost {
    * The page of its own that a panel has, or `null` when there is no such panel. A client asks for the panel first, so
    * the page made then is the one it gets.
    */
-  async panelPage(pluginId: string, panelId: string): Promise<string | null | undefined> {
+  async panelPage(pluginId: string, panelId: string): Promise<PanelPage | null | undefined> {
     const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
     let made = this.madePages.get(key);
-    if (made === undefined) {
+    if (!made) {
       const panel = `${pluginId}:${panelId}`;
       if (!this.findRegisteredPanel(panel)) await this.whenLoaded(['register.panel']);
       if (!this.findRegisteredPanel(panel)) return null;
-      made = (await this.renderPanel(panel)).structured?.uiHtml;
+      made = pageOf(await this.renderPanel(panel));
     }
     this.madePages.delete(key);
     return made;
+  }
+
+  /** The style sheet of a plugin that has made a page. */
+  panelStyleSheet(pluginId: string): string | undefined {
+    return this.styleSheets.get(pluginId);
   }
 
   /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence. */
@@ -2645,6 +2665,7 @@ export class DaemonPluginHost {
     this.channelPlugins.clear();
     this.panels.clear();
     this.madePages.clear();
+    this.styleSheets.clear();
     this.panelTables.drop();
     this.eventSubscriptions.clear();
     this.activatedSkillBundles.clear();

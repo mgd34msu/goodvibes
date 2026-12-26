@@ -300,6 +300,8 @@ export interface PluginPanelRenderResult {
   readonly description?: string | undefined;
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
+  /** The plugin's own style sheet, when the panel has a page. */
+  readonly styleSheet?: string | undefined;
   readonly hasActions: boolean;
   readonly width: number;
   readonly height: number;

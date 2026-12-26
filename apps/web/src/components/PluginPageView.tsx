@@ -64,7 +64,7 @@ export function PluginPageView(props: PluginPageViewProps) {
               What your plugins show, one at a time on the whole page.
             </div>
           </div>
-          <div className="gv-row" style={{ gap: 8 }}>
+          <div className="gv-row" style={{ gap: 8, flexWrap: 'wrap' }}>
             {panels !== undefined && panels.length > 0 && (
               <select
                 aria-label="Page"

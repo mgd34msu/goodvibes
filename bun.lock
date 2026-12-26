@@ -565,6 +565,7 @@
       "name": "@goodvibes/documents",
       "version": "4.4.0",
       "dependencies": {
+        "@goodvibes/sandbox": "workspace:*",
         "@hyzyla/pdfium": "3.0.1",
         "@jsquash/avif": "2.1.1",
         "libheif-js": "1.23.7",
@@ -790,6 +791,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/vcs-git": {

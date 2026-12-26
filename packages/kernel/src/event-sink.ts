@@ -28,8 +28,10 @@ import {
 import {
   buildFts5MatchQuery,
   isFts5StructuralCorruptionError,
+  quickCheck,
   sessionsWithTitle,
   SqliteReadWorkerClient,
+  SqliteReadWorkerClosedError,
   type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
@@ -124,6 +126,14 @@ export interface OutboxRow {
   readonly deadLetteredAt?: number | undefined;
 }
 
+export interface OutboxPage {
+  readonly rows: readonly OutboxRow[];
+  /** What asks for the page after this one. The last page has none. */
+  readonly nextCursor?: string | undefined;
+  /** How many there are on all pages. */
+  readonly total: number;
+}
+
 /** A turn that goes on with work that was cut off. */
 export interface TurnContinuation {
   /** It goes on with a reply, not only with work left in the background. */
@@ -191,6 +201,19 @@ export interface EventSinkDiagnostics {
   readonly checkpointFullfsync: boolean;
   readonly fts5Enabled: boolean;
   readonly integrityWarning: string | null;
+  /** The run before did not close the file, and it has not been read through for damage yet. */
+  readonly isToBeChecked: boolean;
+}
+
+/** Under this key a database says in which run it was closed at the end. The next run then needs no look at the whole file. */
+const CLOSED_IN_RUN = 'closed_in_run';
+
+/** Whether the last one that wrote to a `goodvibes.db` also closed it. */
+function wasClosedAtTheEnd(db: Database): boolean {
+  return db.query(`
+    SELECT 1 FROM runtime_meta AS closed JOIN runtime_meta AS run ON run.key = 'runtime_epoch' AND run.value_int = closed.value_int
+    WHERE closed.key = ?
+  `).get(CLOSED_IN_RUN) !== null;
 }
 
 export type QueuedMessageWithAttachments = QueuedMessageRecord & {
@@ -207,6 +230,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly dataDir: string | undefined;
   private readonly checkpointFullfsync: boolean;
   private integrityWarning: string | null = null;
+  private isToBeChecked = false;
   private runtimeEpoch = 0;
   private fts5Enabled = false;
   private retentionPolicy: EventRetentionPolicy;
@@ -215,6 +239,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Another thread for what may take long, searches and waiting for the disk, so that it holds up nobody who opens a conversation. */
   private readonly longWorker: SqliteReadWorkerClient | null;
   private lastLongJob: Promise<unknown> = Promise.resolve();
+  /** And one that reads the whole file, which takes a minute for a few GB. */
+  private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly fanoutQueue: EventEnvelope[] = [];
   private fanningOut = false;
@@ -291,15 +317,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.synchronousMode = this.journalMode === 'delete' ? 'FULL' : 'NORMAL';
     this.db.exec(`PRAGMA synchronous = ${this.synchronousMode};`);
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.runBoundedQuickCheck(dbPath);
     this.initSchema();
+    this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
     this.bumpRuntimeEpoch();
     this.initFts5();
-    this.readWorker = dbPath !== ':memory:' && this.journalMode === 'wal'
-      ? new SqliteReadWorkerClient(dbPath)
-      : null;
-    const longWorker = this.readWorker && new SqliteReadWorkerClient(dbPath);
+    const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';
+    this.readWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    const longWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
     this.longWorker = longWorker;
+    this.checkWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
+    if (this.isToBeChecked && !isRead) this.noteCheck(quickCheck(this.db));
     this.stepwise = new StepwiseWrites(this.db, () => this.closed, longWorker && {
       syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
       checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),
@@ -328,21 +356,42 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       checkpointFullfsync: this.checkpointFullfsync,
       fts5Enabled: this.fts5Enabled,
       integrityWarning: this.integrityWarning,
+      isToBeChecked: this.isToBeChecked && this.integrityWarning === null,
     };
   }
 
-  private runBoundedQuickCheck(dbPath: string): void {
+  /**
+   * Reads the whole file to see whether it is damaged, unless the run before has closed it. That takes a minute for a few
+   * GB, so it goes on beside everything else.
+   */
+  async checkIntegrity(): Promise<void> {
+    if (!this.isToBeChecked || !this.checkWorker || this.closed) return;
     try {
-      const row = this.db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
-      const status = row?.quick_check?.trim();
-      if (status && status.toLowerCase() !== 'ok') {
-        this.integrityWarning = status;
-        console.error(`[goodvibes:event-sink] SQLite quick_check(1) reported integrity issue on ${dbPath}: ${status}`);
-      }
+      this.noteCheck(await this.checkWorker.quickCheck());
+      this.checkWorker.close();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.integrityWarning = msg;
-      console.error(`[goodvibes:event-sink] SQLite quick_check(1) failed on ${dbPath}: ${msg}`);
+      if (err instanceof SqliteReadWorkerClosedError) return;
+      console.error(`[goodvibes:event-sink] The database ${this.db.filename} could not be checked: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private noteCheck(found: string): void {
+    if (found.toLowerCase() === 'ok') {
+      this.isToBeChecked = false;
+      return;
+    }
+    this.integrityWarning = found;
+    console.error(`[goodvibes:event-sink] The database ${this.db.filename} is damaged: ${found}`);
+  }
+
+  /** The last thing that is written. A database that is damaged, or may be, is looked at again by the next run. */
+  private noteClosing(): void {
+    if (this.isToBeChecked) return;
+    try {
+      this.db.query('INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES (?, ?, ?)')
+        .run(CLOSED_IN_RUN, this.runtimeEpoch, Date.now());
+    } catch {
+      // The next run looks at the file then.
     }
   }
 
@@ -886,8 +935,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
-      this.readWorker?.close();
-      this.longWorker?.close();
+      for (const worker of [this.readWorker, this.longWorker, this.checkWorker]) worker?.close();
+      this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -909,10 +958,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush
     } finally {
       this.deltaCoalescer.clearTimers();
-      await Promise.all([this.readWorker?.closeAsync(workerAckTimeoutMs), this.longWorker?.closeAsync(workerAckTimeoutMs)]);
+      const haveLetGo = await Promise.all([this.readWorker, this.longWorker, this.checkWorker]
+        .map((worker) => worker?.closeAsync(workerAckTimeoutMs) ?? true));
+      this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          // The log can only be emptied when nobody reads from it, and SQLite would wait for that.
+          this.db.exec(`PRAGMA wal_checkpoint(${haveLetGo.every(Boolean) ? 'TRUNCATE' : 'PASSIVE'});`);
         } catch {
           // Best-effort WAL truncate on close
         }
@@ -1748,9 +1800,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Math.max(0, row.next_at - now);
   }
 
-  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50): readonly OutboxRow[] {
+    return this.pageOfOutbox('dead_letter', limit).rows;
+  }
+
+  /**
+   * A page of what failed for good, the last one first, or of what a restart left unknown, the first one first. The
+   * cursor names the last row of the page before, which need not be in the list any more.
+   */
+  pageOfOutbox(status: 'dead_letter' | 'unknown', limit = 50, cursor = ''): OutboxPage {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.db.query<
+    const [at, after] = cursor.split('.').map(Number);
+    const isUnknown = status === 'unknown';
+    const found = this.db.query<
       {
         id: number;
         event_seq: number;
@@ -1765,10 +1827,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         last_error: string | null;
         dead_lettered_at: number | null;
       },
-      [number]
-    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'dead_letter\' ORDER BY dead_lettered_at DESC, id DESC LIMIT ?')
-      .all(clamped)
-      .map((r) => ({
+      [string, number, number, number]
+    >(`
+      SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at
+      FROM outbox WHERE status = ? AND ${isUnknown
+        ? '(0, id) > (?, ?) ORDER BY id'
+        : '(COALESCE(dead_lettered_at, 0), id) < (?, ?) ORDER BY COALESCE(dead_lettered_at, 0) DESC, id DESC'}
+      LIMIT ?
+    `).all(status, cursor ? at! : isUnknown ? 0 : Number.MAX_SAFE_INTEGER, cursor ? after! : 0, clamped + 1);
+    const last = found.length > clamped ? found[clamped - 1] : undefined;
+    const { total } = this.db.query<{ total: number }, [string]>('SELECT COUNT(*) AS total FROM outbox WHERE status = ?').get(status)!;
+    return {
+      total,
+      ...(last ? { nextCursor: `${isUnknown ? 0 : last.dead_lettered_at ?? 0}.${last.id}` } : {}),
+      rows: found.slice(0, clamped).map((r) => ({
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
@@ -1781,44 +1853,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         nextAttemptAt: r.next_attempt_at,
         ...(r.last_error ? { lastError: r.last_error } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
-      }));
+      })),
+    };
   }
 
   /** List `process_bound` outbox rows whose prior-epoch execution outcome is unknown after an unclean restart. */
-  listUnknownOutboxRows(limit = 50): OutboxRow[] {
-    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.db.query<
-      {
-        id: number;
-        event_seq: number;
-        kind: string;
-        payload_json: string;
-        session_id: string | null;
-        replay_class: string | null;
-        owner_epoch: number | null;
-        attempts: number;
-        max_attempts: number;
-        next_attempt_at: number;
-        last_error: string | null;
-        dead_lettered_at: number | null;
-      },
-      [number]
-    >('SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'unknown\' ORDER BY id ASC LIMIT ?')
-      .all(clamped)
-      .map((r) => ({
-        id: r.id,
-        eventSeq: r.event_seq,
-        kind: r.kind,
-        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
-        ...(r.session_id ? { sessionId: r.session_id } : {}),
-        replayClass: normalizeReplayClass(r.replay_class),
-        ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
-        attempts: r.attempts,
-        maxAttempts: r.max_attempts,
-        nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: r.last_error } : {}),
-        ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
-      }));
+  listUnknownOutboxRows(limit = 50): readonly OutboxRow[] {
+    return this.pageOfOutbox('unknown', limit).rows;
   }
 
   /** Explicitly resolve an `'unknown'` outbox row by either re-queuing it or abandoning it permanently. */

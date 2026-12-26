@@ -1027,10 +1027,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('drivers');
           return;
         }
-        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}\n`);
         }
         const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
         const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();

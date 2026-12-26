@@ -4,6 +4,7 @@ export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
 export * from './model-options.ts';
+export * from './board.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './channels.ts';

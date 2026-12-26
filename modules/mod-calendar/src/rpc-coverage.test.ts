@@ -132,7 +132,7 @@ describe('mod-calendar RPC coverage', () => {
       expect(await harness.call('calendar.accounts.remove', { id: 'acct_ms_1' })).toEqual({ removed: true });
 
       const listed = await harness.call('calendar.accounts.list', {});
-      expect(listed).toEqual({ accounts: [] });
+      expect(listed).toEqual({ accounts: [], withoutAccount: [] });
 
       // Schema validation rejects invalid provider and empty remove id
       await expect(

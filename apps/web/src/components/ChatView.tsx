@@ -91,6 +91,7 @@ import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/d
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import {
@@ -126,6 +127,7 @@ import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -208,8 +210,7 @@ export async function retryFailedTurn(params: {
   return true;
 }
 
-function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
-  if (e2eTestingPaused) return 'paused';
+function driverBadge({ installed, authenticated, signInUnknown }: DriverStatusRecord): string {
   if (!installed) return 'missing';
   if (authenticated) return 'ready';
   return signInUnknown ? 'installed' : 'unauth';
@@ -924,7 +925,7 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
-  const pluginSlashSuggestions = usePluginSlashSuggestions(client, connection);
+  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(client, connection);
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
     () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
@@ -937,6 +938,7 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower)).slice(0, 8);
   }, [allSlashSuggestions, composer]);
+  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -1322,12 +1324,6 @@ export function ChatView(props: {
       notifyRpcErr(err);
     }
   };
-
-  // Filter out paused drivers from quick-switch unless already active on the current session
-  const quickSwitchDrivers = DRIVER_IDS.filter((id) => {
-    const st = drivers.find((d) => d.id === id);
-    return !st?.e2eTestingPaused || activeSession?.driverId === id;
-  });
 
   const activeDriverId: DriverId = activeSession?.driverId ?? defaultDriver;
   const selectedAcpAgentId = useMemo(() => {
@@ -2013,7 +2009,7 @@ export function ChatView(props: {
         </section>
       )}
 
-      <footer className="gv-composer-wrap">
+      <footer ref={keepNoticesAbove} className="gv-composer-wrap">
         <WakeBanner
           state={wakeState}
           detail={wakeDetail}
@@ -2032,7 +2028,7 @@ export function ChatView(props: {
           </div>
         )}
         <div className="gv-composer">
-          {slashMatches.length > 0 && (
+          {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
               {slashMatches.map((item, i) => (
                 <button
@@ -2058,6 +2054,7 @@ export function ChatView(props: {
                   <span className="gv-muted">{item.description}</span>
                 </button>
               ))}
+              {arePluginCommandsMissing && <ReadingLine reading={pluginCommands} what="The commands of your plugins" onLoad={loadPluginCommands} />}
             </div>
           )}
 
@@ -2325,7 +2322,7 @@ export function ChatView(props: {
                   })();
                 }}
               >
-                {quickSwitchDrivers.map((id) => {
+                {DRIVER_IDS.map((id) => {
                   const st = drivers.find((d) => d.id === id);
                   return (
                     <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>

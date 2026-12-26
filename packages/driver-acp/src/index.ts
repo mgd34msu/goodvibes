@@ -264,8 +264,6 @@ export interface AcpDriverOptions {
    * The program is replaced before the next turn.
    */
   readonly silenceLimitMs?: number | undefined;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly beforeStart?: ((options: DriverSessionOptions) => Promise<void> | void) | undefined;
   readonly traits?: AcpAgentTraits | undefined;
 }
@@ -411,8 +409,6 @@ function isAcpMethodUnsupportedError(err: unknown): boolean {
 export class AcpAgentDriver implements AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
-  readonly e2eTestingPaused?: boolean | undefined;
-  readonly testingNote?: string | undefined;
   readonly capabilities = {
     streaming: true,
     tools: true,
@@ -427,8 +423,6 @@ export class AcpAgentDriver implements AgentDriver {
   constructor(private readonly options: AcpDriverOptions = {}) {
     this.id = options.id ?? 'acp';
     this.displayName = options.displayName ?? 'ACP Agent';
-    this.e2eTestingPaused = options.e2eTestingPaused;
-    this.testingNote = options.testingNote;
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
@@ -517,8 +511,6 @@ export class AcpAgentDriver implements AgentDriver {
       installed: Boolean(found),
       authenticated: Boolean(found),
       ...(found ? { binaryPath: found } : {}),
-      ...(this.e2eTestingPaused !== undefined ? { e2eTestingPaused: this.e2eTestingPaused } : {}),
-      ...(this.testingNote !== undefined ? { testingNote: this.testingNote } : {}),
       models: [],
       capabilities: this.capabilities,
     };
@@ -2277,7 +2269,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (promptSteers) {
           await begun;
           // The agent takes no message while a request of its own waits for an answer.
-          if (isAsking() || activeStopSignal?.aborted ||!steerWithPrompt?.(trimmed, attachments)) {
+          if (isAsking() || activeStopSignal?.aborted || !steerWithPrompt?.(trimmed, attachments)) {
             throw new SteerNotPossibleError(`${this.displayName} cannot take a message right now`);
           }
           return;

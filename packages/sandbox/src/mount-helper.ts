@@ -1742,7 +1742,7 @@ const goTo = (space) => { call("unshare", 0x200); return does("setns", space, 0x
 // Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With isInstead
 // it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. The source is a path or the
 // number of something open.
-const show =(source, path, isClosed, isInstead) => {
+const show = (source, path, isClosed, isInstead) => {
   const tree = typeof source === "number" ? call("open_tree", source, "", 0x89001) : call("open_tree", -100, source, 0x88101);
   if (tree < 0) return false;
   if (isClosed) call("mount_setattr", tree, "", 0x9000, CLOSED(), 32);

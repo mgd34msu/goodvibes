@@ -32,6 +32,8 @@ export interface DelegatedReviewRecord {
   readonly state: DelegatedReviewState;
   readonly createdAt: number;
   readonly resolvedAt?: number | undefined;
+  /** Not from an unknown sender: it was waiting for the agent when the backup this home comes from was made. */
+  readonly isFromBackup?: true | undefined;
 }
 
 export class DurableChannelOffsetStore {

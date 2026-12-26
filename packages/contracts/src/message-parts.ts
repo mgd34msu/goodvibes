@@ -131,19 +131,50 @@ function cleanedPositions(positions: readonly number[], text: string, clean: (te
   if (!positions.some((at) => at > 0)) return (at) => at;
   const whole = clean(text);
   if (whole === text) return (at) => at;
-  const cuts = [...new Set(positions)].sort((a, b) => a - b);
-  const moved = new Map<number, number>();
-  let joined = '';
-  let from = 0;
-  for (const at of cuts) {
-    joined += clean(text.slice(from, at));
-    moved.set(at, joined.length);
-    from = at;
+  const cuts = [...new Set([0, ...positions])].sort((a, b) => a - b);
+  // Each piece begins where the one before it ends, unless something that is taken out crosses from one into the other:
+  // then neither has its place at the cut, and the next piece begins where its own words do.
+  const begins: number[] = [];
+  let next = 0;
+  let foundUpTo = 0;
+  for (const [i, cut] of cuts.entries()) {
+    const piece = clean(text.slice(cut, cuts[i + 1]));
+    const found = findPiece(whole, piece, next, foundUpTo);
+    begins.push(found?.start ?? next);
+    if (found) foundUpTo = found.end;
+    next = Math.min(whole.length, found ? found.next : next + piece.length);
   }
-  // The pieces only add up to the whole when nothing that is taken out crosses from one into the next.
-  return joined + clean(text.slice(from)) === whole
-    ? (at) => moved.get(at) ?? at
-    : (at) => clean(text.slice(0, at)).length;
+  for (let i = begins.length - 2; i >= 0; i -= 1) begins[i] = Math.min(begins[i]!, begins[i + 1]!);
+  const moved = new Map(cuts.map((cut, i) => [cut, cut === 0 ? 0 : begins[i]!]));
+  return (at) => moved.get(at) ?? at;
+}
+
+/** Fewer characters can stand anywhere in a text. */
+const TELLING_CHARS = 6;
+
+/** Of all the places from `from` on where the words stand, the one nearest to `expected`. */
+function nearestIndexOf(whole: string, words: string, expected: number, from: number): number {
+  const after = whole.indexOf(words, Math.max(expected, from));
+  const inFront = whole.slice(from, expected + words.length).lastIndexOf(words);
+  if (inFront < 0) return after;
+  return after < 0 || expected - (from + inFront) <= after - expected ? from + inFront : after;
+}
+
+/** Where a piece is in `whole`, which it is not at `expected` when the cleaning changed one of its ends: then its middle or its other half is there. */
+function findPiece(whole: string, piece: string, expected: number, from: number): { start: number; end: number; next: number } | undefined {
+  const { length } = piece;
+  if (whole.startsWith(piece, expected)) return { start: expected, end: expected + length, next: expected + length };
+  const half = length >> 1;
+  for (const [begin, end] of [[0, half], [half, length], [half >> 1, (half >> 1) + half]] as const) {
+    const at = end - begin < TELLING_CHARS ? -1 : nearestIndexOf(whole, piece.slice(begin, end), expected + begin, from);
+    if (at < 0) continue;
+    let before = 0;
+    while (before < begin && at - before > from && whole[at - before - 1] === piece[begin - before - 1]) before += 1;
+    let after = end;
+    while (after < length && whole[at + after - begin] === piece[after]) after += 1;
+    return { start: at - before, end: at + after - begin, next: at + length - begin };
+  }
+  return undefined;
 }
 
 /** Parts for a copy of a session. A workflow under way goes on only in the session it was started in. */

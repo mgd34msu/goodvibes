@@ -35,7 +35,7 @@ import {
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
-import { UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
+import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
@@ -50,7 +50,7 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -1579,6 +1579,7 @@ export function PlacesView(props: {
                   })}
                 </div>
               </div>
+              <MessagesOfBackup {...waitingMessages} />
               <UnknownSenderMessages {...waitingMessages}>
                 <div className="gv-row-wrap" style={{ gap: 8, alignItems: 'center', fontSize: 12 }}>
                   <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
@@ -1611,8 +1612,8 @@ export function PlacesView(props: {
                 </div>
               </UnknownSenderMessages>
               <UndeliveredMessages {...waitingMessages} />
-              <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
-                <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
+              <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+                <EcosystemOpsPanel client={client} state={state} initialSection="channels" onNotify={onNotify} />
               </Suspense>
               </div>
             );

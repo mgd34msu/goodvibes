@@ -58,7 +58,7 @@ import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
-import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
+import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
@@ -532,6 +532,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
   readonly hasDecisionId?: ((id: string) => boolean) | undefined;
   readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
+  readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   readonly defaultTriggerCwd?: (() => string | undefined) | string | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
@@ -550,6 +551,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly getProjectRoot?: (() => string | undefined) | undefined;
   readonly getProjectRoots?: (() => readonly string[]) | undefined;
   readonly onSkillsReady?: ((registry: SkillRegistry | null) => void) | undefined;
+  readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
@@ -592,6 +594,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
   readonly onChannelInbound?: ((msg: { readonly id?: string | undefined; readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
   readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
+  readonly isMessageInSession?: ((messageId: string) => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -609,6 +612,11 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onOccasionsChanged?: (() => void) | undefined;
+  /** Resolves when the start is over. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
+  readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -1169,13 +1177,14 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
-        isNonOwnerCaller: () => {
+        lacksFullRights: () => {
           const caller = requestPrincipalStorage.getStore();
-          return Boolean(caller && caller.kind !== 'owner');
+          return caller !== undefined && !isHostAdminPrincipal(caller);
         },
         getProjectRoots: getSortedProjectRoots,
         projectOf: deps.projectFolderOf,
         projectFor: deps.projectFolderFor,
+        onProposalsChanged: deps.onSkillProposalsChanged,
         ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
       };
       const skillsReg = new SkillRegistry(deps.db, skillOpts);
@@ -1292,6 +1301,9 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
+        onChanged: deps.onCalendarChanged,
+        whenStarted: deps.whenStarted,
+        onSecretChanged: deps.onSecretChanged,
       }));
     }),
     entry('mod-voice', async () => {
@@ -1375,6 +1387,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
+        onChanged: deps.onOccasionsChanged,
         ...(deps.onOccasionDue ? {
           tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
           onDue: deps.onOccasionDue,
@@ -1392,6 +1405,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
+        isInSession: deps.isMessageInSession,
         sharing: deps.messageSharing,
         onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };
@@ -1929,6 +1943,7 @@ export function createDefaultOptInCatalog(deps: {
         taintLedger: deps.taintLedger,
         declaredSecrets: deps.getExtraSecrets,
         onReady: deps.onContractsReady,
+        onBoardChanged: deps.onBoardChanged,
       });
     }),
     entry('mod-power', async () => {

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
@@ -16,6 +15,8 @@ import {
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
+// Not by way of the whole service, which takes a while to load.
+import { lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -157,7 +158,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       ...(home ? ['    <key>GOODVIBES_HOME</key>', `    <string>${escapeXml(home)}</string>`] : []),
       '  </dict>',
       '  <key>RunAtLoad</key><true/>',
-      '  <key>KeepAlive</key><true/>',
+      ...lifeOfService(kind),
       '</dict>',
       '</plist>',
       '',
@@ -177,20 +178,12 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
     `ExecStart=${execStart}`,
     'Restart=on-failure',
-    'RestartSec=3',
+    ...lifeOfService(kind),
     '',
     '[Install]',
     'WantedBy=default.target',
     '',
   ].join('\n');
-}
-
-/** Resolve default user-level systemd unit or macOS launchd plist path. */
-export function resolveServiceFilePath(kind: 'systemd' | 'launchd'): string {
-  if (kind === 'launchd') {
-    return join(homedir(), 'Library', 'LaunchAgents', 'dev.goodvibes.daemon.plist');
-  }
-  return join(homedir(), '.config', 'systemd', 'user', 'goodvibes-daemon.service');
 }
 
 /** Deletes a key and returns what else there is to say; when none was stored, that is an error. */
@@ -345,6 +338,16 @@ export async function handleServiceSubcommand(
   const binPath = resolveBinaryFn() ?? 'goodvibes';
   const ownHome = process.env['GOODVIBES_HOME']?.trim();
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
+  /** For what ends when the service has ended, and that has stored everything first. */
+  const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
+    const notice = setTimeout(() => errOut('Waiting until GoodVibes has stored everything and ended…\n'), 1_000);
+    try {
+      return await job;
+    } finally {
+      clearTimeout(notice);
+    }
+  };
+  const run = (argv: readonly string[]): ReturnType<typeof runContained> => runContained(argv, { cwd, useBubblewrap: false });
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
     out(generateServiceConfig(kind, binPath, home));
@@ -383,7 +386,7 @@ export async function handleServiceSubcommand(
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
       await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
-      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', 'goodvibes-daemon.service'], {
+      const enableRes = await runContainedFn(['systemctl', '--user', 'enable', SYSTEMD_UNIT], {
         cwd,
         useBubblewrap: false,
         timeoutMs: 10_000,
@@ -412,9 +415,9 @@ export async function handleServiceSubcommand(
     });
     if (!confirmed) return 2;
     if (kind === 'systemd' && Bun.which('systemctl')) {
-      await runContained(['systemctl', '--user', 'disable', '--now', 'goodvibes-daemon.service'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
-      await runContained(['launchctl', 'unload', unitPath], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
     out(`Removed ${kind} service (${unitPath}).\n`);
@@ -423,15 +426,16 @@ export async function handleServiceSubcommand(
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
-      const res = await runContained(['systemctl', '--user', action, 'goodvibes-daemon.service'], { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+      const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
+      const res = await (action === 'stop' || action === 'restart' ? whileWaiting(job) : job);
       if (res.stdout) out(res.stdout);
       if (res.stderr) errOut(res.stderr);
       return res.exitCode;
     }
     if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
     if (action === 'restart') {
-      await runContained(['launchctl', 'unload', unitPath], { cwd, useBubblewrap: false, timeoutMs: 15_000 }).catch(() => {});
-      const loadRes = await runContained(['launchctl', 'load', '-w', unitPath], { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+      await whileWaiting(run(['launchctl', 'unload', unitPath])).catch(() => {});
+      const loadRes = await run(['launchctl', 'load', '-w', unitPath]);
       if (loadRes.stdout) out(loadRes.stdout);
       if (loadRes.stderr) errOut(loadRes.stderr);
       return loadRes.exitCode;
@@ -441,7 +445,7 @@ export async function handleServiceSubcommand(
       : action === 'stop'
         ? ['launchctl', 'unload', unitPath]
         : ['launchctl', 'list', 'dev.goodvibes.daemon'];
-    const res = await runContained(cmdArgs, { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+    const res = await (action === 'stop' ? whileWaiting(run(cmdArgs)) : run(cmdArgs));
     if (res.stdout) out(res.stdout);
     if (res.stderr) errOut(res.stderr);
     return res.exitCode;
@@ -550,7 +554,7 @@ export async function handleExtendedSubcommand(input: {
     }
     let [provs, drvs, snap] = await Promise.all([
       client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
-      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
       client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
     ]);
     const interactive = Boolean(isTty && output === 'text' && (subArgs[0] ?? '').toLowerCase() !== 'status');
@@ -621,7 +625,7 @@ export async function handleExtendedSubcommand(input: {
       }
       try {
         const driverChoices = drvs.drivers
-          .filter((d) => !d.e2eTestingPaused && (d.id === 'native' || d.installed))
+          .filter((d) => d.id === 'native' || d.installed)
           .map((d) => ({
             id: d.id,
             label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
@@ -672,7 +676,7 @@ export async function handleExtendedSubcommand(input: {
       }
       [provs, drvs, snap] = await Promise.all([
         client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
-        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
         client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
       ]);
     }

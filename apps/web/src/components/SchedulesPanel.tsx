@@ -7,6 +7,7 @@ import {
   EMPTY_SCHEDULE,
   EVERY_UNITS,
   isFailedScheduleRun,
+  isScheduleOver,
   newScheduleOf,
   SCHEDULE_NODE_PREFIX,
   scheduleRunText,
@@ -219,7 +220,7 @@ export function SchedulesPanel(props: {
                     type="checkbox"
                     aria-label={`Toggle schedule ${s.name}`}
                     checked={s.enabled}
-                    disabled={s.kind === 'at' && s.lastRunAt !== undefined && !s.enabled}
+                    disabled={isScheduleOver(s)}
                     onChange={(e) => void run((c) => c.call('schedules.toggle', { id: s.id, enabled: e.target.checked }), load)}
                   />
                 </div>

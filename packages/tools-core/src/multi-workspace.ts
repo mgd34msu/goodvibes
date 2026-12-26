@@ -1,10 +1,11 @@
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
   newFolderBehindLink,
+  openInPlace,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { readableFileText } from './file-text.ts';
@@ -36,14 +37,20 @@ export interface ResolvedWorkspaceRoots {
   readonly extraRoBinds: readonly string[];
 }
 
+/** Where a file was found just now, for `openInPlace` and `openOrMakeFolder`. */
+export interface PlaceOfFile {
+  readonly fullPath: string;
+  /** Another path than `fullPath` only while a running command has made a folder on the way, see `newFolderBehindLink`. */
+  readonly realPath: string;
+}
+
 export type WorkspacePathInspection =
-  | {
+  | (PlaceOfFile & {
       readonly ok: true;
-      readonly fullPath: string;
       readonly matchedRoot: string;
       readonly isReadOnly: boolean;
       readonly stat?: ReturnType<typeof lstatSync> | undefined;
-    }
+    })
   | {
       readonly ok: false;
       readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'read-only';
@@ -520,7 +527,7 @@ export function inspectWorkspacePathNoSymlinks(
         error: `"${label}" refers to a directory path, not a file.`,
       };
     }
-    return { ok: true, fullPath, matchedRoot: canonicalRoot, isReadOnly: false };
+    return { ok: true, fullPath, realPath: resolvedPath, matchedRoot: canonicalRoot, isReadOnly: false };
   }
   if (leafStat.isDirectory()) {
     return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
@@ -535,7 +542,7 @@ export function inspectWorkspacePathNoSymlinks(
       error: `File "${label}" (${leafStat.size} bytes) exceeds ${opts.maxBytes} byte ${actionLabel} limit.`,
     };
   }
-  return { ok: true, fullPath, matchedRoot: canonicalRoot, isReadOnly: false, stat: leafStat };
+  return { ok: true, fullPath, realPath: resolvedPath, matchedRoot: canonicalRoot, isReadOnly: false, stat: leafStat };
 }
 
 /**
@@ -814,7 +821,7 @@ export function expandWorkspaceAtFileMentions(
       // With the rest of a character that the limit cuts in two.
       const readLimit = maxFileBytes + 4;
       const readBuf = Buffer.allocUnsafe(readLimit);
-      const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      const fd = openInPlace(full, inspected.realPath);
       let bytesRead = 0;
       let isRegularFile = false;
       try {

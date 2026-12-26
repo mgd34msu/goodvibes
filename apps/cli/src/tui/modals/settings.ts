@@ -225,12 +225,33 @@ export interface SettingsModalEntry {
   readonly value: string;
   readonly settingKey?: string | undefined;
   readonly choices?: readonly string[] | undefined;
+  /** What is stored could not be read; Enter reads it again. */
+  readonly isNotRead?: boolean | undefined;
+}
+
+/** What the service says of the decision model along with the level. */
+export interface DecisionModelState {
+  readonly decisionModelAvailable?: boolean | undefined;
+  /** One is set, does not answer, and is needed at the level that counts. */
+  readonly fallbackActive?: boolean | undefined;
+  /** Why there is none, and what Medium and High do then. */
+  readonly fallbackReason?: string | undefined;
+}
+
+/** What stands beside the levels about it; nothing until the service has said it. */
+function decisionModelLine(
+  { decisionModelAvailable, fallbackActive, fallbackReason }: DecisionModelState, tokens: TuiThemeTokens,
+): { readonly text: string; readonly fg: string; readonly bold: boolean } | undefined {
+  if (decisionModelAvailable) return { text: '● The decision model decides at Medium and High.', fg: tokens.success, bold: false };
+  if (!fallbackReason) return undefined;
+  return fallbackActive
+    ? { text: `⚠ ${fallbackReason}`, fg: tokens.warning, bold: true }
+    : { text: `○ ${fallbackReason}`, fg: tokens.textMuted, bold: false };
 }
 
 export interface SettingsLiveContext {
   readonly autonomyLevel?: AutonomyLevel | undefined;
-  readonly fallbackActive?: boolean | undefined;
-  readonly decisionModelAvailable?: boolean | undefined;
+  readonly decisionModel?: DecisionModelState | undefined;
   readonly spinnerTick?: number | undefined;
   readonly providers?: ReadonlyArray<{ readonly id: string; readonly configured: boolean }> | undefined;
   readonly activeTheme?: TuiThemePalette | undefined;
@@ -456,16 +477,9 @@ export function buildSettingsModal(input: {
           const idx = Math.max(0, AUTONOMY_LEVEL_SPECS.findIndex((s) => s.level === live.autonomyLevel));
           const used = drawAutonomyBar(frame.canvas, p.l, y, p.r - p.l + 1, idx, live.spinnerTick ?? 0, tokens, p.bg, true);
           y += used + 1;
-          if (y <= p.bottom && (live.fallbackActive || typeof live.decisionModelAvailable === 'boolean')) {
-            const posture = live.fallbackActive
-              ? '⚠ The decision model does not answer: Medium and High act like Max'
-              : live.decisionModelAvailable === true
-                ? '● System One decision model ready for medium & high'
-                : '○ No decision model is set: Medium and High act like Max';
-            frame.canvas.put(p.l, y, clipText(posture, p.r - p.l + 1), {
-              fg: live.fallbackActive ? tokens.warning : live.decisionModelAvailable === true ? tokens.success : tokens.textFaint,
-              bg: p.bg,
-            });
+          const line = live.decisionModel && decisionModelLine(live.decisionModel, tokens);
+          if (line && y <= p.bottom) {
+            frame.canvas.put(p.l, y, clipText(line.text, p.r - p.l + 1), { fg: line.fg, bold: line.bold, bg: p.bg });
             y += 1;
           }
         } else if ((focused?.id === 'cycle:compact' || focused?.id === 'open:context') && typeof live?.contextWindow === 'number' && y + 1 <= p.bottom) {
@@ -502,13 +516,13 @@ export function buildSettingsModal(input: {
           showedWidget = true;
           frame.canvas.put(p.l, y, `${live.sessionCount} active session${live.sessionCount === 1 ? '' : 's'} in daemon`, { fg: tokens.brand, bg: p.bg });
           y += 2;
-        } else if (focused?.id === 'open:mcp' && live && y <= p.bottom) {
+        } else if (focused?.id === 'open:mcp' && live?.mcpServerCount !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Configured MCP servers: ${live.mcpServerCount ?? 0}`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `Configured MCP servers: ${live.mcpServerCount}`, { fg: tokens.brand, bg: p.bg });
           y += 2;
-        } else if (focused?.id === 'open:modules' && live && y <= p.bottom) {
+        } else if (focused?.id === 'open:modules' && live?.modulesTotal !== undefined && y <= p.bottom) {
           showedWidget = true;
-          frame.canvas.put(p.l, y, `Opt-in modules: ${live.modulesEnabled ?? 0}/${live.modulesTotal ?? 0} enabled`, { fg: tokens.brand, bg: p.bg });
+          frame.canvas.put(p.l, y, `Opt-in modules: ${live.modulesEnabled ?? 0}/${live.modulesTotal} enabled`, { fg: tokens.brand, bg: p.bg });
           y += 2;
         } else if (focused?.id === 'open:setup' && live && y <= p.bottom) {
           const summary = [live.version ? `GoodVibes ${live.version}` : '', live.connectionLabel ?? ''].filter(Boolean).join(' · ');
@@ -578,15 +592,11 @@ export function buildSettingsModal(input: {
 // 9. Compact Centered Two-Column Autonomy Slider Modal (`/autonomy`)
 // ---------------------------------------------------------------------------
 
-const MODEL_FAILING_TEXT = 'The decision model does not answer, so Medium and High act like Max.';
-
 export function buildAutonomyModal(input: {
   readonly currentLevel: AutonomyLevel;
   readonly selectedIndex: number;
   readonly confirmingYolo?: boolean | undefined;
-  readonly decisionModelAvailable?: boolean | undefined;
-  readonly fallbackActive?: boolean | undefined;
-  readonly fallbackReason?: string | undefined;
+  readonly decisionModel?: DecisionModelState | undefined;
   readonly spinnerTick?: number | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -623,7 +633,7 @@ export function buildAutonomyModal(input: {
     right: spec.level === input.currentLevel
       ? 'active'
       : (spec.level === 'medium' || spec.level === 'high')
-        ? 'System One'
+        ? 'decision model'
         : undefined,
     rightFg: spec.level === input.currentLevel ? tokens.success : tokens.textFaint,
     selected: idx === clamped,
@@ -632,6 +642,7 @@ export function buildAutonomyModal(input: {
     hitId: `autonomy:${idx}`,
   }));
 
+  const modelLine = input.decisionModel && decisionModelLine(input.decisionModel, tokens);
   const twoCol = !frame.canvas.compact && innerW >= 68;
   if (twoCol) {
     const listX1 = frame.l + Math.floor(innerW * 0.42);
@@ -643,42 +654,17 @@ export function buildAutonomyModal(input: {
         ? [{ text: '▲ Confirm YOLO! Press Enter again to auto-approve all actions (hard floor still enforced), or Esc to cancel.', style: { fg: tokens.error, bold: true } }]
         : []),
       { text: focused.description, style: { fg: tokens.text } },
-      ...(input.fallbackActive
-        ? [{ text: '' }, { text: `⚠ ${input.fallbackReason ?? MODEL_FAILING_TEXT}`, style: { fg: tokens.warning, bold: true } }]
-        : input.decisionModelAvailable === true
-          ? [{ text: '' }, { text: '● System One decision model ready for Medium and High autonomy.', style: { fg: tokens.success } }]
-          : input.decisionModelAvailable === false
-            ? [{ text: '' }, { text: '○ No decision model is set. Until one is, Medium and High act like Max.', style: { fg: tokens.textMuted } }]
-            : []),
+      ...(modelLine ? [{ text: '' }, { text: modelLine.text, style: { fg: modelLine.fg, bold: modelLine.bold } }] : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const listBottom = Math.max(bodyTop, frame.bottom - 2);
     drawList(frame.canvas, { rows, top: bodyTop, bottom: listBottom, x0: frame.l, x1: frame.r });
-    const postureLine: { readonly text: string; readonly fg: string; readonly bold: boolean } | null = input.fallbackActive
-      ? {
-          text: `⚠ ${input.fallbackReason ?? MODEL_FAILING_TEXT}`,
-          fg: tokens.warning,
-          bold: true,
-        }
-      : input.decisionModelAvailable === false
-        ? {
-            text: '○ No decision model is set: Medium and High act like Max.',
-            fg: tokens.textMuted,
-            bold: false,
-          }
-        : input.decisionModelAvailable === true
-          ? {
-              text: '● System One decision model ready for Medium and High autonomy.',
-              fg: tokens.success,
-              bold: false,
-            }
-          : null;
-    if (frame.bottom - 1 > listBottom && postureLine) {
+    if (frame.bottom - 1 > listBottom && modelLine) {
       if (input.confirmingYolo) {
-        frame.canvas.put(frame.l, frame.bottom - 1, clipText(postureLine.text, innerW), {
-          fg: postureLine.fg,
-          bold: postureLine.bold,
+        frame.canvas.put(frame.l, frame.bottom - 1, clipText(modelLine.text, innerW), {
+          fg: modelLine.fg,
+          bold: modelLine.bold,
         });
         frame.canvas.put(frame.l, frame.bottom, clipText('▲ Confirm YOLO! Press Enter again or Esc to cancel.', innerW), {
           fg: tokens.error,
@@ -688,20 +674,21 @@ export function buildAutonomyModal(input: {
         frame.canvas.put(frame.l, frame.bottom - 1, clipText(focused.description, innerW), {
           fg: tokens.textMuted,
         });
-        frame.canvas.put(frame.l, frame.bottom, clipText(postureLine.text, innerW), {
-          fg: postureLine.fg,
-          bold: postureLine.bold,
+        frame.canvas.put(frame.l, frame.bottom, clipText(modelLine.text, innerW), {
+          fg: modelLine.fg,
+          bold: modelLine.bold,
         });
       }
     } else {
+      const isWarned = input.decisionModel?.fallbackActive === true && modelLine !== undefined;
       const statusMsg = input.confirmingYolo
         ? '▲ Confirm YOLO! Press Enter again or Esc to cancel.'
-        : input.fallbackActive && postureLine
-          ? postureLine.text
+        : isWarned
+          ? modelLine.text
           : focused.description;
       frame.canvas.put(frame.l, frame.bottom, clipText(statusMsg, innerW), {
-        fg: input.confirmingYolo ? tokens.error : input.fallbackActive ? tokens.warning : tokens.textMuted,
-        bold: Boolean(input.confirmingYolo || input.fallbackActive),
+        fg: input.confirmingYolo ? tokens.error : isWarned ? tokens.warning : tokens.textMuted,
+        bold: input.confirmingYolo === true || isWarned,
       });
     }
   }

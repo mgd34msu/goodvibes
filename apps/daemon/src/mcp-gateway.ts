@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import {
@@ -140,9 +140,9 @@ export async function readBoundedMcpResource(input: {
   return { ok: true, contents: safeContents, decodedTexts };
 }
 
-/** The resources of a server, read over the connection it has when the reading begins. */
-export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal?: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
-  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => client.readResource(uri, options), { signal }) };
+/** The resources of a server, read over the connection it has when the reading begins. `signal` ends the wait for them. */
+export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
+  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => orAborted(client.readResource(uri, options), signal), { signal }) };
 }
 
 interface GatewayTokenRecord {

@@ -14,6 +14,7 @@ export {
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,
+  type OutboxPage,
   type OutboxReplayClass,
   type CutOffTurn,
   type OutboxRow,
@@ -35,7 +36,9 @@ export {
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+export { ChangeNotice } from './change-notice.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
+export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export {
   addModelMessages,
   changeModelMessages,
@@ -92,6 +95,7 @@ export {
 } from './event-retention.ts';
 export {
   isFts5StructuralCorruptionError,
+  quickCheck,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
   type ReadWorkerRequest,
@@ -103,6 +107,7 @@ export {
   detectFilesystemTypeForPath,
   HomeLockBusyError,
   HomeLockUnavailableError,
+  homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   type AcquireHomeLockOptions,
@@ -110,6 +115,7 @@ export {
   type HeldHomeLock,
   type HomeOwnerClaim,
   type MountInfoEntry,
+  type ServiceState,
 } from './home-lock.ts';
 export {
   SessionEngine,

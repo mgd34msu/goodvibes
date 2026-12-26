@@ -80,6 +80,8 @@ export function createContractsModule(
     readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly declaredSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((engine: ContractEngine | null) => void) | undefined;
+    /** A card on the board of this project changed. */
+    readonly onBoardChanged?: ((projectId: string) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: ContractEngine | null = null;
@@ -111,6 +113,7 @@ export function createContractsModule(
   const getBoard = (): KanbanBoardStore => {
     if (!kanbanBoard) {
       kanbanBoard = new KanbanBoardStore(db);
+      kanbanBoard.onChanged = options?.onBoardChanged;
     }
     return kanbanBoard;
   };

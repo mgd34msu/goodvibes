@@ -1451,12 +1451,11 @@ export class WsMeshTransport implements ClusterTransport {
                     return;
                   }
                 }
-                if (self.closed || self.inboundSockets.get(ws.data.connId) !== ws) {
-                  if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
-                    self.notifyPeerDisconnected(decision.peerId);
-                  }
-                  return;
+                // What was on its way over the connection before this one is lost.
+                if (supersededExisting && !self.hasAuthenticatedConnectionForPeer(decision.peerId)) {
+                  self.notifyPeerDisconnected(decision.peerId);
                 }
+                if (self.closed || self.inboundSockets.get(ws.data.connId) !== ws) return;
                 ws.data.authenticated = true;
                 ws.data.verifiedPeerId = decision.peerId;
                 ws.data.authFailures = 0;
@@ -1614,6 +1613,18 @@ export class WsMeshTransport implements ClusterTransport {
       }
     }
     return [...ids].sort();
+  }
+
+  waitingBytes(peerId: string | '*'): number | undefined {
+    const waiting: number[] = [];
+    for (const [id, state] of this.outboundSockets) {
+      if (state.authenticated && (peerId === '*' || id === peerId)) waiting.push(state.ws.bufferedAmount ?? 0);
+    }
+    for (const ws of this.inboundSockets.values()) {
+      const id = ws.data.authenticated ? ws.data.verifiedPeerId : null;
+      if (id !== null && (peerId === '*' || id === peerId)) waiting.push(ws.getBufferedAmount());
+    }
+    return waiting.length > 0 ? Math.max(...waiting) : undefined;
   }
 
   async connectPeer(

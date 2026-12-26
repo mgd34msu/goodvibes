@@ -1,4 +1,5 @@
-import { base64UrlEncode, bytesToHex, constantTimeEqualBytes, sha256Bytes } from './crypto.ts';
+import { base64UrlEncode } from './base64url.ts';
+import { bytesToHex, constantTimeEqualBytes, sha256Bytes } from './crypto.ts';
 
 /**
  * Shared relay-code format constants, SHA-256 hashing, constant-time verification,

@@ -34,7 +34,6 @@ import {
 import { ConnectionListError, readConnectionModels } from './connection-check.ts';
 import { loadCustomProviders } from './connection-file.ts';
 import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
-import { ProviderHttpError } from './retry.ts';
 import {
   asRecord,
   canReach,
@@ -73,7 +72,6 @@ async function fetchPinnedDiscovery(
   init: {
     readonly method?: string | undefined;
     readonly headers?: Record<string, string> | undefined;
-    readonly body?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   },
   targetUrl?: URL,
@@ -83,7 +81,6 @@ async function fetchPinnedDiscovery(
     const resp = await pinnedHttpRequestAnyAddress(url, dest.addresses, {
       method: init.method ?? 'GET',
       headers: init.headers,
-      body: init.body,
       signal: init.signal,
     });
     if (resp.status >= 300 && resp.status < 400) {
@@ -96,116 +93,8 @@ async function fetchPinnedDiscovery(
     method: init.method ?? 'GET',
     redirect: 'error',
     ...(init.headers !== undefined ? { headers: init.headers } : {}),
-    ...(init.body !== undefined ? { body: init.body } : {}),
     ...(init.signal !== undefined ? { signal: init.signal } : {}),
   });
-}
-
-/** Poll an RFC 8628 OAuth 2.0 Device Authorization token endpoint once (returns pending, slow_down, or accessToken). */
-export async function pollDeviceCodeOAuth(
-  input: { readonly tokenUrl: string; readonly clientId: string; readonly deviceCode: string; readonly dnsLookupFn?: DnsLookupFn | undefined },
-  fetchImpl: FetchLike = fetch,
-  options?: { readonly dnsLookupFn?: DnsLookupFn | undefined; readonly signal?: AbortSignal | undefined },
-): Promise<
-  | { readonly status: 'authorized'; readonly accessToken: string; readonly tokenType?: string | undefined; readonly scope?: string | undefined }
-  | { readonly status: 'pending' | 'slow_down' | 'expired' | 'denied'; readonly error?: string | undefined }
-> {
-  const dnsLookupFn = options?.dnsLookupFn ?? input.dnsLookupFn;
-  const tokenDest = await resolveSafePublicDestination(input.tokenUrl.trim(), dnsLookupFn, { requireHttps: true });
-  const timeoutSignal = AbortSignal.timeout(15_000);
-  const reqSignal = options?.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
-  const resp = await fetchPinnedDiscovery(tokenDest, fetchImpl, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: input.clientId,
-      device_code: input.deviceCode,
-      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-    }).toString(),
-    signal: reqSignal,
-  });
-  if (!resp.ok && resp.status !== 400) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`OAuth token poll failed: HTTP ${resp.status}`);
-  }
-  let rawData: unknown;
-  try {
-    rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'OAuth token poll');
-  } catch {
-    throw new Error(`OAuth token poll failed: HTTP ${resp.status}`);
-  }
-  const data = asRecord(rawData);
-  if (!data) {
-    throw new ProviderHttpError('OAuth token poll returned a non-object JSON response', { statusCode: 502 });
-  }
-  if (resp.ok) {
-    if (data['access_token'] !== undefined && typeof data['access_token'] !== 'string') {
-      throw new ProviderHttpError('OAuth token poll returned a non-string access_token', { statusCode: 502 });
-    }
-    const accessToken = typeof data['access_token'] === 'string' ? data['access_token'] : '';
-    const tokenType = typeof data['token_type'] === 'string' && data['token_type'] ? data['token_type'] : undefined;
-    const scope = typeof data['scope'] === 'string' && data['scope'] ? data['scope'] : undefined;
-    if (accessToken) {
-      return {
-        status: 'authorized',
-        accessToken,
-        ...(tokenType ? { tokenType } : {}),
-        ...(scope ? { scope } : {}),
-      };
-    }
-  } else if (typeof data['error'] !== 'string') {
-    throw new Error(`OAuth token poll failed: HTTP ${resp.status}`);
-  }
-  const errorCode = typeof data['error'] === 'string' ? data['error'] : undefined;
-  const errorDesc = typeof data['error_description'] === 'string' && data['error_description'] ? data['error_description'] : undefined;
-  if (errorCode === 'authorization_pending') return { status: 'pending' };
-  if (errorCode === 'slow_down') return { status: 'slow_down' };
-  if (errorCode === 'expired_token') return { status: 'expired', error: errorDesc ?? 'Device code expired' };
-  return { status: 'denied', error: errorDesc ?? errorCode ?? 'Authorization denied' };
-}
-
-/** Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub / OpenAI device auth). */
-export async function startDeviceCodeOAuth(
-  input: { readonly deviceAuthUrl: string; readonly clientId: string; readonly scope?: string | undefined; readonly dnsLookupFn?: DnsLookupFn | undefined },
-  fetchImpl: FetchLike = fetch,
-  options?: { readonly dnsLookupFn?: DnsLookupFn | undefined; readonly signal?: AbortSignal | undefined },
-): Promise<{ readonly deviceCode: string; readonly userCode: string; readonly verificationUri: string; readonly intervalSec: number; readonly expiresInSec: number }> {
-  const dnsLookupFn = options?.dnsLookupFn ?? input.dnsLookupFn;
-  const authDest = await resolveSafePublicDestination(input.deviceAuthUrl.trim(), dnsLookupFn, { requireHttps: true });
-  const timeoutSignal = AbortSignal.timeout(15_000);
-  const reqSignal = options?.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
-  const resp = await fetchPinnedDiscovery(authDest, fetchImpl, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: input.clientId, ...(input.scope ? { scope: input.scope } : {}) }).toString(),
-    signal: reqSignal,
-  });
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`OAuth device code request failed: HTTP ${resp.status}`);
-  }
-  const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'OAuth device code');
-  const data = asRecord(rawData);
-  if (!data) {
-    throw new ProviderHttpError('OAuth device code returned a non-object JSON response', { statusCode: 502 });
-  }
-  const deviceCode = typeof data['device_code'] === 'string' ? data['device_code'] : '';
-  const userCode = typeof data['user_code'] === 'string' ? data['user_code'] : '';
-  const verificationUri = typeof data['verification_uri'] === 'string' ? data['verification_uri'] : '';
-  if (!deviceCode || !userCode || !verificationUri) {
-    throw new Error('OAuth device code response missing required fields');
-  }
-  const verifyDest = await resolveSafePublicDestination(verificationUri, dnsLookupFn, { requireHttps: true });
-  const parsedVerify = verifyDest.url;
-  const rawInterval = data['interval'];
-  const rawExpiresIn = data['expires_in'];
-  return {
-    deviceCode,
-    userCode,
-    verificationUri: parsedVerify.toString(),
-    intervalSec: typeof rawInterval === 'number' && Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 5,
-    expiresInSec: typeof rawExpiresIn === 'number' && Number.isFinite(rawExpiresIn) && rawExpiresIn > 0 ? rawExpiresIn : 900,
-  };
 }
 
 export interface ProviderDiscoveryContext {

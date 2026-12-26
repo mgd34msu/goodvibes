@@ -1,8 +1,7 @@
-import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
-import { Lang, parse as parseAstGrep, type SgNode } from '@ast-grep/napi';
+import { Lang, parse as parseAstGrep } from '@ast-grep/napi';
 import ts from 'typescript';
 import {
   ALL_PLUGIN_CAPABILITIES,
@@ -21,32 +20,26 @@ import {
 } from './style-sheets.ts';
 import {
   type CapturedPluginDirectorySnapshot,
+  hasSnapshotFile,
+  MAX_PLUGIN_BYTES,
   readRegularFileNoFollow,
+  readSnapshotFile,
 } from './trust.ts';
-import {
-  ALLOWED_PLUGIN_EXTENSIONS,
-  MAX_LIMITED_PLUGIN_FILE_BYTES,
-} from './validators.ts';
+import { ALLOWED_PLUGIN_EXTENSIONS } from './validators.ts';
 
 const VIRTUAL_PLUGIN_ROOT = '/plugin';
 export const VIRTUAL_PLUGIN_SDK_SPECIFIER = '@goodvibes/plugin-sdk';
 const VIRTUAL_PLUGIN_SDK_NAMESPACE = 'goodvibes-plugin-sdk';
-export const MAX_BUNDLED_NPM_FILES = 250;
-export const MAX_BUNDLED_NPM_BYTES = 4 * 1024 * 1024;
 
 export interface BundleLimitedPluginOptions {
   readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
   /**
    * Opt-in (default `false`): resolve bare npm package specifiers strictly inside
    * canonical `<pluginDir>/node_modules/` with zero upward directory walking,
-   * symlink-escape rejection, Node/Bun built-in & native addon blocking, triple-parser
-   * macro validation on every transitive file, and fail-closed file/byte caps.
+   * symlink-escape rejection, Node/Bun built-in & native addon blocking, and triple-parser
+   * macro validation on every transitive file.
    */
   readonly bundleNpm?: boolean | undefined;
-  /** Optional lower cap on bundled file count (clamped to `MAX_BUNDLED_NPM_FILES`). */
-  readonly maxBundledFiles?: number | undefined;
-  /** Optional lower cap on bundled output bytes (clamped to `MAX_BUNDLED_NPM_BYTES`). */
-  readonly maxBundledBytes?: number | undefined;
 }
 
 const NODE_AND_BUN_BUILTIN_MODULES: ReadonlySet<string> = new Set([
@@ -326,13 +319,44 @@ function isStaticStringLike(expr: ts.Expression): expr is ts.StringLiteral | ts.
   return ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr);
 }
 
+/** What TypeScript finds wrong with the syntax of a file it has read already, without reading it anew or writing it out. */
+function syntaxDiagnosticsOf(sf: ts.SourceFile, isJsx: boolean): readonly ts.Diagnostic[] {
+  const program = ts.createProgram({
+    rootNames: [sf.fileName],
+    options: {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      isolatedModules: true,
+      allowJs: true,
+      noLib: true,
+      noResolve: true,
+      ...(isJsx ? { jsx: ts.JsxEmit.Preserve } : {}),
+    },
+    host: {
+      getSourceFile: (name) => (name === sf.fileName ? sf : undefined),
+      fileExists: (name) => name === sf.fileName,
+      readFile: () => undefined,
+      writeFile: () => {},
+      getDefaultLibFileName: () => 'lib.d.ts',
+      getCurrentDirectory: () => '',
+      getCanonicalFileName: (name) => name,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => '\n',
+    },
+  });
+  return program.getSyntacticDiagnostics(sf);
+}
+
+/** `with {` or `assert {`, also with a colon, line ends and comments in between. */
+const MAY_HAVE_IMPORT_ATTRIBUTES = /\b(?:with|assert)\b(?:\s|\/\*(?:[^*]|\*(?!\/))*\*\/|\/\/[^\n\r\u2028\u2029]*[\n\r\u2028\u2029]|["'\]:])*\{/;
+
 /**
  * Inspect untrusted JS/TS/JSX/TSX source with triple-parser agreement BEFORE passing it to
  * `Bun.Transpiler.transformSync` or `Bun.build` so Bun compile-time import macros
  * (`with { type: "macro" }` / `assert { type: "macro" }`) can NEVER execute inside the host Bun
  * process — even when a lexer/grammar differential exists between parsers:
  *
- * 1. TypeScript ECMA-262 AST (`ts.createSourceFile`) + syntactic diagnostics (`ts.transpileModule`):
+ * 1. TypeScript ECMA-262 AST (`ts.createSourceFile`) + syntactic diagnostics:
  *    forbids all import attributes/assertions, non-literal or multi-arg dynamic `import()`, and
  *    collects the exact multiset of clean static/dynamic/require specifiers.
  * 2. Bun's native non-executing lexer (`new Bun.Transpiler({ loader, target: 'browser', macro: {} }).scanImports`):
@@ -465,19 +489,7 @@ export function assertNoPluginImportMacros(
   };
   visitTs(sf);
 
-  const transpiled = ts.transpileModule(source, {
-    fileName: virtualTsFileName,
-    reportDiagnostics: true,
-    compilerOptions: {
-      target: ts.ScriptTarget.ESNext,
-      module: ts.ModuleKind.ESNext,
-      allowJs: true,
-      ...(isJsx ? { jsx: ts.JsxEmit.Preserve } : {}),
-    },
-  });
-  const syntaxDiag = (transpiled.diagnostics ?? []).find(
-    (d) => d.category === ts.DiagnosticCategory.Error,
-  );
+  const syntaxDiag = syntaxDiagnosticsOf(sf, isJsx).find((d) => d.category === ts.DiagnosticCategory.Error);
   if (syntaxDiag) {
     const msg = ts.flattenDiagnosticMessageText(syntaxDiag.messageText, ' ');
     throw new Error(
@@ -541,42 +553,35 @@ export function assertNoPluginImportMacros(
   assertMultisetCovered(bunRequireCounts, tsRequireCounts, 'require-call', displayPath);
 
   // Layer 3: tree-sitter (`@ast-grep/napi`) defense-in-depth check
+  // It is searched for what is forbidden, as fetching each node of a long script takes seconds.
   const root = parseAstGrep(astGrepLangForExt(normalizedExt), source).root();
-  const stack: SgNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    const kind = String(node.kind());
-    if (kind === 'import_attribute' || kind === 'import_assertion') {
+  const attribute = root.find({ rule: { kind: 'import_attribute' } });
+  if (attribute) {
+    throw new Error(
+      `Sandboxed source "${displayPath}" refused: import attributes/macros ("${attribute.text().slice(0, 64)}") are not allowed.`,
+    );
+  }
+  // Tree-sitter does not know all of the language, such as `export { x as function }`. TypeScript and Bun have read the
+  // whole file; it is refused only if attributes of an import could be in it that they have both missed.
+  const unread = MAY_HAVE_IMPORT_ATTRIBUTES.test(source) ? root.find({ rule: { kind: 'ERROR' } }) : null;
+  if (unread) {
+    throw new Error(
+      `Sandboxed source "${displayPath}" refused: syntax error or unsupported construct near "${unread.text().slice(0, 64)}".`,
+    );
+  }
+  const dynamicImports = root.findAll({ rule: { kind: 'call_expression', has: { kind: 'import' } } });
+  if (
+    forbidAll
+    && (dynamicImports.length > 0 || root.find({ rule: { any: [{ kind: 'import_statement' }, { kind: 'export_statement' }] } }))
+  ) {
+    throw new Error('Codemode scripts cannot contain import or export declarations.');
+  }
+  for (const call of dynamicImports) {
+    const namedArgs = call.child(1)?.children().filter((c) => c.isNamed()) ?? [];
+    if (namedArgs.length !== 1 || String(namedArgs[0]?.kind()) !== 'string') {
       throw new Error(
-        `Sandboxed source "${displayPath}" refused: import attributes/macros ("${node.text().slice(0, 64)}") are not allowed.`,
+        `Sandboxed source "${displayPath}" refused: dynamic import() with attributes or non-literal specifier is not allowed.`,
       );
-    }
-    if (kind === 'ERROR' || kind === 'MISSING') {
-      throw new Error(
-        `Sandboxed source "${displayPath}" refused: syntax error or unsupported construct near "${node.text().slice(0, 64)}".`,
-      );
-    }
-    if (forbidAll && (kind === 'import_statement' || kind === 'export_statement')) {
-      throw new Error('Codemode scripts cannot contain import or export declarations.');
-    }
-    if (kind === 'call_expression') {
-      const callee = node.child(0);
-      if (callee && String(callee.kind()) === 'import') {
-        if (forbidAll) {
-          throw new Error('Codemode scripts cannot contain import or export declarations.');
-        }
-        const argsNode = node.child(1);
-        const namedArgs = argsNode ? argsNode.children().filter((c) => c.isNamed()) : [];
-        if (namedArgs.length !== 1 || String(namedArgs[0]?.kind()) !== 'string') {
-          throw new Error(
-            `Sandboxed source "${displayPath}" refused: dynamic import() with attributes or non-literal specifier is not allowed.`,
-          );
-        }
-      }
-    }
-    const children = node.children();
-    for (let i = children.length - 1; i >= 0; i -= 1) {
-      stack.push(children[i]!);
     }
   }
 }
@@ -627,7 +632,7 @@ function resolveSnapshotRelativeImport(
     }
   }
   for (const cand of candidates) {
-    if (Object.hasOwn(snapshot.files, cand) || Object.hasOwn(snapshot.fileContents, cand)) {
+    if (hasSnapshotFile(snapshot, cand)) {
       const ext = posix.extname(cand).toLowerCase();
       if (!ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
         throw new Error(`Sandboxed plugin import refused: unsupported extension "${ext}"`);
@@ -635,9 +640,6 @@ function resolveSnapshotRelativeImport(
       const lower = cand.toLowerCase();
       if (lower === '.bundle-grant.json' || lower.endsWith('/.bundle-grant.json')) {
         throw new Error('Sandboxed plugin import refused: ".bundle-grant.json" is reserved and cannot be imported.');
-      }
-      if (!Object.hasOwn(snapshot.fileContents, cand)) {
-        throw new Error(`Plugin file "${cand}" exceeds snapshot capture limit or was not captured.`);
       }
       return cand;
     }
@@ -890,7 +892,7 @@ function resolvePackageDirEntry(
       specifierLabel,
     );
     const rawPkg = JSON.parse(
-      readRegularFileNoFollow(pkgJsonReal, MAX_LIMITED_PLUGIN_FILE_BYTES).toString('utf8'),
+      readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_BYTES).toString('utf8'),
     ) as Record<string, unknown>;
     const subpathKey = subpath ? `./${subpath}` : '.';
     const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
@@ -1149,20 +1151,23 @@ function readFileOfStyleSheet(
   file: string,
 ): Buffer {
   const missing = `The style sheet "${styleSheet}" uses "${file}", but the plugin has no such file.`;
-  const digest = snapshot && (Object.hasOwn(snapshot.files, file) ? snapshot.files[file] : undefined);
-  if (snapshot && digest === undefined) throw new Error(missing);
-  let bytes: Buffer;
+  if (snapshot) {
+    const bytes = readSnapshotFile(snapshot, file);
+    if (!bytes) throw new Error(missing);
+    return bytes;
+  }
   try {
-    bytes = readRegularFileNoFollow(assertNoSymlinksAlongPath(rootReal, join(rootReal, file)), MAX_LIMITED_PLUGIN_FILE_BYTES);
+    return readRegularFileNoFollow(assertNoSymlinksAlongPath(rootReal, join(rootReal, file)), MAX_PLUGIN_BYTES);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     throw code === 'ENOENT' || code === 'ENOTDIR' ? new Error(missing) : err;
   }
-  // The snapshot holds the scripts and sheets only. What it says about this file has to be true of what was read now.
-  if (digest !== undefined && digest !== `sha256:${createHash('sha256').update(bytes).digest('hex')}`) {
-    throw new Error(`The plugin's file "${file}" was changed while the plugin was being loaded.`);
-  }
-  return bytes;
+}
+
+function sourceIn(snapshot: CapturedPluginDirectorySnapshot, relPosix: string): string {
+  const bytes = readSnapshotFile(snapshot, relPosix);
+  if (!bytes) throw new Error(`Plugin file "${relPosix}" not found in verified directory snapshot.`);
+  return bytes.toString('utf8');
 }
 
 /**
@@ -1190,14 +1195,6 @@ export async function bundleLimitedPluginSource(
   const rootReal = realpathSync(resolve(pluginDir));
   const snapshot = options?.snapshot;
   const bundleNpm = options?.bundleNpm === true;
-  const maxBundledFiles = Math.max(
-    1,
-    Math.min(Math.floor(options?.maxBundledFiles ?? MAX_BUNDLED_NPM_FILES), MAX_BUNDLED_NPM_FILES),
-  );
-  const maxBundledBytes = Math.max(
-    1,
-    Math.min(Math.floor(options?.maxBundledBytes ?? MAX_BUNDLED_NPM_BYTES), MAX_BUNDLED_NPM_BYTES),
-  );
 
   if (snapshot && resolve(snapshot.rootRealpath) !== resolve(rootReal)) {
     throw new Error('Captured plugin snapshot root does not match plugin directory.');
@@ -1276,14 +1273,7 @@ export async function bundleLimitedPluginSource(
       const relPosix = queue.shift()!;
       const vPath = toVirtualPath(relPosix);
       if (virtualSourceCache.has(vPath)) continue;
-      const bytes = snapshot.fileContents[relPosix];
-      if (!bytes) {
-        throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit or was not captured in snapshot.`);
-      }
-      if (bytes.byteLength > MAX_LIMITED_PLUGIN_FILE_BYTES) {
-        throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit.`);
-      }
-      const source = bytes.toString('utf8');
+      const source = sourceIn(snapshot, relPosix);
       const ext = posix.extname(relPosix).toLowerCase();
       const isScript = ext !== '.json' && ext !== '.css';
       if (isScript) {
@@ -1317,13 +1307,7 @@ export async function bundleLimitedPluginSource(
       const relPosix = relative(rootReal, file).split(sep).join('/');
       const vPath = toVirtualPath(relPosix);
       if (virtualSourceCache.has(vPath)) continue;
-      if (bundleNpm && virtualSourceCache.size >= maxBundledFiles) {
-        throw new Error(
-          `Sandboxed plugin npm bundle refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
-        );
-      }
-      const bytes = readRegularFileNoFollow(file, MAX_LIMITED_PLUGIN_FILE_BYTES);
-      const source = bytes.toString('utf8');
+      const source = readRegularFileNoFollow(file, MAX_PLUGIN_BYTES).toString('utf8');
       const ext = extname(file).toLowerCase();
       const isScript = ext !== '.json' && ext !== '.css';
       if (isScript) {
@@ -1374,18 +1358,9 @@ export async function bundleLimitedPluginSource(
       throw new Error(`Sandboxed plugin style sheet refused: it imports "${relPosix}", which is not a style sheet.`);
     }
     if (virtualSourceCache.has(vPath)) return;
-    if (bundleNpm && virtualSourceCache.size >= maxBundledFiles) {
-      throw new Error(
-        `Sandboxed plugin npm bundle refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
-      );
-    }
-    const bytes = snapshot
-      ? snapshot.fileContents[relPosix]
-      : readRegularFileNoFollow(resolve(rootReal, relPosix), MAX_LIMITED_PLUGIN_FILE_BYTES);
-    if (!bytes || bytes.byteLength > MAX_LIMITED_PLUGIN_FILE_BYTES) {
-      throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit or was not captured in snapshot.`);
-    }
-    virtualSourceCache.set(vPath, bytes.toString('utf8'));
+    virtualSourceCache.set(vPath, snapshot
+      ? sourceIn(snapshot, relPosix)
+      : readRegularFileNoFollow(resolve(rootReal, relPosix), MAX_PLUGIN_BYTES).toString('utf8'));
     validatedVirtualFiles.add(vPath);
     relPosixList.push(relPosix);
   };
@@ -1492,13 +1467,5 @@ export async function bundleLimitedPluginSource(
   const code = await built.outputs[0]!.text();
   const sheet = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
   const css = sheet === undefined ? undefined : styleSheetAddresses.writeInto(sheet);
-  if (bundleNpm) {
-    const codeBytes = Buffer.byteLength(code, 'utf8') + Buffer.byteLength(css ?? '', 'utf8');
-    if (codeBytes > maxBundledBytes) {
-      throw new Error(
-        `Sandboxed plugin npm bundle refused: bundled output (${codeBytes} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
-      );
-    }
-  }
   return { code, ...(css !== undefined ? { css } : {}), files: relPosixList, leftOut: styleSheetAddresses.leftOut };
 }

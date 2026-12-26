@@ -43,6 +43,7 @@ import {
   buildFts5MatchQuery,
   sessionsWithTitle,
   isFts5StructuralCorruptionError,
+  quickCheck,
   type ReadEventsSinceResult,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
@@ -432,7 +433,6 @@ function executeSessionDetail(
     const roots = listSessionWorkspacesInDb(db, sessionId);
     const session = rowToSession(sessionRow, roots.length > 0 ? roots : undefined);
     const cursor = readCurrentSeqFromDb(db);
-
     const read = readMessagesInDb(db, sessionId, part);
     if (part?.before !== undefined) return withTranscript(db, { cursor, session, ...read, queued: [], checkpoints: [] }, part);
 
@@ -625,6 +625,10 @@ if (isWorkerRuntime) {
             ok: true,
             result,
           });
+          break;
+        }
+        case 'quickCheck': {
+          workerPostMessage({ kind: 'quickCheck', id: req.id, ok: true, result: quickCheck(db) });
           break;
         }
       }

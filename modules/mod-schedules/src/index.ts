@@ -6,6 +6,7 @@ import {
   computerTimeZone,
   defineModule,
   formatEveryInterval,
+  isScheduleOver,
   momentIn,
   momentOfText,
   projectAskedOrFrom,
@@ -17,7 +18,7 @@ import {
   type GoodVibesModule,
   type ProjectResolver,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
 import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
@@ -162,7 +163,8 @@ export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string):
     if (schedule.runAt === undefined) return 'at (unset)';
     const d = new Date(schedule.runAt);
     if (!Number.isFinite(d.getTime())) return `at ${String(schedule.runAt)}`;
-    return `at ${zone ? clockText(schedule.runAt, zone) : d.toISOString()}${schedule.lastRunAt === undefined ? '' : ', has run'}`;
+    const past = schedule.lastRunAt !== undefined ? ', has run' : isScheduleOver(schedule) ? ', did not run' : '';
+    return `at ${zone ? clockText(schedule.runAt, zone) : d.toISOString()}${past}`;
   }
   if (schedule.kind === 'every') {
     if (schedule.intervalMs === undefined) return 'every (unset)';
@@ -804,15 +806,25 @@ export class ScheduleStore {
     ).all().map((row) => rowToScheduleRecord(row));
   }
 
-  setEnabled(id: string, enabled: boolean): boolean {
-    const updated = this.db.query('UPDATE mod_schedules SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id).changes > 0;
-    if (updated) {
+  /** A schedule that is turned on goes on with its next time. What came while it was off is left out. */
+  setEnabled(id: string, enabled: boolean, now = new Date(), fallbackTimeZone?: string): boolean {
+    const updated = this.db.transaction(() => {
+      const schedule = this.get(id);
+      if (!schedule) return false;
+      if (schedule.enabled === enabled) return true;
       if (enabled) {
-        this.manuallyDisabledIds.delete(id);
-      } else {
-        this.manuallyDisabledIds.add(id);
+        if (schedule.kind === 'at' && schedule.lastRunAt !== undefined) {
+          throw new Error(`"${schedule.name}" was to run once and has run. Create a new schedule to run it again.`);
+        }
+        if (schedule.kind === 'at' && schedule.runAt !== undefined && schedule.runAt <= now.getTime()) {
+          throw new Error(`"${schedule.name}" was to run once and its time is over. Create a new schedule with a new time.`);
+        }
+        this.leaveOutUntil(schedule, now, fallbackTimeZone);
       }
-    }
+      return this.db.query('UPDATE mod_schedules SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id).changes > 0;
+    }).immediate();
+    if (updated && enabled) this.manuallyDisabledIds.delete(id);
+    else if (updated) this.manuallyDisabledIds.add(id);
     return updated;
   }
 
@@ -1009,7 +1021,7 @@ export class ScheduleStore {
 
   /**
    * Reconcile schedules missed prior to the startup lookback window without dispatching:
-   * - Disables expired one-shot (`at`) schedules (`runAt < windowStartMs`).
+   * - Disables expired one-shot (`at`) schedules (`runAt < windowStartMs`), and the history says why they did not run.
    * - Advances overdue interval (`every`) schedules whose latest missed slot is older than
    *   `windowStartMs` to that latest missed slot (`last_run_at`), preventing stale dispatch on
    *   subsequent `findDue` ticks while preserving the next future occurrence.
@@ -1032,6 +1044,7 @@ export class ScheduleStore {
         if (s.kind === 'at') {
           if (s.runAt !== undefined && s.lastRunAt === undefined && s.runAt < windowStartMs) {
             this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ? AND last_run_at IS NULL').run(s.id);
+            this.addRun(s.id, nowMs, 'skipped', 'Not run: GoodVibes was not running at its time, nor in the hour after it');
             disabledAt.push(s.id);
           }
           continue;
@@ -1062,7 +1075,7 @@ export class ScheduleStore {
    * Leaves out every time that came until `now`, and each schedule goes on with its next one.
    * A one-time schedule has none, so it is disabled, and the history says why it did not run.
    */
-  passOver(now: Date, fallbackTimeZone?: string): void {
+  passOver(now: Date, fallbackTimeZone?: string, note = 'Not run: schedules were turned off at its time'): void {
     const nowMs = now.getTime();
     this.db.transaction(() => {
       if (fallbackTimeZone) this.followTimeZone(fallbackTimeZone, now);
@@ -1071,18 +1084,37 @@ export class ScheduleStore {
         if (s.kind === 'at') {
           if (s.runAt === undefined || s.lastRunAt !== undefined || s.runAt > nowMs) continue;
           this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ?').run(s.id);
-          this.addRun(s.id, nowMs, 'skipped', 'Not run: schedules were turned off at its time');
+          this.addRun(s.id, nowMs, 'skipped', note);
           continue;
         }
-        const tz = s.timezone ?? fallbackTimeZone;
-        const slotKey = s.kind === 'cron'
-          ? laterSlotKey(s.lastFiredSlotKey, computeCronSlotKey(now, tz && isValidTimeZone(tz) ? tz : undefined))
-          : null;
-        this.db.query(
-          'UPDATE mod_schedules SET last_fired_utc_ms = ?, last_fired_slot_key = COALESCE(?, last_fired_slot_key) WHERE id = ?',
-        ).run(nowMs, slotKey, s.id);
+        this.leaveOutUntil(s, now, fallbackTimeZone);
       }
     }).immediate();
+  }
+
+  /** The next time of a schedule that repeats is the first one after `now`. */
+  private leaveOutUntil(s: ScheduleRecord, now: Date, fallbackTimeZone: string | undefined): void {
+    const nowMs = now.getTime();
+    if (s.kind === 'at' || (s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt) >= nowMs) return;
+    const tz = s.timezone ?? fallbackTimeZone;
+    const slotKey = s.kind === 'cron'
+      ? laterSlotKey(s.lastFiredSlotKey, computeCronSlotKey(now, tz && isValidTimeZone(tz) ? tz : undefined))
+      : null;
+    this.db.query(
+      'UPDATE mod_schedules SET last_fired_utc_ms = ?, last_fired_slot_key = COALESCE(?, last_fired_slot_key) WHERE id = ?',
+    ).run(nowMs, slotKey, s.id);
+  }
+
+  /** In a home that came here in a backup: what came due before that may have run since where it comes from. */
+  passOverThoseOfBackup(fallbackTimeZone?: string): void {
+    onceAfterImport(this.db, 'schedules', ({ at }) => {
+      const note = 'Not run: its time was before the backup came here, and it may have run since';
+      const until = new Date(at);
+      for (const { schedule } of this.findMissedWithSlots(until, 24 * 60, fallbackTimeZone)) {
+        if (schedule.kind !== 'at') this.addRun(schedule.id, at, 'skipped', note);
+      }
+      this.passOver(until, fallbackTimeZone, note);
+    });
   }
 
   private addRun(scheduleId: string, ranAt: number, status: ScheduleRunStatus, note?: string): string {
@@ -1661,6 +1693,7 @@ export class ScheduleTicker {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
+          this.store.passOverThoseOfBackup(startupTz);
           this.runSkippedByZoneChange(startupNow, startupTz);
           for (const missed of this.store.findMissedWithSlots(startupNow, 60, startupTz)) {
             if (!this.started || gen !== this.generation) return;
@@ -1944,11 +1977,7 @@ export function createSchedulesModule(
         description: 'Enable or disable a schedule',
         inputSchema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
         handler: async (p) => {
-          const schedule = p.enabled ? assertActive().get(p.id) : undefined;
-          if (schedule?.kind === 'at' && schedule.lastRunAt !== undefined) {
-            throw new Error(`"${schedule.name}" was to run once and has run. Create a new schedule to run it again.`);
-          }
-          const ok = assertActive().setEnabled(p.id, p.enabled);
+          const ok = assertActive().setEnabled(p.id, p.enabled, currentNow(), userZone());
           ticker?.reschedule();
           return { ok };
         },

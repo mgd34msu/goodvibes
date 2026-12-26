@@ -677,6 +677,8 @@ export function populateOptInCatalog(deps: {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,
@@ -1052,6 +1054,17 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onCalendarChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
+    },
+    onOccasionsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
+    },
+    whenStarted: () => daemonCtx.whenToolsReady([]),
+    onSecretChanged: (listener) => {
+      live.secretListeners.add(listener);
+      return () => live.secretListeners.delete(listener);
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1124,6 +1137,7 @@ export function populateOptInCatalog(deps: {
       return channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere });
     },
     onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
+    isMessageInSession: (messageId) => channelBridge.isInSession(messageId),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
@@ -1224,6 +1238,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   await registry.register(coreModule);
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => {
+      for (const listener of live.secretListeners) listener(changedKey);
       daemonCtx.execution?.onSecretChanged(changedKey);
       const syncEval = buildJevEvaluator();
       policy.setJevEvaluator(syncEval);
@@ -1308,13 +1323,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const expectedCwd = resolveSessionCwd(sessionId);
                     const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
-                    const sessionFolders = await resolveSessionGitFolders(
-                      [
-                        ...(expectedCwd ? [expectedCwd] : []),
-                        ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
-                      ],
-                      gitOptions,
-                    );
+                    const sessionFolders = resolveSessionGitFolders([
+                      ...(expectedCwd ? [expectedCwd] : []),
+                      ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+                    ]);
                     const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
                     if (requestedDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);

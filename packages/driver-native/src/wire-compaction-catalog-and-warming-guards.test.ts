@@ -16,7 +16,6 @@ import {
 import { NativeAgentDriver } from './index.ts';
 import { ModelCatalogService, parseModelsDevApiJson } from './model-catalog-service.ts';
 import { loadCustomProviders } from './connection-file.ts';
-import { startDeviceCodeOAuth } from './provider-discovery.ts';
 import { classifyProviderFailure, ProviderHttpError } from './retry.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
@@ -423,21 +422,6 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
     expect(geminiRes.toolCalls[0]?.malformedArgs).toBeUndefined();
 
     // L-12
-    const devOAuth = await startDeviceCodeOAuth(
-      { deviceAuthUrl: 'https://auth.example.com/device', clientId: 'cid' },
-      async () =>
-        Response.json({
-          device_code: 'dc1',
-          user_code: 'UC1',
-          verification_uri: 'https://auth.example.com/verify',
-          interval: 0,
-          expires_in: -10,
-        }),
-      { dnsLookupFn: publicDns },
-    );
-    expect(devOAuth.intervalSec).toBe(5);
-    expect(devOAuth.expiresInSec).toBe(900);
-
     const copilotOAuth = await startCopilotDeviceAuth({
       fetchImpl: async () =>
         Response.json({

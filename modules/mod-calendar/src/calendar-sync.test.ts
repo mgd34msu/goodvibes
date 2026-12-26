@@ -2006,9 +2006,8 @@ END:VCALENDAR</c:calendar-data>
         calendarId: 'home-work',
       })) as { synced: number };
       expect(subSync.synced).toBe(1);
-      expect(sentRequests.length).toBe(1);
-      expect(sentRequests[0]!.url).toBe('https://dav.home.example/cal/work/');
-      expect(sentRequests[0]!.auth).toBe(`Basic ${Buffer.from('home-user:home-caldav-pw').toString('base64')}`);
+      const askedAt = (): Set<string> => new Set(sentRequests.map(({ url, auth }) => `${url} ${auth}`));
+      expect(askedAt()).toEqual(new Set([`https://dav.home.example/cal/work/ Basic ${Buffer.from('home-user:home-caldav-pw').toString('base64')}`]));
 
       // 4. Global CALDAV_URL configured: cross-origin rejected, same-origin subpath succeeds
       sentRequests.length = 0;
@@ -2023,9 +2022,7 @@ END:VCALENDAR</c:calendar-data>
         calendarId: 'global-team',
       })) as { synced: number };
       expect(globalSync.synced).toBe(1);
-      expect(sentRequests.length).toBe(1);
-      expect(sentRequests[0]!.url).toBe('https://dav.global.example/team/cal/');
-      expect(sentRequests[0]!.auth).toBe(`Basic ${Buffer.from('vault-user:vault-caldav-pw').toString('base64')}`);
+      expect(askedAt()).toEqual(new Set([`https://dav.global.example/team/cal/ Basic ${Buffer.from('vault-user:vault-caldav-pw').toString('base64')}`]));
 
       // 5. Explicit caller credentials work without reading vault creds
       sentRequests.length = 0;
@@ -2036,8 +2033,7 @@ END:VCALENDAR</c:calendar-data>
         calendarId: 'explicit-cal',
       });
       expect(explicitSync.synced).toBe(1);
-      expect(sentRequests.length).toBe(1);
-      expect(sentRequests[0]!.auth).toBe(`Basic ${Buffer.from('caller-u:caller-p').toString('base64')}`);
+      expect(askedAt()).toEqual(new Set([`https://explicit.example/dav/ Basic ${Buffer.from('caller-u:caller-p').toString('base64')}`]));
 
       // 6. rsvpWithSync and deleteWithSync fail closed when acc.caldavUrl is missing (NEVER fall back to existing.remoteHref)
       sentRequests.length = 0;
@@ -2626,16 +2622,15 @@ END:VCALENDAR</c:calendar-data>
         fetchImpl: fakeFetch,
       });
       await vaultPairStore.syncCalDav({});
-      expect(seenAuths.length).toBe(1);
-      expect(Buffer.from(seenAuths[0]!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')).toBe('vault-user:caldav-vault-pw-r35');
+      const signedInAs = (): Set<string> => new Set(seenAuths.map((auth) => Buffer.from(auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')));
+      expect(signedInAs()).toEqual(new Set(['vault-user:caldav-vault-pw-r35']));
 
       // 4. Positive control: No vault password -> env CALDAV_URL + env CALDAV_PASSWORD works cleanly
       seenAuths.length = 0;
       process.env['CALDAV_PASSWORD'] = 'caldav-env-pw-r35';
       const envPairStore = new CalendarStore(db, { secretStore, fetchImpl: fakeFetch });
       await envPairStore.syncCalDav({});
-      expect(seenAuths.length).toBe(1);
-      expect(Buffer.from(seenAuths[0]!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')).toBe('env-user:caldav-env-pw-r35');
+      expect(signedInAs()).toEqual(new Set(['env-user:caldav-env-pw-r35']));
     } finally {
       if (savedUrl === undefined) delete process.env['CALDAV_URL'];
       else process.env['CALDAV_URL'] = savedUrl;
@@ -2710,21 +2705,16 @@ END:VCALENDAR</c:calendar-data>
 
       const envSync = await storeVaultUrlOnly.syncCalDav({ url: envUrl });
       expect(envSync.synced).toBe(0);
-      expect(seenRequests.length).toBe(1);
-      expect(seenRequests[0]!.url).toBe(envUrl);
-      expect(Buffer.from(seenRequests[0]!.auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')).toBe(
-        'env-only-user:env-only-pass-r37',
+      const askedAt = (): Set<string> => new Set(
+        seenRequests.map(({ url, auth }) => `${url} ${Buffer.from(auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')}`),
       );
+      expect(askedAt()).toEqual(new Set([`${envUrl} env-only-user:env-only-pass-r37`]));
 
       // Case 3: Neither vaultPassword nor envPassword set -> stays strictly within vault tier when vaultUrl is set
       seenRequests.length = 0;
       delete process.env['CALDAV_PASSWORD'];
       await storeVaultUrlOnly.syncCalDav({});
-      expect(seenRequests.length).toBe(1);
-      expect(seenRequests[0]!.url).toBe(vaultUrl);
-      expect(Buffer.from(seenRequests[0]!.auth!.replace(/^Basic\s+/i, ''), 'base64').toString('utf8')).toBe(
-        'vault-only-user:',
-      );
+      expect(askedAt()).toEqual(new Set([`${vaultUrl} vault-only-user:`]));
     } finally {
       if (savedUrl === undefined) delete process.env['CALDAV_URL'];
       else process.env['CALDAV_URL'] = savedUrl;

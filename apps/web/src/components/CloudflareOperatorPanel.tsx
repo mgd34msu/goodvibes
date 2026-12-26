@@ -149,6 +149,10 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
     content: dnsContent.trim(),
     ...(isProxiable && dnsProxied !== null ? { proxied: dnsProxied } : {}),
   };
+  /** Of the chosen record, when it is none of those that can be written here. */
+  const otherDnsType = dnsRows?.zoneId === trimmedZoneId
+    ? dnsRows.rows.find(({ id, type }) => id === dnsRecordId.trim() && !isDnsType(type))?.type
+    : undefined;
   const keepDnsRow = (row: DnsRow): void => setDnsRows((old) => {
     if (old?.zoneId !== trimmedZoneId) return old;
     const isListed = old.rows.some(({ id }) => id === row.id);
@@ -535,10 +539,11 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                     aria-pressed={row.id === dnsRecordId}
                     onClick={() => {
                       setDnsRecordId(row.id);
+                      if (!isDnsType(row.type)) return;
+                      setDnsType(row.type);
                       setDnsName(row.name);
                       setDnsContent(row.content);
                       setDnsProxied(null);
-                      if (isDnsType(row.type)) setDnsType(row.type);
                     }}
                   >
                     {row.id === dnsRecordId ? 'Selected' : 'Select'}
@@ -610,7 +615,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               type="button"
               className="gv-btn"
               title="Gives this record the type, name and content above"
-              disabled={!client || busy || !trimmedZoneId || !dnsRecordId.trim() || !dnsName.trim() || !dnsContent.trim()}
+              disabled={!client || busy || !trimmedZoneId || !dnsRecordId.trim() || otherDnsType !== undefined || !dnsName.trim() || !dnsContent.trim()}
               onClick={() => void runOp(
                 'cloudflare.dns.upsert',
                 () => callWithStepUp<DnsRow>('cloudflare.dns.upsert', { ...dnsRecord, recordId: dnsRecordId.trim() }),
@@ -640,6 +645,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               <Trash2 size={12} /> Delete Record
             </button>
           </div>
+          {otherDnsType !== undefined && <span className="gv-muted">Records of the type {otherDnsType} can&apos;t be changed here, only deleted.</span>}
         </div>
       )}
 

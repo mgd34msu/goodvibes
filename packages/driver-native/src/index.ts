@@ -181,7 +181,6 @@ export {
   parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
-  readableErrorBody,
   type ConversationMessage,
   type FetchLike,
   type LocalEnvEndpointSpec,
@@ -196,8 +195,6 @@ export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
   exchangeCopilotToken,
   listProvidersWithStatus,
-  pollDeviceCodeOAuth,
-  startDeviceCodeOAuth,
 } from './provider-discovery.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {

@@ -679,7 +679,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     });
     const text = layerText(layer);
     expect(text).toContain('A secret in the address is hidden here');
-    expect(text).toContain('Command / URL');
+    expect(text).toContain('Address');
     expect(text).toContain('tail-end▏');
   });
 

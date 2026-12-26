@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -868,7 +868,7 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started and is ${run.status} now`}`);
+            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started: ${stateWords(run.status)}`}`);
             actions.renderNow();
           }
         })

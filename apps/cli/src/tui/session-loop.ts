@@ -1055,7 +1055,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                const text = st.message ?? `Sign-in ${st.status}`;
+                const text = st.message
+                  ?? (st.status === 'cancelled' ? 'The sign-in was cancelled' : st.status === 'expired' ? 'The sign-in took too long. Begin it again' : 'You could not be signed in');
                 wm.statusNotice = st.status === 'cancelled' ? text : failedNotice(text);
                 renderNow();
               }
@@ -1265,7 +1266,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'modules') {
       const { answer, problem } = await answered('The modules', tui.client.call<{
-        modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
+        modules?: Array<{ id: string; name: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
       }>('modules.list', {}));
       if (isStaleOpen()) return;
       const modules: ModuleModalEntry[] = (answer?.modules ?? [])
@@ -1273,7 +1274,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .map((m) => ({
           id: m.id,
           name: m.name,
-          category: m.category ?? 'extension',
           description: m.description ?? m.name,
           enabled: isSwitchedOn(m),
           bootError: m.bootError,

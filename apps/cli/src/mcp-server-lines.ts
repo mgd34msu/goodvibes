@@ -21,11 +21,11 @@ export interface ListedMcpServer extends McpServerStanding {
 }
 
 export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
-  if (servers.length === 0) return 'No MCP servers configured.\n';
+  if (servers.length === 0) return 'There are no MCP servers yet.\n';
   const lines = servers.flatMap((s) => {
     const next = mcpServerNextLine(s);
     return [
-      `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${mcpServerStateLabel(s)}] · ${toolCountText(s.toolCount)} · ${sanitizeDisplayText(s.project ?? 'all projects')}`,
+      `  ${sanitizeDisplayText(s.id)} (${s.transport === 'stdio' ? 'program' : 'address'}) [${mcpServerStateLabel(s)}] · ${toolCountText(s.toolCount)} · ${sanitizeDisplayText(s.project ?? 'all projects')}`,
       ...(s.lastError && !s.isStarting ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
       ...(next ? [`    ${next}`] : []),
     ];

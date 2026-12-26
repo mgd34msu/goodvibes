@@ -170,7 +170,7 @@ export function buildContextInspectorModal(input: {
       mark: heavy ? '●' : undefined,
       markFg: tokens.error,
       label: `#${i + 1} [${m.role}] ${m.label}`,
-      right: `${m.tokens.toLocaleString()} tok (${share.toFixed(1)}%)`,
+      right: `${m.tokens.toLocaleString()} tokens (${share.toFixed(1)}%)`,
       labelFg: heavy ? tokens.error : tokens.text,
     });
   }

@@ -6,6 +6,7 @@ import {
   chatsOf,
   defineModule,
   type EnteredKeys,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   hasToLookLike,
@@ -422,7 +423,7 @@ export interface AzureDevOpsModuleOptions {
 /** What the call of a tool says it works on, when the project is named. */
 const labelOf = (what: string, input: unknown): string => {
   const { organization, project } = input as { readonly organization?: string; readonly project?: string };
-  return `Listing Azure DevOps ${what}${organization && project ? ` (${organization}/${project})` : ''}`.slice(0, 120);
+  return firstChars(`Listing Azure DevOps ${what}${organization && project ? ` (${organization}/${project})` : ''}`, 120);
 };
 
 export function createAzureDevOpsForgeModule(

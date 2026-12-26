@@ -1009,7 +1009,7 @@ describe('mod-payments', () => {
               }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({
                 id: msg.id,
                 result: {
@@ -4816,7 +4816,7 @@ describe('mod-payments', () => {
               reply('https://checkout.acme.test/pay');
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               const postText = submittedCount === 0
                 ? 'Order Total: $42.00 — Click Place Order to finalize.'
                 : nextSubmitOutcome === 'failed'
@@ -5991,7 +5991,7 @@ describe('mod-payments', () => {
               }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               ws.send(JSON.stringify({
                 id: msg.id,
                 result: {
@@ -6400,7 +6400,7 @@ describe('mod-payments', () => {
               ws.send(JSON.stringify({ id: msg.id, result: { result: { value: simLocation.href } } }));
               return;
             }
-            if (expr.includes('MAX_CONTROLS')) {
+            if (expr.includes('MAX_CHARS')) {
               const snapVal = JSON.stringify(
                 submitted
                   ? {

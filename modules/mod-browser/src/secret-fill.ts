@@ -230,6 +230,7 @@ export class DefaultCardFieldGuard implements CardFieldGuard {
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
     const secrets = this.collectSecrets(sessionId, pageId);
+    if (secrets.length === 0) return text;
     const longDigitSecrets: string[] = [];
     const literalSecrets: string[] = [];
     const cvvSecrets: string[] = [];

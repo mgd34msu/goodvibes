@@ -418,13 +418,14 @@ function lookupLocalCurrencyMarker(raw: string): readonly string[] | undefined {
   return LOCAL_CURRENCY_CASE_SENSITIVE_CODES[raw] ?? LOCAL_CURRENCY_CASE_INSENSITIVE_CODES[raw.toLowerCase()];
 }
 
-const LOCAL_CURRENCY_MARKER_PATTERN = [
+/** The longest first. */
+const LOCAL_CURRENCY_MARKERS = [
   ...new Set([
     ...Object.keys(LOCAL_CURRENCY_CASE_INSENSITIVE_CODES),
     ...Object.keys(LOCAL_CURRENCY_CASE_SENSITIVE_CODES),
   ]),
-]
-  .sort((a, b) => b.length - a.length)
+].sort((a, b) => b.length - a.length);
+const LOCAL_CURRENCY_MARKER_PATTERN = LOCAL_CURRENCY_MARKERS
   .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   .join('|');
 
@@ -456,7 +457,7 @@ const NUMBER_BODY_PATTERN = '(?:'
 const LOCAL_CURRENCY_DIRECT_RE = new RegExp(
   `(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${LEAD_CURRENCY_SEP}(${NUMBER_BODY_PATTERN})(?![\\d]|[.,][\\d.,]|${INLINE_WS}*%)`
   + `|(?<![\\d.,\\p{L}\\p{Sc}])(${NUMBER_BODY_PATTERN})${TRAIL_CURRENCY_SEP}(${LOCAL_CURRENCY_MARKER_PATTERN})(?=$|[^\\p{L}])`,
-  'giu',
+  'iuy',
 );
 const REMAINDER_LEAD_LOCAL_RE = new RegExp(`(?<![\\p{L}])(${LOCAL_CURRENCY_MARKER_PATTERN})${LEAD_REM_PUNCT}[.,]?\\d`, 'giu');
 const REMAINDER_TRAIL_LOCAL_RE = new RegExp(
@@ -537,11 +538,13 @@ const TRAIL_DIGIT_ISO_RE = new RegExp(
 const NOT_NON_PERCENT_DIGIT = `(?!\\d+(?:[.,]\\d+)*${INLINE_WS}*%)\\d`;
 
 const MONETARY_TOKEN_RE = new RegExp(
-  `(?<!(?:^|[^\\w])[-−–]|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})[-−–]|(?:^|[^\\w])[-−–](?:${ISO_CODE_PATTERN})${INLINE_WS}+)`
+  `(?<!(?:^|[^\\w])[-−–]|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})[-−–]|(?:^|[^\\w])(?=[-−–](?:${ISO_CODE_PATTERN}))[-−–][A-Za-z]{3}${INLINE_WS}+)`
   + '(?:'
-    + `(?<![A-Za-z])(${DOLLAR_PREFIX_PATTERN})${LEAD_CURRENCY_SEP}`
-    + `|(?<![A-Za-z])([A-Za-z]{1,3})\\$${LEAD_CURRENCY_SEP}`
-    + `|(?<![A-Za-z])([A-Za-z]{3})(?:(${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?)(\\p{Sc}))?(${LEAD_CURRENCY_SEP})`
+    + '(?=[A-Za-z])(?<![A-Za-z])(?:'
+      + `(${DOLLAR_PREFIX_PATTERN})${LEAD_CURRENCY_SEP}`
+      + `|([A-Za-z]{1,3})\\$${LEAD_CURRENCY_SEP}`
+      + `|([A-Za-z]{3})(?:(${INLINE_WS}*(?:[:/~≈—]${INLINE_WS}*)?)(\\p{Sc}))?(${LEAD_CURRENCY_SEP})`
+    + ')'
     + `|(?:(?<![A-Za-z])(\\$)|((?!\\$)\\p{Sc}))${LEAD_CURRENCY_SEP}`
     + `|(?<![\\d.,A-Za-z\\p{Sc}]|\\d(?:['\\u2019_]|[eE][+-])|(?<!\\d[.,]\\d*)\\d${GROUP_WS}|\\p{Sc}${LEAD_REM_PUNCT}|(?<![A-Za-z])(?:${ISO_CODE_PATTERN})${INLINE_WS}*[-−–+＋:/~≈—]${INLINE_WS}*|(?:^|[^\\w])[-−–][A-Za-z]{3}${INLINE_WS}+)`
   + ')'
@@ -570,7 +573,7 @@ const MONETARY_TOKEN_RE = new RegExp(
     + '|(?![A-Za-z])'
   + ')'
   + `(?:${INLINE_WS}*([(\\[])(${INLINE_WS}*)(?:(${DOLLAR_PREFIX_PATTERN})|([A-Za-z]{1,3}\\$)|(\\p{Sc})|([A-Za-z]{3}))${INLINE_WS}*([)\\]]))?`,
-  'giu',
+  'iuy',
 );
 
 interface ScannedMonetaryToken {
@@ -649,11 +652,124 @@ function normalizeDollarPrefix(raw: string | undefined): string | undefined {
   return raw ? raw.replace(INLINE_WS_GLOBAL_RE, '').toUpperCase() : undefined;
 }
 
-function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetaryToken[] {
-  const cleanText = stripInvisibleFormatChars(text);
+/** The lines of a text that may hold an amount. None goes over the end of a line, and a line without a digit has none. */
+function linesWithDigits(text: string): string[] {
+  return stripInvisibleFormatChars(text).split('\n').filter((line) => /\d/.test(line)).map((line) => line.trim());
+}
+
+const foldLetters = (letters: string): string => letters.toUpperCase().toLowerCase();
+/** The letters of everything that stands for a currency, three at most. */
+const MARKER_LETTERS = new Set([...ISO_CURRENCY_CODES, ...LOCAL_CURRENCY_MARKERS].map((marker) => foldLetters(marker.replace(/[./]+$/, ''))));
+const LETTERS_BEFORE_NUMBER_RE = /(\p{L}{1,3})([^\p{L}\d]*)\d/gu;
+/** A number may end with the letter of a thousand, a million or a billion. */
+const LETTERS_AFTER_NUMBER_RE = /\d(?:[kmb](?!\p{L}))?[^\p{L}\d]*(\p{L}{1,4})/giu;
+
+/**
+ * False when no currency can stand by any number of this line. Most lines are done with that, which is much faster than
+ * reading them.
+ */
+function mayHaveMarker(line: string, expectedCode: string): boolean {
+  if (/\p{Sc}|\dx[\da-f]/iu.test(line) || !ISO_CURRENCY_CODES.has(expectedCode)) return true;
+  // Alone, "s" is only the sol, which is written with a slash.
+  const isMarker = (letters: string, isSol: boolean): boolean => (letters === 's' ? isSol : MARKER_LETTERS.has(letters));
+  for (const [, raw, between] of line.matchAll(LETTERS_BEFORE_NUMBER_RE)) {
+    const letters = foldLetters(raw!);
+    for (let at = 0; at < letters.length; at += 1) {
+      if (isMarker(letters.slice(at), between!.startsWith('/'))) return true;
+    }
+  }
+  for (const [, raw] of line.matchAll(LETTERS_AFTER_NUMBER_RE)) {
+    const all = foldLetters(raw!);
+    for (const letters of /^[kmb]./u.test(all) ? [all, all.slice(1)] : [all]) {
+      for (let end = 1; end <= letters.length; end += 1) {
+        if (isMarker(letters.slice(0, end), letters.length === 1)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+const LOCAL_MARKER_RE = new RegExp(
+  LOCAL_CURRENCY_MARKERS.map((marker) => {
+    const letters = marker.replace(/[./]/g, '\\$&');
+    return `${/^[a-z]/i.test(marker) ? '(?:^|[^\\p{L}])' : ''}${letters}${/[a-z]$/i.test(marker) ? '(?!\\p{L})' : ''}`;
+  }).join('|'),
+  'iu',
+);
+
+/**
+ * What a sticky expression for amounts finds, from left to right. It is slow, so it is only tried where an amount can
+ * begin: at a number, at a currency sign before it, and at the last three letters before that.
+ */
+function* amountsIn(text: string, amount: RegExp): Generator<RegExpExecArray, void> {
+  let end = 0;
+  let before = 0;
+  for (const { 0: digits, index } of text.matchAll(/\d+/g)) {
+    let gap = index;
+    while (gap > before && !/\p{L}/u.test(text[gap - 1]!)) gap -= 1;
+    for (let start = Math.max(before, gap - 3); start <= index; start += 1) {
+      // A sign can also be the first half of a pair of code units.
+      if (start < end || !(start < gap ? /\p{L}/u : start < index ? /[\p{Sc}\uD800-\uDBFF]/u : /\d/).test(text[start]!)) continue;
+      // None begins in the middle of a word.
+      if (start < gap && start > 0 && /[A-Za-z]/.test(text[start - 1]!)) continue;
+      amount.lastIndex = start;
+      const found = amount.exec(text);
+      if (!found) continue;
+      end = amount.lastIndex;
+      yield found;
+    }
+    before = index + digits.length;
+  }
+}
+
+const TRAILING_PARENTHETICAL_RE = new RegExp(`${INLINE_WS}*[(\\[]${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|[A-Za-z]{3})${INLINE_WS}*[)\\]]$`, 'iu');
+const BETWEEN_MARKER_AND_AMOUNT_RE =new RegExp(`${INLINE_WS}|[:/~≈—+＋]`);
+
+/** What stands before an amount, as far back as a local currency marker of it can go. */
+function justBefore(text: string, amountStart: number): string {
+  let start = amountStart;
+  while (start > 0 && BETWEEN_MARKER_AND_AMOUNT_RE.test(text[start - 1]!)) start -= 1;
+  return text.slice(Math.max(0, start - LOCAL_CURRENCY_MARKERS[0]!.length - 2), amountStart);
+}
+
+/** Whether a place shares characters with one of these. Both the spans and the places it is asked about go from left to right. */
+export function overlapsOneOf(
+  spans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): (start: number, end: number) => boolean {
+  let at = 0;
+  return (start, end) => {
+    while (at < spans.length && spans[at]!.end <= start) at += 1;
+    return at < spans.length && spans[at]!.start < end;
+  };
+}
+
+/** What was found in the lines of the page that is being checked, by currency and line. The check asks several times about each. */
+let kept: Map<string, Map<string, readonly ScannedMonetaryToken[]>> | undefined;
+
+/** Reads each line only once while this runs. */
+export function withKeptScans<T>(run: () => T): T {
+  kept = new Map();
+  try {
+    return run();
+  } finally {
+    kept = undefined;
+  }
+}
+
+function scanMonetaryTokens(cleanText: string, expectedCode: string): readonly ScannedMonetaryToken[] {
+  if (!kept) return readMonetaryTokens(cleanText, expectedCode);
+  const lines = kept.get(expectedCode) ?? new Map<string, readonly ScannedMonetaryToken[]>();
+  kept.set(expectedCode, lines);
+  const found = lines.get(cleanText) ?? readMonetaryTokens(cleanText, expectedCode);
+  lines.set(cleanText, found);
+  return found;
+}
+
+function readMonetaryTokens(cleanText: string, expectedCode: string): readonly ScannedMonetaryToken[] {
   const digits = currencyMinorDigits(expectedCode);
+  const mayBeLocal = LOCAL_MARKER_RE.test(cleanText);
   const tokens: ScannedMonetaryToken[] = [];
-  for (const m of cleanText.matchAll(MONETARY_TOKEN_RE)) {
+  for (const m of amountsIn(cleanText, MONETARY_TOKEN_RE)) {
     const prefDollar = normalizeDollarPrefix(m[1]);
     const unlistedPrefDollar = m[2]?.toUpperCase();
     const rawPrefCodeOrig = m[3];
@@ -752,18 +868,17 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     let effectiveEnd = end;
     const hasMatchedParenCurrency = Boolean(parenDollar || unlistedParenDollar || parenSym || parenCode);
     if (openBracket && !hasMatchedParenCurrency) {
-      const parenTrimRe = new RegExp(`${INLINE_WS}*[(\\[]${INLINE_WS}*(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|\\p{Sc}|[A-Za-z]{3})${INLINE_WS}*[)\\]]$`, 'iu');
-      const parenMatch = parenTrimRe.exec(m[0]);
+      const parenMatch = TRAILING_PARENTHETICAL_RE.exec(m[0]);
       if (parenMatch) effectiveEnd -= parenMatch[0].length;
     }
     if (!hasMatchedParenCurrency && rawSuffCode && !suffCode) {
       effectiveEnd -= suffSpace.length + m[14]!.length;
     }
-    const hasMatchingLocalBefore = ADJACENT_BEFORE_LOCAL_MARKER_RE.exec(cleanText.slice(0, effectiveStart));
+    const hasMatchingLocalBefore = mayBeLocal ? ADJACENT_BEFORE_LOCAL_MARKER_RE.exec(justBefore(cleanText, effectiveStart)) : null;
     const localBeforeCodes = hasMatchingLocalBefore ? lookupLocalCurrencyMarker(hasMatchingLocalBefore[1]!) : undefined;
-    const hasMatchingLocalAfter = ADJACENT_AFTER_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
+    const hasMatchingLocalAfter = mayBeLocal ? ADJACENT_AFTER_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd)) : null;
     const localAfterCodes = hasMatchingLocalAfter ? lookupLocalCurrencyMarker(hasMatchingLocalAfter[2]!) : undefined;
-    const hasMatchingLocalParen = ADJACENT_PAREN_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd));
+    const hasMatchingLocalParen = mayBeLocal ? ADJACENT_PAREN_LOCAL_MARKER_RE.exec(cleanText.slice(effectiveEnd)) : null;
     const localParenMarker = hasMatchingLocalParen ? (hasMatchingLocalParen[2] ?? hasMatchingLocalParen[3]) : undefined;
     const localParenCodes = localParenMarker ? lookupLocalCurrencyMarker(localParenMarker) : undefined;
 
@@ -804,9 +919,12 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     });
   }
 
+  if (!mayBeLocal) return tokens;
   // M-7: Direct scan for glued or punctuation-adjacent local currency tokens skipped by MONETARY_TOKEN_RE
   // (e.g. "Fr.12.99", "SFr.12.99", "RM12.99", "Rs.500", "S/.45.00", "12.99kr", "49,99zł", "299Kč", "4990Ft").
-  for (const lm of cleanText.matchAll(LOCAL_CURRENCY_DIRECT_RE)) {
+  const localTokens: ScannedMonetaryToken[] = [];
+  const isFound = overlapsOneOf(tokens);
+  for (const lm of amountsIn(cleanText, LOCAL_CURRENCY_DIRECT_RE)) {
     const marker = lm[1] ?? lm[4];
     const numRaw = lm[2] ?? lm[3];
     if (!marker || !numRaw) continue;
@@ -814,13 +932,13 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
     if (!allowed) continue;
     const mStart = lm.index ?? 0;
     const mEnd = mStart + lm[0].length;
-    if (tokens.some((t) => mStart < t.end && t.start < mEnd)) continue;
+    if (isFound(mStart, mEnd)) continue;
     // Skip negative signed local amounts (e.g. "-Fr. 10.00" or "Fr. -10.00")
     const preChar = mStart > 0 ? cleanText[mStart - 1] : '';
     if (preChar === '-' || preChar === '−' || preChar === '–') continue;
     const split = splitScannedNumber(numRaw, digits);
     if (!split) continue;
-    tokens.push({
+    localTokens.push({
       start: mStart,
       end: mEnd,
       numRaw,
@@ -831,8 +949,7 @@ function scanMonetaryTokens(text: string, expectedCode: string): ScannedMonetary
       isAccountingNegative: isEnclosedInAccountingParens(cleanText, mStart, mEnd),
     });
   }
-  tokens.sort((a, b) => a.start - b.start);
-  return tokens;
+  return [...tokens, ...localTokens].sort((a, b) => a.start - b.start);
 }
 
 const NEG_LEAD_MARKER = `(?:(?<![A-Za-z])(?:${DOLLAR_PREFIX_PATTERN}|[A-Za-z]{1,3}\\$|${ISO_CODE_PATTERN})|\\p{Sc}|(?<![\\p{L}])(?:${LOCAL_CURRENCY_MARKER_PATTERN}))`;
@@ -861,13 +978,15 @@ function scanSignedNegativeCurrencyTokens(
   expectedCode: string,
   existingSpans: ReadonlyArray<{ readonly start: number; readonly end: number }>,
 ): ScannedSignedNegativeToken[] {
+  if (!/[-−–]/.test(cleanText)) return [];
   const digits = currencyMinorDigits(expectedCode);
   const out: ScannedSignedNegativeToken[] = [];
+  const isFound = overlapsOneOf(existingSpans);
   for (const m of cleanText.matchAll(SIGNED_NEGATIVE_CURRENCY_RE)) {
     const rawSpan = m[0];
     const start = m.index ?? 0;
     const end = start + rawSpan.length;
-    if (existingSpans.some((s) => start < s.end && s.start < end)) continue;
+    if (isFound(start, end)) continue;
     // Reject double-negative accounting parenthesized forms like "(-$5.00)"
     if (isEnclosedInAccountingParens(cleanText, start, end)) {
       out.push({ start, end, minor: null, isForeign: false, isMalformed: true });
@@ -921,11 +1040,12 @@ function scanSignedNegativeCurrencyTokens(
  */
 export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD'): boolean {
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
-  const cleanText = stripInvisibleFormatChars(text);
-  const tokens = scanMonetaryTokens(cleanText, code);
-  if (tokens.some((tok) => tok.isForeign)) return true;
-  const negTokens = scanSignedNegativeCurrencyTokens(cleanText, code, tokens);
-  return negTokens.some((tok) => tok.isForeign);
+  return linesWithDigits(text).some((line) => {
+    if (!mayHaveMarker(line, code)) return false;
+    const tokens = scanMonetaryTokens(line, code);
+    return tokens.some((tok) => tok.isForeign)
+      || scanSignedNegativeCurrencyTokens(line, code, tokens).some((tok) => tok.isForeign);
+  });
 }
 
 /**
@@ -933,21 +1053,23 @@ export function hasForeignCurrencyAmount(text: string, expectedCurrency = 'USD')
  * `USD -5.00`, `-€5,00`, etc.) as positive integer minor units. Never matches foreign or malformed amounts.
  */
 export function extractCurrencyDiscountMinorValues(text: string, expectedCurrency = 'USD'): MinorUnits[] {
-  const cleanText = stripInvisibleFormatChars(text);
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
   const digits = currencyMinorDigits(code);
-  const tokens = scanMonetaryTokens(cleanText, code);
   const out: MinorUnits[] = [];
-  for (const tok of tokens) {
-    if (!tok.isAccountingNegative || tok.isForeign || !tok.hasCurrencyMarker) continue;
-    if (digits === 0 && tok.fracStr.length > 0) continue;
-    if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) continue;
-    const parsed = parseMinorUnits(tok.numRaw, code);
-    if (parsed !== null && parsed > 0) out.push(parsed);
-  }
-  for (const neg of scanSignedNegativeCurrencyTokens(cleanText, code, tokens)) {
-    if (!neg.isForeign && !neg.isMalformed && neg.minor !== null && neg.minor > 0) {
-      out.push(neg.minor);
+  for (const line of linesWithDigits(text)) {
+    if (!mayHaveMarker(line, code)) continue;
+    const tokens = scanMonetaryTokens(line, code);
+    for (const tok of tokens) {
+      if (!tok.isAccountingNegative || tok.isForeign || !tok.hasCurrencyMarker) continue;
+      if (digits === 0 && tok.fracStr.length > 0) continue;
+      if (digits > 0 && tok.fracStr.length > 0 && tok.fracStr.length !== digits) continue;
+      const parsed = parseMinorUnits(tok.numRaw, code);
+      if (parsed !== null && parsed > 0) out.push(parsed);
+    }
+    for (const neg of scanSignedNegativeCurrencyTokens(line, code, tokens)) {
+      if (!neg.isForeign && !neg.isMalformed && neg.minor !== null && neg.minor > 0) {
+        out.push(neg.minor);
+      }
     }
   }
   return out;
@@ -971,11 +1093,18 @@ export function hasUnparseableMonetaryToken(
     readonly allowCurrencyMarkedDiscounts?: boolean | undefined;
   },
 ): boolean {
-  const cleanText = stripInvisibleFormatChars(text);
   const code = expectedCurrency.trim().toUpperCase() || 'USD';
+  return linesWithDigits(text).some((line) => hasUnparseableAmountIn(
+    line,
+    code,
+    options?.currencyMarkedOnly === true,
+    options?.allowCurrencyMarkedDiscounts === true,
+  ));
+}
+
+function hasUnparseableAmountIn(cleanText: string, code: string, currencyMarkedOnly: boolean, allowDiscounts: boolean): boolean {
+  if (currencyMarkedOnly && !mayHaveMarker(cleanText, code)) return false;
   const digits = currencyMinorDigits(code);
-  const currencyMarkedOnly = options?.currencyMarkedOnly === true;
-  const allowDiscounts = options?.allowCurrencyMarkedDiscounts === true;
   const validSpans: Array<{ readonly start: number; readonly end: number }> = [];
   const scannedTokens = scanMonetaryTokens(cleanText, code);
 
@@ -1058,7 +1187,7 @@ export function hasUnparseableMonetaryToken(
   if (
     !currencyMarkedOnly
     && (
-      /\d+[.,]\d/.test(remainder)
+      /\d[.,]\d/.test(remainder)
       || /\d['\u2019_]\d/.test(remainder)
       || /\d(?:[eE][+-]?\d|[kKmMbB](?![A-Za-z])|[xX][0-9a-fA-F]+)/.test(remainder)
     )
@@ -1078,7 +1207,9 @@ export function extractMonetaryMinorValues(text: string, currency = 'USD'): Mino
   const code = currency.trim().toUpperCase() || 'USD';
   const digits = currencyMinorDigits(code);
   const out: MinorUnits[] = [];
-  for (const tok of scanMonetaryTokens(text, code)) {
+  // Without a currency marker only a number with a decimal part is an amount.
+  const lines = linesWithDigits(text).filter((line) => /\d[.,]\d/.test(line) || mayHaveMarker(line, code));
+  for (const tok of lines.flatMap((line) => scanMonetaryTokens(line, code))) {
     if (tok.isForeign || tok.isAccountingNegative) continue;
     // Require matching decimal precision when currency uses decimals, or integer when zero-decimal
     if (digits === 0 && tok.fracStr.length > 0) continue;

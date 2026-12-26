@@ -512,7 +512,8 @@ export class McpUpstreamGateway {
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
-    await this.untilServerRuns(record.serverName, signal);
+    // Programs give up a server they cannot connect to soon. So a server that is busy or starts again keeps nobody from connecting.
+    if (method === 'tools/call' || method === 'resources/read') await this.untilServerRuns(record.serverName, signal);
     const entry = this.daemon.mcpClients.get(record.serverName);
     if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
 
@@ -533,10 +534,7 @@ export class McpUpstreamGateway {
       const offered = new Set(entry.toolNames
         .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
         .map((name) => readToolNameSuffix(name, record.serverName)));
-      // A program that starts up doesn't wait for the calls of others.
-      const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
-      const rawTools = listed.filter((tool) => offered.has(tool.name));
-      const safeTools = rawTools.map((t) => ({
+      const safeTools = entry.client.getOfferedTools().filter((tool) => offered.has(tool.name)).map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
         ...(t.description ? { description: t.description } : {}),

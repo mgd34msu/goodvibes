@@ -111,7 +111,7 @@ import {
   type OpenCodeServer,
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
-import { giveSessionServers, untilOffered, withoutPlace } from './session-servers.ts';
+import { StartedServers, withoutPlace } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
   listOpenCodeV2Models,
@@ -427,7 +427,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (proc) {
         await stopChildGracefully(proc, { graceMs: isForced ? FORCED_STOP_GRACE_MS : PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 });
       }
-      await inGiven?.leave();
+      // An OpenCode that still connects to servers is waited for beside this. What stays there goes at the next start.
+      if (inGiven) await doneOrAborted(inGiven.leave(), AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS));
       childExitAbort.abort();
     };
 
@@ -442,6 +443,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let generation: OpenCodeGeneration = 'v1';
     /** The conversation among the others in a server the user runs. */
     let inGiven: GivenServerConversation | undefined;
+    /** The servers in one that GoodVibes started. */
+    let inStarted: StartedServers | undefined;
     const rules = (): readonly OpenCodePermissionRule[] => inGiven?.v1Rules() ?? permPolicy.permission;
     const v2Rules = (): readonly OpenCodeV2Rule[] => inGiven?.v2Rules() ?? openCodeV2Rules(permPolicy);
     try {
@@ -511,12 +514,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
         rulesBefore,
         signal: startSignal,
       });
-      if (!given) {
-        const list = { server: starting, generation, directory: sessionOpts.cwd };
-        addingServers = giveSessionServers(list, servers, startSignal).then(async (names) => {
-          await untilOffered(list, names, startSignal);
-          return names;
-        });
+      if (!given && servers.length > 0) {
+        inStarted = new StartedServers({ server, generation, directory: sessionOpts.cwd }, servers);
+        addingServers = inStarted.give(startSignal);
         // A start that fails before it is waited for says why itself.
         addingServers.catch(() => {});
       }
@@ -614,9 +614,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw tail && !message.includes(tail) ? new Error(`${message}: ${tail}`, { cause: err }) : err;
     }
 
+    /** Goes on when the message that waits for it is stopped, and the next one waits for the same. */
+    let givingServers: Promise<void> | undefined;
     /** Before each message: OpenCode has the servers, or the conversation says once why it does not. */
     const readyServers = async (callbacks: DriverTurnCallbacks): Promise<void> => {
-      await inGiven?.ensure();
+      givingServers ??= (inGiven ?? inStarted)?.ensure().finally(() => { givingServers = undefined; });
+      await givingServers;
       const problem = inGiven?.problem;
       const { sessionId } = sessionOpts;
       if (problem === undefined) {
@@ -1499,7 +1502,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
           remoteSessionId = copyId;
           encodedRemoteSessionId = encodedCopyId;
         },
-        ...(inGiven ? { beforeTurn: readyServers } : {}),
+        beforeTurn: readyServers,
+        onStop: () => { inGiven?.stopCalls(); },
         systemAppend: appendSystem,
         handoffPrefix,
         startedAnew,
@@ -2193,7 +2197,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return {
       ...session,
       sendTurn: async (prompt, callbacks, signal) => {
-        if (inGiven) await doneOrAborted(readyServers(callbacks), signal);
+        if (inGiven || inStarted) await doneOrAborted(readyServers(callbacks), AbortSignal.any([signal, sessionAbort.signal]));
         await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
         if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
         // The message waits until OpenCode has done what it began by itself, and shows that first.

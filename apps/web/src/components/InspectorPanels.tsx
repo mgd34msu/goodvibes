@@ -45,7 +45,7 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import type { WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
@@ -217,6 +217,8 @@ export function InspectorPanels(props: {
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
+  const [isLooking, setIsLooking] = useState(true);
+  const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
@@ -441,6 +443,21 @@ export function InspectorPanels(props: {
       gitReqGenRef.current += 1;
     };
   }, [activeTab, activeCwd, state.connection, client]);
+
+  /** Looks for dev servers. Those found come with the state. */
+  const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
+    const isLast = ++lookRef.current;
+    setIsLooking(true);
+    try {
+      await from.call('preview.scan', {});
+    } finally {
+      if (isLast === lookRef.current) setIsLooking(false);
+    }
+  }, []);
+  useEffect(() => {
+    // Opening the page doesn't ask for a passkey. "Look Again" does, and says why nothing was found.
+    if (activeTab === 'preview' && state.connection === 'connected') void lookForServers(unwrapStepUpRawClient(client)).catch(() => {});
+  }, [activeTab, client, lookForServers, state.connection]);
 
   const pluginPanels = usePluginPanels({
     client,
@@ -1624,19 +1641,20 @@ export function InspectorPanels(props: {
                   onClick={() => {
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    void reqClient.call('preview.scan', {}).catch((e) => {
+                    void lookForServers(reqClient).catch((e: unknown) => {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
                     });
                   }}
                 >
-                  Scan Ports
+                  Look Again
                 </button>
               </div>
             </div>
 
             {safePreviews.length === 0 ? (
               <div className="gv-card gv-muted">
-                No local dev servers detected yet. Start Vite/Next/Bun dev server and click Scan Ports.
+                {state.connection !== 'connected' ? 'Not connected. Dev servers are shown as soon as the connection is there.'
+                  : isLooking ? 'Looking for dev servers…' : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
               </div>
             ) : (
               <>

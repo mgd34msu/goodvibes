@@ -10,8 +10,8 @@ import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
 import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
-import { microphoneProblem } from './microphone-problem.ts';
-import { SentRecording, callUntilAnswered, recordInto, untilConnected } from './recording.ts';
+import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { SentRecording, callUntilAnswered, canRecord, recordInto, untilConnected } from './recording.ts';
 
 export interface DictationTask {
   readonly client: GoodVibesClient | null;
@@ -351,7 +351,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
   try {
     if (isStopped(task)) stop();
     else task.stop.addEventListener('abort', stop, { once: true });
-    const why = await recordInto(sent, stream, stopper.signal, untilQuiet);
+    const why = await recordInto(sent, { stream, stop: stopper.signal, onBegun: task.onStart, untilQuiet });
     task.onEnd();
     const reason = problem ?? why;
     if (!isStopped(task)) sayWhy(task, reason);
@@ -372,14 +372,14 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
 
 const withRecorder: Way = async (task) => {
   const { client } = task;
-  if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
+  if (!canRecord() || !navigator.mediaDevices?.getUserMedia || !client) {
     task.onEnd();
     task.onNotice(task.refused ?? 'This browser can\'t record what you say', 'error');
     return true;
   }
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia(ONE_CHANNEL);
   } catch (err) {
     // The service may find one, or knows why it doesn't
     if (task.isServiceAway && err instanceof Error && err.name === 'NotFoundError') {
@@ -399,9 +399,13 @@ const withRecorder: Way = async (task) => {
     for (const track of stream.getTracks()) track.stop();
     return true;
   }
-  task.onStart();
-  task.onRecording();
-  await dictateFrom(stream, client, task);
+  await dictateFrom(stream, client, {
+    ...task,
+    onStart: () => {
+      task.onStart();
+      task.onRecording();
+    },
+  });
   return true;
 };
 

@@ -1,5 +1,5 @@
 import { errMsg } from '../rpc-helpers.ts';
-import { microphoneProblem } from './microphone-problem.ts';
+import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
@@ -384,7 +384,7 @@ export class WakeWordController {
 
   private async openMicrophone(): Promise<MediaStream> {
     try {
-      return await (this.options.getUserMedia ?? ((constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints)))({ audio: true });
+      return await (this.options.getUserMedia ?? ((constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints)))(ONE_CHANNEL);
     } catch (err) {
       throw new Error(microphoneProblem(err), { cause: err });
     }

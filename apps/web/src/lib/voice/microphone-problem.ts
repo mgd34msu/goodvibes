@@ -1,6 +1,9 @@
 import { NO_MICROPHONE, NO_RECORDER } from '@goodvibes/contracts/recorder-failure';
 import { errMsg } from '../rpc-helpers.ts';
 
+/** What a browser is asked for. Some speech services only listen to one channel, and some microphones have two. */
+export const ONE_CHANNEL: MediaStreamConstraints = { audio: { channelCount: 1 } };
+
 /**
  * Why a browser doesn't give the microphone. Each has other words for it, under the same names.
  * @param refused why the service or the desktop app had no sound of it before. They see more than a browser that finds none.

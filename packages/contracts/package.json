@@ -107,6 +107,10 @@
     "./version": {
       "types": "./src/version.ts",
       "default": "./src/version.ts"
+    },
+    "./wav": {
+      "types": "./src/wav.ts",
+      "default": "./src/wav.ts"
     }
   },
   "dependencies": {

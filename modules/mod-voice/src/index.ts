@@ -29,6 +29,7 @@ import { assertDone, PIPER, readSound, readTranscript, WHISPER, type SpokenSound
 import {
   SAFE_VOICE_AUDIO_MIME_RE,
   audioFilenameForMimeType,
+  isMp4,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
   synthesizeGemini,
@@ -785,6 +786,8 @@ export class VoiceService {
     if (!provider) {
       if (await this.lookupAsync('GOODVIBES_WHISPER_URL')) provider = 'local-whisper';
       else if (await this.lookupAsync('DEEPGRAM_API_KEY')) provider = 'deepgram';
+      // The next two can't read it
+      else if (isMp4(input.mimeType) && await this.lookupAsync('OPENAI_API_KEY')) provider = 'openai';
       else if ((await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) || (await this.lookupAsync('GOOGLE_API_KEY'))) provider = 'google';
       else if ((await this.lookupAsync('AZURE_SPEECH_KEY')) && (await this.lookupAsync('AZURE_SPEECH_REGION'))) provider = 'azure';
       else if (await this.lookupAsync('OPENAI_API_KEY')) provider = 'openai';

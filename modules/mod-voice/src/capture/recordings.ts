@@ -16,15 +16,14 @@ import {
   type KeptRecording,
   type RecordingPiece,
 } from '@goodvibes/contracts';
+import { PCM, wavHeader } from '@goodvibes/contracts/wav';
 import { removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import { audioFilenameForMimeType } from '../providers/cloud-providers.ts';
-import { CAPTURE_SAMPLE_RATE, wavHeader } from './noise-suppression.ts';
+import { CAPTURE_SAMPLE_RATE } from './noise-suppression.ts';
 
 /** Quieter than this is no speech. */
 export const SILENCE_RMS = 120;
-/** Sound as the recorders give it, without a header. */
-const PCM = 'audio/pcm';
 const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 /**
  * Whoever began a recording shows with each piece or question that it is still there. After so long without a sign its

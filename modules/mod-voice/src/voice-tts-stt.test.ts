@@ -1172,4 +1172,38 @@ process.stdout.write(Buffer.alloc(640));
       await svc.dispose();
     }
   });
+
+  test('gives Azure the sound of a browser in an Ogg file, and says which services read MP4', async () => {
+    const sent: { readonly type: string | null; readonly body: Buffer }[] = [];
+    const svc = new VoiceService(async (_input, init) => {
+      sent.push({ type: new Headers(init?.headers).get('content-type'), body: Buffer.from(await new Response(init?.body).arrayBuffer()) });
+      return Response.json({ RecognitionStatus: 'Success', DisplayText: 'Hello.' });
+    }, { AZURE_SPEECH_KEY: ['az', 'voice', 'ogg', 'test'].join('-'), AZURE_SPEECH_REGION: 'westeurope' });
+
+    const element = (id: string, ...content: readonly Uint8Array[]): Buffer => {
+      const body = Buffer.concat(content);
+      return Buffer.concat([Buffer.from(id, 'hex'), Buffer.from([0x40 | (body.length >> 8), body.length & 0xff]), body]);
+    };
+    const packets = ['one', 'two', 'three'].map((text) => Buffer.from(`\x78${text}`, 'latin1'));
+    // As a browser records: how long it gets is not known at its beginning
+    const webm = Buffer.concat([
+      element('1a45dfa3'),
+      Buffer.from('1853806701ffffffffffffff', 'hex'),
+      element('1654ae6b', element('ae', element('d7', Buffer.of(1)), element('86', Buffer.from('A_OPUS')))),
+      Buffer.from('1f43b67501ffffffffffffff', 'hex'),
+      ...packets.map((packet, i) => element('a3', Buffer.of(0x81, 0, i * 20, 0x80), packet)),
+    ]);
+    try {
+      expect(await svc.transcribe({ audioBase64: webm.toString('base64'), mimeType: 'audio/webm;codecs=opus' })).toEqual({ text: 'Hello.' });
+      expect(sent[0]!.type).toBe('audio/ogg; codecs=opus');
+      expect(sent[0]!.body.toString('latin1', 0, 4)).toBe('OggS');
+      expect(sent[0]!.body.toString('latin1', 28, 36)).toBe('OpusHead');
+      expect(sent[0]!.body.subarray(-Buffer.concat(packets).length)).toEqual(Buffer.concat(packets));
+
+      await expect(svc.transcribe({ audioBase64: webm.toString('base64'), mimeType: 'audio/mp4' })).rejects.toThrow('Azure Speech can\'t read MP4 recordings. OpenAI and Deepgram can');
+      expect(sent).toHaveLength(1);
+    } finally {
+      await svc.dispose();
+    }
+  });
 });

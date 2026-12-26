@@ -45,6 +45,11 @@ const MAX_SESSION_JSON_BYTES = 1024 * 1024;
 const MAX_REASON_CHARS = 300;
 /** How often a card comes back when OpenCode did not take the answer given on it. */
 const MAX_CARD_REPEATS = 5;
+/** How long until an answer is sent again when OpenCode could not be reached. */
+const REPLY_AGAIN_MS = 1_000;
+/** A long conversation over a slow line takes less. */
+const ANSWER_LIMIT_MS = 60_000;
+const FIRST_OPENING_LIMIT_MS = 5_000;
 const MAX_SEEN_PART_TEXT_ENTRIES = 128;
 const MAX_SEEN_PART_PREFIX_BYTES = 64 * 1024;
 
@@ -115,6 +120,27 @@ export function openCodeTurnFailure(detail: string): Error {
 
 export function pause(ms: number): Promise<void> {
   return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
+}
+
+/**
+ * For a request that is made again when it is given up. A connection can hang because the network it was
+ * opened over is gone; a new one then gets through.
+ */
+export function withAnswerLimit(signal: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(ANSWER_LIMIT_MS)]);
+}
+
+/**
+ * For opening a stream of events again: a server that is just starting can take a request and never answer
+ * it. Each further try has longer, so that a slow server gets through as well.
+ */
+export function withOpeningLimit(signal: AbortSignal, failedBefore: number): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(Math.min(ANSWER_LIMIT_MS, FIRST_OPENING_LIMIT_MS * 2 ** failedBefore))]);
+}
+
+/** How long to wait before a stream of events is opened again, the first time and each further time. */
+export function reopenDelayMs(attempt: number): number {
+  return Math.min(1_000, 50 * 2 ** (attempt - 1));
 }
 
 export function encodeSafePathSegment(raw: string, label: string): string {
@@ -399,29 +425,36 @@ async function isJson(response: Response): Promise<boolean> {
 // Answers to OpenCode's requests
 // ---------------------------------------------------------------------------
 
-/** Sends an answer; what comes back is why OpenCode did not take it. A request it no longer has is settled. */
+/**
+ * Sends an answer; what comes back is why OpenCode did not take it. A request it no longer has is settled.
+ * While OpenCode cannot be reached the answer is sent again, until `isOver`.
+ */
 export async function sendOpenCodeReply(
   fetchImpl: OpenCodeControlFetchLike,
   url: string,
   method: string,
   headers: Readonly<Record<string, string>>,
-  body?: unknown,
+  body: unknown,
+  isOver: () => boolean,
 ): Promise<string | undefined> {
-  try {
-    const response = await fetchImpl(url, {
-      method,
-      redirect: 'error',
-      headers,
-      signal: AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    if (response.ok || response.status === 404 || response.status === 409) {
-      await discardBody(response);
-      return undefined;
+  for (;;) {
+    try {
+      const response = await fetchImpl(url, {
+        method,
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      if (response.ok || response.status === 404 || response.status === 409) {
+        await discardBody(response);
+        return undefined;
+      }
+      return await refusalOf(response);
+    } catch (err) {
+      if (isOver()) return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
     }
-    return await refusalOf(response);
-  } catch (err) {
-    return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
+    await pause(REPLY_AGAIN_MS);
   }
 }
 
@@ -642,6 +675,15 @@ export interface OpenCodeSseStreamState {
   sawExplicitDelta: boolean;
   readonly seenPartText: Map<string, string>;
   readonly seenPartLen?: Map<string, number> | undefined;
+  /** Set once the stream was not open for a while. */
+  gap?: OpenCodeGap;
+}
+
+/** The texts and thoughts, by their parts, for which there is no doubt how much of them has been told since a gap. */
+export interface OpenCodeGap {
+  /** Those that began on the stream that is open now. */
+  readonly begun: Set<string>;
+  readonly finished: Set<string>;
 }
 
 /**

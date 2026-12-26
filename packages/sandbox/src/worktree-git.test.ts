@@ -64,6 +64,33 @@ test('Git works in a subfolder of a repository, whose other files can not be cha
   }
 });
 
+test('a command commits and stashes around a closed file that Git tracks, and the Git of the person still sees what they changed in it', async () => {
+  if (detectBubblewrapPath() === null) return;
+  const before = process.env['KUBECONFIG'];
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'gv-closed-')));
+  const git = (...args: string[]): string => Bun.spawnSync(['git', ...args], { cwd: project }).stdout.toString();
+  try {
+    process.env['KUBECONFIG'] = join(project, 'kube.yaml');
+    git('init', '-q');
+    git('config', 'user.name', 'x');
+    git('config', 'user.email', 'x@example.invalid');
+    for (const name of ['kube.yaml', 'a']) writeFileSync(join(project, name), 'one\n');
+    git('add', '.');
+    git('commit', '-qm', 'one');
+    for (const name of ['kube.yaml', 'a']) writeFileSync(join(project, name), 'changed by the person\n');
+
+    const ran = await runContained(['sh', '-c', 'git commit -qam two && echo 3 > a && git stash -q && git status --short && cat a'], { cwd: project, useBubblewrap: true });
+    expect(ran.stdout).toBe('changed by the person\n');
+    expect(git('log', '--format=%s', '--name-only', 'HEAD^..HEAD')).toBe('two\n\na\n');
+    expect(git('status', '--short')).toBe(' M kube.yaml\n');
+    expect(readFileSync(join(project, 'kube.yaml'), 'utf8')).toBe('changed by the person\n');
+  } finally {
+    if (before === undefined) delete process.env['KUBECONFIG'];
+    else process.env['KUBECONFIG'] = before;
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
 test('Git works in a worktree without a way to the hooks and settings of the project or to another project', async () => {
   if (detectBubblewrapPath() === null) return;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-worktree-')));

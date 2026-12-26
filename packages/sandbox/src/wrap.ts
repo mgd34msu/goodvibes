@@ -14,6 +14,7 @@ import {
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
+import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
@@ -69,6 +70,8 @@ import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, 
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
 /** Where a command sees the folder of `gitIdentityFolder`. */
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
+/** The same for the folder of `gitForClosedFiles`. */
+const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -376,6 +379,9 @@ export function wrapContainedCommand(
       ? linksInOwnHome(ownHome, realHome, [realCwd, ...programPlacesOn(process.env['PATH'] ?? '').map(({ at }) => at)]
           .filter((path) => !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path))))
       : [];
+    const closedFiles = options.noOtherPrograms || options.ownFolderOnly || forGit
+      ? new Map<string, readonly string[]>()
+      : closedAmongFiles(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null);
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
@@ -1262,6 +1268,7 @@ export function wrapContainedCommand(
       const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
         realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
       );
+      const closedGit = gitForClosedFiles(realHome, closedFiles, 'real');
       const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
@@ -1270,6 +1277,7 @@ export function wrapContainedCommand(
       ));
       const settingsMounts: readonly Mount[] = [
         ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
+        ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1359,7 +1367,9 @@ export function wrapContainedCommand(
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canWatch ? later : undefined);
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
-      const command = [...before, ...effectiveArgv];
+      const command = closedGit
+        ? [...withFirst(CLOSED_GIT_AT), ...before, ...withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT })]
+        : [...before, ...effectiveArgv];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
 
       return applyPostWrapResourceLimits(
@@ -1439,11 +1449,17 @@ export function wrapContainedCommand(
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })), gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings);
-    const firstGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
+    const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
+    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own');
+    const firstGit = closedGit === null
+      ? otherGit
+      : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
     const gitCommand = firstGit && forGit ? { ...firstGit, env: { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } } : firstGit;
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
-    const command = ownGit ? withNamedGits(named, ownGit) : named;
+    const namedGit = closedGit ?? ownGit?.folder;
+    const command = namedGit === undefined ? named : withNamedGits(named, { folder: namedGit });
+    const start = closedGit ? [...withFirst(closedGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1503,7 +1519,7 @@ export function wrapContainedCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
-            ...before,
+            ...start,
             ...command,
           ],
           ...release,
@@ -1545,7 +1561,7 @@ export function wrapContainedCommand(
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,
-        before,
+        before: start,
         isSessionTmp,
         readOnlyCwd: options.readOnlyCwd,
         homeDir: rawHome,

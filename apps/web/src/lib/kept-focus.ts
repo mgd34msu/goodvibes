@@ -1,12 +1,16 @@
 /**
  * The keyboard keeps its place. When the control that has the focus goes away, the browser leaves the focus on the page
- * itself, where no key does anything. Here it goes to what stands there now: in a dialog to something in that dialog, from
- * a notice back to the field it came from, and otherwise to the message box.
+ * itself, where no key does anything. Here it goes to what stands there now: in a list to the next card, in a dialog to
+ * something in that dialog, from a notice back to the field it came from, and otherwise to the message box. Never to a
+ * button: a key pressed twice would allow, buy or delete what nobody has looked at. The first button is one Tab away.
  */
 import { canTakeFocus, enterOpenDialog, FOCUSABLE_SELECTOR, NOTICES_ID, openDialog } from './modal-portal.ts';
 import { messageField } from './notice-place.ts';
+import { hasEndedTyping, noteNewPlace } from './one-press.ts';
 
 const FIELD = 'input:not([type="checkbox"], [type="radio"], [type="button"]), textarea, select, [contenteditable="true"]';
+/** Controls that show something and decide nothing. */
+const SHOWS = 'a[href], summary, [role="tab"], .gv-nav-item';
 
 let focused: HTMLElement | null = null;
 let isInNotices = false;
@@ -17,38 +21,50 @@ let isMoving = false;
 
 const isField = (el: Element | null): boolean => el?.matches(FIELD) === true;
 const isDisabled = (el: HTMLElement): boolean => el.matches(':disabled');
-const isAtOrAfter = (el: Node, mark: Node): boolean =>
-  mark === el || (mark.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+
+/** Whether somebody may still be typing into the field that has gone away. The rest must not land in another one. */
+const isTyping = (): boolean => focused !== null && isField(focused) && !isDisabled(focused) && !hasEndedTyping();
 
 function moveTo(el: HTMLElement | null | undefined): boolean {
   if (!el || !canTakeFocus(el)) return false;
-  // A field would open the keyboard of a phone, which nobody asked for who only pressed a control.
-  if (isField(el) && !isField(focused) && !isInNotices && window.matchMedia('(pointer: coarse)').matches) return false;
+  if (isField(el)) {
+    if (isTyping()) return false;
+    // It would open the keyboard of a phone, which nobody asked for who only pressed a control.
+    if (!isField(focused) && !isInNotices && window.matchMedia('(pointer: coarse)').matches) return false;
+  }
   el.focus();
   return document.activeElement === el;
 }
 
-/** The next control after the place, or the one before it, in the smallest part of the page that has any. */
+function moveToPart(el: Element | null | undefined): boolean {
+  if (!(el instanceof HTMLElement) || !canTakeFocus(el)) return false;
+  const field = messageField();
+  if (field && el.contains(field) && moveTo(field)) return true;
+  if (el.matches(FIELD) || el.matches(SHOWS)) return moveTo(el);
+  if (el.matches(FOCUSABLE_SELECTOR) || !(el.textContent?.trim() || el.querySelector(FOCUSABLE_SELECTOR))) return false;
+  if (!el.hasAttribute('tabindex')) {
+    el.tabIndex = -1;
+    el.addEventListener('blur', () => el.removeAttribute('tabindex'), { once: true });
+  }
+  el.focus({ preventScroll: true });
+  return document.activeElement === el;
+}
+
+/** What comes after the place, or before it, or else the smallest part of the page around it that still holds something. */
 function moveToNeighbour(within: Element): boolean {
   if (!place) return false;
   let mark = place.next;
-  for (let box: Element | null = place.parent; box && within.contains(box); mark = box, box = box.parentElement) {
-    const from = mark?.isConnected ? mark : null;
-    const all = [...box.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)];
-    const after = from ? all.filter((el) => isAtOrAfter(el, from)) : [];
-    const before = all.slice(0, all.length - after.length).reverse();
-    if (after.some(moveTo) || before.some(moveTo)) return true;
+  for (let box: Element | null = place.parent; box && box !== within && within.contains(box); mark = box.nextSibling, box = box.parentElement) {
+    while (mark && !(mark instanceof Element)) mark = mark.nextSibling;
+    if (!mark && moveToPart(box.lastElementChild)) return true;
+    // What came next can have gone too.
+    if (mark?.parentElement === box && (moveToPart(mark) || moveToPart(mark.previousElementSibling))) return true;
+    if (moveToPart(box)) return true;
   }
   return false;
 }
 
-function move(): void {
-  isMoving = false;
-  if (!focused || (document.activeElement && document.activeElement !== document.body)) return;
-  if (focused.isConnected) {
-    moveTo(focused);
-    return;
-  }
+function moveFrom(): void {
   if (isInNotices) {
     if (beforeNotices instanceof HTMLElement && isField(beforeNotices) && moveTo(beforeNotices)) return;
   } else {
@@ -58,6 +74,17 @@ function move(): void {
   }
   if (openDialog()) enterOpenDialog();
   else moveTo(messageField());
+}
+
+function move(): void {
+  isMoving = false;
+  if (!focused || (document.activeElement && document.activeElement !== document.body)) return;
+  if (focused.isConnected) {
+    moveTo(focused);
+    return;
+  }
+  moveFrom();
+  noteNewPlace();
 }
 
 /** Whatever puts the focus somewhere by itself, such as a dialog that opens or closes, comes first. */

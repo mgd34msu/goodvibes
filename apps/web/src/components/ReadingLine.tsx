@@ -1,4 +1,6 @@
 /** Says how it stands with what is read here: that it is on its way, why it isn't there, or that it waits for a press. */
+import { NotReachedError, whyNotLoaded } from '@goodvibes/client-runtime';
+import { useIsServiceAway } from '../lib/lazy-part.ts';
 import type { Reading } from '../lib/readings.ts';
 import { WARNING } from './FormField.tsx';
 
@@ -28,7 +30,12 @@ export function ReadingLine({ reading, what, onLoad }: {
   /** Loads it with the passkey. */
   readonly onLoad?: (() => void) | undefined;
 }) {
-  if (reading === undefined) return <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
+  const isAway = useIsServiceAway();
+  if (reading === undefined) {
+    return isAway
+      ? <div role="alert" style={WARNING}>{what} could not be loaded: {whyNotLoaded(new NotReachedError())}</div>
+      : <div className="gv-muted" role="status" style={LINE}>Loading…</div>;
+  }
   if (reading.problem !== undefined) return <div role="alert" style={WARNING}>{what} could not be loaded: {reading.problem}</div>;
   if (!reading.waits) return null;
   return (

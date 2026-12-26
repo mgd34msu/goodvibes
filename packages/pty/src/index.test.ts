@@ -47,10 +47,10 @@ describe('pty', () => {
       writeFileSync(untrustedSh, '#!/bin/sh\necho hi\n', 'utf8');
       chmodSync(untrustedSh, 0o755);
 
-      expect(() => mgr.create({ cwd: fakeDir, shell: '/usr/bin/python3' })).toThrow(/Unsupported PTY shell/i);
-      expect(() => mgr.create({ cwd: fakeDir, shell: './sh' })).toThrow(/Relative PTY shell path/i);
-      expect(() => mgr.create({ cwd: fakeDir, shell: '/tmp/nonexistent-dir-999/sh' })).toThrow(/PTY shell not found/i);
-      expect(() => mgr.create({ cwd: fakeDir, shell: untrustedSh })).toThrow(/untrusted PTY shell/i);
+      expect(() => mgr.create({ cwd: fakeDir, shell: '/usr/bin/python3' })).toThrow('opened with "python3"');
+      expect(() => mgr.create({ cwd: fakeDir, shell: './sh' })).toThrow('whole path');
+      expect(() => mgr.create({ cwd: fakeDir, shell: '/tmp/nonexistent-dir-999/sh' })).toThrow('no shell');
+      expect(() => mgr.create({ cwd: fakeDir, shell: untrustedSh })).toThrow('/etc/shells');
       expect(() => mgr.create({ cwd: '/', shell: '/bin/sh' })).toThrow(/system root/i);
       expect(() => mgr.create({ cwd: '/etc', shell: '/bin/sh' })).toThrow(/system root/i);
       expect(() => mgr.create({ cwd: '/etc/ssl', shell: '/bin/sh' })).toThrow(/system root/i);
@@ -110,13 +110,14 @@ describe('pty', () => {
       expect(snap.buffer).toContain('FINAL_PIPE_LINE');
       expect(snap.totalChars).toBeGreaterThan(0);
 
-      // Enforce 16 active session cap
-      const opened: string[] = [];
+      // Somebody with fewer rights can't use up the computer's terminals. The user can have as many as there are.
+      const own = { cwd, shell: '/bin/sh', forcePipe: true };
+      const withFewerRights = { principalId: 'device:1', allowedWorkspaceRoots: [cwd] };
       try {
-        for (let i = 0; i < 16; i += 1) {
-          opened.push(mgr.create({ cwd, shell: '/bin/sh', forcePipe: true }).ptyId);
-        }
-        expect(() => mgr.create({ cwd, shell: '/bin/sh', forcePipe: true })).toThrow(/Maximum active PTY sessions \(16\)/i);
+        for (let i = 0; i < 4; i += 1) mgr.create(own, withFewerRights);
+        expect(() => mgr.create(own, withFewerRights)).toThrow('4 terminals');
+        for (let i = 0; i < 20; i += 1) mgr.create(own);
+        expect(mgr.list().length).toBe(24);
       } finally {
         await mgr.killAll();
       }

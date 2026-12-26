@@ -16,7 +16,7 @@ export const BUILTIN_SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
   { command: '/diff', description: 'Open Diff & Git inspector' },
   { command: '/git', description: 'Open Git & Diff multibuffer' },
-  { command: '/terminal', description: 'Open Integrated Terminal (PTY)' },
+  { command: '/terminal', description: 'Open Terminal' },
   { command: '/preview', description: 'Open Live Preview panel' },
   { command: '/fleet', description: 'Open Agent Fleet cockpit' },
   { command: '/plugins', description: 'Open Plugin Panels inspector' },

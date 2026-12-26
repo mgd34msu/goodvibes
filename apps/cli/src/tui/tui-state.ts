@@ -78,6 +78,7 @@ import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type { McpForm } from './mcp-form.ts';
+import { JUST_SHOWN_MS, OnePress } from './one-press.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -638,6 +639,7 @@ export interface TuiSessionState {
   readonly decoder: TerminalInputDecoder;
   readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly approvalPasteGuard: ReturnType<typeof createPasteBurstGuard>;
+  readonly onePress: OnePress;
   readonly syntaxHighlighter: SyntaxHighlighter;
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
@@ -729,6 +731,10 @@ export interface TuiSessionState {
     readonly armedAt: number;
     readonly expiresAt: number;
   } | null;
+  /** The question that a typed line answers now, since when it can be read, and whether something else was being written when it came up. */
+  asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
+  /** The window that was drawn last, or its title. */
+  shownWindow: ActiveWorkspaceModal | string | null;
   readonly pendingPluginPrompts: ParsedPluginPromptEvent[];
   /** Answers typed so far to a card with several questions. */
   readonly questionProgress: QuestionProgress;
@@ -978,6 +984,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     decoder,
     pasteGuard,
     approvalPasteGuard,
+    onePress: new OnePress(),
     syntaxHighlighter,
     selection,
     kbSelCursor: null,
@@ -1040,6 +1047,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownApprovalId: undefined,
     shownApprovalAt: 0,
     pendingApprovalScopeConfirm: null,
+    asked: undefined,
+    shownWindow: null,
     pendingPluginPrompts: [],
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
@@ -1089,6 +1098,33 @@ export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined
 /** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
 export function isAnswering(s: TuiSessionState): boolean {
   return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
+}
+
+/** To be called when another window may have come up. */
+export function noteWindow(s: TuiSessionState): void {
+  const shown = s.activeWorkspaceModal ?? s.modal?.title ?? (s.search.active ? 'search' : null);
+  if (shown === s.shownWindow) return;
+  s.shownWindow = shown;
+  s.onePress.enter();
+}
+
+/** To be called when a question may have come up or gone. */
+export function noteAsked(s: TuiSessionState): void {
+  const isCovered = s.modal !== null || s.activeWorkspaceModal !== null || s.search.active;
+  const id = s.pendingPluginPrompts[0]?.promptId ?? openQuestionCard(s)?.id;
+  if (id !== s.asked?.id) s.asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: !s.composer.isEmpty() };
+  if (!s.asked) return;
+  if (isCovered) s.asked.at = Infinity;
+  else if (s.asked.at === Infinity) s.asked.at = Date.now();
+  if (s.composer.isEmpty()) s.asked.wasWriting = false;
+}
+
+/** Enter was not meant for the question: it has only just come up, or the text was begun before it did. Asked once, it is an answer then. */
+export function isMeantForAnother(s: TuiSessionState): boolean {
+  noteAsked(s);
+  if (!s.asked || !(s.asked.wasWriting || (s.composer.isEmpty() && Date.now() - s.asked.at < JUST_SHOWN_MS))) return false;
+  s.asked.wasWriting = false;
+  return true;
 }
 
 /** The large files that go before the message just sent in the session on screen. */

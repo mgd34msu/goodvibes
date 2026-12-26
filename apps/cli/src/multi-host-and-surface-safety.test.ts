@@ -683,7 +683,7 @@ describe('TUI Approval Safety, Modals, Composer, Palette & Cell-Grid Hardening (
       ctrl!.feedInput('\r'); // first Enter only arms confirmation
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'compaction.restore')).toBe(false);
-      ctrl!.feedInput('\r'); // second Enter executes restore
+      ctrl!.feedInput('\x1b[20~\r'); // second Enter executes restore; F9 in between makes it a press of its own
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'compaction.restore')).toBe(true);
 

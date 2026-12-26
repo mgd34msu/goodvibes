@@ -1,6 +1,6 @@
 /** Looks through the memories for repeated, contradicting and old ones, asks what is to become of them, and shows what was done. */
 import { useState } from 'react';
-import { Check, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { Check, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { countOf, isRead, useListReading, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -51,9 +51,11 @@ interface ConsolidationPage {
   readonly pendingTotal?: number;
 }
 
-export function ConsolidationReceipts({ client, isConnected, onChanged, onNotify }: {
+export function ConsolidationReceipts({ client, isConnected, changes, onChanged, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
+  /** Another number whenever the memories changed. */
+  readonly changes?: number | undefined;
   readonly onChanged: () => void;
   readonly onNotify: Notify;
 }) {
@@ -65,11 +67,11 @@ export function ConsolidationReceipts({ client, isConnected, onChanged, onNotify
     setDecidingId(undefined);
     setToDelete(undefined);
   });
-  const { list: receipts, ...past } = useListReading<ConsolidationReceipt>(client, isConnected, undefined, async (call, { limit, offset }) => {
+  const { list: receipts, ...past } = useListReading<ConsolidationReceipt>(client, isConnected, changes, async (call, { limit, offset }) => {
     const { receipts: items = [], total } = await call('memory.consolidation.receipts', { limit, offset, pendingLimit: 0 }) as ConsolidationPage;
     return { items, total: total ?? items.length };
   });
-  const { list: proposals, ...open } = useListReading<ConsolidationProposal>(client, isConnected, undefined, async (call, { limit, offset }) => {
+  const { list: proposals, ...open } = useListReading<ConsolidationProposal>(client, isConnected, changes, async (call, { limit, offset }) => {
     const { pendingProposals: items = [], pendingTotal } = await call('memory.consolidation.receipts', { limit: 1, pendingLimit: limit, pendingOffset: offset }) as ConsolidationPage;
     return { items, total: pendingTotal ?? items.length };
   });
@@ -113,14 +115,9 @@ export function ConsolidationReceipts({ client, isConnected, onChanged, onNotify
     <div className="gv-card">
       <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
         <strong><Sparkles size={14} /> Memory Consolidation{countOf(receipts.total)}</strong>
-        <div className="gv-row-wrap">
-          <button type="button" className="gv-btn" onClick={() => void load()}>
-            <RefreshCw size={12} /> Refresh
-          </button>
-          <button type="button" className="gv-btn gv-btn-accent" disabled={isScanning} onClick={() => void scan()}>
-            {isScanning ? 'Looking…' : 'Run Consolidation'}
-          </button>
-        </div>
+        <button type="button" className="gv-btn gv-btn-accent" disabled={isScanning} onClick={() => void scan()}>
+          {isScanning ? 'Looking…' : 'Run Consolidation'}
+        </button>
       </div>
 
       {proposals.total > 0 && (

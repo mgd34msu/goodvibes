@@ -2,7 +2,7 @@ import { closeSync, fdatasync, fstatSync, openSync, readFileSync, realpathSync, 
 import { dirname } from 'node:path';
 import { writeFileAtomic } from './fs-safety.ts';
 import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
-import { folderListeners, isFromBefore, writerOf } from './unfinished-files.ts';
+import { folderListeners, writerOf } from './unfinished-files.ts';
 
 const lineOf = (pid: number, folder: string): string => `\n${JSON.stringify([pid, folder])}`;
 
@@ -37,7 +37,8 @@ function isLeft(folder: HeldFolder, name: string, writers: ReadonlySet<number>):
   if (pid !== process.pid) return true;
   const fd = folder.open(name, TO_READ);
   try {
-    return isFromBefore(fstatSync(fd));
+    // Another one had this number before.
+    return fstatSync(fd).ctimeMs < performance.timeOrigin;
   } finally {
     closeSync(fd);
   }

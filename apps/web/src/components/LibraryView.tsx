@@ -1,11 +1,13 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { usePagedList, useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
+import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 import {
@@ -97,6 +99,15 @@ export function LibraryView(props: {
   const [knowledgeNonce, setKnowledgeNonce] = useState(0);
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
+  /** The entry open in the place of the list, after those it was reached through. */
+  const [openedEntries, setOpenedEntries] = useState<readonly string[]>([]);
+  const openedEntry = openedEntries.at(-1);
+  const entriesRef = useRef<HTMLDivElement | null>(null);
+  const { columnRef, backRef, comeFrom } = useInPlaceOfList(openedEntry, (id) => buttonOfRow(entriesRef.current, id));
+  const openEntry = useStableCallback((id: string) => {
+    comeFrom(id);
+    setOpenedEntries([id]);
+  });
   const [linkFromId, setLinkFromId] = useState('');
   const [linkToId, setLinkToId] = useState('');
   const [linkRelation, setLinkRelation] = useState('relates_to');
@@ -218,6 +229,7 @@ export function LibraryView(props: {
       setDisabledMod(null);
       setReadyTab(null);
       setNodeTitles([]);
+      setOpenedEntries([]);
       setSkills([]);
       setSkillPreview(null);
       setHistorySkillId(null);
@@ -345,9 +357,9 @@ export function LibraryView(props: {
     ),
   }));
   const confirmDeleteNode = useStableCallback((n: KnowledgeNode) => setConfirmAction({
-    title: 'Delete Knowledge Node?',
-    message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
-    confirmLabel: 'Delete Node',
+    title: 'Delete Entry?',
+    message: `Permanently delete "${n.title}" and its links?`,
+    confirmLabel: 'Delete Entry',
     danger: true,
     run: () => runGuardedMutation(
       (c) => c.call('knowledge.deleteNode', { id: n.id }),
@@ -448,9 +460,10 @@ export function LibraryView(props: {
           {tab === 'knowledge' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Upsert Knowledge Node</strong>
-                <input className="gv-input" placeholder="Node title" value={nodeTitle} onChange={(e) => setNodeTitle(e.target.value)} />
-                <textarea className="gv-input" rows={4} placeholder="Markdown knowledge content..." value={nodeBody} onChange={(e) => setNodeBody(e.target.value)} />
+                <strong>Write an Entry</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>The agent finds it when it needs it. With the title of an entry you have, this replaces its text.</div>
+                <input className="gv-input" placeholder="Title" aria-label="Title" value={nodeTitle} onChange={(e) => setNodeTitle(e.target.value)} />
+                <textarea className="gv-input" rows={4} placeholder="Text" aria-label="Text" value={nodeBody} onChange={(e) => setNodeBody(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -463,23 +476,23 @@ export function LibraryView(props: {
                       nodeList.setQuery('');
                       setKnowledgeNonce((n) => n + 1);
                       await loadActive();
-                      onNotify('Saved knowledge node', 'success');
+                      onNotify('Saved the entry', 'success');
                     },
                   )}
                 >
-                  Save Node
+                  Save Entry
                 </button>
 
                 {nodeTitles.length >= 2 && (
                   <>
-                    <div className="gv-section-label">Link Knowledge Nodes</div>
-                    <select className="gv-select" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
-                      <option value="">From node...</option>
+                    <div className="gv-section-label">Link Two Entries</div>
+                    <select className="gv-select" aria-label="Link from" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
+                      <option value="">From…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
-                    <input className="gv-input" placeholder="Relation (e.g. depends_on, relates_to)" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
-                    <select className="gv-select" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
-                      <option value="">To node...</option>
+                    <input className="gv-input" placeholder="How they belong together, such as depends_on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
+                    <select className="gv-select" aria-label="Link to" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
+                      <option value="">To…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
                     <button
@@ -490,48 +503,60 @@ export function LibraryView(props: {
                         (c) => c.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() }),
                         () => {
                           setKnowledgeNonce((n) => n + 1);
-                          onNotify('Linked knowledge nodes', 'success');
+                          onNotify('Linked the entries', 'success');
                         },
                       )}
                     >
-                      <Link2 size={13} /> Link Nodes
+                      <Link2 size={13} /> Link Entries
                     </button>
                   </>
                 )}
               </div>
-              <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Knowledge Nodes ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
-                      async (res) => {
-                        setKnowledgeNonce((n) => n + 1);
-                        await loadActive();
-                        const tooLong = res.tooLong ?? 0;
-                        onNotify([
-                          ...(res.merged > 0 ? [`Consolidated ${res.merged} duplicate node(s)`] : []),
-                          ...(tooLong > 0 ? [`${tooLong} left as they are: too long to combine into one node`] : []),
-                        ].join('. ') || 'No duplicate knowledge nodes found', 'info');
-                      },
-                    )}
-                  >
-                    Consolidate Duplicates
-                  </button>
-                </div>
-                <input
-                  className="gv-input"
-                  placeholder="Search knowledge nodes..."
-                  aria-label="Search knowledge nodes"
-                  value={nodeList.query}
-                  onChange={(e) => nodeList.setQuery(e.target.value)}
-                />
-                <div className="gv-long-list">
-                  <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="knowledge nodes" />
-                  <KnowledgeNodeRows nodes={nodeList.items} onDelete={confirmDeleteNode} />
-                  <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+              <div ref={columnRef} className="gv-card">
+                {openedEntry !== undefined && (
+                  <>
+                    <div className="gv-row">
+                      <button ref={backRef} type="button" className="gv-btn" onClick={() => setOpenedEntries((ids) => ids.slice(0, -1))}>
+                        <ArrowLeft size={13} /> Back
+                      </button>
+                    </div>
+                    <KnowledgeEntry client={client} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
+                  </>
+                )}
+                <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>
+                  <div className="gv-row-between">
+                    <strong>Knowledge ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => void runGuardedMutation(
+                        (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
+                        async (res) => {
+                          setKnowledgeNonce((n) => n + 1);
+                          await loadActive();
+                          const tooLong = res.tooLong ?? 0;
+                          onNotify([
+                            ...(res.merged > 0 ? [`Merged ${res.merged} duplicate${res.merged === 1 ? '' : 's'}`] : []),
+                            ...(tooLong > 0 ? [`${tooLong} left as they are: too long to merge into one entry`] : []),
+                          ].join('. ') || 'No duplicates found', 'info');
+                        },
+                      )}
+                    >
+                      Merge Duplicates
+                    </button>
+                  </div>
+                  <input
+                    className="gv-input"
+                    placeholder="Search these entries"
+                    aria-label="Search these entries"
+                    value={nodeList.query}
+                    onChange={(e) => nodeList.setQuery(e.target.value)}
+                  />
+                  <div ref={entriesRef} className="gv-long-list">
+                    <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="entries" />
+                    <KnowledgeNodeRows nodes={nodeList.items} onOpen={openEntry} onDelete={confirmDeleteNode} />
+                    <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+                  </div>
                 </div>
               </div>
               {readyTab === 'knowledge' && (

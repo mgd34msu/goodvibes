@@ -2,6 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Network, RefreshCw } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { KnowledgeEntry } from './KnowledgeEntry.tsx';
+
+/** More of them would stand on each other. The search finds the others. */
+const MAP_ENTRIES = 60;
+const TYPING_PAUSE_MS = 150;
 
 export interface GraphNode {
   readonly id: string;
@@ -131,7 +136,11 @@ export function KnowledgeMap(props: {
   const [nodes, setNodes] = useState<GraphNode[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [filterText, setFilterText] = useState('');
+  const [searchText, setSearchText] = useState('');
+  /** `searchText` after a pause in typing. */
+  const [searched, setSearched] = useState('');
+  /** The search that `nodes` belong to, and how many entries it has found in all. */
+  const [found, setFound] = useState({ query: '', total: 0 });
   const [showRawJson, setShowRawJson] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -147,6 +156,9 @@ export function KnowledgeMap(props: {
       genRef.current += 1;
       setNodes([]);
       setEdges([]);
+      setFound({ query: '', total: 0 });
+      setSearchText('');
+      setSearched('');
       setSelectedId(null);
       setLoadError(null);
       setLoading(false);
@@ -167,10 +179,15 @@ export function KnowledgeMap(props: {
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[] }>('knowledge.graph', { limit: 60 });
+      const query = searched.trim();
+      const res = await reqClient.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
+        'knowledge.graph',
+        { limit: MAP_ENTRIES, ...(query ? { query } : {}) },
+      );
       if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
       setNodes(res.nodes ?? []);
       setEdges(res.edges ?? []);
+      setFound({ query, total: res.totalNodeCount });
     } catch (err) {
       if (genRef.current !== gen || activeClientRef.current !== reqClient) return;
       const msg = errMsg(err);
@@ -179,7 +196,7 @@ export function KnowledgeMap(props: {
     } finally {
       if (genRef.current === gen && activeClientRef.current === reqClient) setLoading(false);
     }
-  }, [client, onNotify]);
+  }, [client, onNotify, searched]);
 
   useEffect(() => {
     void loadGraph();
@@ -188,36 +205,26 @@ export function KnowledgeMap(props: {
     };
   }, [loadGraph, refreshNonce]);
 
-  const filteredNodes = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter((n) => n.title.toLowerCase().includes(q) || n.id.toLowerCase().includes(q));
-  }, [nodes, filterText]);
-
-  const filteredNodeIds = useMemo(() => new Set(filteredNodes.map((n) => n.id)), [filteredNodes]);
-
-  const filteredEdges = useMemo(
-    () => edges.filter((e) => filteredNodeIds.has(e.fromId) && filteredNodeIds.has(e.toId)),
-    [edges, filteredNodeIds],
-  );
+  useEffect(() => {
+    if (searchText === searched) return undefined;
+    const typingPause = setTimeout(() => setSearched(searchText), TYPING_PAUSE_MS);
+    return () => clearTimeout(typingPause);
+  }, [searchText, searched]);
 
   const svgUri = useMemo(
-    () => (filteredNodes.length > 0 ? buildKnowledgeSvgDataUri(filteredNodes, filteredEdges, selectedId, palette) : ''),
-    [filteredNodes, filteredEdges, selectedId, palette],
+    () => (nodes.length > 0 ? buildKnowledgeSvgDataUri(nodes, edges, selectedId, palette) : ''),
+    [nodes, edges, selectedId, palette],
   );
 
-  const selectedEdges = useMemo(
-    () => (selectedId ? edges.filter((e) => e.fromId === selectedId || e.toId === selectedId) : []),
-    [edges, selectedId],
-  );
+  const inAll = `${nodes.length < found.total ? `${nodes.length} of ${found.total}` : nodes.length} ${found.total === 1 ? 'entry' : 'entries'}${found.query && ' found'}`;
 
   return (
     <div className="gv-card">
       <div className="gv-row-between">
-        <strong><Network size={14} /> Knowledge Map ({nodes.length} nodes · {edges.length} edges)</strong>
+        <strong><Network size={14} /> Knowledge Map ({inAll} · {edges.length} link{edges.length === 1 ? '' : 's'})</strong>
         <div className="gv-row">
           <button type="button" className="gv-btn" onClick={() => setShowRawJson((v) => !v)}>
-            <Code2 size={12} /> {showRawJson ? 'Graph View' : 'Raw JSON'}
+            <Code2 size={12} /> {showRawJson ? 'Map' : 'Raw JSON'}
           </button>
           <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph()}>
             <RefreshCw size={12} /> Refresh
@@ -227,26 +234,26 @@ export function KnowledgeMap(props: {
 
       {loadError && (
         <div className="gv-banner-warn" role="alert">
-          Failed to load knowledge graph: {loadError}
+          The map could not be loaded: {loadError}
         </div>
       )}
 
-      {!loadError && nodes.length === 0 ? (
+      {!loadError && nodes.length === 0 && !found.query && !searchText ? (
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Add knowledge nodes and link them to visualize your local knowledge graph.
+          Your entries and the links between them are drawn here.
         </div>
-      ) : nodes.length > 0 ? (
+      ) : nodes.length > 0 || found.query || searchText ? (
         <>
           <input
             className="gv-input"
-            aria-label="Filter knowledge nodes"
-            placeholder="Filter nodes by title or id..."
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
+            aria-label="Search the map"
+            placeholder="Search the map"
+            value={searchText}
+            onChange={(e) => setSearchText(e.target.value)}
           />
           {showRawJson ? (
             <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto' }}>
-              {JSON.stringify({ nodes: filteredNodes, edges: filteredEdges }, null, 2)}
+              {JSON.stringify({ nodes, edges }, null, 2)}
             </pre>
           ) : (
             <>
@@ -254,38 +261,29 @@ export function KnowledgeMap(props: {
                 <div className="gv-knowledge-svg-frame">
                   <img
                     src={svgUri}
-                    alt={`Knowledge graph with ${filteredNodes.length} nodes and ${filteredEdges.length} edges`}
+                    alt={`Map of ${inAll} and ${edges.length} link${edges.length === 1 ? '' : 's'}`}
                     className="gv-knowledge-svg-img"
                   />
                 </div>
               )}
               <div className="gv-row-wrap" style={{ maxHeight: 140, overflowY: 'auto' }}>
-                {filteredNodes.map((n) => (
+                {nodes.map((n) => (
                   <button
                     key={n.id}
                     type="button"
-                    className={`gv-pill ${selectedId === n.id ? 'active' : ''}`}
-                    style={{ cursor: 'pointer' }}
+                    className={`gv-pill gv-truncate ${selectedId === n.id ? 'active' : ''}`}
+                    style={{ cursor: 'pointer', display: 'inline-block', maxWidth: '100%' }}
+                    aria-pressed={selectedId === n.id}
                     onClick={() => setSelectedId((prev) => (prev === n.id ? null : n.id))}
                   >
                     {n.title}
                   </button>
                 ))}
-                {filteredNodes.length === 0 && (
-                  <span className="gv-muted" style={{ fontSize: 12 }}>No nodes match "{filterText}".</span>
+                {nodes.length === 0 && found.query && (
+                  <span className="gv-muted" role="status" style={{ fontSize: 12 }}>No entries found for "{found.query}".</span>
                 )}
               </div>
-              {selectedId && (
-                <div className="gv-muted" style={{ fontSize: 12 }}>
-                  {selectedEdges.length === 0
-                    ? 'No linked edges for selected node.'
-                    : selectedEdges.map((e, i) => {
-                        const from = nodes.find((n) => n.id === e.fromId)?.title ?? e.fromId;
-                        const to = nodes.find((n) => n.id === e.toId)?.title ?? e.toId;
-                        return <div key={i}>{from} <strong>{e.relation}</strong> {to}</div>;
-                      })}
-                </div>
-              )}
+              {selectedId && <KnowledgeEntry client={client} id={selectedId} changes={refreshNonce} onOpen={setSelectedId} />}
             </>
           )}
         </>

@@ -40,10 +40,13 @@ export function setMode(path: string, mode: number): void {
   }
 }
 
-/** Gives the owner of a file or folder these rights, if it is there and any of them is missing. Returns the permissions it had then. */
-export function openForOwner(path: string, rights: number): number | undefined {
+/**
+ * Gives the owner of a file or folder these rights, if it is there and any of them is missing. Returns the permissions it had
+ * then. One that nobody has touched `since` stays as it is.
+ */
+export function openForOwner(path: string, rights: number, since = 0): number | undefined {
   const st = lstatSync(path, { throwIfNoEntry: false });
-  if (!st || !isOwn(st) || (st.mode & rights) === rights) return undefined;
+  if (!st || !isOwn(st) || (st.mode & rights) === rights || st.ctimeMs < since) return undefined;
   setMode(path, modeOf(st) | rights);
   return modeOf(st);
 }
@@ -68,6 +71,8 @@ export function whileOpen<T>(path: string, act: () => T): T {
 
 export class FolderRights {
   private readonly modes = new Map<string, number>();
+  /** Before the command could do anything. The clock of a disk is a little behind. */
+  readonly since = Date.now() - 1000;
 
   /** `earlier` are the ones noted for other commands that still run. What those have closed counts as it was before them. */
   constructor(private readonly earlier: readonly FolderRights[] = []) {}

@@ -1,4 +1,4 @@
-import { sanitizeDisplayText } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { computeSemanticDiff } from './semantic-diff.ts';
 import type { ChangedFileEntry, ChangesViewScope } from './modals/changes-diff.ts';
 
@@ -12,8 +12,31 @@ export interface GitFileState {
 
 export interface GitFileCount {
   readonly path: string;
+  readonly oldPath?: string | undefined;
   readonly added: number;
   readonly removed: number;
+}
+
+/** What `git.diff` says of the changes. */
+interface GitChanges {
+  readonly diff?: string;
+  /** Given when the diff is cut: every file it would have, with its number of lines. */
+  readonly counts?: readonly GitFileCount[];
+  /** Changed files that Git can't read. */
+  readonly unreadable?: readonly string[];
+}
+
+/** The folders of these files and those around them, each with a slash at its end. */
+function foldersOf(paths: Iterable<string>): Set<string> {
+  const folders = new Set<string>();
+  for (const path of paths) {
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const folder = path.slice(0, end + 1);
+      if (folders.has(folder)) break;
+      folders.add(folder);
+    }
+  }
+  return folders;
 }
 
 type Call = <T>(method: string, params: Record<string, unknown>) => Promise<T>;
@@ -214,9 +237,9 @@ export function readChangedFiles(
   diff: string,
   status: readonly GitFileState[],
   scope: ChangesViewScope,
-  /** Given when the diff is cut: every file it would have, with its number of lines. */
-  counts?: readonly GitFileCount[],
+  { counts, unreadable }: Pick<GitChanges, 'counts' | 'unreadable'> = {},
 ): ChangedFileEntry[] {
+  const cannotBeRead = new Set(unreadable);
   const files = new Map(splitDiff(diff).map((file) => [file.path, file]));
   const states = new Map<string, GitFileState>();
   for (const s of status) {
@@ -224,13 +247,14 @@ export function readChangedFiles(
     if (s.oldPath && s.indexStatus === 'R') states.set(s.oldPath, { path: s.oldPath, indexStatus: 'D', worktreeStatus: ' ' });
   }
   const inDiff = new Set(files.keys());
-  for (const { path } of counts ?? []) if (!files.has(path)) files.set(path, changesOf(path));
+  for (const { path, oldPath } of counts ?? []) if (!files.has(path)) files.set(path, { ...changesOf(path), oldPath });
   const moved = new Set([...files.values()].map((file) => file.oldPath));
+  const folders = foldersOf(files.keys());
   for (const s of status) {
     const isShown = scope === 'staged' ? isInIndex(s) : scope === 'working' ? isInFolder(s) : true;
     if (!isShown || files.has(s.path) || moved.has(s.path)) continue;
     // Git names a folder in which everything is new, the diff names what is in it.
-    if (s.path.endsWith('/') && [...files.keys()].some((path) => path.startsWith(s.path))) continue;
+    if (folders.has(s.path)) continue;
     files.set(s.path, changesOf(s.path));
   }
   for (const s of status) if (isConflicted(s)) (files.get(s.path) ?? { isConflict: false }).isConflict = true;
@@ -241,7 +265,8 @@ export function readChangedFiles(
     const toUnstage = paths.filter((path) => { const s = states.get(path); return s ? isInIndex(s) : scope === 'staged'; });
     const toStage = paths.filter((path) => { const s = states.get(path); return s ? isInFolder(s) : scope !== 'staged'; });
     const count = countOf.get(file.path) ?? file;
-    const isCut = count.added !== file.added || count.removed !== file.removed;
+    // One without lines, such as a picture, can be behind the end as well
+    const isCut = count.added !== file.added || count.removed !== file.removed || (count !== file && !inDiff.has(file.path));
     const names = file.lines.length <= MAX_LINES_FOR_NAMES && (file.before.length > 0 || file.after.length > 0)
       ? computeSemanticDiff(file.before.join('\n'), file.after.join('\n'))
       : undefined;
@@ -258,7 +283,9 @@ export function readChangedFiles(
       toUnstage,
       ...(what ? { what } : {}),
       ...(names && names.totalChanges > 0 ? { semanticDiff: names } : {}),
-      ...(file.lines.length > 0 ? { hunks: file.lines } : { noLines: describeNoLines(file, inDiff.has(file.path), scope) }),
+      ...(file.lines.length > 0
+        ? { hunks: file.lines }
+        : { noLines: cannotBeRead.has(file.path) ? 'Git cannot read this file.' : describeNoLines(file, inDiff.has(file.path), scope) }),
       ...(canUndoPart ? { firstHunkPatch: `${[...file.names, ...file.firstHunk].join('\n')}\n` } : {}),
       ...(isCut ? { isCut: true } : {}),
       ...(!file.oldPath && (states.get(file.path)?.indexStatus === '?' || (file.isNew && toUnstage.length === 0)) ? { isUnknownToGit: true } : {}),
@@ -272,9 +299,20 @@ const MODES = { working: 'unstaged', staged: 'staged', head: 'head', session: 'h
 export async function loadChangedFiles(call: Call, cwd: string, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {
   const [status, changes] = await Promise.all([
     call<{ files?: readonly GitFileState[] }>('git.status', { cwd }),
-    call<{ diff?: string; counts?: readonly GitFileCount[] }>('git.diff', { cwd, mode: MODES[scope], newFiles: true }),
+    call<GitChanges>('git.diff', { cwd, mode: MODES[scope], newFiles: true }),
   ]);
-  return readChangedFiles(changes.diff ?? '', status.files ?? [], scope, changes.counts);
+  return readChangedFiles(changes.diff ?? '', status.files ?? [], scope, changes);
+}
+
+/** The text of all changes of a folder, for where there is no window for them. */
+export async function readChangesAsText(call: Call, cwd: string): Promise<string> {
+  const { diff = '', counts, unreadable = [] } = await call<GitChanges>('git.diff', { cwd, newFiles: true });
+  const text = [
+    stripAllAnsi(diff).trimEnd(),
+    ...(counts ? [`… The diff is longer than this. ${counts.length.toLocaleString('en-US')} files changed; /diff lists all of them.`] : []),
+    ...unreadable.map((path) => `Git cannot read this file: ${sanitizeDisplayText(path)}`),
+  ].filter(Boolean).join('\n');
+  return text ? `${text}\n` : 'Working tree clean.\n';
 }
 
 /** The changed files of a folder as text, for where there is no window for them. */
@@ -294,9 +332,11 @@ export async function listChangedFiles(call: Call, cwd: string): Promise<string>
 /** One file whose lines did not all fit in with those of the other files. */
 export async function loadCutFile(call: Call, cwd: string, scope: ChangesViewScope, file: ChangedFileEntry): Promise<ChangedFileEntry> {
   const { isCut: _isCut, ...whole } = file;
-  const changes = await call<{ diff?: string; counts?: readonly GitFileCount[] }>('git.diff', { cwd, mode: MODES[scope], newFiles: true, filePath: file.path });
-  const loaded = readChangedFiles(changes.diff ?? '', [], scope, changes.counts).find((f) => f.path === file.path);
-  if (!loaded?.hunks) return whole;
+  const changes = await call<GitChanges>('git.diff', {
+    cwd, mode: MODES[scope], newFiles: true, filePath: file.path, ...(file.oldPath ? { oldPath: file.oldPath } : {}),
+  });
+  const loaded = readChangedFiles(changes.diff ?? '', [], scope, changes).find((f) => f.path === file.path);
+  if (!loaded?.hunks) return { ...whole, ...(loaded?.noLines ? { noLines: loaded.noLines } : {}), ...(loaded?.what ? { what: loaded.what } : {}) };
   const missing = loaded.added + loaded.removed - loaded.hunks.filter((line) => /^[+-]/.test(line)).length;
   return {
     ...whole,

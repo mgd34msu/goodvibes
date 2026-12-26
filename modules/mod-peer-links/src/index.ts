@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';
 
 const MOD_PEER_LINKS_V1_DDL = `
@@ -38,7 +38,7 @@ const MOD_PEER_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.some((c) => c.name === 'allow_insecure_http')) {
         db.exec('ALTER TABLE mod_peer_links ADD COLUMN allow_insecure_http INTEGER NOT NULL DEFAULT 0;');
       }
-      db.exec(MOD_PEER_LINKS_V1_INDEXES);
+      runStatements(db, MOD_PEER_LINKS_V1_INDEXES);
     },
   },
 ];

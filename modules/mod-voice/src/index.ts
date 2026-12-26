@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, speechLanguage, speechRequests, spokenText, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type KeptRecording, speechLanguage, speechRequests, spokenText } from '@goodvibes/contracts';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -24,6 +24,7 @@ import {
   type RecorderBackendKind,
   type RecorderCommandSpec,
 } from './capture/recorder.ts';
+import { Recordings, type SoundWriter } from './capture/recordings.ts';
 import { assertDone, PIPER, readSound, readTranscript, WHISPER, type SpokenSound } from './providers/answers.ts';
 import {
   SAFE_VOICE_AUDIO_MIME_RE,
@@ -50,6 +51,7 @@ import {
 
 export * from './capture/noise-suppression.ts';
 export * from './capture/recorder.ts';
+export * from './capture/recordings.ts';
 export * from './providers/cloud-providers.ts';
 export * from './spoken-turn.ts';
 
@@ -79,12 +81,12 @@ interface ServiceRequestInit {
   readonly isOpenEnded?: boolean | undefined;
 }
 
+export type SttProvider = 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper';
+
 /** What Piper says of its voices. */
 const MAX_VOICE_LIST_BYTES = 4 * 1024 * 1024;
-const MAX_JSON_RESPONSE_BYTES = 256 * 1024;
 /** Google takes 5,000 bytes at once, which can be less than 1,700 characters, and Azure speaks for ten minutes at most. */
 const REQUEST_CHARS = 1_600;
-const MAX_AUDIO_INPUT_B64_CHARS = 5_500_000;
 const MAX_CONCURRENT_CAPTURES = 4;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const SAFE_VOICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:@ -]{0,127}$/;
@@ -175,13 +177,30 @@ function normalizeVoiceTtsProvider(raw?: string): VoiceTtsProvider | undefined {
   return undefined;
 }
 
-const ABANDONED_CAPTURE_GRACE_MS = 60_000;
+/** A recording with the microphone of this computer. */
+interface Capture {
+  readonly session: PushToTalkSession;
+  readonly sound: SoundWriter;
+  readonly isTimed: boolean;
+  backend: RecorderBackendKind | null;
+  startedAt: number | null;
+  /** It has ended, or is about to. */
+  result?: Promise<PushToTalkResult> | undefined;
+  /** Why, when it was not the recorder. */
+  endedBecause?: string | undefined;
+}
+
+export interface StoppedCapture extends PushToTalkResult {
+  /** The whole sound, for whoever doesn't want it to stay here. */
+  readonly wavBase64?: string | undefined;
+  /** For `transcribe`. Missing when nothing was said. */
+  readonly recordingId?: string | undefined;
+}
 
 export class VoiceService {
   readonly spokenSessions: StreamingVoiceSessionManager;
-  private readonly captureSessions = new Map<string, PushToTalkSession>();
-  private readonly captureMeta = new Map<string, { readonly backend: RecorderBackendKind; readonly startedAt: number }>();
-  private readonly abandonedCaptureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly recordings: Recordings;
+  private readonly captures = new Map<string, Capture>();
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private disposeController = new AbortController();
   private disposed = false;
@@ -201,7 +220,14 @@ export class VoiceService {
     /** The language chosen in the voice settings. */
     private readonly chosenLanguage?: () => unknown,
     private readonly socketFactory?: SpeechSocketFactory,
+    /** Where dictations are kept, who is told what becomes of them, and which device calls. */
+    kept: {
+      readonly dir?: string | undefined;
+      readonly onChange?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+      readonly device?: (() => string) | undefined;
+    } = {},
   ) {
+    this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device);
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
       if (raw === undefined) return undefined;
@@ -705,19 +731,45 @@ export class VoiceService {
     return [...new Set(languages.filter((language) => language !== undefined))];
   }
 
-  /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */
+  /** Writes down a kept recording, however long it is, or a short sound. The text of a recording is there until it is thrown away. */
   async transcribe(input: {
+    readonly recordingId?: string | undefined;
+    readonly audioBase64?: string | undefined;
+    readonly mimeType?: string | undefined;
+    readonly provider?: 'auto' | SttProvider | undefined;
+    readonly language?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<{ readonly text: string }> {
+    this.assertNotDisposed();
+    const { recordingId, audioBase64, signal } = input;
+    if (recordingId !== undefined) {
+      if (this.captures.has(recordingId)) await this.endCapture(recordingId);
+      signal?.throwIfAborted();
+      const stop = (): void => { void this.stopRecording(recordingId); };
+      signal?.addEventListener('abort', stop, { once: true });
+      try {
+        return { text: await this.recordings.textOf(recordingId, input.language) };
+      } finally {
+        signal?.removeEventListener('abort', stop);
+      }
+    }
+    if (audioBase64 === undefined) throw new Error('Give the sound, or the recording it is in');
+    return this.soundToText({ ...input, audioBase64 });
+  }
+
+  /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */
+  private async soundToText(input: {
     readonly audioBase64: string;
     readonly mimeType?: string | undefined;
-    readonly provider?: 'auto' | 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
+    readonly provider?: 'auto' | SttProvider | undefined;
     readonly language?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly text: string }> {
     this.assertNotDisposed();
     const signal = AbortSignal.any([this.disposeController.signal, ...(input.signal ? [input.signal] : [])]);
     const cleanB64 = input.audioBase64.replace(/\s+/g, '');
-    if (!cleanB64 || cleanB64.length > MAX_AUDIO_INPUT_B64_CHARS || cleanB64.length % 4 !== 0 || !BASE64_RE.test(cleanB64)) {
-      throw new Error('Invalid or oversized base64 audio payload');
+    if (!cleanB64 || cleanB64.length % 4 !== 0 || !BASE64_RE.test(cleanB64)) {
+      throw new Error('The sound is not valid Base64');
     }
     if (input.mimeType !== undefined) {
       const trimmedMime = input.mimeType.trim();
@@ -726,8 +778,7 @@ export class VoiceService {
       }
     }
 
-    let provider: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined =
-      input.provider === 'auto' ? undefined : input.provider;
+    let provider: SttProvider | undefined = input.provider === 'auto' ? undefined : input.provider;
     if (!provider) {
       if (await this.lookupAsync('GOODVIBES_WHISPER_URL')) provider = 'local-whisper';
       else if (await this.lookupAsync('DEEPGRAM_API_KEY')) provider = 'deepgram';
@@ -821,7 +872,7 @@ export class VoiceService {
             ...(toWhisper ? { language: toWhisper } : {}),
           }),
         });
-        return { text: await readTranscript(WHISPER, resp, MAX_JSON_RESPONSE_BYTES, textOf) };
+        return { text: await readTranscript(WHISPER, resp, textOf) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
@@ -845,12 +896,14 @@ export class VoiceService {
       );
       try {
         const who = isOpenAi ? OPENAI : openaiDest.url.host;
-        const resp = await requestUntilSilent(who, (within) => this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
+        const resp = await this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
           headers: { authorization: `Bearer ${apiKey}` },
-          signal: within,
+          signal,
+          // The longer the sound, the longer it says nothing
+          isOpenEnded: true,
           formData: form,
-        }), signal);
-        return { text: await readTranscript(who, resp, MAX_JSON_RESPONSE_BYTES, textOf) };
+        });
+        return { text: await readTranscript(who, resp, textOf) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -858,144 +911,87 @@ export class VoiceService {
     throw new Error('Configure GOODVIBES_WHISPER_URL, DEEPGRAM_API_KEY, GOOGLE_CLOUD_SPEECH_API_KEY/GOOGLE_API_KEY, AZURE_SPEECH_KEY+AZURE_SPEECH_REGION, or OPENAI_API_KEY for speech transcription');
   }
 
-  private clearAbandonedCaptureTimer(captureId: string): void {
-    const timer = this.abandonedCaptureTimers.get(captureId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.abandonedCaptureTimers.delete(captureId);
-    }
+  private activeCaptures(): [string, Capture][] {
+    return [...this.captures].filter(([, { result }]) => !result);
   }
 
-  private async evictTimedOutCapturesForCapacity(): Promise<void> {
-    if (this.captureSessions.size < MAX_CONCURRENT_CAPTURES) return;
-    const stale: Array<[string, PushToTalkSession]> = [];
-    for (const [id, session] of this.captureSessions.entries()) {
-      if (typeof session.hasTimedOut === 'function' && session.hasTimedOut()) {
-        stale.push([id, session]);
-      }
-    }
-    for (const [id, session] of stale) {
-      if (this.captureSessions.size < MAX_CONCURRENT_CAPTURES) break;
-      this.clearAbandonedCaptureTimer(id);
-      if (this.captureSessions.get(id) === session) {
-        this.captureSessions.delete(id);
-        this.captureMeta.delete(id);
-        await session.cancel().catch(() => {});
-      }
-    }
-  }
-
+  /** Records until `stopCapture`. The sound goes to disk as it comes. */
   async startCapture(options?: {
     readonly backend?: RecorderBackendKind | undefined;
     readonly device?: string | undefined;
     readonly enableNoiseSuppression?: boolean | undefined;
     readonly maxDurationMs?: number | undefined;
+    readonly language?: string | undefined;
   }): Promise<{ readonly captureId: string; readonly spec: RecorderCommandSpec }> {
     if (this.disposed) {
       throw new Error('Capture cancelled');
     }
-    if (this.captureSessions.size >= MAX_CONCURRENT_CAPTURES) {
-      await this.evictTimedOutCapturesForCapacity();
-    }
-    if (this.disposed) {
-      throw new Error('Capture cancelled');
-    }
-    if (this.captureSessions.size >= MAX_CONCURRENT_CAPTURES) {
+    if (this.activeCaptures().length >= MAX_CONCURRENT_CAPTURES) {
       throw new Error(
         `Maximum concurrent voice capture sessions (${MAX_CONCURRENT_CAPTURES}) reached; stop or cancel an active capture first.`,
       );
     }
     const captureId = `vcap_${randomUUID().slice(0, 10)}`;
-    let ptt: PushToTalkSession | undefined;
+    this.recordings.begin(captureId, options?.language);
+    const sound = this.recordings.soundInto(captureId);
     const sessionOpts: ConstructorParameters<typeof PushToTalkSession>[0] = {
       enableNoiseSuppression: options?.enableNoiseSuppression,
       maxDurationMs: options?.maxDurationMs,
-      onTimeout: () => {
-        if (this.disposed || !ptt || this.captureSessions.get(captureId) !== ptt) return;
-        this.clearAbandonedCaptureTimer(captureId);
-        const timer = setTimeout(() => {
-          this.abandonedCaptureTimers.delete(captureId);
-          const current = this.captureSessions.get(captureId);
-          if (current && current === ptt) {
-            this.captureSessions.delete(captureId);
-            this.captureMeta.delete(captureId);
-            void current.cancel().catch(() => {});
-          }
-        }, ABANDONED_CAPTURE_GRACE_MS);
-        unrefTimer(timer);
-        this.abandonedCaptureTimers.set(captureId, timer);
-      },
+      onSound: sound.write,
+      onEnded: () => { void this.endCapture(captureId).catch(() => {}); },
     };
-    ptt = this.createCaptureSession ? this.createCaptureSession(sessionOpts) : new PushToTalkSession(sessionOpts);
-    this.captureSessions.set(captureId, ptt);
+    const session = this.createCaptureSession ? this.createCaptureSession(sessionOpts) : new PushToTalkSession(sessionOpts);
+    const capture: Capture = { session, sound, isTimed: options?.maxDurationMs !== undefined, backend: null, startedAt: null };
+    this.captures.set(captureId, capture);
     try {
-      const spec = await ptt.start({ backend: options?.backend, device: options?.device });
-      if (this.disposed || this.captureSessions.get(captureId) !== ptt) {
-        this.clearAbandonedCaptureTimer(captureId);
-        if (this.captureSessions.get(captureId) === ptt) {
-          this.captureSessions.delete(captureId);
-          this.captureMeta.delete(captureId);
-        }
-        await ptt.cancel().catch(() => {});
+      const spec = await session.start({ backend: options?.backend, device: options?.device });
+      if (this.disposed || this.captures.get(captureId) !== capture) {
+        await session.cancel().catch(() => {});
         throw new Error('Capture cancelled');
       }
-      this.captureMeta.set(captureId, { backend: spec.backend, startedAt: Date.now() });
+      capture.backend = spec.backend;
+      capture.startedAt = Date.now();
+      this.isWatched(captureId, capture);
       return { captureId, spec };
     } catch (err) {
-      this.clearAbandonedCaptureTimer(captureId);
-      if (this.captureSessions.get(captureId) === ptt) {
-        this.captureSessions.delete(captureId);
-        this.captureMeta.delete(captureId);
-      }
+      this.captures.delete(captureId);
+      this.recordings.discard(captureId);
       throw err;
     }
   }
 
+  /** Whoever records is still there. Without a sign of that for minutes the page is closed, and the microphone too. */
+  private isWatched(captureId: string, capture: Capture): void {
+    if (capture.isTimed) return;
+    this.recordings.stillThere(captureId, () => {
+      capture.endedBecause = 'The page it was started in had no connection for three minutes';
+      void this.endCapture(captureId).catch(() => {});
+    });
+  }
+
+  /** Closes the microphone. What was recorded is a kept recording from then on. */
+  private async endCapture(captureId: string): Promise<PushToTalkResult> {
+    const capture = this.captures.get(captureId);
+    if (!capture) throw new Error(`Unknown voice capture session: ${captureId}`);
+    capture.result ??= capture.session.finish().then((result) => {
+      capture.sound.end();
+      this.recordings.end(captureId);
+      return capture.endedBecause === undefined ? result : { ...result, endedBecause: capture.endedBecause };
+    });
+    return capture.result;
+  }
+
+  /** Asked again and again, it also tells that whoever records is still there. */
   getCaptureStatus(captureId?: string): VoiceCaptureStatus {
     this.assertNotDisposed();
-    const nsSupported = noiseSuppressionSupport().supported;
-    if (captureId !== undefined) {
-      const session = this.captureSessions.get(captureId);
-      if (!session || (typeof session.hasTimedOut === 'function' && session.hasTimedOut())) {
-        return {
-          active: false,
-          backend: null,
-          noiseSuppressionSupported: nsSupported,
-          activeSessionId: null,
-          startedAt: null,
-        };
-      }
-      const meta = this.captureMeta.get(captureId);
-      return {
-        active: true,
-        backend: meta?.backend ?? null,
-        noiseSuppressionSupported: nsSupported,
-        activeSessionId: captureId,
-        startedAt: meta?.startedAt ?? null,
-      };
+    const noiseSuppressionSupported = noiseSuppressionSupport().supported;
+    const [activeId, capture] = this.activeCaptures().filter(([id]) => captureId === undefined || id === captureId).at(-1) ?? [];
+    if (activeId === undefined || !capture) {
+      return { active: false, backend: null, noiseSuppressionSupported, activeSessionId: null, startedAt: null };
     }
-    let activeId: string | null = null;
-    for (const [id, session] of this.captureSessions.entries()) {
-      if (typeof session.hasTimedOut === 'function' && session.hasTimedOut()) continue;
-      activeId = id;
-    }
-    if (!activeId) {
-      return {
-        active: false,
-        backend: null,
-        noiseSuppressionSupported: nsSupported,
-        activeSessionId: null,
-        startedAt: null,
-      };
-    }
-    const meta = this.captureMeta.get(activeId);
-    return {
-      active: true,
-      backend: meta?.backend ?? null,
-      noiseSuppressionSupported: nsSupported,
-      activeSessionId: activeId,
-      startedAt: meta?.startedAt ?? null,
-    };
+    if (captureId !== undefined) this.isWatched(captureId, capture);
+    const { backend, startedAt } = capture;
+    return { active: true, backend, noiseSuppressionSupported, activeSessionId: activeId, startedAt };
   }
 
   getSpokenStatus(sessionId?: string): SpokenTurnStatus {
@@ -1003,22 +999,47 @@ export class VoiceService {
     return this.spokenSessions.getStatus(sessionId);
   }
 
-  async stopCapture(captureId: string): Promise<PushToTalkResult> {
-    this.clearAbandonedCaptureTimer(captureId);
-    const ptt = this.captureSessions.get(captureId);
-    if (!ptt) throw new Error(`Unknown voice capture session: ${captureId}`);
-    this.captureSessions.delete(captureId);
-    this.captureMeta.delete(captureId);
-    return ptt.finish();
+  /** With `keep` the sound stays here as a recording, which can be of any length. Without, it is in the answer. */
+  async stopCapture(captureId: string, keep = false): Promise<StoppedCapture> {
+    if (keep && !this.captures.has(captureId) && this.recordings.has(captureId)) {
+      const durationMs = this.recordings.list().find(({ id }) => id === captureId)?.durationMs ?? 0;
+      return {
+        durationMs, sampleCount: 0, rms: 0, isSilent: false, noiseSuppressed: false,
+        endedBecause: 'GoodVibes was restarted', recordingId: captureId,
+      };
+    }
+    const result = await this.endCapture(captureId);
+    if (keep) return { ...result, ...(this.recordings.has(captureId) ? { recordingId: captureId } : {}) };
+    this.captures.delete(captureId);
+    const wav = this.recordings.has(captureId) ? this.recordings.wav(captureId).toString('base64') : '';
+    this.recordings.discard(captureId);
+    return { ...result, wavBase64: wav };
+  }
+
+  private isRecording(id: string): boolean {
+    return this.activeCaptures().some(([active]) => active === id);
+  }
+
+  async stopRecording(id: string): Promise<boolean> {
+    if (!this.isRecording(id)) return this.recordings.stop(id);
+    await this.endCapture(id);
+    return true;
+  }
+
+  /** Throws a recording away, also one that is still going on. */
+  async discardRecording(id: string): Promise<boolean> {
+    if (this.isRecording(id)) return this.cancelCapture(id);
+    this.captures.delete(id);
+    return this.recordings.discard(id);
   }
 
   async cancelCapture(captureId: string): Promise<boolean> {
-    this.clearAbandonedCaptureTimer(captureId);
-    const ptt = this.captureSessions.get(captureId);
-    if (!ptt) return false;
-    this.captureSessions.delete(captureId);
-    this.captureMeta.delete(captureId);
-    await ptt.cancel().catch(() => {});
+    const capture = this.captures.get(captureId);
+    if (!capture) return false;
+    this.captures.delete(captureId);
+    await capture.session.cancel().catch(() => {});
+    capture.sound.end();
+    this.recordings.discard(captureId);
     return true;
   }
 
@@ -1028,14 +1049,11 @@ export class VoiceService {
       this.disposeController.abort(new Error('VoiceService disposed'));
     } catch { /* ignore */ }
     this.spokenSessions.dispose();
-    for (const timer of this.abandonedCaptureTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.abandonedCaptureTimers.clear();
-    const active = [...this.captureSessions.values()];
-    this.captureSessions.clear();
-    this.captureMeta.clear();
-    await Promise.allSettled(active.map((p) => p.cancel()));
+    const active = this.activeCaptures();
+    this.captures.clear();
+    this.recordings.close();
+    await Promise.allSettled(active.map(([, { session }]) => session.cancel()));
+    for (const [, { sound }] of active) sound.end();
   }
 }
 
@@ -1059,6 +1077,7 @@ export function createVoiceModule(
       description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
       capabilities: [
         'voice.providers', 'voice.synthesize', 'voice.transcribe',
+        'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard',
         'voice.capture.backends', 'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.status',
         'voice.capture.start', 'voice.capture.stop', 'voice.capture.cancel',
         'voice.spoken.stripMarkdown', 'voice.spoken.status', 'voice.spoken.start', 'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish',
@@ -1091,9 +1110,10 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.transcribe',
         riskClass: 'write',
-        description: 'Transcribe base64 audio to text (OpenAI, Deepgram, Google, Azure, or local Whisper)',
+        description: 'Transcribe a kept recording of any length (recordingId), or base64 audio, to text (OpenAI, Deepgram, Google, Azure, or local Whisper)',
         inputSchema: z.object({
-          audioBase64: z.string().min(1).max(MAX_AUDIO_INPUT_B64_CHARS),
+          recordingId: z.string().min(1).optional(),
+          audioBase64: z.string().min(1).optional(),
           mimeType: z.string().trim().min(1).max(128).regex(SAFE_VOICE_AUDIO_MIME_RE, 'Invalid audio MIME type').optional(),
           provider: z.enum(['auto', 'openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
           language: z.string().trim().max(64).optional(),
@@ -1101,14 +1121,51 @@ export function createVoiceModule(
         handler: async (p, call) => getService().transcribe({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
+        method: 'voice.recordings.list',
+        riskClass: 'read',
+        description: 'List the dictations whose text nobody has taken yet',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ recordings: getService().recordings.list() }),
+      });
+      ctx.registerRpc({
+        method: 'voice.recordings.add',
+        riskClass: 'write',
+        description: 'Add a piece to a recording that is made elsewhere, such as in a browser. Its parts are numbered from 0 and can each be played on their own, for less than a minute. The answer says how much of the part is here.',
+        inputSchema: z.object({
+          recordingId: z.string().min(1),
+          part: z.number().int().min(0),
+          offset: z.number().int().min(0),
+          mimeType: z.string().trim().min(1).max(128).regex(SAFE_VOICE_AUDIO_MIME_RE, 'Invalid audio MIME type'),
+          dataBase64: z.string().min(1).regex(BASE64_RE, 'Invalid Base64'),
+          durationMs: z.number().min(0),
+          language: z.string().trim().max(64).optional(),
+        }),
+        handler: async (p) => getService().recordings.add(p),
+      });
+      ctx.registerRpc({
+        method: 'voice.recordings.stop',
+        riskClass: 'write',
+        description: 'End a recording, or stop writing it down when it has ended already. What was recorded is kept for voice.transcribe.',
+        inputSchema: z.object({ recordingId: z.string().min(1) }),
+        handler: async (p) => ({ stopped: await getService().stopRecording(p.recordingId) }),
+      });
+      ctx.registerRpc({
+        method: 'voice.recordings.discard',
+        riskClass: 'write',
+        description: 'Throw a recording away: its text was taken, or nobody wants it',
+        inputSchema: z.object({ recordingId: z.string().min(1) }),
+        handler: async (p) => ({ discarded: await getService().discardRecording(p.recordingId) }),
+      });
+      ctx.registerRpc({
         method: 'voice.capture.start',
         riskClass: 'admin',
-        description: 'Start a local push-to-talk microphone capture session',
+        description: 'Record with the microphone of this computer until voice.capture.stop. With maxDurationMs it ends after that time; without, when voice.capture.status was not asked about it for three minutes, because its page is closed then. What was said is kept in any case.',
         inputSchema: z.object({
           backend: z.enum(['pw-record', 'parecord', 'arecord', 'ffmpeg', 'sox']).optional(),
           device: z.string().max(128).optional(),
           enableNoiseSuppression: z.boolean().optional(),
-          maxDurationMs: z.number().int().min(1000).max(120000).optional(),
+          maxDurationMs: z.number().int().min(1000).optional(),
+          language: z.string().trim().max(64).optional(),
         }).superRefine((val, ctx) => {
           if (val.device !== undefined) {
             try {
@@ -1127,9 +1184,9 @@ export function createVoiceModule(
       ctx.registerRpc({
         method: 'voice.capture.stop',
         riskClass: 'admin',
-        description: 'Stop an active push-to-talk capture session and return WAV + silence/stderr diagnostics',
-        inputSchema: z.object({ captureId: z.string().min(1) }),
-        handler: async (p) => getService().stopCapture(p.captureId),
+        description: 'Stop recording and return silence/stderr diagnostics, with the WAV, or with keep the recordingId for voice.transcribe, which is for any length',
+        inputSchema: z.object({ captureId: z.string().min(1), keep: z.boolean().optional() }),
+        handler: async (p) => getService().stopCapture(p.captureId, p.keep),
       });
       ctx.registerRpc({
         method: 'voice.capture.cancel',

@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { endThread, startThread } from '@goodvibes/sandbox';
 import { MAX_DOCUMENT_BYTES } from './archive.ts';
 import { officeKindOf } from './office-text.ts';
 import type { OfficeKind } from './office.ts';
@@ -32,7 +33,7 @@ function workerFile(): string | URL {
 }
 
 async function readText(request: OfficeTextRequest): Promise<string> {
-  const worker = new Worker(workerFile(), { type: 'module' });
+  const worker = startThread(workerFile());
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await new Promise<string>((resolve, reject) => {
@@ -46,7 +47,7 @@ async function readText(request: OfficeTextRequest): Promise<string> {
     });
   } finally {
     clearTimeout(timer);
-    worker.terminate();
+    endThread(worker);
   }
 }
 

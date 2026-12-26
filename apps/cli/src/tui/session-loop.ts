@@ -1474,7 +1474,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:mail',
           category: 'Workspace',
           label: 'Mail',
-          description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          description: 'Read, answer and write mail with your email accounts, and open or save the files that came with it.',
           kind: 'action',
           value: 'Open',
         },
@@ -2406,7 +2406,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
-      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read, answer and write mail, and open or save the files that came with it' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
@@ -2936,7 +2936,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
-    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
+    if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow) refreshDecisionModel(tui, actions);

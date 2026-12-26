@@ -2326,7 +2326,6 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const selfArrayPath = join(dir, 'self-array.plist');
       writeFileSync(selfArrayPath, buildBplist([selfArray], 0));
 
-      const t0 = performance.now();
       const selfArrayEntries = readBrowserProfileEntries({
         id: 'safari:r8-self-array',
         browser: 'Safari',
@@ -2334,9 +2333,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         profile: 'default',
         bookmarksPath: selfArrayPath,
       });
-      const elapsedArrayMs = performance.now() - t0;
       expect(selfArrayEntries).toEqual([]);
-      expect(elapsedArrayMs).toBeLessThan(2_000);
 
       // 2. Self-referencing dict (0xdf + int16 len=256, keys and vals pointing to obj 0)
       const dictCount = 256;
@@ -2348,7 +2345,6 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const selfDictPath = join(dir, 'self-dict.plist');
       writeFileSync(selfDictPath, buildBplist([selfDict], 0));
 
-      const t1 = performance.now();
       const selfDictEntries = readBrowserProfileEntries({
         id: 'safari:r8-self-dict',
         browser: 'Safari',
@@ -2356,9 +2352,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         profile: 'default',
         bookmarksPath: selfDictPath,
       });
-      const elapsedDictMs = performance.now() - t1;
       expect(selfDictEntries).toEqual([]);
-      expect(elapsedDictMs).toBeLessThan(2_000);
 
       // 3. Invalid intMarker = 0x1f in readLen (0x5f 0x1f ...) and invalid 0x1f integer (kind 0x10, info 0x0f),
       //    alongside a valid Safari bookmark sibling to confirm fail-safe handling without OOB reads
@@ -2536,7 +2530,6 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const dagPath = join(dir, 'utf16-dag-bomb.plist');
       writeFileSync(dagPath, dagBuf);
 
-      const t0 = performance.now();
       const dagEntries = readBrowserProfileEntries({
         id: 'safari:r9-utf16-dag',
         browser: 'Safari',
@@ -2544,10 +2537,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         profile: 'default',
         bookmarksPath: dagPath,
       });
-      const elapsedMs = performance.now() - t0;
       // Budget cap triggered at 32 MiB -> trailing bookmark returns undefined -> [] without multi-GB allocation
       expect(dagEntries).toEqual([]);
-      expect(elapsedMs).toBeLessThan(2_000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

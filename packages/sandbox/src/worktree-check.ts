@@ -1,6 +1,8 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, type Stats, unlinkSync, writeFileSync } from 'node:fs';
+import { freemem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { readStart } from './fs-safety.ts';
+import { MEMORY_SHARE } from './git-settings.ts';
 import { FolderRights, isRefused, openForOwner, removeAllSync } from './rights.ts';
 
 /**
@@ -19,16 +21,30 @@ import { FolderRights, isRefused, openForOwner, removeAllSync } from './rights.t
  */
 const NAMES = ['commondir', 'gitdir', 'config.worktree'] as const;
 type Name = (typeof NAMES)[number];
-type Texts = Record<Name, string | null>;
-/** The same as it was found: null is something else than a file that can be read, and nothing is undefined. */
-type Found = Record<Name, string | null | undefined>;
+
+/** Something that can't be read or is no file, such as a link, with what tells whether it is still the same. */
+interface Unread {
+  readonly stamp: string;
+}
+/** What stands in a file, a character for each byte, so that it can be written again as it was. */
+type Text = string | Unread;
+/** Null is nothing. */
+type Texts = Record<Name, Text | null>;
+type Found = Record<Name, Text | undefined>;
+
+const isUnread = (text: Text | null | undefined): text is Unread => typeof text === 'object' && text !== null;
+const plain = (text: Text | null | undefined): string | null => (typeof text === 'string' ? text : null);
+const isSame = (now: Text | null | undefined, before: Text | null | undefined): boolean =>
+  (isUnread(now) && isUnread(before) ? now.stamp === before.stamp : (now ?? null) === (before ?? null));
+const bytesOf = (text: string): Buffer => Buffer.from(text, 'latin1');
 
 /** What else Git can't do without in the folder of a worktree. */
 const ALSO_NEEDED = ['HEAD', 'index'] as const;
 const READ_AND_WRITE = 0o600;
 
 const COMMON = '../..\n';
-const MAX_BYTES = 1024 * 1024;
+/** What Git writes there is a path, or settings it has from elsewhere. So a command makes nothing longer than those and this. */
+const MORE_BYTES = 1024 * 1024;
 
 export interface KnownWorktree {
   /** Its folder in `worktrees`. */
@@ -54,7 +70,7 @@ export interface Worktrees {
   readonly folders: readonly string[];
   readonly all: readonly KnownWorktree[];
   /** For the Git folder of each repository: the settings for its own files alone, if there are any. */
-  readonly shared: ReadonlyMap<string, string | null>;
+  readonly shared: ReadonlyMap<string, Text | null>;
   readonly rights: FolderRights;
 }
 
@@ -80,33 +96,41 @@ const lookAtPlace = (path: string) => {
 };
 
 /**
- * The command decides what stands there, so nothing but a file is read, no link followed, and no more read than there was
- * when it was opened. Undefined if there is nothing, null if it is something else or can't be read.
+ * It is another one, or changed, if any of this is. For something of another user, the last time doesn't count: it changes
+ * with a new name as well, and only the owner could set back when the content was changed.
  */
-function textOf(path: string): string | null | undefined {
+const stampFrom = (st: Stats): string => [st.ino, st.size, st.mtimeMs, st.uid === process.getuid?.() ? st.ctimeMs : 'theirs'].join(':');
+
+/**
+ * The command decides what stands there, so nothing but a file is read, no link followed, and no more read than there was
+ * when it was opened. Undefined if there is nothing.
+ */
+function textOf(path: string, longest = MORE_BYTES): Text | undefined {
   const there = lookAtPlace(path);
-  if (!there?.isFile()) return there ? null : undefined;
+  if (!there) return undefined;
+  const unread: Unread = { stamp: stampFrom(there) };
+  if (!there.isFile()) return unread;
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (err) {
-    return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : null;
+    return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : unread;
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > MAX_BYTES) return null;
-    return readStart(fd, st.size).toString('utf8');
+    if (!st.isFile() || st.size > longest || (st.size > MORE_BYTES && st.size > freemem() / MEMORY_SHARE)) return unread;
+    return readStart(fd, st.size).toString('latin1');
   } catch {
-    return null;
+    return unread;
   } finally {
     closeSync(fd);
   }
 }
 
-const textsIn = (folder: string): Found => ({
-  commondir: textOf(join(folder, 'commondir')),
-  gitdir: textOf(join(folder, 'gitdir')),
-  'config.worktree': textOf(join(folder, 'config.worktree')),
+const textsIn = (folder: string, longest: number): Found => ({
+  commondir: textOf(join(folder, 'commondir'), longest),
+  gitdir: textOf(join(folder, 'gitdir'), longest),
+  'config.worktree': textOf(join(folder, 'config.worktree'), longest),
 });
 
 /** The number of a folder with the time it was made, as a deleted one gives its number to the next. Nothing if there is none. */
@@ -116,7 +140,7 @@ const numberOf = (path: string): string => {
 };
 const stampOf = (path: string): string => {
   const st = lookAtPlace(path);
-  return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : '';
+  return st ? stampFrom(st) : '';
 };
 const changeOf = (path: string): number => orNull(() => lstatSync(path).ctimeMs) ?? 0;
 /** The same for the next start: the number of a disk can change with it. */
@@ -130,21 +154,21 @@ export const filesOfWorktree = ({ folder }: KnownWorktree): readonly string[] =>
   NAMES.map((name) => join(folder, name)).filter((path) => orNull(() => lookAtPlace(path)?.isFile()));
 
 /** Where the `.git` of the files is, as the folder of a worktree says. */
-const pointerIn = (folder: string, text: string | null | undefined): string | null => {
-  const [, path] = /^([^\n]*\/\.git)\n?$/.exec(text ?? '') ?? [];
-  return path === undefined ? null : orNull(() => join(realpathSync(dirname(resolve(folder, path))), '.git'));
+const pointerIn = (folder: string, text: Text | null | undefined): string | null => {
+  const [, path] = /^([^\n]*\/\.git)\n?$/.exec(plain(text) ?? '') ?? [];
+  return path === undefined ? null : orNull(() => join(realpathSync(dirname(resolve(folder, bytesOf(path).toString()))), '.git'));
 };
 
 /** The folder that such a `.git` leads to. */
 const ledTo = (pointer: string): string | null => orNull(() => {
-  const [, path] = /^gitdir: ([^\n]+)\n?$/.exec(textOf(pointer) ?? '') ?? [];
-  return path === undefined ? null : realpathSync(resolve(dirname(pointer), path));
+  const [, path] = /^gitdir: ([^\n]+)\n?$/.exec(plain(textOf(pointer)) ?? '') ?? [];
+  return path === undefined ? null : realpathSync(resolve(dirname(pointer), bytesOf(path).toString()));
 });
 
 /** Whether it leads there, or can't be read any more. That it is gone, as after `git worktree move`, is something else. */
 const stillLeadsTo = (pointer: string, folder: string): boolean => {
   try {
-    return ledTo(pointer) === folder || (lookAtPlace(pointer)?.isFile() === true && textOf(pointer) === null);
+    return ledTo(pointer) === folder || (lookAtPlace(pointer)?.isFile() === true && isUnread(textOf(pointer)));
   } catch {
     return true;
   }
@@ -197,13 +221,13 @@ function put(path: string, text: string | null): void {
   removeAllSync(next);
   if (text !== null) {
     try {
-      writeFileSync(next, text, { flag: 'wx' });
+      writeFileSync(next, bytesOf(text), { flag: 'wx' });
     } catch (err) {
       // The disk is full, for example. What is wrong goes all the same, and perhaps there is room then.
       removeAllSync(next);
       removeAllSync(path);
       try {
-        writeFileSync(path, text, { flag: 'wx' });
+        writeFileSync(path, bytesOf(text), { flag: 'wx' });
       } catch {
         removeAllSync(path);
         throw err;
@@ -220,7 +244,7 @@ interface Noted {
   readonly folders: readonly string[];
   readonly worktrees: readonly (Pick<KnownWorktree, 'folder' | 'texts' | 'pointer'> & { readonly birth: string })[];
   /** Those of the repositories that had settings for their own files. */
-  readonly shared: readonly (readonly [repository: string, text: string])[];
+  readonly shared: readonly (readonly [repository: string, text: Text])[];
   readonly modes: readonly (readonly [folder: string, mode: number])[];
   /** Null as long as the command runs. */
   readonly leftWrong: readonly string[] | null;
@@ -231,8 +255,11 @@ export class WorktreeCheck {
   private static readonly open = new Set<WorktreeCheck>();
 
   private readonly known = new Map<string, KnownWorktree>();
-  /** Every line that stood in a `config.worktree` when the command started. */
-  private readonly settings = new Set<string>();
+  /** What stood in each `config.worktree` when the command started, and its lines once they are needed. */
+  private readonly settingsBefore: readonly string[];
+  private linesBefore: ReadonlySet<string> | undefined;
+  /** A longer file can't be right. */
+  private readonly longest: number;
   /** What the three files of each folder were when they were last found right. */
   private readonly seen = new Map<string, string>();
   private readonly notes = new Set<string>();
@@ -251,9 +278,13 @@ export class WorktreeCheck {
   /** `closed` says what the sandbox itself keeps of a worktree that was there when the command started. */
   constructor(private readonly worktrees: Worktrees, private readonly closed: (worktree: KnownWorktree) => ClosedPart) {
     for (const worktree of worktrees.all) this.known.set(worktree.folder, worktree);
-    for (const text of [...worktrees.shared.values(), ...worktrees.all.map(({ texts }) => texts['config.worktree'])]) {
-      for (const setting of settingsIn(text ?? '')) if (setting.line !== '') this.settings.add(keyOf(setting));
-    }
+    this.settingsBefore = [...worktrees.shared.values(), ...worktrees.all.map(({ texts }) => texts['config.worktree'])].flatMap((text) => plain(text) ?? []);
+    this.longest = MORE_BYTES + this.settingsBefore.reduce((most, text) => Math.max(most, text.length), 0);
+  }
+
+  private get settings(): ReadonlySet<string> {
+    this.linesBefore ??= new Set(this.settingsBefore.flatMap(settingsIn).filter(({ line }) => line !== '').map(keyOf));
+    return this.linesBefore;
   }
 
   begin(): void {
@@ -277,7 +308,7 @@ export class WorktreeCheck {
         const texts: Texts = { commondir: null, gitdir: null, 'config.worktree': null };
         try {
           rights.use(folder, () => {
-            const found = textsIn(folder);
+            const found = textsIn(folder, Infinity);
             // A command that still runs may just have changed them.
             for (const check of others) for (const { name, text } of check.wrongIn(folder, found, true)) found[name] = text ?? undefined;
             for (const name of NAMES) texts[name] = found[name] ?? null;
@@ -288,12 +319,12 @@ export class WorktreeCheck {
         const there = pointerIn(folder, texts.gitdir);
         const pointer = there !== null && ledTo(there) === folder ? there : null;
         const isOfAnother = !isOwn && pointer !== null && !mayWrite(pointer);
-        const head = isOfAnother ? orNull(() => textOf(join(folder, 'HEAD'))) ?? null : null;
+        const head = isOfAnother ? plain(orNull(() => textOf(join(folder, 'HEAD')))) : null;
         return [{ folder, texts, pointer, isOwn, isOfAnother, head, number }];
       });
     });
     const shared = new Map(folders.map(dirname).map((repository) => {
-      const text = orNull(() => textOf(join(repository, 'config.worktree'))) ?? null;
+      const text = orNull(() => textOf(join(repository, 'config.worktree'), Infinity)) ?? null;
       const before = text === null ? undefined : others.find((check) => check.isWrongForAll(repository, text));
       return [repository, before ? before.worktrees.shared.get(repository) ?? null : text];
     }));
@@ -339,17 +370,27 @@ export class WorktreeCheck {
     }
     const path = join(repository, 'config.worktree');
     // One that was there is closed. Git makes one for the files of the repository itself in the same way as for a worktree.
-    if (!this.areSettingsOfCommand(repository) || typeof this.worktrees.shared.get(repository) === 'string') return;
-    const text = textOf(path);
-    if (text === undefined || (text !== null && !this.isWrongForAll(repository, text))) return;
-    const kept = settingsToKeep(text ?? '', this.settings, false);
-    this.notes.add(`${path} was put back: only what git worktree writes there is saved.${this.keepBeside(path, text)}`);
-    put(path, setsAnything(kept) ? kept : null);
+    const before = this.worktrees.shared.get(repository);
+    if (!this.areSettingsOfCommand(repository) || typeof before === 'string') return;
+    const text = textOf(path, this.longest);
+    if (text !== undefined && this.isWrongForAll(repository, text)) {
+      const kept = settingsToKeep(plain(text) ?? '', this.settings, false);
+      this.notes.add(`${path} was put back: only what git worktree writes there is saved.${this.keepBeside(path, text, before)}`);
+      put(path, setsAnything(kept) ? kept : null);
+    }
+    if (isLast) this.noteIfLost(path, before);
+  }
+
+  /** What could not be read before the command can't be written again. `git worktree` changes no such file. */
+  private noteIfLost(path: string, before: Text | null | undefined): void {
+    if (!this.isLate && isUnread(before) && stampOf(path) !== before.stamp) {
+      this.notes.add(`${path} was changed or deleted by this command, and can't be put back: GoodVibes could not read it before.`);
+    }
   }
 
   /** Settings that may be the person's are taken out, but not lost. Git doesn't read a file of this name. */
-  private keepBeside(path: string, text: string | null | undefined): string {
-    if (!this.isLate || typeof text !== 'string') return '';
+  private keepBeside(path: string, text: Text | undefined, before: Text | null | undefined): string {
+    if (!(this.isLate || isUnread(before)) || typeof text !== 'string') return '';
     put(`${path}.before`, text);
     return ` What it held is in ${path}.before.`;
   }
@@ -361,9 +402,10 @@ export class WorktreeCheck {
   }
 
   /** Whether the settings for all worktrees of a repository have become others than Git would write. */
-  private isWrongForAll(repository: string, text: string): boolean {
+  private isWrongForAll(repository: string, text: Text): boolean {
     const { shared } = this.worktrees;
-    return shared.has(repository) && shared.get(repository) !== text && settingsToKeep(text, this.settings, false).trim() !== text.trim();
+    return shared.has(repository) && !isSame(text, shared.get(repository))
+      && (isUnread(text) || settingsToKeep(text, this.settings, false).trim() !== text.trim());
   }
 
   /** Git gives none of these folders another name, and the files of its worktree lead to the old one. Returns the ones that have it back. */
@@ -396,19 +438,27 @@ export class WorktreeCheck {
     if (known?.closedSince !== undefined && known.closedSince === changeOf(folder)) return;
     if (isLast) {
       this.worktrees.rights.giveBackOne(folder);
-      for (const name of [...NAMES, ...ALSO_NEEDED]) openForOwner(join(folder, name), READ_AND_WRITE);
+      for (const name of [...NAMES, ...ALSO_NEEDED]) {
+        const before = name === 'HEAD' || name === 'index' ? undefined : known?.texts[name];
+        const path = join(folder, name);
+        if (!isUnread(before) || before.stamp !== stampOf(path)) openForOwner(path, READ_AND_WRITE);
+      }
     }
-    if (known?.head && !lookAtPlace(join(folder, 'HEAD'))) writeFileSync(join(folder, 'HEAD'), known.head, { flag: 'wx' });
+    if (known?.head && !lookAtPlace(join(folder, 'HEAD'))) writeFileSync(join(folder, 'HEAD'), bytesOf(known.head), { flag: 'wx' });
     if (known && this.closed(known) === 'all') return;
     const before = NAMES.map((name) => stampOf(join(folder, name))).join();
     if (!isLast && this.seen.get(folder) === before) return;
-    const found = textsIn(folder);
+    const found = textsIn(folder, this.longest);
     const wrong = this.wrongIn(folder, found, isLast);
     for (const { name, text, isTold } of wrong) {
       const path = join(folder, name);
-      const beside = isTold && name === 'config.worktree' ? this.keepBeside(path, found[name]) : '';
+      const beside = isTold && name === 'config.worktree' ? this.keepBeside(path, found[name], known?.texts[name]) : '';
       put(path, text);
       if (isTold) this.notes.add(`${path} was put back: only what git worktree writes there is saved.${beside}`);
+    }
+    // Under the same name there can be another worktree now.
+    if (isLast && known?.number === numberOf(folder)) {
+      for (const name of ['gitdir', 'config.worktree'] as const) this.noteIfLost(join(folder, name), known.texts[name]);
     }
     if (wrong.length === 0) this.seen.set(folder, before);
   }
@@ -420,28 +470,28 @@ export class WorktreeCheck {
     if (closed === 'all') return [];
     const wrong: Correction[] = [];
     // While the command runs, a file that is missing or empty is about to be written.
-    const isWritten = (name: Name): boolean => isLast || Boolean(found[name]) || found[name] === null;
-    const isChanged = (name: Name): boolean => isWritten(name) && (found[name] === null || !known || (found[name] ?? null) !== known.texts[name]);
+    const isChanged = (name: Name): boolean => (isLast || Boolean(found[name])) && (!known || !isSame(found[name], known.texts[name]));
 
     const { commondir, gitdir } = found;
-    if (isChanged('commondir') && commondir?.trim() !== COMMON.trim()) wrong.push({ name: 'commondir', text: COMMON, isTold: commondir !== undefined });
+    if (isChanged('commondir') && plain(commondir)?.trim() !== COMMON.trim()) wrong.push({ name: 'commondir', text: COMMON, isTold: commondir !== undefined });
 
     if (isChanged('gitdir')) {
       const was = known?.pointer ?? null;
       const now = pointerIn(folder, gitdir);
       const to = now === null ? null : ledTo(now);
-      if (gitdir === null || (was !== null && now !== was && stillLeadsTo(was, folder))) {
-        wrong.push({ name: 'gitdir', text: known?.texts.gitdir ?? null, isTold: true });
+      if (isUnread(gitdir) || (was !== null && now !== was && stillLeadsTo(was, folder))) {
+        wrong.push({ name: 'gitdir', text: plain(known?.texts.gitdir), isTold: true });
       } else if (to !== null && to !== folder && basename(dirname(to)) === 'worktrees') {
         wrong.push({ name: 'gitdir', text: null, isTold: true });
       }
     }
 
     const text = found['config.worktree'];
-    const old = known?.texts['config.worktree'] ?? null;
+    const old = plain(known?.texts['config.worktree']);
+    if (!isChanged('config.worktree') || !this.areSettingsOfCommand(folder)) return wrong;
     if (typeof text !== 'string') {
-      if (text === null || (old !== null && isLast)) wrong.push({ name: 'config.worktree', text: old, isTold: true });
-    } else if (isChanged('config.worktree') && closed === 'nothing' && this.areSettingsOfCommand(folder)) {
+      if (isUnread(text) || old !== null) wrong.push({ name: 'config.worktree', text: old, isTold: true });
+    } else if (closed === 'nothing') {
       const kept = settingsToKeep(text, this.settings, !known);
       // Git leaves none that sets nothing.
       if (kept.trim() !== text.trim() || (isLast && old === null && !setsAnything(text))) {
@@ -526,6 +576,11 @@ function readNoted(text: string): Noted {
     return value;
   };
   const isText = (value: unknown): value is string => typeof value === 'string';
+  const isNoted = (value: unknown): value is Text => isText(value) || textIn(value, 'stamp') !== null;
+  const notedIn = (from: unknown, name: Name): Text | null => {
+    const value = valueIn(from, name);
+    return isNoted(value) ? value : null;
+  };
   const pairsIn = <T>(name: string, is: (value: unknown) => value is T): readonly (readonly [string, T])[] => listIn(name).flatMap((entry) => {
     const [path, value]: readonly unknown[] = Array.isArray(entry) ? entry : [];
     return isText(path) && is(value) ? [[path, value] as const] : [];
@@ -538,10 +593,10 @@ function readNoted(text: string): Noted {
         folder,
         pointer: textIn(entry, 'pointer'),
         birth: textIn(entry, 'birth') ?? '',
-        texts: { commondir: textIn(texts, 'commondir'), gitdir: textIn(texts, 'gitdir'), 'config.worktree': textIn(texts, 'config.worktree') },
+        texts: { commondir: notedIn(texts, 'commondir'), gitdir: notedIn(texts, 'gitdir'), 'config.worktree': notedIn(texts, 'config.worktree') },
       }];
     }),
-    shared: pairsIn('shared', isText),
+    shared: pairsIn('shared', isNoted),
     modes: pairsIn('modes', (value): value is number => typeof value === 'number'),
     leftWrong: valueIn(parsed, 'leftWrong') === null ? null : listIn('leftWrong').filter(isText),
   };
@@ -570,7 +625,7 @@ export function openWorktrees(folders: readonly string[], rights: FolderRights):
       // One that is just being deleted has no need of it.
       orNull(() => {
         rights.giveBackOne(folder);
-        if (!rights.isClosed(folder)) for (const name of [...NAMES, ...ALSO_NEEDED]) openForOwner(join(folder, name), READ_AND_WRITE);
+        if (!rights.isClosed(folder)) for (const name of [...NAMES, ...ALSO_NEEDED]) openForOwner(join(folder, name), READ_AND_WRITE, rights.since);
       });
     }
   }

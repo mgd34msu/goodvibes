@@ -51,7 +51,14 @@ export const copyNeeds = (path: string): number => sizeOf(path) + 2 * sizeOf(`${
  * left there belongs to the copy as well, and cannot change: at most it still comes into the file, which says the same.
  */
 function hold(db: Database): void {
-  db.exec('PRAGMA busy_timeout = 0; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+  db.exec('PRAGMA busy_timeout = 0;');
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // It is copied along.
+  }
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('BEGIN IMMEDIATE;');
 }
 
 /** The copy as a database in one file, whole on the disk. */

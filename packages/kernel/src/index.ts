@@ -76,6 +76,7 @@ export {
   type SchemaMigrationResult,
   type SchemaMigrationSpec,
 } from './migrations.ts';
+export { runStatements } from '@goodvibes/sandbox';
 export {
   DEFAULT_EVENT_RETENTION_MAX_EVENTS,
   DEFAULT_EVENT_RETENTION_POLICY,

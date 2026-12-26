@@ -16,7 +16,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandCont
 import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { installSshToolOverrides, type SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand, readHiddenSecretFromTty } from './subcommands.ts';
-import { loadCliHistory, saveCliHistory } from './tui-helpers.ts';
+import { loadCliHistory, saveCliHistory } from './prompt-history.ts';
 import { appendZeroWidthCluster, MAX_TERMINAL_DIMENSION } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { TerminalInputDecoder, TuiCompositor } from './tui/compositor.ts';

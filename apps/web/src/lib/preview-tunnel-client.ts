@@ -2,7 +2,8 @@ import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-r
 import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
-import { SandboxedHtmlHardeningError, hardenSandboxedSrcDocHtml } from './sandbox-html-csp.ts';
+import { makePageSafe } from './safe-page.ts';
+import { SandboxedHtmlHardeningError } from './sandbox-html-csp.ts';
 import { resolveClientAuthToken, type ClientWithOptionalAuthToken } from './step-up-rpc.ts';
 
 export type PreviewTunnelHost = '127.0.0.1' | '::1';
@@ -63,10 +64,14 @@ export interface PreviewPart {
   readonly total: number | undefined;
   /** A page that is no HTML can be shown as it comes. */
   readonly text: string | undefined;
+  /** Nothing more is loaded; the page is made ready to be shown. */
+  readonly isAll?: true | undefined;
 }
 
 /** How much of a page that is no HTML a browser shows well at once. */
 const MAX_SHOWN_CHARS = 1_000_000;
+/** How much of an HTML page, which is shown only once it is whole, is collected before somebody is asked whether it goes on. */
+const MAX_COLLECTED_CHARS = 8_000_000;
 
 const VALID_TICKET_RE = /^[A-Za-z0-9._~-]+$/;
 
@@ -268,9 +273,9 @@ export async function fetchRelayedPreviewDocument(
     /** Ends the reading; the page is what has arrived. */
     readonly enough?: AbortSignal | undefined;
     readonly onPart?: ((part: PreviewPart) => void) | undefined;
-    /** Asked when a page that is no HTML has filled what is shown at once. The rest waits for the answer. */
+    /** Asked when a part of the page is there, and again after each further one. The rest waits at the dev server for the answer. */
     readonly isMoreWanted?: (() => Promise<boolean>) | undefined;
-    readonly hardenHtml?: typeof hardenSandboxedSrcDocHtml | undefined;
+    readonly hardenHtml?: typeof makePageSafe | undefined;
   },
 ): Promise<RelayedPreviewDocument> {
   const tunnel = typeof client?.getRelayTunnel === 'function' ? client.getRelayTunnel() : null;
@@ -300,7 +305,8 @@ export async function fetchRelayedPreviewDocument(
     let text = '';
     let bytes = 0;
     const total = Number(res.headers.get('content-length')) || undefined;
-    let maxChars = MAX_SHOWN_CHARS;
+    const step = isHtml ? MAX_COLLECTED_CHARS : MAX_SHOWN_CHARS;
+    let maxChars = step;
     let brokeOff: string | undefined;
     const endReading = (): void => { void reader?.cancel().catch(() => {}); };
     options?.enough?.addEventListener('abort', endReading, { once: true });
@@ -311,9 +317,10 @@ export async function fetchRelayedPreviewDocument(
         bytes += value.byteLength;
         text += decoder.decode(value, { stream: true });
         options?.onPart?.({ bytes, total, text: isHtml || !res.ok ? undefined : text });
-        if (isHtml || text.length <= maxChars) continue;
-        maxChars = text.length + MAX_SHOWN_CHARS;
-        if (options?.isMoreWanted && !await options.isMoreWanted()) {
+        if (text.length <= maxChars) continue;
+        maxChars = text.length + step;
+        // Of an error only the beginning is shown.
+        if (!res.ok || (options?.isMoreWanted && !await options.isMoreWanted())) {
           endReading();
           break;
         }
@@ -335,12 +342,13 @@ export async function fetchRelayedPreviewDocument(
     }
     if (isHtml) {
       try {
-        const harden = options?.hardenHtml ?? hardenSandboxedSrcDocHtml;
+        options?.onPart?.({ bytes, total, text: undefined, isAll: true });
+        const harden = options?.hardenHtml ?? makePageSafe;
         return {
           ok: true,
           status: res.status,
           contentType,
-          html: harden(text, { allowForms: true, maxBytes: Number.POSITIVE_INFINITY }),
+          html: await harden(text, options?.signal),
           error: brokeOff,
         };
       } catch (err) {

@@ -280,7 +280,7 @@ function computeWorkspaceModalCacheKey(
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}:${h.label}:${h.url}:${h.tokenRef ?? ''}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}`;
     case 'mail':
     case 'usage':
       return `${base}|${wm.change}`;

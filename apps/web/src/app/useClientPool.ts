@@ -40,6 +40,7 @@ import {
   type DesktopHostProfile,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
+import { aboutToChange } from '../lib/click-place.ts';
 import { forgetDraft } from '../lib/drafts.ts';
 import { noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -322,6 +323,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           showsFiles: true,
           fetchImpl: createStepUpAwareFetch(),
           isSharePage: () => sharePageState() !== undefined,
+          onBeforeNews: aboutToChange,
         },
       });
       poolRef.current = pool;

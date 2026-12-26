@@ -49,7 +49,7 @@ import {
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
-import { inspectWorkspacePath } from './behind-links.ts';
+import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
@@ -96,7 +96,7 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
-export { inspectWorkspacePath, realPathOf, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
@@ -224,6 +224,13 @@ export interface ToolFile {
   readonly dataBase64: string;
 }
 
+/** What a call does, in the words the user is asked with, and to what. */
+export interface FoundTarget {
+  readonly label: string;
+  readonly targetPaths: readonly string[];
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
+}
+
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -233,6 +240,11 @@ export interface ToolExecutionContext {
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  /** What the call was judged for. `again` has it judged once more when it turns out to act on something else. */
+  readonly judged?: {
+    readonly targetPaths: readonly string[];
+    readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
+  } | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -332,14 +344,35 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
-  /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
-  describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
+  /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
+  readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
+  /**
+   * Human-readable activity label shown live in WebUI/Desktop/CLI.
+   * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   */
+  describeActivity(input: TInput, context?: ToolActivityContext): {
+    readonly label: string;
+    readonly detail?: string | undefined;
+    readonly command?: string | undefined;
+    readonly targetPaths?: readonly string[] | undefined;
+    readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
 export interface ToolActivityContext {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  /** Where a path leads that goes through a link on another computer, as far as that is known. */
+  readonly placeOf?: ((path: string) => string | undefined) | undefined;
+}
+
+/** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */
+function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string): ReturnType<CoreToolDefinition['describeActivity']> {
+  const { workspaceRoot, placeOf } = context ?? {};
+  const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
+  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path] };
 }
 
 /** What changed in a file. */
@@ -964,9 +997,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       content: z.string().describe('Full text content to write'),
     }),
-    describeActivity(input) {
-      return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         maxBytes: MAX_TEXT_READ_BYTES,
@@ -1053,9 +1084,8 @@ export function createBuiltinCoreTools(options?: {
       }).optional().describe('Location hints to disambiguate matches'),
       cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) =>
+      describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1288,9 +1318,7 @@ export function createBuiltinCoreTools(options?: {
         replaceAll: z.boolean().optional(),
       })).min(1).describe('Ordered list of edits to apply atomically'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1347,13 +1375,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
     describeActivity(input, actCtx) {
-      if (input.path) {
-        return {
-          label: `Undoing edit on ${input.path}`,
-          detail: input.path,
-          targetPaths: [input.path],
-        };
-      }
+      if (input.path) return describeChange(input.path, actCtx, (name) => `Undoing edit on ${name}`);
       const formatTarget = (absPath: string): string => {
         if (actCtx?.workspaceRoot) {
           try {
@@ -2613,7 +2635,7 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
@@ -2823,7 +2845,9 @@ export class ToolRegistry {
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
-    return repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    const repaired = await repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    await tool.beforeJudging?.(repaired.args, options?.signal).catch(() => { /* the call itself says what is wrong */ });
+    return repaired;
   }
 }
 

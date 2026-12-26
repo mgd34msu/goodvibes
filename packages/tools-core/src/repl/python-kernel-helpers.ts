@@ -99,6 +99,7 @@ export function applyPythonPtcUpdatedInput(
   const updatedActivity = tool.describeActivity(reParsed.data, {
     sessionId: ctx.sessionId,
     workspaceRoot: ctx.workspaceRoot,
+    additionalWorkspaceRoots: policyRequest.additionalWorkspaceRoots,
   });
   const askRequest: PolicyRequest = {
     sessionId: policyRequest.sessionId,

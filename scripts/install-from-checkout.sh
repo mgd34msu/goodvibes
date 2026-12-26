@@ -31,7 +31,8 @@ install_shim() {
   printf -v quoted_target '%q' "${REPO_DIR}/${target}"
   printf -v quoted_bun '%q' "${BUN_BIN}"
   rm -f -- "${tmp_shim}"
-  printf '#!/usr/bin/env bash\nbun=%s\n[ -x "$bun" ] || bun=bun\nexec "$bun" --no-env-file %s "$@"\n' "${quoted_bun}" "${quoted_target}" > "${tmp_shim}"
+  # The arguments keep Bun from reading files of the folder it is started in (apps/daemon/src/whole-checkout.ts).
+  printf '#!/usr/bin/env bash\nbun=%s\n[ -x "$bun" ] || bun=bun\nexec "$bun" --config=/dev/null --no-env-file --tsconfig-override=/dev %s "$@"\n' "${quoted_bun}" "${quoted_target}" > "${tmp_shim}"
   chmod 0755 -- "${tmp_shim}"
   mv -f -- "${tmp_shim}" "${shim}"
 }

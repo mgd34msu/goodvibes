@@ -1667,6 +1667,7 @@ export class SessionEngine {
     readonly summary: string;
     readonly command?: string | undefined;
     readonly targetPaths?: readonly string[] | undefined;
+    readonly placesThere?: ReadonlyMap<string, string> | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -1840,6 +1841,7 @@ export class SessionEngine {
       summary: effectiveSummary,
       command: effectiveCommand,
       targetPaths: effectiveTargetPaths,
+      placesThere: input.placesThere,
       rawInput: effectiveRawInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
       turnInputParty: effectiveParty,

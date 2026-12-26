@@ -59,6 +59,11 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly routeRaceTimer?: ResumeRaceTimer | undefined;
   readonly onStreamOverflow?: ((snapshot: StreamBudgetSnapshot) => void) | undefined;
   readonly onEvent?: ((envelope: EventEnvelope) => void) | undefined;
+  /**
+   * Called right before something new is taken in: an event, an answer, another state of the connection. Not for the
+   * pieces of a reply or of what a terminal writes.
+   */
+  readonly onBeforeNews?: (() => void) | undefined;
   readonly onProtocolWarning?: ((
     warning: string,
     info: { readonly daemonProtocolVersion: number; readonly clientProtocolVersion: number },

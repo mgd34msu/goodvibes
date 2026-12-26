@@ -35,6 +35,11 @@ export interface PolicyRequest {
   readonly summary: string;
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  /**
+   * For a call that runs on another computer: which of its paths, and of the folders above them, stand for another place
+   * there, from the workspace on. What the user allowed counts for that place, as it does here behind a link.
+   */
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly rawCommandUnverifiable?: string | undefined;
   /** Whose work the action is part of. Levels act as chosen only for the owner's, whether they are watching or a schedule started it. */

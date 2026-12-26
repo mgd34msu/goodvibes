@@ -298,7 +298,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'cluster.registerNode', 'cluster.heartbeat', 'cluster.setDraining', 'cluster.listNodes',
       'cluster.routeJob', 'cluster.dispatch', 'cluster.removeNode', 'cluster.status',
-      'cluster.group.create', 'cluster.group.admit', 'cluster.group.join', 'cluster.group.forget',
+      'cluster.group.create', 'cluster.group.request', 'cluster.group.admit', 'cluster.group.join', 'cluster.group.forget',
       'cluster.group.rotateKeys', 'cluster.group.rename', 'cluster.group.leave', 'cluster.group.members',
       'cluster.authority.mutate', 'cluster.authority.status', 'cluster.config.set', 'cluster.config.get',
       'cluster.config.snapshot', 'cluster.mesh.listen', 'cluster.mesh.connectPeer', 'cluster.mesh.disconnectPeer',

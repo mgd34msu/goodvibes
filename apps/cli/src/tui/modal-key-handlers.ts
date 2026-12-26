@@ -35,7 +35,9 @@ import {
 import {
   handleHostsModalHit,
   handleHostsModalKey,
+  leaveHostForm,
   openHostsWorkspaceModal,
+  typeInHosts,
 } from './modal-keys/hosts.ts';
 import {
   activateSettingsEntry,
@@ -68,6 +70,7 @@ export {
   showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
+  typeInHosts,
 };
 
 export function handleWorkspaceModalKey(
@@ -203,14 +206,13 @@ export function handleWorkspaceModalKey(
       return;
     }
     if (wm.kind === 'hosts' && wm.mode === 'form' && !(ev.ctrl && ev.name === 'c')) {
-      wm.mode = 'browse';
-      wm.statusNotice = undefined;
+      leaveHostForm(wm);
       actions.renderNow();
       return;
     }
     if (wm.kind === 'hosts' && wm.confirmRemoveId && !(ev.ctrl && ev.name === 'c')) {
       wm.confirmRemoveId = undefined;
-      wm.statusNotice = 'Cancelled removal';
+      wm.statusNotice = undefined;
       actions.renderNow();
       return;
     }

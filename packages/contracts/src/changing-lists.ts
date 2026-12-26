@@ -20,6 +20,8 @@ export const CHANGING_LISTS = [
   'owner',
   /** Cards, addresses and limits for shops. The purchases have an event of their own. */
   'payments',
+  /** The user's machines in a group, which of them are linked, and whether this one can be reached. */
+  'machines',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

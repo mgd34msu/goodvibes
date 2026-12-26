@@ -10,15 +10,22 @@ import { processStartedAt } from './process-start.ts';
  */
 export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.goodvibes.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
 
+const UNFINISHED_NAME = /\.goodvibes\.tmp\.(\d+)\.[0-9a-f]{12}$/;
+
+export const hasUnfinishedName = (path: string): boolean => UNFINISHED_NAME.test(path);
+
 /** The number of the process that gave a file this unfinished name. */
 export function writerOf(name: string): number | undefined {
-  const pid = /\.tmp\.(\d+)\.[0-9a-f]{12}$/.exec(name)?.[1];
+  const pid = UNFINISHED_NAME.exec(name)?.[1];
   return pid === undefined ? undefined : Number(pid);
 }
 
-/** The same for the other names that are given in GoodVibes' own folders. Anywhere else, such a file may be somebody's. */
+/**
+ * The same for the other names that are given in GoodVibes' own folders. Version 4.4.0 and earlier ones gave them in
+ * projects too, but there they stay: other programs name their unfinished files the same way.
+ */
 function writerInOwnFolder(name: string): number | undefined {
-  const [, first, second] = /\.(?:tmp[.-](\d+)[.-][0-9a-f][0-9a-f.-]*|(\d+)\.[0-9a-f-]+\.tmp)$/.exec(name) ?? [];
+  const [, first, second] = /\.(?:tmp[.-](\d+)[.-][0-9a-f][0-9a-f.-]{11,}|(\d+)\.[0-9a-f]{8}-[0-9a-f-]{27}\.tmp)$/.exec(name) ?? [];
   const pid = first ?? second;
   return pid === undefined ? undefined : Number(pid);
 }
@@ -47,7 +54,7 @@ export function isLeftBehind(path: string): boolean {
   return pid !== undefined && (pid === process.pid || !isMakerRunning(pid, path));
 }
 
-/** Deletes what is left in a folder of files that nobody is writing any more. */
+/** Deletes what is left in a folder of files that nobody is writing any more. `own` only where GoodVibes names all files. */
 export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' = 'own'): void {
   const writer = whose === 'own' ? writerInOwnFolder : writerOf;
   for (const name of readdirSync(folder)) {
@@ -62,10 +69,6 @@ export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' =
   }
 }
 
-const OWN_NAME = /\.goodvibes\.tmp\.(\d+)\.[0-9a-f]{12}$/;
-
-export const hasUnfinishedName = (path: string): boolean => OWN_NAME.test(path);
-
 function isInRepository(path: string): boolean {
   const folder = dirname(path);
   return folder !== path && (existsSync(join(folder, '.git')) || isInRepository(folder));
@@ -77,11 +80,11 @@ function isInRepository(path: string): boolean {
  * it was not committed (`isUntracked`).
  */
 export function removeIfUnfinished(path: string, isUntracked = false): boolean {
-  const pid = OWN_NAME.exec(path)?.[1];
+  const pid = writerOf(path);
   if (pid === undefined || (!isUntracked && isInRepository(path))) return false;
   try {
     // In a shared folder, another computer may be writing it now.
-    if (lstatSync(path).ctimeMs >= performance.timeOrigin || isMakerRunning(Number(pid), path)) return false;
+    if (lstatSync(path).ctimeMs >= performance.timeOrigin || isMakerRunning(pid, path)) return false;
     unlinkSync(path);
     return true;
   } catch {

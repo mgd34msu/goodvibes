@@ -171,7 +171,7 @@ import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { completeServiceEntry } from './service-entry.ts';
+import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
@@ -2028,6 +2028,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       managedPolicy,
       allowThirdPartyPlugins,
       sink,
+      policy,
       engine,
       registry,
       drivers,
@@ -2063,6 +2064,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       subscriptionFlows,
       clockNow,
     });
+    if (startupErr instanceof BootRollbackTriggeredError && isDaemonSupervised()) {
+      await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
+        console.warn(`[goodvibes-daemon] The entry of the service could not be made as it was before: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
     if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
@@ -2090,3 +2096,4 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { startArgs } from './whole-checkout.ts';

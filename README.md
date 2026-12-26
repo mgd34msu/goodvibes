@@ -51,7 +51,7 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
 - **Local Web UI:** `goodvibes web --port 4878` and open `http://localhost:4878/`
 - **Local development:** `bun run validate` (19 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
-- **Uninstall the programs and the background service (keeps your data in `~/.goodvibes/`):** `./scripts/uninstall.sh`
+- **Uninstall the programs and the background service (keeps your data in `~/.goodvibes/`):** `curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/uninstall.sh | bash`, or `./scripts/uninstall.sh` in a Git checkout
 
 Full options and Desktop build prerequisites: [docs/installation.md](docs/installation.md).
 

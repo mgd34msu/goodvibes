@@ -18,7 +18,15 @@ import {
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { freeEndedService, LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import {
+  LAUNCHD_LABEL,
+  lifeOfService,
+  resolveServiceFilePath,
+  SYSTEMD_UNIT,
+  systemdCommand,
+  systemdVariable,
+  watchEndOfService,
+} from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -85,20 +93,6 @@ function escapeXml(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 }
-
-function escapeSystemdValue(value: string): string {
-  if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error('A path in the service file contains invalid control characters');
-  }
-  const escaped = value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/%/g, '%%');
-  return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
-}
-
-/** Only in a command does `$` stand for a variable. */
-const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
 
 function isDedicatedDaemonBinary(binPath: string): boolean {
   const base = basename(binPath).toLowerCase();
@@ -172,9 +166,6 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '',
     ].join('\n');
   }
-  const execStart = dedicatedDaemon
-    ? escapeSystemdExecArg(binPath)
-    : `${escapeSystemdExecArg(binPath)} daemon`;
   return [
     '[Unit]',
     'Description=GoodVibes v4 Local Daemon',
@@ -183,8 +174,8 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '[Service]',
     'Type=simple',
     'Environment=GOODVIBES_SUPERVISED=1',
-    ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
-    `ExecStart=${execStart}`,
+    ...(home ? [systemdVariable('GOODVIBES_HOME', home)] : []),
+    `ExecStart=${systemdCommand(dedicatedDaemon ? [binPath] : [binPath, 'daemon'])}`,
     'Restart=on-failure',
     ...lifeOfService(kind),
     '',
@@ -375,8 +366,9 @@ export async function handleServiceSubcommand(
     };
     await doneOrLater();
     if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    const watch = watchEndOfService((line) => errOut(`${line}\n`));
     for (; !isDone; await doneOrLater()) {
-      if (kind === 'systemd') await freeEndedService((line) => errOut(`${line}\n`));
+      if (kind === 'systemd') await watch();
     }
     return job;
   };

@@ -94,6 +94,8 @@ export interface MailScreen {
   mailboxProblems: number;
   opened: OpenedMail | undefined;
   notice: { readonly text: string; readonly isError?: boolean | undefined } | undefined;
+  /** What became of texts whose draft is gone. Nobody asked for it, so it stays until something is chosen. */
+  saidOfTyped?: readonly string[] | undefined;
   /** Whether something was written for this mail, or without an id as a new one, that is not sent yet. */
   readonly hasUnsent: (mailId?: string) => boolean;
 }
@@ -139,7 +141,14 @@ export function dayOrTime(at: number): string {
 
 export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
-const noticeRows = ({ notice }: MailScreen, width: number): readonly string[] => (notice ? wrapAnsiLine(oneLine(notice.text), width).slice(0, 5) : []);
+/** The lines between what can be chosen and the text or the list. What was typed gets at most half of the `body` rows, the newest first. */
+function noticeRows({ notice, saidOfTyped = [] }: MailScreen, width: number, body: number): ReadonlyArray<{ readonly text: string; readonly isError: boolean }> {
+  const rowsOf = (text: string): readonly string[] => wrapAnsiLine(oneLine(text), width).slice(0, 5);
+  return [
+    ...saidOfTyped.toReversed().flatMap(rowsOf).slice(0, Math.floor(body / 2)).map((text) => ({ text, isError: false })),
+    ...(notice ? rowsOf(notice.text).map((text) => ({ text, isError: notice.isError === true })) : []),
+  ];
+}
 
 /** What stands above the text of an open mail, and which part of the text there is room for. */
 function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: DrawOptions) {
@@ -159,7 +168,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const choices = openedRows(screen, opened);
   // Many files leave room for the text; the list of them scrolls.
   const listRows = Math.min(choices.length, Math.max(2, Math.floor(body / 3)));
-  const notices = noticeRows(screen, layout.innerWidth);
+  const notices = noticeRows(screen, layout.innerWidth, body);
   const used = head.length + listRows + notices.length + (head.length + listRows > 0 ? 1 : 0);
   const room = Math.max(1, body - used);
   const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mailTextWithFiles(mail.body, mail.attachments ?? []) : 'This mail has no text.');
@@ -199,8 +208,8 @@ function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOp
     drawList(frame.canvas, { rows, top: y, bottom: y + listRows - 1, x0: frame.l, x1: frame.r });
     y += listRows;
   }
-  for (const line of notices) {
-    frame.canvas.put(frame.l, y, line, { fg: screen.notice?.isError ? tokens.error : tokens.success, bold: true });
+  for (const { text, isError } of notices) {
+    frame.canvas.put(frame.l, y, text, { fg: isError ? tokens.error : tokens.success, bold: true });
     y += 1;
   }
   if (head.length + listRows > 0) y += 1;
@@ -242,8 +251,8 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
   searchRow(frame, y, screen.query, 'Search these mails', mails && (shownQuery ? `${total}${more} found` : `${total}${more} ${total === 1 && !more ? 'mail' : 'mails'}`));
   y += 2;
   const width = frame.r - frame.l + 1;
-  for (const line of noticeRows(screen, width)) {
-    frame.canvas.put(frame.l, y, line, { fg: screen.notice?.isError ? tokens.error : tokens.success, bold: true });
+  for (const { text, isError } of noticeRows(screen, width, frame.bottom - frame.top + 1)) {
+    frame.canvas.put(frame.l, y, text, { fg: isError ? tokens.error : tokens.success, bold: true });
     y += 1;
   }
   if (problem !== undefined) {

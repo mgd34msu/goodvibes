@@ -37,6 +37,18 @@ const OF_WRITTEN_EMAIL = {
   takenOff: z.array(z.string().min(1)).optional(),
 };
 
+const OF_EMAIL_TO_KEEP = {
+  id: z.string().optional(),
+  // Whoever keeps a draft may not know yet who it goes to
+  toAddr: z.string(),
+  subject: z.string(),
+  body: z.string(),
+  repliesTo: z.string().trim().min(1).optional(),
+  inReplyTo: z.string().optional(),
+  references: z.string().optional(),
+  accountId: z.string().optional(),
+};
+
 const MAIL_FILE_ID = /^att_[\w-]+$/;
 
 /** As in "2026-12-25 19:14". */
@@ -67,7 +79,7 @@ export function createEmailModule(
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting',
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add',
-        'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
+        'email.thread.get', 'email.drafts.save', 'email.drafts.keepTyped', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
         'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.attachments.close',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
@@ -400,22 +412,27 @@ export function createEmailModule(
         riskClass: 'admin',
         description: 'Create or update a local email draft (and sync to IMAP \\Drafts when an IMAP accountId is configured). draftSavedAt and draftFiles are the time and the files of the draft as the writer read it. When it is gone since then, or says something else (draftStays), this one is stored as another draft; filesGone names the files that are nowhere any more',
         inputSchema: z.object({
-          id: z.string().optional(),
-          // Whoever keeps a draft may not know yet who it goes to
-          toAddr: z.string(),
-          subject: z.string(),
-          body: z.string(),
+          ...OF_EMAIL_TO_KEEP,
           fromAddr: z.string().optional(),
-          repliesTo: z.string().trim().min(1).optional(),
-          inReplyTo: z.string().optional(),
-          references: z.string().optional(),
-          accountId: z.string().optional(),
           ...OF_WRITTEN_EMAIL,
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {
           chats.ofCall();
           return getService().saveDraftAndSync(p);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.drafts.keepTyped',
+        riskClass: 'admin',
+        description: 'Keep what was typed into a draft (id) or an answer (repliesTo) and never saved: once that draft or the answered email is gone, it becomes a local draft of its own (isSaved), unless the same was sent (isSent). While it is still here, nothing changes. filesGone names the files that are nowhere any more',
+        inputSchema: z.object({
+          ...OF_EMAIL_TO_KEEP,
+          ...OF_WRITTEN_EMAIL,
+        }),
+        handler: async (p) => {
+          chats.ofCall();
+          return getService().keepTyped(p);
         },
       });
       ctx.registerRpc({

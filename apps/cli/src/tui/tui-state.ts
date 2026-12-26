@@ -159,6 +159,7 @@ import { linkBlock, selectTextRow, textRowBlock } from './tree-row.ts';
 import type { AgentWork } from './reply-events.ts';
 import { countOf } from './tool-words.ts';
 import { createTurnTree, paintTurnTree, updateTurnTree, type TurnTree, type TurnTreePaintContext } from './turn-tree.ts';
+import { UnsentMails } from './unsent-mails.ts';
 import {
   detectLaneGlyphMode,
   LANE_GLYPHS,
@@ -722,11 +723,12 @@ export interface TuiSessionState {
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
   readonly bookmarks: BookmarkStore;
-  /** Writes what the three after it keep. */
+  /** Writes what the four after it keep. */
   readonly files: FilesBeside;
   readonly foldStore: WorkTreeFoldStore;
   readonly draftImages: DraftImages;
   readonly live: LiveDrafts;
+  readonly unsentMails: UnsentMails;
   /** The messages on their way to their conversations. Replaced when it changes. */
   entered: readonly EnteredMessage[];
   readonly workTreeFocus: WorkTreeFocusController;
@@ -1088,6 +1090,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     foldStore,
     draftImages: new DraftImages(join(dataDir, 'unsent-images')),
     live: new LiveDrafts(join(dataDir, 'being-written'), files, (sessionId) => unsentOf(state, sessionId, state.entered)),
+    unsentMails: new UnsentMails(join(dataDir, 'unsent-mails'), files),
     entered: [],
     workTreeFocus,
     replyId: null,
@@ -1505,6 +1508,7 @@ export function keepSessionView(s: TuiSessionState): void {
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
 export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []): readonly string[] {
   s.live.flush();
+  s.unsentMails.flush();
   keepSessionView(s);
   const sessionIds = [...new Set([...before, ...s.entered.map(({ sessionId }) => sessionId)])];
   for (const sessionId of sessionIds) if (sessionId !== s.activeSessionId) keepDraft(s, sessionId, writtenIn(s, sessionId));
@@ -1604,6 +1608,7 @@ export function noteUnsent(s: TuiSessionState): void {
 export function noteUnsentNow(s: TuiSessionState): void {
   noteUnsent(s);
   s.live.flush();
+  s.unsentMails.flush();
   s.files.finish();
 }
 

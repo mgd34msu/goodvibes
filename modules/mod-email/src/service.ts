@@ -414,6 +414,18 @@ export type SavedDraft = EmailMessageRecord & {
   readonly filesGone?: readonly string[];
 };
 
+/** What was typed into a draft (`id`) or an answer (`repliesTo`), and is neither saved nor sent. */
+export type TypedMail = Omit<MailWithFilesToKeep, 'fromAddr' | 'syncRemote'>;
+
+/** What became of it. Nothing yet while the draft or the answered mail is still here. */
+export interface KeptTypedMail extends Pick<SavedDraft, 'filesGone'> {
+  readonly isSaved?: true;
+  /** The same went out by now. */
+  readonly isSent?: true;
+  /** It is gone, and this could not be made a draft. Whoever has the text keeps it. */
+  readonly notSavedBecause?: string;
+}
+
 /** What became of the draft a mail was sent from, unless it is gone. */
 interface DraftOfSent {
   /** It is still to be deleted there; `leftOfDraft` says what came of it. */
@@ -451,6 +463,7 @@ export class EmailService {
   private readonly closingGaps = new Set<string>();
   private readonly completingMails = new Map<string, SingleFlightEntry<void>>();
   private readonly openingFiles = new Map<string, SingleFlightEntry<Buffer>>();
+  private readonly keepingTyped = new Map<string, SingleFlightEntry<KeptTypedMail>>();
   /** Every file that is being sent in pieces, and of those sent whole the last one, by attachment. */
   private readonly openedFiles = new Map<string, {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
@@ -1564,6 +1577,50 @@ export class EmailService {
       ...(before?.folder === 'drafts' ? { draftStays: true as const } : {}),
       ...(filesGone.length > 0 ? { filesGone } : {}),
     };
+  }
+
+  /**
+   * Makes what was typed into a draft or an answer a draft of its own once that draft or the answered mail is gone, and nobody
+   * can get to it there any more. Two windows that have the same text get one draft.
+   */
+  keepTyped(typed: TypedMail): Promise<KeptTypedMail> {
+    return runSingleFlight(this.keepingTyped, JSON.stringify(typed), () => this.makeDraftOf(typed));
+  }
+
+  private async makeDraftOf(typed: TypedMail): Promise<KeptTypedMail> {
+    const { id, repliesTo, draftFiles = [], files = [] } = typed;
+    const had = [...draftFiles, ...files];
+    for (;;) {
+      const now = this.readRawRow(id ?? repliesTo ?? '');
+      if (now && (id === undefined || now.folder === 'drafts')) return {};
+      const folder = this.folderOfSame(typed, had);
+      if (folder) return folder === 'sent' ? { isSent: true } : { isSaved: true };
+      const isConnected = this.accounts.getAccount(typed.accountId ?? '') !== null;
+      try {
+        const saved = await this.saveAsAnother(
+          { ...typed, id: undefined, repliesTo: undefined, files: [], accountId: isConnected ? typed.accountId : 'default' }, now, had,
+        );
+        if (saved) return { isSaved: true, ...(saved.filesGone ? { filesGone: saved.filesGone } : {}) };
+      } catch (err) {
+        return { notSavedBecause: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  }
+
+  /** Where there is a mail that was sent or saved later than the draft and says the same, with the same files. */
+  private folderOfSame(
+    { toAddr, subject, body, draftSavedAt = 0, takenOff = [] }: TypedMail, had: readonly NamedFile[],
+  ): string | undefined {
+    const fileIds = had.map((file) => file.id).filter((id) => !takenOff.includes(id) && this.fileOrCopy(id) !== null);
+    return this.db.query<{ folder: string; to: string; body: string }, [string, number, string]>(
+      `SELECT folder, to_addr AS "to", body FROM mod_emails m
+       WHERE folder IN ('drafts', 'sent') AND subject = ? AND received_at >= ? AND NOT EXISTS (
+         SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
+           SELECT 1 FROM mod_email_attachments a WHERE a.email_id = m.id AND wanted.value IN (a.id, a.copy_of)
+         )
+       ) ORDER BY folder DESC`,
+    ).all(subject.trim(), draftSavedAt, JSON.stringify(fileIds))
+      .find((mail) => (mail.folder === 'sent' || mail.to === toAddr.trim()) && whatMailSays(mail.to, mail.body) === whatMailSays(toAddr, body))?.folder;
   }
 
   private async addressOf(accountId: string | undefined): Promise<string | undefined> {

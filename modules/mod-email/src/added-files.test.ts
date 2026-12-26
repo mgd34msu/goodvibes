@@ -105,3 +105,31 @@ test('a draft that is saved from an older version of it replaces nothing, and ha
     db.close();
   }
 });
+
+test('what was typed into a draft and left there is kept once that draft was sent elsewhere, one time and with its file', async () => {
+  const db = new Database(':memory:');
+  const service = new EmailService(db, undefined, async () => ({ messageId: '<1@example.test>' }));
+  try {
+    const bytes = Buffer.from('the plan');
+    const file = { id: 'att_plan0001', name: 'plan.txt' };
+    await service.addFilePiece({ fileId: file.id, name: file.name, sizeBytes: bytes.length, offset: 0, bytes });
+    const mail = { toAddr: 'bo@example.test', subject: 'Plan' };
+    const first = await service.saveDraftAndSync({ ...mail, body: 'First', files: [file] });
+    const typed = { ...mail, id: first.id, draftSavedAt: first.receivedAt, draftFiles: [file], body: 'Typed and left' };
+
+    expect(await service.keepTyped(typed)).toEqual({});
+    expect(service.list('drafts').map(({ body }) => body)).toEqual(['First']);
+
+    await service.send({ to: mail.toAddr, subject: mail.subject, body: 'First', draftId: first.id });
+    expect(await service.keepTyped({ ...typed, body: 'First' })).toEqual({ isSent: true });
+    expect(await Promise.all([service.keepTyped(typed), service.keepTyped(typed)])).toEqual([{ isSaved: true }, { isSaved: true }]);
+    expect(await service.keepTyped(typed)).toEqual({ isSaved: true });
+    const kept = service.list('drafts');
+    expect(kept.map(({ body }) => body)).toEqual(['Typed and left']);
+    const [copy] = service.listEmailAttachments(kept[0]!.id);
+    expect(Buffer.from((await service.getAttachment(copy!.id)).contentBase64, 'base64').toString()).toBe('the plan');
+  } finally {
+    service.dispose();
+    db.close();
+  }
+});

@@ -133,7 +133,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Reads and sends the email of your accounts at Gmail, Outlook and other providers (IMAP and SMTP)',
     capabilities: [
       'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add', 'email.thread.get',
-      'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone', 'email.attachments.list',
+      'email.drafts.save', 'email.drafts.keepTyped', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone', 'email.attachments.list',
       'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.attachments.close', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
     ],

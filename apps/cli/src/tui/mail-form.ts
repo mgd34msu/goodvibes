@@ -110,7 +110,8 @@ class MailFormScreen extends PagesScreen<Page> {
     const { mails, onTheWay } = this.unsent;
     onTheWay.add(this.key);
     this.renderNow();
-    void call(this.client, this.mail, this.sender).then(({ remark }) => {
+    const spendAgain = this.tui.onePress.spend();
+    void call(this.client, this.mail, this.sender).finally(spendAgain).then(({ remark }) => {
       onTheWay.delete(this.key);
       mails.delete(this.key);
       this.leave(true);
@@ -188,9 +189,9 @@ class MailFormScreen extends PagesScreen<Page> {
         line('subject', 'Subject'),
         { id: 'message', label: 'Message', detail: written ? 'below' : 'nothing written yet', run: () => this.writeMessage() },
         ...(mail.answers ? [{ id: 'no-reply', label: 'Make it a new mail instead of a reply', run: () => this.change({ answers: undefined }) }] : []),
-        { id: 'send', label: 'Send', run: () => this.send() },
-        { id: 'draft', label: 'Save as a draft', run: () => this.keepAsDraft() },
-        { id: 'discard', label: mail.draftId ? 'Discard the changes' : 'Discard', isDanger: true, run: () => this.discard() },
+        { id: 'send', label: 'Send', decides: true, run: () => this.send() },
+        { id: 'draft', label: 'Save as a draft', decides: true, run: () => this.keepAsDraft() },
+        { id: 'discard', label: mail.draftId ? 'Discard the changes' : 'Discard', isDanger: true, decides: true, run: () => this.discard() },
       ],
       written,
     };
@@ -248,7 +249,7 @@ class DraftDeletion extends PagesScreen<'delete'> {
       lines: [],
       rows: [
         { id: 'keep', label: 'Keep it', run: () => this.back() },
-        { id: 'delete', label: 'Delete', isDanger: true, run: () => this.remove() },
+        { id: 'delete', label: 'Delete', isDanger: true, decides: true, run: () => this.remove() },
       ],
     };
   }

@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { join, relative } from 'node:path';
 import type { CheckpointRecord } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, hasUnfinishedName, Pace, removeIfUnfinished, removeTreeSync } from '@goodvibes/sandbox';
 import {
-  beginIndex, compareIndexes, contentOf, isStillLast, keepIndex, linkOrCopy, rememberCheckpoint, takeLastIndex,
-  type ChangedFiles, type Differences, type LastCheckpoint, type LastIndex,
+  beginIndex, compareIndexes, contentOf, isStillLast, keepIndex, linkOrCopy, rememberCheckpoint, repositoriesAfter, takeLastIndex,
+  type ChangedFiles, type LastCheckpoint, type LastIndex,
 } from './checkpoint-index.ts';
-import { findLeftOut, isReadable, readIgnoreRules, storeNotes } from './checkpoint-notes.ts';
-import { hashSizeOf, listTree, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, type Worktree } from './exact-files.ts';
-import { folderOf, isSafeName, listAllGit, listGit, look, placeOf, readGit, textName } from './file-names.ts';
+import { findIgnoredNow, findLeftOut, isReadable, makeReadable, readIgnoreRules, storeNotes, type IgnoreRules } from './checkpoint-notes.ts';
+import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, type OwnBytes, type Worktree } from './exact-files.ts';
+import { folderOf, isSafeName, listAllGit, listGit, look, nameText, placeOf, readGit, textName } from './file-names.ts';
 import { readFileSettings } from './file-settings.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { indexEntries, type HashSize } from './index-file.ts';
@@ -17,13 +17,12 @@ import {
 } from './index.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
+import { findInIndex, findInTree, listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 
 /** For commands that take the names of files: they are what Git reads. */
 const FROM_INPUT = ['--pathspec-from-file=-', '--pathspec-file-nul'] as const;
 const asInput = (names: readonly string[]): Buffer => Buffer.from(names.join('\0'), 'latin1');
-
-const SUBMODULE = '160000 ';
 
 /** Files below `cwd` that Git tracks although they are ignored: committed ones, and ones staged with `git add -f`. */
 export async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptions): Promise<readonly string[]> {
@@ -35,15 +34,15 @@ export async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptio
 }
 
 /**
- * What a restore of `commit` clears away or writes over that the index of a checkpoint (in `options`) does not hold: ignored
- * files in a folder that has taken the place of a file, or in the place of a file or folder themselves.
+ * What a restore clears away or writes over that the index of a checkpoint (in `options`) does not hold: ignored files in a
+ * folder that has taken the place of a file, or in the place of a file or folder themselves. `missing` are the files that
+ * are restored and are not in that index. A folder that can't be read is named itself.
  */
-async function listIgnoredFilesInTheWay(top: string, commit: string, options: GitExecOptions): Promise<readonly string[]> {
-  const [stored, target] = await whenAllEnded([listAllGit(top, ['ls-files', '--cached', '-z'], options), listTree(top, commit, options)]);
-  const isStored = new Set(stored);
+async function listIgnoredFilesInTheWay(top: string, missing: Differences, options: GitExecOptions): Promise<readonly string[]> {
   const inTheWay = new Set<string>();
-  const filesIn = (folder: string): readonly string[] => entriesOf(placeOf(top, folder)).flatMap(({ name, isDirectory }) =>
-    (isDirectory ? filesIn(`${folder}/${name}`) : [`${folder}/${name}`]));
+  const filesIn = (folder: string): readonly string[] => (isReadable(placeOf(top, folder))
+    ? entriesOf(placeOf(top, folder)).flatMap(({ name, isDirectory }) => (isDirectory ? filesIn(`${folder}/${name}`) : [`${folder}/${name}`]))
+    : [folder]);
   const known = new Map<string, 'folder' | 'file' | 'nothing'>([['', 'folder']]);
   const whatIsAt = (path: string): 'folder' | 'file' | 'nothing' => {
     let what = known.get(path);
@@ -54,54 +53,60 @@ async function listIgnoredFilesInTheWay(top: string, commit: string, options: Gi
     }
     return what;
   };
-  for (const [path, content] of target) {
-    if (isStored.has(path) || !isSafeName(path)) continue;
+  const pace = new Pace();
+  for (const [path, { head: content }] of missing) {
+    if (pace.isDue()) await pace.rest();
+    if (!isSafeName(path)) continue;
     let at = '';
     for (const part of path.split('/')) {
       at = at ? `${at}/${part}` : part;
       if (whatIsAt(at) !== 'folder') break;
     }
     if (whatIsAt(at) === 'file') {
+      // It has to be read to be saved.
+      makeReadable(placeOf(top, at));
       inTheWay.add(at);
-    } else if (whatIsAt(at) === 'folder' && !content.startsWith(SUBMODULE)) {
+    } else if (whatIsAt(at) === 'folder' && !content!.startsWith(SUBMODULE)) {
+      makeReadable(placeOf(top, at));
       // The folder of a submodule, and one with repositories in it, stay as they are.
       if (!isRepositoryDir(placeOf(top, at)) && findRepositoriesBelow(top, at).length === 0) for (const file of filesIn(at)) inTheWay.add(file);
     }
   }
-  return [...inTheWay].filter((path) => !isStored.has(path));
-}
-
-/** Files of `commit` that are not there now and that the ignore rules of now pass over. */
-async function listIgnoredFilesNotThere(top: string, commit: string, tmpDir: string, c: VcsContainmentOptions): Promise<readonly string[]> {
-  const options: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'next-index') }, extraRwBinds: [tmpDir], exactFiles: true };
-  await beginIndex(top, commit, undefined, join(tmpDir, 'next-index'), options);
-  return (await listIgnoredTrackedFiles(top, options)).filter((path) => !look(placeOf(top, path)));
+  const stored = await findInIndex(top, inTheWay, options);
+  return [...inTheWay].filter((path) => !stored.has(path));
 }
 
 /** Adds ignored files, as far as they are there, to the index in `options`. Returns whether there were any. */
-async function forceAdd(cwd: string, ignored: readonly string[], options: GitExecOptions): Promise<boolean> {
+async function forceAdd(worktree: Worktree, ignored: readonly string[], options: GitExecOptions): Promise<boolean> {
   if (ignored.length === 0) return false;
-  const nested = createNestedRepositoryLookup(cwd);
-  const isFolder = createFolderLookup(cwd);
+  const { top } = worktree;
+  const nested = createNestedRepositoryLookup(top);
+  const isFolder = createFolderLookup(top);
   const isThere = (path: string): boolean =>
-    look(placeOf(cwd, path))?.isDirectory() === false && isFolder(folderOf(path)) && nested.around(path) === undefined;
+    look(placeOf(top, path))?.isDirectory() === false && isFolder(folderOf(path)) && nested.around(path) === undefined;
   let files = [...new Set(ignored)].filter(isThere);
   while (files.length > 0) {
-    const res = await git(cwd, ['--literal-pathspecs', 'add', '--force', ...FROM_INPUT], { ...options, input: asInput(files) });
+    const res = await git(top, ['--literal-pathspecs', 'add', '--force', ...FROM_INPUT], { ...options, input: asInput(files) });
     if (res.ok) return true;
     // Git refuses them all when one was deleted just now.
     const left = files.filter(isThere);
-    if (left.length === files.length) throw new Error(`Checkpoint add failed: ${res.stderr || res.stdout}`);
+    if (left.length === files.length) {
+      // Or when one is not in the encoding that the project says it has.
+      const stored = await storeAsTheyAre(worktree, files);
+      if (files.some((path) => !stored.has(path) && isThere(path))) throw new Error(`Checkpoint add failed: ${res.stderr || res.stdout}`);
+      await addToIndex(top, stored, options);
+      return true;
+    }
     files = left;
   }
   return false;
 }
 
 /** `git add -A` passes over ignored files, also those that are staged. This adds them, as they are now, to the index in `options`. */
-export async function addIgnoredFiles(cwd: string, ignored: readonly string[], options: GitExecOptions): Promise<void> {
+export async function addIgnoredFiles(worktree: Worktree, ignored: readonly string[], options: GitExecOptions): Promise<void> {
   if (ignored.length === 0) return;
-  const stored = new Set(await listIgnoredTrackedFiles(cwd, options));
-  await forceAdd(cwd, ignored.filter((path) => !stored.has(path)), options);
+  const stored = new Set(await listIgnoredTrackedFiles(worktree.top, options));
+  await forceAdd(worktree, ignored.filter((path) => !stored.has(path)), options);
 }
 
 /** Files that the project wants to have stored in another encoding than they have on disk. */
@@ -149,24 +154,7 @@ export async function addAllFiles(worktree: Worktree, options: GitExecOptions, e
   return alsoLeftOut;
 }
 
-/** How the files of `tree` differ from those of a commit. */
-async function listDifferences(top: string, commit: string, tree: string, c: VcsContainmentOptions): Promise<Differences> {
-  const differences = new Map<string, { head: string | null; now: string | null }>();
-  let how: { head: string | null; now: string | null } | undefined;
-  await listGit(top, ['diff-tree', '-r', '-z', '--raw', '--no-renames', '--ignore-submodules=none', commit, tree], c, (part) => {
-    if (how === undefined) {
-      const [headMode, mode, headSha, sha] = part.slice(1).split(' ');
-      const content = (itsMode: string | undefined, itsSha: string | undefined): string | null => (itsMode === '000000' ? null : `${itsMode} ${itsSha}`);
-      how = { head: content(headMode, headSha), now: content(mode, sha) };
-    } else {
-      differences.set(part, how);
-      how = undefined;
-    }
-  });
-  return differences;
-}
-
-/** The same before the first commit: all files are new. */
+/** How a checkpoint differs from the last commit when there is none: all files are new. */
 function allAsDifferences(index: string, hashSize: HashSize): Differences {
   const differences = new Map<string, { head: null; now: string }>();
   for (const entry of indexEntries(index, hashSize)) differences.set(entry.name(), { head: null, now: contentOf(entry) });
@@ -261,26 +249,58 @@ function sanitizeCheckpointSessionSegment(sessionId: string): string {
   return seg;
 }
 
-interface CheckpointInput extends VcsContainmentOptions {
+interface FilesInput extends VcsContainmentOptions {
   readonly cwd: string;
+  /** The commit that is restored next. Ignored files that it would clear away or write over are saved as well. */
+  readonly beforeRestoring?: string | undefined;
+}
+
+interface CheckpointInput extends FilesInput {
   readonly sessionId: string;
   readonly turnNumber: number;
   readonly turnId?: string | undefined;
   readonly label?: string | undefined;
-  /** The commit that is restored next. Ignored files that it would clear away or write over are saved as well. */
-  readonly beforeRestoring?: string | undefined;
+}
+
+/** What Git has stored of the files of a worktree, and what it has not. All names begin at the top of the repository. */
+export interface StoredFiles {
+  readonly tree: string;
+  readonly own: OwnBytes;
+  /** The last commit then, empty before the first one. */
+  readonly parent: string;
+  /** Files that can't be read, and repositories inside the project without a commit. */
+  readonly notHeld: readonly string[];
+  /** Files that Git tracks although they are ignored. */
+  readonly ignoredFiles: readonly string[];
+  /** Other ignored files, which are there because of `beforeRestoring`. */
+  readonly inTheWay: readonly string[];
+  /** Repositories inside the project that have a commit. */
+  readonly repositories: readonly string[];
 }
 
 /**
  * Create a hidden-ref checkpoint (`refs/goodvibes/checkpoints/<session>/<id>`)
  * using a temporary git index so user branch history and staged index are never polluted.
  */
-export function createHiddenCheckpoint(input: CheckpointInput): Promise<CheckpointRecord> {
-  return createCheckpoint(input, true);
+export async function createHiddenCheckpoint(input: CheckpointInput): Promise<CheckpointRecord> {
+  return (await createSafetyCheckpoint(input)).checkpoint;
+}
+
+/** The same, and tells what it holds, so that a restore can compare that with another checkpoint. */
+export function createSafetyCheckpoint(input: CheckpointInput): Promise<{ readonly checkpoint: CheckpointRecord; readonly files: StoredFiles }> {
+  return storeWorktree(input, async (stored) => ({ checkpoint: await nameCheckpoint(input, stored), files: stored.files }));
+}
+
+/** Stores how the files are, for the time being: no checkpoint comes of it. */
+export function storeFiles(input: FilesInput): Promise<StoredFiles> {
+  return storeWorktree(input, async ({ files, before, run, c }) => {
+    if (before) await run(['update-ref', '--stdin'], { ...c, input: Buffer.from(isStillThere(before)) });
+    return files;
+  });
 }
 
 /** Every reply waits for this, so it starts Git as seldom as it can, and what doesn't need the other runs at the same time. */
-async function createCheckpoint(input: CheckpointInput, mayGoOn: boolean): Promise<CheckpointRecord> {
+async function storeWorktree<T>(input: FilesInput, use: (stored: StoredWorktree) => Promise<T>, mayGoOn = true): Promise<T> {
   const c = pickContainment(input);
   const cwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
   // All of the repository is saved, also when the open folder is only a part of it.
@@ -289,24 +309,46 @@ async function createCheckpoint(input: CheckpointInput, mayGoOn: boolean): Promi
   let last: LastIndex | undefined;
   try {
     last = await takeLastIndex(top, tmpDir, c, mayGoOn);
-    return await storeCheckpoint({ input, cwd, top, tmpDir, last, c });
+    return await use(await readWorktree({ beforeRestoring: input.beforeRestoring, cwd, top, tmpDir, last, c }));
   } catch (err) {
     // The last checkpoint can have been deleted, and Git may have cleared up what only that one had.
     if (!last?.checkpoint || c.signal?.aborted) throw err;
   } finally {
     removeTreeSync(tmpDir);
   }
-  return createCheckpoint(input, false);
+  return storeWorktree(input, use, false);
 }
 
-async function storeCheckpoint({ input, cwd, top, tmpDir, last, c }: {
-  readonly input: CheckpointInput;
+/** For `git update-ref --stdin`. As long as the last checkpoint is there, so is all that Git has of its files. */
+const isStillThere = (before: LastCheckpoint | undefined): string => (before ? `verify ${before.ref} ${before.commit}\n` : '');
+
+/** What a checkpoint is made of. */
+interface StoredWorktree {
+  readonly files: StoredFiles;
+  readonly cwd: string;
+  readonly top: string;
+  readonly c: VcsContainmentOptions;
+  readonly run: (args: readonly string[], options: GitExecOptions) => Promise<string>;
+  readonly index: string;
+  readonly last: LastIndex | undefined;
+  readonly before: LastCheckpoint | undefined;
+  readonly hashSize: HashSize;
+  readonly rules: IgnoreRules;
+  readonly rulesText: string;
+  readonly notThere: readonly string[];
+  readonly changes: ChangedFiles;
+  /** Whether it went on from the last checkpoint. */
+  readonly hasGoneOn: boolean;
+}
+
+async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
+  readonly beforeRestoring: string | undefined;
   readonly cwd: string;
   readonly top: string;
   readonly tmpDir: string;
   readonly last: LastIndex | undefined;
   readonly c: VcsContainmentOptions;
-}): Promise<CheckpointRecord> {
+}): Promise<StoredWorktree> {
   // Of the clock here and the one of the disk, the earlier.
   const startedAt = Math.min(Date.now(), look(tmpDir)?.ctimeMs ?? 0);
   const before = last?.checkpoint;
@@ -367,15 +409,35 @@ async function storeCheckpoint({ input, cwd, top, tmpDir, last, c }: {
     leftOut = await addAll(onCommit, hashSize);
     files = await readChanges(onCommit);
   }
+  const named = files.changed.map(({ name }) => name).filter(hasUnfinishedName);
+  const known = await findInIndex(top, named, c);
+  const unfinished = named.filter((name) => !known.has(name) && removeIfUnfinished(join(top, nameText(name)), true));
+  if (unfinished.length > 0) {
+    await updateIndex(top, ['--force-remove'], unfinished, optionsFor(index));
+    files = await readChanges(index);
+  }
 
-  const [inTheWay, notThere] = input.beforeRestoring
-    ? await whenAllEnded([
-        listIgnoredFilesInTheWay(top, input.beforeRestoring, optionsFor(index)),
-        listIgnoredFilesNotThere(top, input.beforeRestoring, tmpDir, c),
-      ])
-    : [[], []];
-  const unreadable = new Set(ignoredFiles.filter((path) => !isReadable(placeOf(top, path))));
-  const hasAdded = await forceAdd(top, [...files.absent, ...inTheWay].filter((path) => !unreadable.has(path)), optionsFor(index));
+  if (beforeRestoring !== undefined && leftOut.length > 0) {
+    // What is restored in their place has rights again. So they get them now, and can be saved.
+    const restored = [...(await findInTree(top, beforeRestoring, leftOut, c)).keys()];
+    if (restored.filter((path) => makeReadable(placeOf(top, path))).length > 0) {
+      leftOut = await addAll(index, hashSize);
+      files = await readChanges(index);
+    }
+  }
+
+  // Files that are restored next and are not here.
+  const missing = beforeRestoring === undefined
+    ? undefined
+    : await listDifferences(top, ['diff-index', '--cached', '--diff-filter=D', beforeRestoring], optionsFor(index), textName(relative(top, cwd)));
+  const [inTheWay, notThere] = missing === undefined || missing.size === 0
+    ? [[], []]
+    : await whenAllEnded([
+        listIgnoredFilesInTheWay(top, missing, optionsFor(index)),
+        findIgnoredNow(top, [...missing.keys()].filter((path) => !look(placeOf(top, path))), c).then((names) => [...names]),
+      ]);
+  const unreadable = new Set([...ignoredFiles, ...inTheWay].filter((path) => !isReadable(placeOf(top, path))));
+  const hasAdded = await forceAdd(worktree, [...files.absent, ...inTheWay].filter((path) => !unreadable.has(path)), optionsFor(index));
   const changes = hasAdded ? await readChanges(index) : files;
 
   const isSameTree = before !== undefined && changes.gone.length === 0 && changes.changed.every((file) => file.before === contentNow(file));
@@ -385,19 +447,33 @@ async function storeCheckpoint({ input, cwd, top, tmpDir, last, c }: {
     contents: settings.contents || changes.hasAttributes || rules.ignoresAttributes || ignoredFiles.length + inTheWay.length > 0,
     modes: settings.modes,
   });
-  const notes = await storeNotes(top, {
-    ignored: rules.ignored,
-    ignoreFiles: rules.ignoreFiles,
-    notHeld: [...leftOut.filter((path) => look(placeOf(top, path))), ...unreadable],
-    notThere,
-    own,
-  }, before?.notes, c);
+  return {
+    files: {
+      tree,
+      own,
+      parent,
+      notHeld: [...leftOut.filter((path) => look(placeOf(top, path))), ...unreadable],
+      ignoredFiles,
+      inTheWay,
+      repositories: repositoriesAfter(last?.repositories ?? [], changes),
+    },
+    cwd, top, c, run, index, last, before, hashSize, rules, rulesText, notThere, changes, hasGoneOn,
+  };
+}
+
+/** Makes a checkpoint of what is stored. */
+async function nameCheckpoint(
+  input: CheckpointInput,
+  { files, cwd, top, c, run, index, last, before, hashSize, rules, rulesText, notThere, changes, hasGoneOn }: StoredWorktree,
+): Promise<CheckpointRecord> {
+  const { tree, own, parent, ignoredFiles } = files;
+  const notes = await storeNotes(top, { ignored: rules.ignored, ignoreFiles: rules.ignoreFiles, notHeld: files.notHeld, notThere, own }, before?.notes, c);
 
   const readDifferences = async (): Promise<Differences | undefined> => {
-    if (inTheWay.length > 0) return undefined;
+    if (files.inTheWay.length > 0) return undefined;
     if (hasGoneOn && before?.differences) return goOnWith(before.differences, changes);
     if (!parent) return allAsDifferences(index, hashSize);
-    return listDifferences(top, parent, tree, c);
+    return listDifferences(top, ['diff-tree', '-r', parent, tree], c);
   };
   const [commitSha, differences] = await whenAllEnded([
     run([
@@ -417,10 +493,8 @@ async function storeCheckpoint({ input, cwd, top, tmpDir, last, c }: {
 
   const id = `cp_${randomUUID().slice(0, 12)}`;
   const refName = `refs/goodvibes/checkpoints/${sanitizeCheckpointSessionSegment(input.sessionId)}/${id}`;
-  // As long as the last checkpoint is there, so is all that Git has of its files.
-  const isStillThere = before ? `verify ${before.ref} ${before.commit}\n` : '';
-  await run(['update-ref', '--stdin'], { ...c, input: Buffer.from(`${isStillThere}create ${refName} ${commitSha}\n`) });
-  const kept = keepIndex(top, index, last, { own, tooNew: changes.tooNew, hashSize }, c);
+  await run(['update-ref', '--stdin'], { ...c, input: Buffer.from(`${isStillThere(before)}create ${refName} ${commitSha}\n`) });
+  const kept = keepIndex(top, index, last, { own, repositories: files.repositories, tooNew: changes.tooNew, hashSize }, c);
   if (kept !== undefined) {
     rememberCheckpoint(top, c, kept, { ref: refName, commit: commitSha, tree, parent, notes, rules: rulesText, ignoredFiles, absent: changes.absent, differences });
   }

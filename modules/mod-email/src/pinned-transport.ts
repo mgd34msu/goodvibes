@@ -4,11 +4,13 @@ import * as tls from 'node:tls';
 import { readCharacters, unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
+  Pace,
   pinnedHttpRequestAnyAddress,
   requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   SILENCE_MS,
+  wasNeverSent,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
@@ -154,22 +156,33 @@ export async function connectPinnedMailSocket(params: {
   throw lastErr instanceof Error ? lastErr : new Error(`${params.label} connect failed for "${params.host}"`);
 }
 
-interface MailRequestInit {
+export interface MailRequestInit {
   readonly method?: string | undefined;
   readonly headers?: Record<string, string> | undefined;
-  readonly body?: string | undefined;
+  readonly body?: string | Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
-const SERVICES: Readonly<Record<string, string>> = { 'gmail.googleapis.com': 'Gmail', 'graph.microsoft.com': 'Outlook' };
+const SERVICES: Readonly<Record<string, string>> = {
+  'gmail.googleapis.com': 'Gmail',
+  'graph.microsoft.com': 'Outlook',
+  'outlook.office.com': 'Outlook',
+};
 
-/** Asks a mail service. The answer may take as long as it needs; when nothing at all comes for a minute, it fails. */
+/** A request with more in it than this can be on its way for a while, and only the connection itself shows that it still is. */
+const LARGE_BODY_BYTES = 64 * 1024;
+
+/**
+ * Asks a mail service. The answer may take as long as it needs; when nothing at all comes for a minute, it fails. A
+ * large request may take as long as the connection stands.
+ */
 export function pinnedEmailHttpsFetch(
   rawUrl: string,
   fetchImpl: typeof fetch,
   dnsLookupFn: DnsLookupFn | undefined,
   init: MailRequestInit,
 ): Promise<Response> {
+  if ((init.body?.length ?? 0) > LARGE_BODY_BYTES) return ask(rawUrl, fetchImpl, dnsLookupFn, init, true);
   const host = URL.parse(rawUrl)?.hostname ?? rawUrl;
   return requestUntilSilent(
     SERVICES[host] ?? host,
@@ -178,11 +191,25 @@ export function pinnedEmailHttpsFetch(
   );
 }
 
+/** A request is on its way or has arrived, and its answer got lost. What it asks for can have been done. */
+export class AnswerLostError extends Error {}
+
+/** Tells a request whose answer got lost from one that never left. */
+export async function orLost(request: Promise<Response>): Promise<Response> {
+  try {
+    return await request;
+  } catch (err) {
+    if (wasNeverSent(err)) throw err;
+    throw new AnswerLostError(err instanceof Error ? err.message : String(err), { cause: err });
+  }
+}
+
 async function ask(
   rawUrl: string,
   fetchImpl: typeof fetch,
   dnsLookupFn: DnsLookupFn | undefined,
   init: MailRequestInit,
+  isOpenEnded = false,
 ): Promise<Response> {
   const parsed = assertSafePublicHttpsUrl(rawUrl);
   const shouldResolve = fetchImpl === fetch || dnsLookupFn !== undefined;
@@ -190,8 +217,9 @@ async function ask(
     ? await resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true })
     : { url: parsed, addresses: [] as readonly string[] };
   if (fetchImpl === fetch && dest.addresses.length > 0) {
-    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, isPacked: true });
-    if (resp.status >= 300 && resp.status < 400) {
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, isPacked: true, isOpenEnded });
+    // Gmail says with 308 how much it has of a mail that comes in pieces, which leads nowhere else.
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.has('location')) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
     }
@@ -201,7 +229,7 @@ async function ask(
     ...(init.method ? { method: init.method } : {}),
     redirect: 'error',
     ...(init.headers ? { headers: init.headers } : {}),
-    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(init.body !== undefined ? { body: typeof init.body === 'string' ? init.body : new Uint8Array(init.body) } : {}),
     ...(init.signal ? { signal: init.signal } : {}),
   });
 }
@@ -250,7 +278,7 @@ export function createLineSocketReader(
   readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
   /** Sends a whole mail, as fast as the server takes it. */
-  sendAll: (bytes: Buffer) => Promise<void>;
+  sendAll: (pieces: Iterable<string>) => Promise<void>;
   isClosed: () => boolean;
   detach: () => void;
 } {
@@ -468,16 +496,21 @@ export function createLineSocketReader(
       }
       sock.write(`${line}\r\n`);
     },
-    async sendAll(bytes: Buffer) {
+    async sendAll(pieces: Iterable<string>) {
       const onDrain = (): void => notify();
       sock.on('drain', onDrain);
+      const pace = new Pace();
       try {
-        for (let at = 0; at < bytes.length; at += SEND_BYTES) {
-          if (aborted) throw new Error('Mail operation aborted');
-          // Why the server ended the connection can stand in what it sent before.
-          if (closed) return;
-          sock.write(bytes.subarray(at, at + SEND_BYTES));
-          while (sock.writableNeedDrain && !closed) await heard();
+        for (const piece of pieces) {
+          if (pace.isDue()) await pace.rest();
+          const bytes = Buffer.from(piece);
+          for (let at = 0; at < bytes.length; at += SEND_BYTES) {
+            if (aborted) throw new Error('Mail operation aborted');
+            // Why the server ended the connection can stand in what it sent before.
+            if (closed) return;
+            sock.write(bytes.subarray(at, at + SEND_BYTES));
+            while (sock.writableNeedDrain && !closed) await heard();
+          }
         }
         silenceMs = MAIL_TAKEN_MS;
       } finally {

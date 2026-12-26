@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { GitHubForgeService, type GitHubFetchLike } from '@goodvibes/forge-github';
-import { detectCiPushInCommand, parseGitHubRemoteSlug, resolveGitPushTarget } from './auto-watch.ts';
+import { parseGitHubRemoteSlug, readCommand, resolveGitPushTarget } from './auto-watch.ts';
 import {
   CiWatchService,
   CiWatchValidationError,
@@ -62,32 +62,23 @@ describe('mod-ci-watch', () => {
     expect(svc.get(watchA.id)!.lastStatus).toBe('pending');
   });
 
-  test('detectCiPushInCommand strips embedded URL credentials across all git push forms and enforces 256-char bounds fail-closed', async () => {
+  test('credentials in the address of a push are left out across all git push forms, and overlong names fail closed', async () => {
+    const pushesOf = (command: string) => readCommand(command, '/repo').pushes;
     // 1. Credentials in git push URLs (positional, --repo, --repo=) are stripped to canonical https://github.com/<owner>/<repo>
     const credUser = 'alice';
     const credPass = ['SuperSecret', 'Pass123'].join('');
     const credUrl = ['https://', credUser, ':', credPass, '@github.com/acme/repo.git'].join('');
-    for (const cmd of [
-      `git push ${credUrl} main`,
-      `git push --repo ${credUrl} main`,
-      `git push --repo=${credUrl} main`,
-    ]) {
-      const detected = detectCiPushInCommand(cmd);
-      expect(detected).toEqual({
-        kind: 'push',
-        remoteUrl: 'https://github.com/acme/repo',
-        branch: 'main',
-      });
-      expect(detected?.remoteUrl).not.toContain(credPass);
-      expect(detected?.remoteUrl).not.toContain(credUser);
-    }
+    const remoteUrl = 'https://github.com/acme/repo';
+    expect(pushesOf(`git push ${credUrl} main`)).toEqual([{ kind: 'push', remoteUrl, branch: 'main' }]);
+    expect(pushesOf(`git push --repo ${credUrl}`)).toEqual([{ kind: 'push', remoteUrl }]);
+    expect(pushesOf(`git push --repo=${credUrl}`)).toEqual([{ kind: 'push', remoteUrl }]);
 
     // 2. Overlong (>256 chars) owner, repo, and branch refs fail closed without throwing in autoMintFromCommand
     const longSlug = 'a'.repeat(300);
     expect(parseGitHubRemoteSlug(`https://github.com/${longSlug}/repo`)).toBeNull();
     expect(parseGitHubRemoteSlug(`https://github.com/acme/${longSlug}`)).toBeNull();
-    expect(detectCiPushInCommand(`git push https://github.com/${longSlug}/repo main`)).toBeNull();
-    expect(detectCiPushInCommand(`git push https://github.com/acme/repo ${longSlug}`)).toBeNull();
+    expect(pushesOf(`git push https://github.com/${longSlug}/repo main`)).toEqual([]);
+    expect(pushesOf(`git push https://github.com/acme/repo ${longSlug}`)).toEqual([]);
     expect(
       await resolveGitPushTarget(process.cwd(), { kind: 'push', remoteUrl: 'https://github.com/acme/repo', branch: longSlug }),
     ).toBeNull();

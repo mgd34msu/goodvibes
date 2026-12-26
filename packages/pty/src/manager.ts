@@ -133,6 +133,8 @@ interface ActivePty {
   info: PtySessionInfo;
   /** A program runs in it, which GoodVibes started for one purpose. */
   isUnlisted?: boolean | undefined;
+  /** A shell that the user opened, not someone they let in. */
+  isUsers?: boolean | undefined;
   proc: Bun.Subprocess;
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
@@ -496,6 +498,11 @@ export class PtyManager {
     return this.open(input, accessContext).info;
   }
 
+  /** The first process of every terminal in which the user themselves works. */
+  usersTerminals(): readonly number[] {
+    return [...this.sessions.values()].flatMap(({ isUsers, exited, proc }) => isUsers && !exited ? [proc.pid] : []);
+  }
+
   /**
    * Runs one program of GoodVibes' own choice in a terminal instead of a shell. The terminal is not
    * among the listed ones: it belongs to whoever opened it, and ends with the program.
@@ -797,6 +804,7 @@ export class PtyManager {
     }
 
     if (program) entry.isUnlisted = true;
+    else if (!isNonAdminCaller && callerSessionId === undefined) entry.isUsers = true;
     this.sessions.set(ptyId, entry);
     const onProcessExited = async (code: number): Promise<void> => {
       for (const note of wrapped.release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);

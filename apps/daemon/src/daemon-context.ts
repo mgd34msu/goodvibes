@@ -139,6 +139,11 @@ export interface DaemonOptions {
   /** Optional clock source in epoch ms for browser session / WS ticket expiry (defaults to `Date.now`). */
   readonly now?: (() => number) | undefined;
   /**
+   * In tests that are the service and its browser in one process: every connection of this account signs in as if it came
+   * from the user's browser.
+   */
+  readonly ownRequestsAreUsers?: boolean | undefined;
+  /**
    * Allow loopback `ws://` / `wss://` relay URLs for local in-process testing.
    * Defaults to `false` in production (strict SSRF public-only relay enforcement).
    */
@@ -434,6 +439,8 @@ export interface DaemonLiveServices {
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   /** The dictations that are kept, while the voice module is on. */
   recordings: Recordings | null;
+  /** On registered SSH hosts. */
+  areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;
@@ -519,6 +526,7 @@ export interface DaemonContext {
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
+  readonly pty: PtyManager;
   readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
@@ -681,6 +689,8 @@ export interface DaemonContext {
   ) => Promise<T>;
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  /** Why a program of the server is still there after it was stopped; nothing when none is. */
+  whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

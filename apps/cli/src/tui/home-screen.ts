@@ -100,17 +100,14 @@ class HomeScreen extends PagesScreen<Page> {
 
   private put(home: HomeStates | undefined, rooms: HomeRooms): void {
     if (this.isOver()) return;
-    const { screen } = this;
     const areRoomsNew = Object.keys(this.rooms).length === 0;
-    const isFirstLook = screen.path.length === 1 && (this.devices.length === 0 || (areRoomsNew && screen.selectedIndex === 0));
+    const isFirstLook = this.screen.path.length === 1 && (this.devices.length === 0 || (areRoomsNew && !this.isTouched));
     this.keepingRows(() => {
       this.home = home;
       this.rooms = rooms;
       this.devices = homeDevices(home?.states ?? [], rooms);
     });
-    if (!isFirstLook || screen.selectedIndex === 0) return;
-    screen.selectedIndex = 0;
-    this.renderNow();
+    if (isFirstLook) this.beginAt(0);
   }
 
   protected override isFilledIn(page: Page): boolean {
@@ -159,6 +156,7 @@ class HomeScreen extends PagesScreen<Page> {
           heading: homeHeading(device, found[at - 1], rooms),
           label: device.name,
           right: device.standing,
+          decides: device.isOn !== undefined,
           run: () => (device.isOn === undefined ? this.open({ at: 'device', id: device.id }) : this.switchTo(device, !device.isOn)),
         })),
         ...(terms.length > 0 ? [] : [
@@ -201,6 +199,7 @@ class HomeScreen extends PagesScreen<Page> {
         {
           id: 'run',
           label: 'Run it',
+          decides: true,
           run: () => {
             const problem = homeActionProblem(action);
             if (problem !== undefined) {
@@ -242,6 +241,7 @@ class HomeScreen extends PagesScreen<Page> {
               if (this.page.at === 'access') this.back();
               this.home = undefined;
               this.rooms = {};
+              this.isTouched = false;
               await this.load();
               return 'Saved';
             });

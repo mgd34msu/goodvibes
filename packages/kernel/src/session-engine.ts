@@ -168,8 +168,6 @@ export interface SessionLifecycleHooks {
     readonly detail?: string;
     readonly error?: string;
     readonly callDetail?: string;
-    readonly rawCommand?: string;
-    readonly toolCwd?: string;
     /** What the tool was called with, as far as it is known. */
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly startedAt?: number;
@@ -301,8 +299,6 @@ export class SessionEngine {
       readonly toolName: string;
       readonly riskClass?: RiskClass | undefined;
       readonly callDetail?: string | undefined;
-      readonly rawCommand?: string | undefined;
-      readonly toolCwd?: string | undefined;
       readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       readonly startedAt: number;
       /** The call as last shown, and the full paths it deletes. */
@@ -1273,8 +1269,6 @@ export class SessionEngine {
       toolName: tool.toolName,
       ...(prev?.riskClass !== undefined ? { riskClass: prev.riskClass } : {}),
       callDetail: tool.detail ?? prev?.callDetail,
-      ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
-      ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
       rawInput: prev?.rawInput,
       startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
       shown: tool,
@@ -1357,8 +1351,6 @@ export class SessionEngine {
         ...(detail !== undefined ? { detail } : {}),
         ...(error !== undefined ? { error } : {}),
         ...(meta?.callDetail !== undefined ? { callDetail: meta.callDetail } : {}),
-        ...(meta?.rawCommand !== undefined ? { rawCommand: meta.rawCommand } : {}),
-        ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
         rawInput: meta.rawInput,
         ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
       });
@@ -1726,19 +1718,11 @@ export class SessionEngine {
     let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
-      const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
-      const rawCwd = typeof effectiveRawInput?.['cwd'] === 'string' && effectiveRawInput['cwd'].trim()
-        ? effectiveRawInput['cwd'].trim()
-        : typeof effectiveRawInput?.['working_dir'] === 'string' && effectiveRawInput['working_dir'].trim()
-          ? effectiveRawInput['working_dir'].trim()
-          : undefined;
       const prev = this.activeToolMeta.get(metaKey);
       this.activeToolMeta.set(metaKey, {
         toolName: prev?.toolName ?? input.toolName,
         riskClass: input.riskClass,
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
-        ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
-        ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
         rawInput: effectiveRawInput ?? prev?.rawInput,
         startedAt: prev?.startedAt ?? Date.now(),
         ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
@@ -2034,14 +2018,10 @@ export class SessionEngine {
     // Result hooks read what the call was, so it is kept the same way as for a gated call.
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const prev = this.activeToolMeta.get(metaKey);
-    const rawCommand = input.detailKind === 'command' ? input.detail : prev?.rawCommand;
-    const toolCwd = input.folder ?? prev?.toolCwd;
     this.activeToolMeta.set(metaKey, {
       toolName: prev?.toolName ?? input.toolName,
       riskClass: input.riskClass,
       ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
-      ...(rawCommand !== undefined ? { rawCommand } : {}),
-      ...(toolCwd !== undefined ? { toolCwd } : {}),
       rawInput: prev?.rawInput,
       startedAt: prev?.startedAt ?? Date.now(),
     });

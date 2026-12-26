@@ -3,6 +3,9 @@ import { resolve } from 'node:path';
 import { isPathAtOrInside } from '@goodvibes/sandbox';
 import type { WorkspacePathInspection } from './multi-workspace.ts';
 
+/** What is said of a path in there that leads to nothing. */
+export const NO_TEMPORARY_FILE = 'is not there: no command of this session has made such a file.';
+
 /**
  * A file in the folder a session has for temporary files, where its commands put what they want. A link in it could lead
  * to a file they have no access to, so none is followed.
@@ -21,7 +24,7 @@ export function inspectSessionFile(folder: string, path: string, label: string):
     return { ok: true, fullPath, realPath: fullPath, matchedRoot: root, isReadOnly: true, stat };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return refused('missing', 'is not there: no command of this session has made such a file.');
+    if (code === 'ENOENT' || code === 'ENOTDIR') return refused('missing', NO_TEMPORARY_FILE);
     throw err;
   }
 }

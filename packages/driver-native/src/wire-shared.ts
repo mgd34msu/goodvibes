@@ -31,6 +31,8 @@ import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
   addContextEdit?(edit: ContextEditInput): ContextEditEntry;
+  /** Does nothing when a summary has taken it in already. */
+  removeContextEdit?(editId: string): void;
   getContextEdits?(): readonly ContextEditEntry[];
   /** The model that answered last, and the tokens the next request takes. */
   contextUse?(): { readonly model: string; readonly usedTokens: number };

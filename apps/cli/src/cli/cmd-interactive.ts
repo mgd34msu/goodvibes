@@ -32,6 +32,7 @@ import {
 } from '../commands.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
+import { loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -51,7 +52,7 @@ import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import { attachedFilesNotice, expandAtFileMentions } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -480,7 +481,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, hooks.buildContext());
+        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
         return;
       }
     }
@@ -512,7 +513,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
     }, {
       ...hooks.messageHooks,
-      onSent: (messageId) => hooks.onSend?.(content, messageId),
+      onSent: (messageId) => {
+        hooks.messageHooks.onSent?.(messageId);
+        hooks.onSend?.(content, messageId);
+      },
       onFailed: (err) => {
         // They go with the message when that is sent again.
         shellOutputs.putBack(curSid, outputs);

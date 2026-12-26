@@ -13,6 +13,8 @@ import {
   assertWithinWorkspace,
   ContainmentUnavailableError,
   hasOsContainmentBackend,
+  LEAVING_BUN_ARGS,
+  OWN_BUN_ARGS,
   runContained,
   sessionFolder,
 } from '@goodvibes/sandbox';
@@ -417,6 +419,8 @@ async function instrumentJsTsScript(
 
   const lines = [
     `import { log as ${logFn} } from 'node:console';`,
+    // It has done its work, and would turn other compiled programs that are started here into a Bun, too.
+    `delete process.env.BUN_BE_BUN;`,
     `{`,
     `  const __b = JSON.parse(${JSON.stringify(bindingsJson)}, ${LONG_AS_BIGINT});`,
     `  const __defs = Object.create(null);`,
@@ -836,7 +840,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   let script: string;
   if (req.runtime === 'javascript' || req.runtime === 'typescript') {
     script = await instrumentJsTsScript(req.expression, req.runtime, bindings);
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...OWN_BUN_ARGS, '-e', script];
   } else if (req.runtime === 'python') {
     script = buildPythonReplScript(req.expression, bindings);
     cmd = ['python3', '-I', '-c', script];
@@ -846,7 +850,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     } catch (err) {
       return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
     }
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...LEAVING_BUN_ARGS, '-e', script];
   }
 
   if (Buffer.byteLength(script, 'utf8') > MAX_REPL_SCRIPT_BYTES) {
@@ -877,6 +881,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
       ...(req.sessionFolder ? { sessionFolder: req.sessionFolder } : {}),
+      isOwnBun: req.runtime !== 'python',
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),

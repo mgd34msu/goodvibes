@@ -22,7 +22,7 @@ import {
   LOCAL_BOOTSTRAP_HEADER,
   type HttpRequestContext,
 } from './loopback-uid.ts';
-import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers, type HttpRouterState } from './shared.ts';
+import { BodyTooLargeError, readBoundedRequestText, tryAgainIn, type HttpRequestHelpers, type HttpRouterState } from './shared.ts';
 
 const PairRedeemSchema = z.object({
   code: z.string().trim().min(4).max(128),
@@ -39,7 +39,7 @@ export interface AuthRouteHandlers {
 }
 
 export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouterState): AuthRouteHandlers {
-  const { host, token, clockNow, managedPolicy, sink, live, auth } = daemon;
+  const { token, clockNow, managedPolicy, sink, live, auth } = daemon;
 
   // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem
   // (10 failures / 60s per client key, bounded to 10k tracked keys).
@@ -69,23 +69,30 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     return { key: helpers.resolveClientIp(), isRelayed: false };
   };
 
-  const isPairRateLimited = (bucket: { readonly key: string; readonly isRelayed: boolean }, nowMs: number): boolean => {
+  /** In how many seconds the next try is taken after too many that failed; nothing when it is taken now. */
+  const secondsUntilNextPairing = (bucket: { readonly key: string; readonly isRelayed: boolean }, nowMs: number): number | undefined => {
+    const untilFewer = (fails: readonly number[], max: number): number | undefined => {
+      const mustPass = fails.at(-max);
+      return mustPass === undefined ? undefined : Math.ceil((mustPass + PAIR_FAIL_WINDOW_MS - nowMs) / 1_000);
+    };
     const existing = pairFailTimestamps.get(bucket.key);
     const activeFails = (existing ?? []).filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-    if (activeFails.length >= MAX_PAIR_FAILS_PER_BUCKET) {
+    const ofBucket = untilFewer(activeFails, MAX_PAIR_FAILS_PER_BUCKET);
+    if (ofBucket !== undefined) {
       // Keep actively rate-limited keys hot in LRU order
       pairFailTimestamps.delete(bucket.key);
       pairFailTimestamps.set(bucket.key, activeFails);
-      return true;
+      return ofBucket;
     }
-    if (bucket.isRelayed) {
-      relayGlobalFailTimestamps = relayGlobalFailTimestamps.filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
-      if (relayGlobalFailTimestamps.length >= MAX_GLOBAL_RELAY_PAIR_FAILS) {
-        return true;
-      }
-    }
-    return false;
+    if (!bucket.isRelayed) return undefined;
+    relayGlobalFailTimestamps = relayGlobalFailTimestamps.filter((ts) => nowMs - ts < PAIR_FAIL_WINDOW_MS);
+    return untilFewer(relayGlobalFailTimestamps, MAX_GLOBAL_RELAY_PAIR_FAILS);
   };
+
+  const tooManyPairings = (seconds: number): Response => Response.json(
+    { ok: false, code: 'RATE_LIMITED', message: `Too many tries to pair have failed. ${tryAgainIn(seconds)}` },
+    { status: 429, headers: { 'retry-after': String(seconds) } },
+  );
 
   const recordPairFailure = (bucket: { readonly key: string; readonly isRelayed: boolean }, nowMs: number): void => {
     const existing = pairFailTimestamps.get(bucket.key);
@@ -270,11 +277,11 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       presentedBootstrap.length > 0
       && constantTimeEqualUtf8(presentedBootstrap, state.localSessionBootstrapToken);
     if (
-      !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayed)
-      || !originMatchesSelfLoopback
+      !originMatchesSelfLoopback
       || !isOwnPageFetch(req.headers)
       || !bootstrapTokenValid
       || !ct.startsWith('application/json')
+      || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayed)
     ) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
     }
@@ -445,9 +452,8 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     const rateBucket = resolvePairRateLimitBucket(req, helpers);
     const nowMs = clockNow();
-    if (isPairRateLimited(rateBucket, nowMs)) {
-      return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
-    }
+    const waitSeconds = secondsUntilNextPairing(rateBucket, nowMs);
+    if (waitSeconds !== undefined) return withCors(tooManyPairings(waitSeconds));
     const pairContentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
     if (Number.isFinite(pairContentLength) && pairContentLength > 16 * 1024) {
       recordPairFailure(rateBucket, nowMs);
@@ -485,9 +491,8 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
           recordPairFailure(rateBucket, clockNow());
           return withCors(Response.json({ ok: false, code: 'INVALID_PARAMS', message: validated.error.issues.map((i) => i.message).join('; ') }, { status: 400 }));
         }
-        if (isPairRateLimited(rateBucket, clockNow())) {
-          return withCors(Response.json({ ok: false, code: 'RATE_LIMITED', message: 'Too many failed pairing attempts; retry later' }, { status: 429 }));
-        }
+        const waitSecondsNow = secondsUntilNextPairing(rateBucket, clockNow());
+        if (waitSecondsNow !== undefined) return withCors(tooManyPairings(waitSecondsNow));
         const preRedeemBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
         if (preRedeemBadRelay) return withCors(preRedeemBadRelay);
         try {

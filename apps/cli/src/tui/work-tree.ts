@@ -1107,21 +1107,21 @@ export class WorkTreeFocusController {
       if (current) return { handled: true, copyBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
     if (key.name === 's' && !key.ctrl && !key.alt) {
       if (current) return { handled: true, saveBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
     if (key.name === 'b' && !key.ctrl && !key.alt) {
       if (current) return { handled: true, bookmarkBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
 
@@ -1145,14 +1145,17 @@ export interface SessionView {
   readonly scroll?: number | undefined;
   /** What was being written. */
   readonly draft?: string | undefined;
-  /** The draft was sent, and nobody here knows whether it arrived. */
-  readonly unanswered?: UnansweredMessage | undefined;
+  /** The messages in the draft that were sent, and nobody here knows whether they arrived. */
+  readonly unanswered?: readonly UnansweredMessage[] | undefined;
 }
 
-function readUnanswered(value: unknown): UnansweredMessage | undefined {
-  const { key, text, before } = (value ?? {}) as Record<string, unknown>;
-  if (typeof key !== 'string' || typeof text !== 'string') return undefined;
-  return { key, text, ...(Array.isArray(before) ? { before: before.filter((id) => typeof id === 'string') } : {}) };
+/** Before there could be several, the one message stood there by itself. */
+export function readUnanswered(value: unknown): readonly UnansweredMessage[] {
+  return (Array.isArray(value) ? value : [value]).flatMap((one) => {
+    const { key, text, before } = (one ?? {}) as Record<string, unknown>;
+    if (typeof key !== 'string' || typeof text !== 'string') return [];
+    return [{ key, text, ...(Array.isArray(before) ? { before: before.filter((id) => typeof id === 'string') } : {}) }];
+  });
 }
 
 /** How many sessions stay scrolled where they were. */
@@ -1207,12 +1210,12 @@ export class WorkTreeFoldStore {
   }
 
   /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */
-  saveView(sessionId: string, { scroll = 0, draft = '', unanswered }: SessionView): void {
+  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [] }: SessionView): void {
     const { folds, views = {} } = this.read();
     if (scroll === 0 && !draft && !(sessionId in views)) return;
     const { [sessionId]: _before, ...others } = views;
     this.write(folds, scroll > 0 || draft
-      ? { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...(draft ? { draft, unanswered } : {}) } }
+      ? { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...(draft ? { draft, ...(unanswered.length > 0 ? { unanswered } : {}) } : {}) } }
       : others);
   }
 

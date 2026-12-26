@@ -16,7 +16,7 @@ function createMemorySecretStore(initial: Record<string, string> = {}): ChannelS
 }
 
 describe('mod-channels workstream 3 fixes', () => {
-  test('toggling enabled preserves stored secret webhook URL and rejects masked target on new profiles', () => {
+  test('toggling enabled preserves stored secret webhook URL and rejects masked target on new profiles', async () => {
     const db = new Database(':memory:');
     const secretStore = createMemorySecretStore();
     const sentUrls: string[] = [];
@@ -76,17 +76,16 @@ describe('mod-channels workstream 3 fixes', () => {
       expect(clearedProj.projectId).toBeUndefined();
 
       // 4. Sending still hits the original unmasked secret webhook URL
-      return mgr.send(created.id, 'Build green').then((res) => {
-        expect(res.delivered).toBe(true);
-        expect(sentUrls).toEqual([secretWebhook]);
+      const res = await mgr.send(created.id, 'Build green');
+      expect(res.delivered).toBe(true);
+      expect(sentUrls).toEqual([secretWebhook]);
 
-        // 5. Creating a brand-new profile with a masked target fails closed
-        expect(() => mgr.upsertProfile({
-          kind: 'slack',
-          label: 'Bad Channel',
-          target: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]',
-        })).toThrow(/REDACTED/);
-      });
+      // 5. Creating a brand-new profile with a masked target fails closed
+      expect(() => mgr.upsertProfile({
+        kind: 'slack',
+        label: 'Bad Channel',
+        target: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]',
+      })).toThrow(/REDACTED/);
     } finally {
       mgr.dispose();
       db.close();

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Remove GoodVibes v4 CLI shims and installed runtime binaries without deleting
-# ~/.goodvibes/v3 or ~/.goodvibes/v4 user data unless --purge-state is explicitly passed.
+# Remove GoodVibes v4 CLI shims, installed runtime binaries and the background service that starts them, without
+# deleting ~/.goodvibes/v3 or ~/.goodvibes/v4 user data unless --purge-state is explicitly passed.
 
 if [ -z "${HOME:-}" ] && [ -z "${GOODVIBES_BIN_DIR:-}" ]; then
   echo "Error: HOME is unset and GOODVIBES_BIN_DIR was not provided." >&2
@@ -20,7 +20,8 @@ for arg in "$@"; do
 GoodVibes v4 Uninstaller
 Usage: uninstall.sh [--purge-state]
 
-Removes GoodVibes v4 CLI shims and ~/.goodvibes/v4/runtime binaries.
+Stops GoodVibes and removes its v4 CLI shims, the programs in ~/.goodvibes/v4/runtime (or where they were
+installed) and the background service.
 User state (~/.goodvibes/v4) is preserved unless --purge-state is passed.
 Legacy v3 state (~/.goodvibes/v3 and ~/.goodvibes) is NEVER modified or deleted.
 EOF
@@ -122,8 +123,29 @@ if [ "${PURGE}" -eq 1 ]; then
   fi
 fi
 
+# Where install.sh put the programs, when it was told another folder than the usual one.
+OTHER_RUNTIME="$(readlink "${BIN_DIR}/goodvibes" 2>/dev/null || true)"
+case "${OTHER_RUNTIME}" in
+  "${HOME:-/nonexistent}/.goodvibes/v4/runtime/goodvibes") OTHER_RUNTIME="" ;;
+  /*/goodvibes) OTHER_RUNTIME="${OTHER_RUNTIME%/goodvibes}" ;;
+  *) OTHER_RUNTIME="" ;;
+esac
+
 rm -f -- "${BIN_DIR}/goodvibes" "${BIN_DIR}/goodvibes-agent" "${BIN_DIR}/goodvibes-daemon"
 echo "Removed GoodVibes v4 shims from ${BIN_DIR}."
+
+if [ -n "${OTHER_RUNTIME}" ] && [ -f "${OTHER_RUNTIME}/goodvibes-daemon" ] && [ ! -L "${OTHER_RUNTIME}/goodvibes-daemon" ]; then
+  for name in goodvibes goodvibes-agent goodvibes-daemon; do
+    rm -f -- "${OTHER_RUNTIME}/${name}" "${OTHER_RUNTIME}/${name}.previous" "${OTHER_RUNTIME}/${name}.previous.version"
+  done
+  for folder in web-dist sdk; do
+    rm -rf -- "${OTHER_RUNTIME:?}/${folder}" "${OTHER_RUNTIME:?}/${folder}.previous"
+  done
+  # What an update that was cut off has left there.
+  rm -rf -- "${OTHER_RUNTIME:?}/.goodvibes-update.json" "${OTHER_RUNTIME:?}"/.goodvibes-update-stage.*
+  rmdir -- "${OTHER_RUNTIME}" 2>/dev/null || true
+  echo "Removed GoodVibes v4 runtime binaries from ${OTHER_RUNTIME}."
+fi
 
 # Clean up installed runtime binaries (~/.goodvibes/v4/runtime) during standard uninstall
 # while preserving user databases, encrypted vault, and legacy v3 state.
@@ -139,6 +161,69 @@ if [ -n "${HOME:-}" ]; then
         echo "Removed GoodVibes v4 runtime binaries from ${CANON_RUNTIME}."
       fi
     fi
+  fi
+fi
+
+# The program that a background service starts.
+program_of() {
+  sed -n \
+    -e 's|^ExecStart="\{0,1\}\(/.*goodvibes[a-z-]*\).*|\1|p' \
+    -e 's|.*<string>\(/.*goodvibes[a-z-]*\)</string>.*|\1|p' \
+    "$1" | head -n 1
+}
+
+# A service whose program is still there belongs to another installation, and stays.
+remove_service() {
+  local file="$1" program
+  if [ ! -f "${file}" ] || [ -L "${file}" ]; then return 0; fi
+  program="$(program_of "${file}")"
+  if [ -z "${program}" ] || [ -e "${program}" ]; then return 0; fi
+  case "${file}" in
+    *.service)
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now "${file##*/}" || echo "The background service could not be stopped. It is gone after you sign out." >&2
+      fi
+      rm -f -- "${file}"
+      if command -v systemctl >/dev/null 2>&1; then systemctl --user daemon-reload || true; fi
+      ;;
+    *)
+      if command -v launchctl >/dev/null 2>&1; then
+        launchctl unload "${file}" || echo "The background service could not be stopped. It is gone after you sign out." >&2
+      fi
+      rm -f -- "${file}"
+      ;;
+  esac
+  echo "Removed the background service (${file})."
+}
+
+# Whether the program with this process id is a GoodVibes whose files are gone, or one that runs from a git checkout.
+is_left_over() {
+  local program
+  case "$(ps -ww -o args= -p "$1" 2>/dev/null || true)" in
+    */apps/daemon/src/index.ts*|*/apps/cli/src/index.ts*|*/apps/cli/src/agent-alias.ts*) return 0 ;;
+    *goodvibes*) ;;
+    *) return 1 ;;
+  esac
+  if program="$(readlink "/proc/$1/exe" 2>/dev/null)"; then
+    program="${program% (deleted)}"
+  else
+    program="$(ps -o comm= -p "$1" 2>/dev/null || true)"
+  fi
+  [ -n "${program}" ] && [ ! -e "${program}" ]
+}
+
+if [ -n "${HOME:-}" ]; then
+  remove_service "${HOME}/.config/systemd/user/goodvibes-daemon.service"
+  remove_service "${HOME}/Library/LaunchAgents/dev.goodvibes.daemon.plist"
+fi
+
+# GoodVibes also runs without a background service, once the terminal app has started it.
+if [ -n "${GOODVIBES_HOME:-}${HOME:-}" ]; then
+  RUNNING_PID="$(sed -n 's/^ *"pid": *\([0-9][0-9]*\),\{0,1\}$/\1/p' "${GOODVIBES_HOME:-${HOME:-}/.goodvibes/v4}/daemon.json" 2>/dev/null | head -n 1 || true)"
+  if [ -n "${RUNNING_PID}" ] && kill -0 "${RUNNING_PID}" 2>/dev/null && is_left_over "${RUNNING_PID}"; then
+    echo "Stopping GoodVibes..."
+    kill -TERM "${RUNNING_PID}" 2>/dev/null || true
+    while kill -0 "${RUNNING_PID}" 2>/dev/null; do sleep 0.2; done
   fi
 fi
 

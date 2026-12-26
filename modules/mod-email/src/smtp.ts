@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -9,7 +8,8 @@ import {
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
-import { composeRfc5322Message } from './mime.ts';
+import { assertFits, MailEndUnknownError } from './mail-handover.ts';
+import { composeRfc5322Message, type ComposedMail } from './mime.ts';
 import {
   connectPinnedMailSocket,
   createLineSocketReader,
@@ -18,6 +18,17 @@ import {
 
 /** Some servers let a sender wait before they answer. This is how long they may (RFC 5321, 4.5.3.2). */
 const SMTP_ANSWER_MS = 5 * 60_000;
+
+/** The server refused the mail itself, for the reason it gives. */
+function notTaken({ code, lines }: { readonly code: number; readonly lines: readonly string[] }): Error {
+  const reason = lines.map((line) => line.slice(4).trim()).filter(Boolean).join(' ').slice(0, 400);
+  return new Error(`The mail server did not take the mail: ${reason ? `${reason} (${code})` : code}`);
+}
+
+/** A line with nothing but a dot would end the mail (RFC 5321, 4.5.2). */
+function* withDoubledDots(pieces: Iterable<string>): Generator<string> {
+  for (const piece of pieces) yield piece.replace(/^\./gm, '..');
+}
 
 /** Real RFC 5321 SMTP client supporting implicit TLS (port 465) and mandatory STARTTLS (port 587). */
 export async function sendViaSmtp(config: {
@@ -30,11 +41,13 @@ export async function sendViaSmtp(config: {
   readonly to: string;
   readonly subject: string;
   readonly body: string;
-  readonly rawRfc5322?: string | undefined;
-  readonly messageId?: string | undefined;
+  /** The whole mail, with its files and what it answers. Without it one is made of the rest. */
+  readonly mail?: ComposedMail | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly socketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Comes before the server gets the end of the mail, with which it takes it. */
+  readonly onLastStep?: (() => void | Promise<void>) | undefined;
 }): Promise<{ readonly messageId: string }> {
   const resolved = !config.socketFactory || config.dnsLookupFn
     ? await resolveSafeMailDestination(config.host, 'SMTP', config.dnsLookupFn)
@@ -43,9 +56,7 @@ export async function sendViaSmtp(config: {
   const fromAddr = assertNoHeaderInjection(config.from, 'from');
   const { mailboxes, header: to } = parseRecipients(assertNoHeaderInjection(config.to, 'to'));
   const subject = assertNoHeaderInjection(config.subject, 'subject');
-  const msgId = config.messageId !== undefined
-    ? assertNoHeaderInjection(config.messageId, 'messageId')
-    : `<gv-${randomUUID()}@goodvibes.local>`;
+  const mail = config.mail ?? composeRfc5322Message({ from: fromAddr, to, subject, body: config.body });
   if (/[\r\n\0]/.test(config.user) || /[\r\n\0]/.test(config.pass)) {
     throw new Error('Invalid control character in SMTP credentials');
   }
@@ -134,14 +145,19 @@ export async function sendViaSmtp(config: {
       if (ehlo.code !== 250) throw new Error(`SMTP post-TLS EHLO failed (${ehlo.code})`);
     }
 
+    // RFC 1870. Without a number, or with 0, the server sets no limit.
+    const size = ehlo.lines.map((line) => /^250[ -]SIZE\b *(\d*)/i.exec(line)).find((found) => found !== null);
+    if (Number(size?.[1])) assertFits('The mail server', mail, Number(size?.[1]));
+
     const authPlain = Buffer.from(`\u0000${config.user}\u0000${config.pass}`, 'utf8').toString('base64');
     io.sendLine(`AUTH PLAIN ${authPlain}`);
     const authRes = await io.readSmtpResponse();
     if (authRes.code !== 235) throw new Error(`SMTP AUTH failed (${authRes.code})`);
 
-    io.sendLine(`MAIL FROM:<${fromAddr}>`);
+    // Also told how large the mail is, the server can refuse it before it is sent.
+    io.sendLine(`MAIL FROM:<${fromAddr}>${size ? ` SIZE=${mail.sizeBytes}` : ''}`);
     const mailRes = await io.readSmtpResponse();
-    if (mailRes.code !== 250) throw new Error(`SMTP MAIL FROM failed (${mailRes.code})`);
+    if (mailRes.code !== 250) throw notTaken(mailRes);
 
     // Nothing is sent when one of them is refused, so that a second try reaches nobody twice.
     for (const { address } of mailboxes) {
@@ -154,18 +170,20 @@ export async function sendViaSmtp(config: {
 
     io.sendLine('DATA');
     const dataRes = await io.readSmtpResponse();
-    if (dataRes.code !== 354) throw new Error(`SMTP DATA failed (${dataRes.code})`);
+    if (dataRes.code !== 354) throw notTaken(dataRes);
 
-    // RFC 5321 dot-stuffing (use full composed RFC 5322 message when provided so threading + attachments travel intact)
-    const rawMsg = (config.rawRfc5322
-      ?? composeRfc5322Message({ messageId: msgId, from: fromAddr, to, subject, body: config.body }).raw)
-      .replace(/\r\n|\r|\n/g, '\r\n')
-      .replace(/^\./gm, '..');
-    await io.sendAll(Buffer.from(`${rawMsg}\r\n.\r\n`));
-    const doneRes = await io.readSmtpResponse();
-    if (doneRes.code !== 250) throw new Error(`SMTP message rejected (${doneRes.code})`);
+    await io.sendAll(withDoubledDots(mail.pieces()));
+    await config.onLastStep?.();
+    let doneRes: { readonly code: number; readonly lines: readonly string[] };
+    try {
+      await io.sendAll(['\r\n.\r\n']);
+      doneRes = await io.readSmtpResponse();
+    } catch (err) {
+      throw new MailEndUnknownError(err instanceof Error ? err.message : String(err), 'See whether it arrived before you send it again.');
+    }
+    if (doneRes.code !== 250) throw notTaken(doneRes);
     io.sendLine('QUIT');
-    return { messageId: msgId };
+    return { messageId: mail.messageId };
   } finally {
     try { io?.detach(); } catch { /* ignore */ }
     try { sock.destroy(); } catch { /* ignore */ }

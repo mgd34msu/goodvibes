@@ -26,9 +26,21 @@ export interface MimeAttachmentSpec {
   readonly contentBase64: string;
 }
 
-export interface ComposedRfc5322Message {
+/** A file that goes out with a mail. */
+export interface OutgoingFile {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly bytes: Uint8Array;
+}
+
+/** A mail as it goes out. Its files are written as text piece by piece only while it is sent, so that it takes no memory of its own. */
+export interface ComposedMail {
   readonly messageId: string;
-  readonly raw: string;
+  readonly files: readonly OutgoingFile[];
+  /** How large it is on its way, with its files written as text. */
+  readonly sizeBytes: number;
+  /** All of it, from the start with every call. Each piece begins with a new line. */
+  readonly pieces: () => Iterable<string>;
 }
 
 type SExpr = string | null | SExpr[];
@@ -466,19 +478,22 @@ export function sanitizeMimeContentType(raw: string): string {
   return safeCharset ? `${baseCandidate}; charset=${safeCharset}` : baseCandidate;
 }
 
-function wrapBase64(b64: string): string {
-  if (/\0/.test(b64)) {
-    throw new Error('Invalid NUL byte in base64 attachment content');
+export const base64Of = (bytes: Uint8Array): string => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString('base64');
+
+/** A line of a mail holds 57 bytes of a file in 76 characters. */
+const FILE_LINE_BYTES = 57;
+const FILE_PIECE_BYTES = FILE_LINE_BYTES * 4096;
+
+function* fileAsText(bytes: Uint8Array): Generator<string> {
+  if (bytes.length === 0) yield '\r\n';
+  for (let at = 0; at < bytes.length; at += FILE_PIECE_BYTES) {
+    yield base64Of(bytes.subarray(at, at + FILE_PIECE_BYTES)).replace(/.{1,76}/g, '$&\r\n');
   }
-  const clean = b64.replace(/\s+/g, '');
-  if (clean.length > 0 && (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean))) {
-    throw new Error('Invalid base64 attachment content');
-  }
-  const chunks: string[] = [];
-  for (let i = 0; i < clean.length; i += 76) {
-    chunks.push(clean.slice(i, i + 76));
-  }
-  return chunks.join('\r\n');
+}
+
+/** How many characters `fileAsText` makes of so many bytes. */
+export function sizeAsText(bytes: number): number {
+  return Math.ceil(bytes / 3) * 4 + 2 * Math.max(1, Math.ceil(bytes / FILE_LINE_BYTES));
 }
 
 /** Whether a Message-ID was made up here. Gmail and Outlook give a mail that is sent through them another one. */
@@ -500,8 +515,8 @@ export function composeRfc5322Message(input: {
   readonly references?: readonly string[] | undefined;
   readonly messageId?: string | undefined;
   readonly date?: Date | undefined;
-  readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
-}): ComposedRfc5322Message {
+  readonly files?: readonly OutgoingFile[] | undefined;
+}): ComposedMail {
   const messageId = assertSafeHeader(input.messageId ?? `<gv-${randomBytes(12).toString('hex')}@goodvibes.local>`, 'Message-ID');
   const from = assertSafeHeader(input.from, 'From');
   const to = assertSafeHeader(input.to, 'To');
@@ -534,30 +549,39 @@ export function composeRfc5322Message(input: {
   }
   headers.push('MIME-Version: 1.0');
 
-  const attachments = input.attachments ?? [];
+  const files = input.files ?? [];
   const encodedBody = encodeQuotedPrintable(input.body);
 
-  if (attachments.length === 0) {
+  if (files.length === 0) {
     headers.push('Content-Type: text/plain; charset=utf-8');
     headers.push('Content-Transfer-Encoding: quoted-printable');
-    return { messageId, raw: `${headers.join('\r\n')}\r\n\r\n${encodedBody}` };
+    const text = `${headers.join('\r\n')}\r\n\r\n${encodedBody}`;
+    return { messageId, files, sizeBytes: Buffer.byteLength(text), pieces: () => [text] };
   }
 
   const boundary = `gv_mix_${randomBytes(12).toString('hex')}`;
   headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
-
-  const parts: string[] = [
-    `--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${encodedBody}`,
-  ];
-
-  for (const att of attachments) {
-    const safeName = sanitizeMimeFilename(att.filename);
-    const safeType = sanitizeMimeContentType(att.contentType || 'application/octet-stream');
-    parts.push(
-      `--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrapBase64(att.contentBase64)}`,
-    );
-  }
-  parts.push(`--${boundary}--`);
-
-  return { messageId, raw: `${headers.join('\r\n')}\r\n\r\n${parts.join('\r\n')}` };
+  const start = `${headers.join('\r\n')}\r\n\r\n--${boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${encodedBody}\r\n`;
+  const parts = files.map(({ filename, contentType, bytes }) => {
+    const safeName = sanitizeMimeFilename(filename);
+    const safeType = sanitizeMimeContentType(contentType || 'application/octet-stream');
+    return {
+      head: `--${boundary}\r\nContent-Type: ${safeType}${mimeFilenameParameter('name', safeName)}\r\nContent-Disposition: attachment${mimeFilenameParameter('filename', safeName)}\r\nContent-Transfer-Encoding: base64\r\n\r\n`,
+      bytes,
+    };
+  });
+  const end = `--${boundary}--`;
+  return {
+    messageId,
+    files,
+    sizeBytes: Buffer.byteLength(start) + parts.reduce((sum, { head, bytes }) => sum + Buffer.byteLength(head) + sizeAsText(bytes.length), 0) + end.length,
+    *pieces() {
+      yield start;
+      for (const { head, bytes } of parts) {
+        yield head;
+        yield* fileAsText(bytes);
+      }
+      yield end;
+    },
+  };
 }

@@ -28,6 +28,7 @@ import {
   type OlderMails,
   type OpenedMail,
 } from './modals/mail.ts';
+import { saysAway } from './modals/notice.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -140,6 +141,7 @@ export function refreshMails(tui: TuiSessionState, actions: TuiSessionActions): 
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'mail') return;
   if (screen.older) screen.older.error = undefined;
+  if (saysAway(screen.notice?.text)) screen.notice = undefined;
   void readMails(tui, actions, screen);
 }
 
@@ -305,7 +307,7 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
     else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
     return;
   }
-  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open') {
+  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open' && !row.file.link) {
     const { file } = row;
     void withFile(tui, actions, screen, file, async (read) => {
       const path = await saveToDownloads(file.filename, await read());

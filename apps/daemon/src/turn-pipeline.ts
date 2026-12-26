@@ -59,6 +59,7 @@ import {
   readToolInput,
   toolAttachments,
   toolFailureText,
+  type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
   assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
@@ -704,12 +705,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  const watchOfPush = (sessionId: string) => ({
-    /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
-    projectOf: (pushedFolder: string): string | undefined =>
-      projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
-    watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
-  });
+  /** Has the checks watched of what a command of a session has pushed. */
+  const watchPushes = ({ sessionId, ...command }: EndedCommand): void => {
+    if (!live.ciWatchService) return;
+    const folders = command.pushes ? null : daemon.execution?.getSessionWorkspaceContext(sessionId);
+    const otherFolders = folders ? [folders.primaryCwd, ...folders.additionalWorkspaceRoots] : [];
+    void live.ciWatchService.pushes.after({ ...command, session: sessionId, otherFolders }, {
+      /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+      projectOf: (pushedFolder) =>
+        projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
+      watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
+      requireOsContainment: () => policy.requiresOsContainment(),
+    }).catch(() => {});
+  };
 
   /** Says in the chat what a turn waits for, as long as that takes or until the turn is stopped. */
   const showWait = async (
@@ -1024,11 +1032,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           effectClass: effectiveRiskClass,
           signal: resolveHookSignal(hctx.turnId, undefined, hctx.sessionId),
         });
-        const ciCmd = hctx.rawCommand ?? hctx.callDetail;
-        if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
-          const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, watchOfPush(hctx.sessionId)).catch(() => {});
-        }
         if (live.observeService) {
           live.observeService.recordSpan({
             name: `tool.${hctx.toolName}`,
@@ -1053,6 +1056,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
+      whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
       readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
@@ -1250,7 +1254,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
-          const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot });
+          const { additionalWorkspaceRoots } = ctx;
+          const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots });
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
             ? (parsed as Record<string, unknown>)
@@ -1276,7 +1281,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const ownerEmail = live.ownerProfileStore?.get()?.email?.trim();
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, ctx.sessionId);
           const codemodeParty = engine.getSessionOverrides(ctx.sessionId)?.turnInputParty;
-          const gate = await engine.gateToolAction({
+          const asked: Parameters<typeof engine.gateToolAction>[0] = {
             sessionId: ctx.sessionId,
             turnId: sess?.activeTurnId ?? 'codemode',
             callId: `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1298,7 +1303,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             canIsolateNetwork: hasOsContainment(),
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
-          });
+          };
+          const gate = await engine.gateToolAction(asked);
           if (!gate.allowed) {
             throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
@@ -1322,6 +1328,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           try {
             out = await tool.execute(effectiveArgs, {
               ...baseCtx,
+              judged: {
+                targetPaths: desc.targetPaths ?? [],
+                again: ({ label, targetPaths }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, targetPaths }),
+              },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
             });
@@ -1377,20 +1387,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           }
           if (!out.ok) throw new Error(toolFailureText(tool.name, out));
-          if (tool.name === 'exec' && live.ciWatchService) {
-            const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
-              ? (effectiveArgs as Record<string, unknown>)
-              : undefined;
-            const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
-            const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
-            if (rawCmd) {
-              void live.ciWatchService.autoMintFromCommand(
-                rawCmd,
-                rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
-                watchOfPush(ctx.sessionId),
-              ).catch(() => {});
-            }
-          }
           const contextParts = [gate.additionalContext, told].filter(Boolean);
           return contextParts.length > 0
             ? `${out.output}\n\n[Hook context]\n${contextParts.join('\n')}`
@@ -1992,6 +1988,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                     onUsageOutsideTurn: (usage) => {
                       const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
                       bookUsage(ctx.session.id, driver.id, model, usage);
+                    },
+                    onShellCommand: ({ folder, ...command }) => {
+                      watchPushes({ ...command, sessionId: ctx.session.id, folder: resolve(cwd, folder ?? '.') });
                     },
                   }),
               ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0
@@ -2712,6 +2711,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           throw err;
         }
       } finally {
+        void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
         // GoodVibes' own agent has no program to close.
         const idleEntry = activeDriverSessions.get(ctx.session.id);
         if (idleEntry && idleEntry.session.driverId !== 'native' && !live.daemonStopped) {
@@ -3058,7 +3058,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
     if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
-    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path });
+    const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
+    const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : rawArgs;
@@ -3090,7 +3091,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       label: desc.label,
       ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
     });
-    const gate = await engine.gateToolAction({
+    const asked: Parameters<typeof engine.gateToolAction>[0] = {
       sessionId: sess.id,
       turnId,
       callId,
@@ -3112,7 +3113,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       canIsolateNetwork: hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
-    }).catch((err: unknown) => {
+    };
+    const gate = await engine.gateToolAction(asked).catch((err: unknown) => {
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: err instanceof Error ? err.message : String(err) });
       throw err;
     });
@@ -3131,7 +3133,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       signal: combinedSignal,
     };
     let result: Awaited<ReturnType<typeof tool.execute>>;
-    const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     try {
       result = await tool.execute(gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed, {
         sessionId: sess.id,
@@ -3141,6 +3142,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ...(isReadOnlySession({ engine, sink, policy }, sess.id) ? { isReadOnlySession: true } : {}),
         signal: combinedSignal,
         onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
+        judged: {
+          targetPaths: desc.targetPaths ?? [],
+          again: ({ label, targetPaths }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, targetPaths }),
+        },
         exposure,
         taintLedger: policy.taintLedger,
         judgmentPort: live.currentJudgmentPort,

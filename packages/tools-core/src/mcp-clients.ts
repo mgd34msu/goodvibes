@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { fileSizeText, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { endWholeProgram, markedLaunch } from '@goodvibes/driver-core';
+import { endWholeProgram, markedLaunch, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertLeadsWhereAdded,
@@ -133,6 +133,8 @@ export interface McpServerConfig {
   readonly onToolsChanged?: (() => void) | undefined;
   /** The server ended by itself, cannot be reached or no longer answers. */
   readonly onEnded?: ((why: string) => void) | undefined;
+  /** Its program was stopped, and something of it is still there that can't be ended any sooner. */
+  readonly onLeft?: ((left: NotEnded) => void) | undefined;
   /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
   readonly oauthToken?: McpOAuthTokenRecord | undefined;
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
@@ -824,6 +826,14 @@ function namedArguments(command: readonly string[]): Readonly<Record<string, str
   });
 }
 
+/** What to say when the program of a server isn't there. Undefined when it is. */
+function whyNotFound({ command: [program = ''] = [], cwd, env }: McpServerConfig): string | undefined {
+  if (program.includes('/')) return existsSync(resolve(cwd, program)) ? undefined : `there is no program ${program}`;
+  return Bun.which(program, { cwd, PATH: buildSanitizedEnv(process.env, env)['PATH'] ?? '' })
+    ? undefined
+    : `GoodVibes finds no program "${program}" on this computer. Install it, or name it with its full path.`;
+}
+
 /** What a server said, without the keys GoodVibes itself calls that server with. */
 function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpServerConfig, token?: McpOAuthTokenRecord): string {
   return redactKnownValues(said, [
@@ -1097,11 +1107,7 @@ export class McpStdioPluginClient extends McpClientBase {
       const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
       proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
         cwd,
-        env: {
-          ...env,
-          // Bun can be what puts it in the sandbox. The server itself doesn't get this.
-          ...(wrapped.sandboxBackend === 'landlock' ? { BUN_BE_BUN: '1' } : {}),
-        },
+        env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
@@ -1110,15 +1116,20 @@ export class McpStdioPluginClient extends McpClientBase {
       const { pid, exited } = proc;
       this.endProgram = async () => {
         try { proc.stdin.end(); } catch { /* ignore */ }
-        await endWholeProgram({ id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) }, STOP_GRACE_MS);
-        // Only now is nothing left that uses these.
+        const left = await endWholeProgram(
+          { id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          STOP_GRACE_MS,
+        );
+        if (left) this.config.onLeft?.(left);
+        // Only now is nothing left that uses these: what was killed does nothing any more.
         for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
         removeTmpDir();
       };
     } catch (err) {
       release?.();
       removeTmpDir();
-      throw err;
+      const notFound = whyNotFound(this.config);
+      throw notFound ? new Error(notFound) : err;
     }
     this.proc = proc;
     void this.drainStderr(proc.stderr);
@@ -1162,6 +1173,8 @@ export class McpStdioPluginClient extends McpClientBase {
       }),
     ]);
     clearTimeout(timer);
+    const notFound = exitCode ? whyNotFound(this.config) : undefined;
+    if (notFound) return notFound;
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;

@@ -166,7 +166,7 @@ function refreshHostsIntoModal(
       wm.powerSummary = loaded.powerSummary;
       const filtered = filterHostModalEntries(wm.hosts, wm.query);
       wm.selectedIndex = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex)) : 0;
-      wm.statusNotice = doneNotice(notice ?? `Refreshed ${loaded.hosts.length} host${loaded.hosts.length === 1 ? '' : 's'}`);
+      wm.statusNotice = doneNotice(notice ?? 'Loaded the hosts again');
       actions.renderNow();
     })
     .catch((err) => {
@@ -185,7 +185,7 @@ function submitHostForm(
   const label = wm.form.label.trim();
   const relayUrl = wm.form.relayUrl.trim();
   if (!url) {
-    wm.statusNotice = failedNotice('Daemon URL is required (wss://... or loopback ws:// / http://)');
+    wm.statusNotice = failedNotice('An address is missing, such as wss://my-server:4878/ws');
     actions.renderNow();
     return;
   }
@@ -210,7 +210,7 @@ function submitHostForm(
       wm.mode = 'browse';
       wm.formField = 0;
       wm.form = { label: '', url: '', relayUrl: '', routeTier: 'tailnet', isDefault: false };
-      refreshHostsIntoModal(tui, actions, wm, `Saved host "${sanitizeDisplayText(profileInput.label)}" to hosts.json (0600)`);
+      refreshHostsIntoModal(tui, actions, wm, `Saved the host "${sanitizeDisplayText(profileInput.label)}"`);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
@@ -233,7 +233,7 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   }
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
-  actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.resyncActiveSession(`Now on ${label} (${tier})`);
   actions.followCommits();
   actions.renderNow();
 }
@@ -245,17 +245,17 @@ function triggerSwitchToHost(
   target: HostModalEntry,
 ): void {
   if (tui.deps.sshActive) {
-    wm.statusNotice = failedNotice('Refused switching hosts while --ssh remote-only isolation is active');
+    wm.statusNotice = failedNotice('Another host cannot be chosen while GoodVibes works over --ssh.');
     actions.renderNow();
     return;
   }
   if (target.active) {
-    wm.statusNotice = `Already connected to ${sanitizeDisplayText(target.label)}`;
+    wm.statusNotice = `You are on ${sanitizeDisplayText(target.label)} already.`;
     actions.renderNow();
     return;
   }
   if (!tui.deps.switchHost) {
-    wm.statusNotice = failedNotice('Host switching requires an interactive multi-host controller');
+    wm.statusNotice = failedNotice('Another host cannot be chosen here.');
     actions.renderNow();
     return;
   }
@@ -359,7 +359,7 @@ export function handleHostsModalKey(
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
           spendAgain();
-          refreshHostsIntoModal(tui, actions, wm, `Removed saved profile "${sanitizeDisplayText(removeId)}"`);
+          refreshHostsIntoModal(tui, actions, wm, `Removed the host "${sanitizeDisplayText(removeId)}"`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
@@ -370,7 +370,7 @@ export function handleHostsModalKey(
     }
     if (ev.name === 'n' || ev.char === 'n' || ev.char === 'N') {
       wm.confirmRemoveId = undefined;
-      wm.statusNotice = 'Cancelled removal';
+      wm.statusNotice = undefined;
       actions.renderNow();
     }
     return;
@@ -404,7 +404,7 @@ export function handleHostsModalKey(
     const target = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!target) return;
     if (!target.saved) {
-      wm.statusNotice = failedNotice(`Host "${sanitizeDisplayText(target.id)}" is not a saved hosts.json profile`);
+      wm.statusNotice = failedNotice(`Only a host you added yourself can be removed. GoodVibes found "${sanitizeDisplayText(target.label)}" by itself.`);
       actions.renderNow();
       return;
     }

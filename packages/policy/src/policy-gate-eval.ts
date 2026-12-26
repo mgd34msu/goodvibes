@@ -473,11 +473,14 @@ function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
   };
 }
 
+/** The tools of an `--ssh` session, and the one for registered SSH hosts. */
+const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
+
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
   const deletions = findRequestedDeletions(rawReq);
   const decision = await decide(ctx, rawReq, deletions);
-  // `ssh.*` tools run on another machine: a path worked out on this one would be wrong.
-  return decision.action !== 'deny' && deletions.paths.length > 0 && !rawReq.toolName.startsWith('ssh.')
+  // A path worked out on this machine would be wrong for another one.
+  return decision.action !== 'deny' && deletions.paths.length > 0 && !runsOnAnotherMachine(rawReq.toolName)
     ? { ...decision, deletes: deletions.paths }
     : decision;
 }
@@ -555,7 +558,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (
     ctx.managedPolicy?.limits?.requireOsContainment === true
     && (effectiveRiskClass === 'exec' || hasShellCommands)
-    && req.sandboxed !== true
+    && (req.sandboxed !== true || runsOnAnotherMachine(req.toolName))
   ) {
     return {
       action: 'deny',

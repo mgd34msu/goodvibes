@@ -101,10 +101,10 @@ import { packTranscript, storeRestored, storeSummary, undoSummary } from './conv
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
-import { storedConversation, withFileTexts } from './model-conversation.ts';
+import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
-import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
+import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
@@ -1517,6 +1517,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
           notRemoved: multiRes.notRemoved,
+          unreadable: multiRes.unreadable,
         };
       } else {
         const result = await restoreHiddenCheckpoint({
@@ -1617,7 +1618,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       maxChars: z.number().int().min(200).max(500_000).optional(),
-      focus: z.string().max(4000).optional(),
+      focus: z.string().optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1884,15 +1885,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.contextEdit',
     riskClass: 'write',
-    description: 'Record or inspect non-destructive append-only context edits (`rewrite` / `omit`) on a native session',
+    description: "Leave a message of a chat with GoodVibes' own agent out of what the model gets (`add` with `omit`), give the model another text in its place (`add` with `rewrite`), `list` what was left out or replaced, or take one of these back (`remove` with its `editId`). The chat itself keeps every message",
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      action: z.enum(['add', 'list']).optional(),
+      action: z.enum(['add', 'list', 'remove']).optional(),
+      editId: z.string().min(1).optional(),
       operation: z.enum(['rewrite', 'omit']).optional(),
       targetMessageId: z.string().min(1).optional(),
       targetIndex: z.number().int().min(0).optional(),
       replacementContent: z.string().optional(),
-      reason: z.string().max(400).optional(),
+      reason: z.string().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1911,6 +1913,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot edit context while session "${p.sessionId}" is ${sess.status}`);
       }
+      const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
+      if (mode === 'remove') {
+        if (p.editId === undefined) throw new Error('session.contextEdit requires editId when action is "remove"');
+        const all = pendingContextEdits.get(p.sessionId) ?? [];
+        const removed = all.find((edit) => edit.editId === p.editId);
+        const edits = all.filter((edit) => edit !== removed);
+        if (removed) {
+          liveNative?.removeContextEdit?.(removed.editId);
+          pendingContextEdits.set(p.sessionId, edits);
+        }
+        const isInSummary = removed !== undefined && isEditInSummary(sink, dataDir, p.sessionId, removed);
+        return cleanRpcOutputForPrincipal({ ok: true, sessionId: p.sessionId, removed, isInSummary, edits }, caller, buildExportRedactionContext());
+      }
       if (!p.operation) {
         throw new Error('session.contextEdit requires operation ("rewrite" | "omit") when action is "add"');
       }
@@ -1920,7 +1935,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.operation === 'rewrite' && p.replacementContent === undefined) {
         throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
       }
-      const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
       // conversation list (matching `turn-pipeline.ts` cold hydration filter) to a stable `targetMessageId`
       // so live multi-round tool turns, `.slice(-40)` cold hydration, and manual `session.compact` all target the exact same message.
@@ -1992,7 +2006,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, edits: existing };
+      const isInSummary = isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
+      const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, isInSummary, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),
   });
@@ -2085,7 +2100,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           if (!resolvedToken) {
             throw new Error(
-              `No stored outbound credential found in vault for peer link "${matchedLink.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(matchedLink.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+              `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
             );
           }
         }

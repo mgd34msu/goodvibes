@@ -288,11 +288,11 @@ export class InboundMailSupervisor {
     if (!fromPattern && !subjectPattern) {
       throw new Error('Email expectation requires at least one of fromPattern or subjectPattern (wildcard expectations are disallowed)');
     }
-    this.pruneExpiredExpectations(now);
     this.db.query(
       `INSERT INTO mod_email_expectations (id, label, from_pattern, subject_pattern, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     ).run(id, label, fromPattern, subjectPattern, expiresAt, now);
+    this.keepNewestExpectations(now);
     return {
       id,
       label,
@@ -303,35 +303,33 @@ export class InboundMailSupervisor {
     };
   }
 
-  pruneExpiredExpectations(now = Date.now()): void {
-    this.db.query(
-      'DELETE FROM mod_email_expectations WHERE matched_email_id IS NULL AND expires_at <= ?',
-    ).run(now);
-    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_email_expectations').get()?.c ?? 0;
-    if (total > MAX_EMAIL_EXPECTATIONS) {
-      const excess = total - MAX_EMAIL_EXPECTATIONS;
-      this.db.query(
-        `DELETE FROM mod_email_expectations WHERE id IN (
-           SELECT id FROM mod_email_expectations
-           ORDER BY CASE WHEN matched_email_id IS NULL THEN 1 ELSE 0 END ASC, created_at ASC, rowid ASC
-           LIMIT ?
-         )`,
-      ).run(excess);
-    }
+  /** Stops waiting for it, or takes it off the list when that is over. */
+  removeExpectation(id: string): boolean {
+    return this.db.query('DELETE FROM mod_email_expectations WHERE id = ?').run(id).changes > 0;
   }
 
-  listExpectations(includeMatched = false, limit = 100): EmailExpectation[] {
-    const now = Date.now();
-    const clampedLimit = Math.max(1, Math.min(MAX_EMAIL_EXPECTATIONS, Math.floor(Number.isFinite(limit) ? limit : 100)));
-    const rows = includeMatched
-      ? this.db.query<
-          { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
-          [number]
-        >('SELECT * FROM mod_email_expectations ORDER BY created_at DESC LIMIT ?').all(clampedLimit)
-      : this.db.query<
-          { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
-          [number, number]
-        >('SELECT * FROM mod_email_expectations WHERE matched_email_id IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT ?').all(now, clampedLimit);
+  /** Those that are over stay until the owner takes them off the list, or there are too many. */
+  private keepNewestExpectations(now: number): void {
+    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_email_expectations').get()?.c ?? 0;
+    if (total <= MAX_EMAIL_EXPECTATIONS) return;
+    this.db.query(
+      `DELETE FROM mod_email_expectations WHERE id IN (
+         SELECT id FROM mod_email_expectations
+         ORDER BY (matched_email_id IS NULL AND expires_at > ?), created_at, rowid
+         LIMIT ?
+       )`,
+    ).run(now, total - MAX_EMAIL_EXPECTATIONS);
+  }
+
+  /** What is still waited for; with `isWithPast` also what arrived or did not come in time, after it. */
+  listExpectations(isWithPast = false): EmailExpectation[] {
+    const rows = this.db.query<
+      { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
+      [number, boolean]
+    >(
+      `SELECT * FROM (SELECT *, matched_email_id IS NULL AND expires_at > ? AS is_waiting FROM mod_email_expectations)
+       WHERE is_waiting OR ? ORDER BY is_waiting DESC, created_at DESC, id`,
+    ).all(Date.now(), isWithPast);
     return rows.map((r) => ({
       id: r.id,
       label: r.label,
@@ -361,8 +359,7 @@ export class InboundMailSupervisor {
   }): InboundTriageNotice {
     const arrivedAt = msg.arrivedAt ?? msg.receivedAt;
     const now = Date.now();
-    this.pruneExpiredExpectations(now);
-    const active = this.listExpectations(false, MAX_EMAIL_EXPECTATIONS);
+    const active = this.listExpectations();
     const canonicalFrom = extractCanonicalEmailAddress(msg.rawFromAddr ?? msg.fromAddr);
     const subjLower = msg.subject.toLowerCase();
     const matchedIds: string[] = [];

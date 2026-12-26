@@ -108,13 +108,15 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     try {
       const settings = await loadDecisionModel(this.call);
       if (at !== this.lastRead) return;
-      this.settings = settings;
-      this.problem = undefined;
+      this.keepingRows(() => {
+        this.settings = settings;
+        this.problem = undefined;
+      });
     } catch (err) {
       if (at !== this.lastRead) return;
       this.problem = `Its settings could not be loaded: ${whyNotLoaded(err)}`;
+      if (!this.isOver()) this.renderNow();
     }
-    if (!this.isOver()) this.renderNow();
   }
 
   private target(spot: Spot): DecisionTarget | undefined {
@@ -245,7 +247,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     const has = decisionKeyOf(settings, target);
     const isRemovable = has !== undefined && (has.variable === undefined || target.keyName !== undefined);
     return [
-      { id: 'test', label: 'Test it', run: () => this.test(spot, settings, target) },
+      { id: 'test', label: 'Test it', decides: true, run: () => this.test(spot, settings, target) },
       { id: 'address', label: 'Address', right: target.address || usual.address, run: () => this.askAddress(spot, settings, target) },
       {
         id: 'model',
@@ -260,7 +262,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
         right: has === undefined ? (needsKey(settings, target) ? 'missing' : 'none') : has.variable === undefined ? 'stored' : `from ${has.variable}`,
         run: () => this.askKey(spot, settings, target),
       },
-      ...(isRemovable ? [{ id: 'no-key', label: 'Use it without a key', run: () => this.change(spot, { isKeyRemoved: true }) }] : []),
+      ...(isRemovable ? [{ id: 'no-key', label: 'Use it without a key', decides: true, run: () => this.change(spot, { isKeyRemoved: true }) }] : []),
     ];
   }
 
@@ -321,16 +323,18 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     };
   }
 
-  private removeView(index: number, settings: DecisionModelSettings, { address }: DecisionTarget): View {
+  private removeView(index: number, settings: DecisionModelSettings, { address, model }: DecisionTarget): View {
     return {
       title: `Remove fallback ${index + 1}?`,
       lines: [{ text: `${address} is no longer asked when the decision model does not answer. Its key stays stored.` }],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
         {
-          id: 'remove',
+          // Another one can come to its place
+          id: `remove ${address} ${model}`,
           label: 'Remove',
           isDanger: true,
+          decides: true,
           run: () => {
             this.back(2);
             this.store({ fallbacks: decisionFallbacks(settings, {}).filter((_, at) => at !== index) });

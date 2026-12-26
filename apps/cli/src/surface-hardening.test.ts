@@ -364,7 +364,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
       // Pressing Enter now should target OpenAI (not snapped back to Anthropic)
       ctrl!.feedInput('\r');
       await flushMicrotasks();
-      expect(gridText()).toContain('OPENAI_API_KEY');
+      expect(gridText()).toContain('Key for OpenAI');
       ctrl!.feedInput('\x1b'); // leave set-key
       ctrl!.feedInput('\x1b[20~'); // F9 in between makes the next Esc a press of its own
       ctrl!.feedInput('\x1b'); // close providers modal
@@ -377,7 +377,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
       expect(gridText()).toContain('Press "r" again within 5s');
       ctrl!.feedInput('\x1b'); // Esc cancels armed confirm, keeping modal open
       await flushMicrotasks();
-      expect(gridText()).toContain('Cancelled confirmation');
+      expect(gridText()).toContain('Nothing was done');
       expect(calls.some((c) => c.method === 'git.revertHunk')).toBe(false);
 
       ctrl!.exit();

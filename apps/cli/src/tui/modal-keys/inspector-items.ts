@@ -3,7 +3,11 @@ import type { RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
-import { callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem, type MemoryEntry, type ResourceInspectorList } from './loaders.ts';
+import { JUST_SHOWN_MS } from '../one-press.ts';
+import {
+  callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem,
+  type MemoryEntry, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
+} from './loaders.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
@@ -56,14 +60,32 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   }];
 }
 
-/** Changes what stands in the list. The selected item stays selected, and open if it was, as long as it is among them. */
+const isSame = (a: ResourceInspectorItem | undefined, b: ResourceInspectorItem | undefined): boolean => a?.id === b?.id && a?.project === b?.project;
+
+/**
+ * Changes what stands in the list. The selected item stays selected, and open if it was, as long as it is among them. A list
+ * that comes late begins at its first entry like any other, not at the row that was there without it.
+ */
 export function keepSelected(wm: InspectorModal, change: () => void): void {
   const before = shownItems(wm)[wm.selectedIndex];
   change();
   const shown = shownItems(wm);
-  const at = shown.findIndex((item) => item.id === before?.id && item.project === before.project);
+  const at = !wm.isTouched && (before?.isNew || before?.isSearch)
+    ? shown.findIndex((item) => !item.isRunning)
+    : shown.findIndex((item) => isSame(item, before));
   if (at < 0) wm.readFrom = undefined;
   wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
+  if (before && !isSame(shown[wm.selectedIndex], before)) wm.cameUnderAt = Date.now();
+}
+
+/** To be called with each key of the list. Whether it was still meant for the item that stood under the selection before; the next one counts. */
+export function isForItemBefore(wm: InspectorModal, { name, ctrl = false }: ModalKeyEvent, nav: ModalNav): boolean {
+  if (ctrl && name === 'r') return false;
+  const { cameUnderAt = 0 } = wm;
+  wm.cameUnderAt = undefined;
+  const isForItem = nav === 'choose' || name === 'return' || name === 'delete' || (nav === null && ctrl && name !== 'u');
+  if (!isForItem) wm.isTouched = true;
+  return isForItem && Date.now() - cameUnderAt < JUST_SHOWN_MS;
 }
 
 /** Shows the items as they are now, or those of before when they could not be loaded. */

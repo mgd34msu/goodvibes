@@ -32,6 +32,20 @@ export async function* eachListPage<T>(readPage: ReadListPage<T>, idOf: (item: T
   }
 }
 
+/** Finds a list that never comes to its end: its pages lead in a circle, or on and on to pages with nothing new, empty ones among them. */
+export class PageTrail {
+  private readonly named = new Set<string>();
+  private withoutNew = 0;
+
+  /** Whether to go on to the page `next`, after one with `added` entries that were on none before it. */
+  goesOnTo(next: string, added: number): boolean {
+    this.withoutNew = added > 0 ? 0 : this.withoutNew + 1;
+    if (this.named.has(next) || this.withoutNew >= MAX_REPEATED_PAGES) return false;
+    this.named.add(next);
+    return true;
+  }
+}
+
 export interface ShownList<T> {
   readonly readPage: ReadListPage<T>;
   readonly idOf: (item: T) => string | number;

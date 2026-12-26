@@ -1,4 +1,5 @@
 import './whole-checkout.ts';
+import './after-a-crash.ts';
 
 // An update of a release asks the new program for its version before it takes the place of the old one.
 if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {

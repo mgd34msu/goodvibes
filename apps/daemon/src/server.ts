@@ -49,6 +49,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
   StandInFolders,
@@ -170,7 +171,7 @@ import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { completeServiceEntry } from './service-entry.ts';
+import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
@@ -253,6 +254,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   if (postCreateCustodyRefusal) {
     throw new Error(postCreateCustodyRefusal);
   }
+  markWhatIsStarted(dataDir);
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');
@@ -298,6 +300,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -1386,7 +1389,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
     const isDaemonIdle = (): boolean => {
       if (live.daemonStopped || sink.isClosed()) return false;
-      if (live.activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
+      if (live.activeTurnCount > 0 || live.areSshCommandsRunning || engine.getOutboxWorkerStats().activeEffects > 0) return false;
       if (sink.getNextOutboxDelayMs() !== null) return false;
       // A card asked after a reply leaves its session idle, and a restart would drop it.
       if (sink.listApprovals(true).length > 0) return false;
@@ -1540,6 +1543,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      pty,
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
@@ -1642,6 +1646,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
       stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
         await started.promise;
@@ -1930,7 +1935,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         });
       }
       if (isDaemonSupervised()) {
-        completeServiceEntry().catch((err: unknown) => {
+        completeServiceEntry('this version').catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
@@ -2058,6 +2063,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       subscriptionFlows,
       clockNow,
     });
+    if (startupErr instanceof BootRollbackTriggeredError && isDaemonSupervised()) {
+      await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
+        console.warn(`[goodvibes-daemon] The entry of the service could not be made as it was before: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
     if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
@@ -2085,3 +2095,4 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { startArgs } from './whole-checkout.ts';

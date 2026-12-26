@@ -15,6 +15,10 @@ const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.g
  */
 const ALLOWED_WINDOW_KEYDOWN_FILES = new Set<string>([
   'apps/web/src/lib/modal-portal.ts',
+  // Before all others, so that one press answers one thing.
+  'apps/web/src/lib/one-press.ts',
+  // Only notes when a key was pressed, for any key.
+  'apps/web/src/lib/click-place.ts',
   'apps/web/src/App.tsx',
   'apps/web/src/components/ChatView.tsx',
 ]);

@@ -256,7 +256,7 @@ function sandboxedScript(
     privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
   });
-  const script = `${wrapped.sandboxBackend === 'landlock' ? 'export BUN_BE_BUN=1\n' : ''}exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
+  const script = `exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
   return { script, release: wrapped.release, keepFor: wrapped.keepFor };
 }
 

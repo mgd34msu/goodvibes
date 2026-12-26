@@ -35,6 +35,7 @@ import { SwitchedOff } from './SwitchedOff.tsx';
 const CloudflareOperatorPanel = lazy(() =>
   import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
 );
+const SshCommands = lazy(() => import('./SshCommands.tsx').then((m) => ({ default: m.SshCommands })));
 
 export {
   fetchClusterNodeRoutes,
@@ -374,9 +375,6 @@ export function InfraView(props: {
   const [sshLabel, setSshLabel] = useState('');
   const [sshHost, setSshHost] = useState('');
   const [sshUser, setSshUser] = useState('');
-  const [sshCmdHostId, setSshCmdHostId] = useState('');
-  const [sshCmd, setSshCmd] = useState('');
-  const [sshOut, setSshOut] = useState('');
 
   // Peer Links
   const [peers, setPeers] = useState<Array<{ id: string; label: string; url: string; modeCeiling: string; enabled: boolean }>>([]);
@@ -400,16 +398,13 @@ export function InfraView(props: {
   const [opItems, setOpItems] = useState<Array<{ id: string; title: string; category?: string }>>([]);
   const [opRef, setOpRef] = useState('');
   const [opRefStatus, setOpRefStatus] = useState('');
-  const [sshRunning, setSshRunning] = useState(false);
   const [creatingPeerLink, setCreatingPeerLink] = useState(false);
   const [ttsBusy, setTtsBusy] = useState(false);
   const loadGenRef = useRef(0);
   const ttsGenRef = useRef(0);
   const cfListGenRef = useRef(0);
-  const sshExecGenRef = useRef(0);
   const opListGenRef = useRef(0);
   const opVerifyGenRef = useRef(0);
-  const sshRunningRef = useRef(false);
   const creatingPeerLinkRef = useRef(false);
   const peerTokenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -461,12 +456,9 @@ export function InfraView(props: {
       loadGenRef.current += 1;
       ttsGenRef.current += 1;
       cfListGenRef.current += 1;
-      sshExecGenRef.current += 1;
       opListGenRef.current += 1;
       opVerifyGenRef.current += 1;
-      sshRunningRef.current = false;
       creatingPeerLinkRef.current = false;
-      setSshRunning(false);
       setCreatingPeerLink(false);
       setTtsBusy(false);
       stopActiveAudio();
@@ -482,9 +474,6 @@ export function InfraView(props: {
       setCfTunnels([]);
       setCfTunnelName('');
       setSshHosts([]);
-      setSshCmdHostId('');
-      setSshCmd('');
-      setSshOut('');
       setPeers([]);
       setPeerLabel('');
       setPeerUrl('');
@@ -534,10 +523,8 @@ export function InfraView(props: {
       loadGenRef.current += 1;
       ttsGenRef.current += 1;
       cfListGenRef.current += 1;
-      sshExecGenRef.current += 1;
       opListGenRef.current += 1;
       opVerifyGenRef.current += 1;
-      sshRunningRef.current = false;
       creatingPeerLinkRef.current = false;
       if (peerTokenTimerRef.current !== null) {
         clearTimeout(peerTokenTimerRef.current);
@@ -602,9 +589,7 @@ export function InfraView(props: {
       } else if (targetTab === 'ssh') {
         const res = await from.call<{ hosts: typeof sshHosts }>('ssh.hosts.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const hosts = res.hosts ?? [];
-        setSshHosts(hosts);
-        setSshCmdHostId((prev) => (prev && hosts.some((h) => h.id === prev) ? prev : (hosts[0]?.id ?? '')));
+        setSshHosts(res.hosts ?? []);
       } else if (targetTab === 'peers') {
         const res = await from.call<{ links: typeof peers }>('peers.listLinks', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -638,13 +623,10 @@ export function InfraView(props: {
     setConfirmAction(null);
     ttsGenRef.current += 1;
     cfListGenRef.current += 1;
-    sshExecGenRef.current += 1;
     opListGenRef.current += 1;
     opVerifyGenRef.current += 1;
-    // Unconditionally clear in-flight TTS and SSH locks whenever their generation counters
-    // advance on tab switch or reconnect so buttons never wedge permanently disabled (H7).
-    sshRunningRef.current = false;
-    setSshRunning(false);
+    // Unconditionally clear the in-flight TTS lock whenever its generation counter
+    // advances on tab switch or reconnect so its button never wedges permanently disabled (H7).
     setTtsBusy(false);
     if (tab !== 'voice') {
       stopActiveAudio();
@@ -968,43 +950,10 @@ export function InfraView(props: {
                     </button>
                   </div>
                 ))}
-                {sshHosts.length > 0 && (
-                  <>
-                    <div className="gv-row">
-                      <select className="gv-select" value={sshCmdHostId} onChange={(e) => setSshCmdHostId(e.target.value)}>
-                        {sshHosts.map((h) => <option key={h.id} value={h.id}>{h.label}</option>)}
-                      </select>
-                      <input className="gv-input gv-mono" style={{ flex: 1 }} placeholder="uptime" value={sshCmd} onChange={(e) => setSshCmd(e.target.value)} />
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        disabled={sshRunning || !sshCmdHostId || !sshCmd.trim()}
-                        onClick={async () => {
-                          const reqClient = client;
-                          if (!reqClient || sshRunningRef.current) return;
-                          const reqHostGen = hostGenRef.current;
-                          const reqGen = ++sshExecGenRef.current;
-                          sshRunningRef.current = true;
-                          setSshRunning(true);
-                          try {
-                            const res = await callWithStepUp<{ stdout: string; stderr: string; exitCode: number }>('ssh.exec', { hostId: sshCmdHostId, command: sshCmd.trim() });
-                            if (reqGen !== sshExecGenRef.current || activeTabRef.current !== 'ssh' || !isCurrentHost(reqClient, reqHostGen)) return;
-                            setSshOut(`[exit ${res.exitCode}]\n${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}`);
-                          } catch (err) {
-                            if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                          } finally {
-                            if (reqGen === sshExecGenRef.current && isCurrentHost(reqClient, reqHostGen)) {
-                              sshRunningRef.current = false;
-                              setSshRunning(false);
-                            }
-                          }
-                        }}
-                      >
-                        {sshRunning ? 'Running…' : 'Run'}
-                      </button>
-                    </div>
-                    {sshOut && <pre className="gv-code">{sshOut}</pre>}
-                  </>
+                {client && readings.ssh?.isShown && (
+                  <Suspense fallback={<div className="gv-lazy-fallback">Loading the commands…</div>}>
+                    <SshCommands client={client} isConnected={state.connection === 'connected'} hosts={sshHosts} onNotify={onNotify} />
+                  </Suspense>
                 )}
               </div>
             </div>

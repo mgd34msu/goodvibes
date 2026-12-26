@@ -1,12 +1,9 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
-import {
-  MAX_SANDBOXED_HTML_BYTES,
-  SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
-  hardenSandboxedSrcDocHtml,
-} from './sandbox-html-csp.ts';
+import { errMsg } from './rpc-helpers.ts';
+import { makePageSafe } from './safe-page.ts';
+import { SandboxedHtmlHardeningError } from './sandbox-html-csp.ts';
 import { resolveClientAuthToken, type ClientWithOptionalAuthToken } from './step-up-rpc.ts';
 
 export type PreviewTunnelHost = '127.0.0.1' | '::1';
@@ -56,8 +53,25 @@ export interface RelayedPreviewDocument {
   readonly contentType: string;
   readonly html?: string | undefined;
   readonly text?: string | undefined;
+  /** Why it could not be loaded, or why the end is missing. */
   readonly error?: string | undefined;
 }
+
+/** What has arrived of a page. */
+export interface PreviewPart {
+  readonly bytes: number;
+  /** The whole length, when the dev server says it. */
+  readonly total: number | undefined;
+  /** A page that is no HTML can be shown as it comes. */
+  readonly text: string | undefined;
+  /** Nothing more is loaded; the page is made ready to be shown. */
+  readonly isAll?: true | undefined;
+}
+
+/** How much of a page that is no HTML a browser shows well at once. */
+const MAX_SHOWN_CHARS = 1_000_000;
+/** How much of an HTML page, which is shown only once it is whole, is collected before somebody is asked whether it goes on. */
+const MAX_COLLECTED_CHARS = 8_000_000;
 
 const VALID_TICKET_RE = /^[A-Za-z0-9._~-]+$/;
 
@@ -235,6 +249,17 @@ export function resolvePreviewTunnelUrl(
   return { url: proxyPath, tunneled: true, mode: 'http-proxy' };
 }
 
+/** What the service says in its answer to a page that could not be loaded, or the beginning of what the dev server says. */
+function messageOf(answer: string): string {
+  try {
+    const said = JSON.parse(answer) as { readonly message?: unknown } | null;
+    if (typeof said?.message === 'string') return said.message;
+  } catch {
+    // Not from the service.
+  }
+  return firstChars(answer.trim(), 300);
+}
+
 /**
  * Fetch an HTTP preview document over the active E2EE Relay tunnel using `/api/preview/http?port=<p>&host=<h>`.
  * Never falls back to `window.location.origin`.
@@ -245,7 +270,12 @@ export async function fetchRelayedPreviewDocument(
   options?: {
     readonly token?: string | undefined;
     readonly signal?: AbortSignal | undefined;
-    readonly hardenHtml?: ((rawHtml: string, opts?: { readonly allowForms?: boolean | undefined }) => string) | undefined;
+    /** Ends the reading; the page is what has arrived. */
+    readonly enough?: AbortSignal | undefined;
+    readonly onPart?: ((part: PreviewPart) => void) | undefined;
+    /** Asked when a part of the page is there, and again after each further one. The rest waits at the dev server for the answer. */
+    readonly isMoreWanted?: (() => Promise<boolean>) | undefined;
+    readonly hardenHtml?: typeof makePageSafe | undefined;
   },
 ): Promise<RelayedPreviewDocument> {
   const tunnel = typeof client?.getRelayTunnel === 'function' ? client.getRelayTunnel() : null;
@@ -254,7 +284,7 @@ export async function fetchRelayedPreviewDocument(
       ok: false,
       status: 503,
       contentType: 'text/plain',
-      error: 'E2EE relay tunnel is not connected; cannot load relayed preview.',
+      error: 'The page can only be loaded once the connection over the relay is there again.',
     };
   }
   const token = resolveClientAuthToken(client, options?.token);
@@ -269,72 +299,74 @@ export async function fetchRelayedPreviewDocument(
       ...(options?.signal ? { signal: options.signal } : {}),
     });
     const contentType = res.headers.get('content-type') ?? 'text/plain';
-    const contentLenHeader = res.headers.get('content-length');
-    if (contentLenHeader) {
-      const declaredLen = Number.parseInt(contentLenHeader, 10);
-      if (Number.isFinite(declaredLen) && declaredLen > MAX_SANDBOXED_HTML_BYTES) {
-        return {
-          ok: false,
-          status: res.ok ? 413 : res.status,
-          contentType: 'text/plain',
-          error: res.ok
-            ? new SandboxedHtmlTooLargeError(declaredLen, MAX_SANDBOXED_HTML_BYTES).message
-            : `Relayed preview failed (HTTP ${res.status})`,
-        };
+    const isHtml = res.ok && /text\/html|application\/xhtml\+xml/i.test(contentType);
+    const reader = res.body?.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    let bytes = 0;
+    const total = Number(res.headers.get('content-length')) || undefined;
+    const step = isHtml ? MAX_COLLECTED_CHARS : MAX_SHOWN_CHARS;
+    let maxChars = step;
+    let brokeOff: string | undefined;
+    const endReading = (): void => { void reader?.cancel().catch(() => {}); };
+    options?.enough?.addEventListener('abort', endReading, { once: true });
+    try {
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+        options?.onPart?.({ bytes, total, text: isHtml || !res.ok ? undefined : text });
+        if (text.length <= maxChars) continue;
+        maxChars = text.length + step;
+        // Of an error only the beginning is shown.
+        if (!res.ok || (options?.isMoreWanted && !await options.isMoreWanted())) {
+          endReading();
+          break;
+        }
       }
+    } catch (err) {
+      if (bytes === 0 || options?.signal?.aborted) throw err;
+      brokeOff = `Only the beginning of the page has arrived. ${errMsg(err)}`;
+    } finally {
+      options?.enough?.removeEventListener('abort', endReading);
     }
-    const bodyText = await res.text();
+    text += decoder.decode();
     if (!res.ok) {
       return {
         ok: false,
         status: res.status,
         contentType,
-        error: firstChars(bodyText.trim(), 300) || `Relayed preview failed (HTTP ${res.status})`,
+        error: messageOf(text) || `The page could not be loaded (HTTP ${res.status}).`,
       };
     }
-    const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType);
     if (isHtml) {
       try {
-        const harden = options?.hardenHtml ?? hardenSandboxedSrcDocHtml;
-        const hardenedHtml = harden(bodyText, { allowForms: true });
+        options?.onPart?.({ bytes, total, text: undefined, isAll: true });
+        const harden = options?.hardenHtml ?? makePageSafe;
         return {
           ok: true,
           status: res.status,
           contentType,
-          html: hardenedHtml,
+          html: await harden(text, options?.signal),
+          error: brokeOff,
         };
       } catch (err) {
-        if (err instanceof SandboxedHtmlTooLargeError) {
-          return { ok: false, status: 413, contentType: 'text/plain', error: err.message };
-        }
         if (err instanceof SandboxedHtmlHardeningError) {
           return { ok: false, status: 422, contentType: 'text/plain', error: err.message };
         }
         throw err;
       }
     }
-    const byteLength = new TextEncoder().encode(bodyText).byteLength;
-    if (byteLength > MAX_SANDBOXED_HTML_BYTES) {
-      return {
-        ok: false,
-        status: 413,
-        contentType: 'text/plain',
-        error: new SandboxedHtmlTooLargeError(byteLength, MAX_SANDBOXED_HTML_BYTES).message,
-      };
-    }
     return {
       ok: true,
       status: res.status,
       contentType,
-      text: bodyText,
+      text,
+      error: brokeOff,
     };
   } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      contentType: 'text/plain',
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return { ok: false, status: 0, contentType: 'text/plain', error: errMsg(err) };
   }
 }
 

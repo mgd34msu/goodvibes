@@ -11,6 +11,7 @@ import type { DriverOwnTurn } from './own-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
+import type { DriverShellCommand } from './shell-commands.ts';
 import type { SignInRun } from './sign-in-flow.ts';
 import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
@@ -70,6 +71,7 @@ export {
   type DriverBackgroundWork,
 } from './background-work.ts';
 export { type DriverOwnTurn, type DriverOwnTurnContent } from './own-turns.ts';
+export { folderAfter, ShellCommands, type DriverShellCommand } from './shell-commands.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export {
   canShowMcpPrompt,
@@ -116,7 +118,8 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
+export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
+export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
@@ -376,6 +379,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
   /** What the program has used for work that is not shown in any turn. */
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
+  /** Told when a command has ended that the program or a helper of it ran, in a turn or after it. */
+  readonly onShellCommand?: ((command: DriverShellCommand) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
   readonly claudeConfigDir?: string | undefined;
@@ -521,6 +526,8 @@ export interface DriverTurnPoint {
   readonly messageId: string;
   /** What the program calls the turn, or the message it begins or ends with. Only its driver reads it. */
   readonly nativeId: string;
+  /** Messages of the turn that GoodVibes or the program itself wrote, where the program does not tell who did. */
+  readonly writtenIds?: readonly string[] | undefined;
 }
 
 export interface DriverUsageWindow {

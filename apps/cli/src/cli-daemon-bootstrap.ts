@@ -20,6 +20,7 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
@@ -35,7 +36,7 @@ import {
   type PolicyDecision,
   type PolicyRequest,
 } from '@goodvibes/policy';
-import { launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
+import { keepLauncher, launchDetachedCommand, removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 
 export interface DiscoveryFile {
@@ -848,6 +849,7 @@ export async function handleDaemonOrWebCommand(input: {
       ...standaloneDaemonOptions?.autoUpdate,
     };
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
+    if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
       running = await startDaemonFn({
         host: parsed.hostname ?? '127.0.0.1',
@@ -1295,10 +1297,7 @@ export function resolveDetachedDaemonCommand(
       return [resolvedExec, 'daemon', ...portArgs];
     }
     const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
-    if (exists(repoDaemonEntry)) {
-      // Bun would otherwise read the `.env` of the project the daemon happens to start in.
-      return [resolvedExec, '--no-env-file', repoDaemonEntry];
-    }
+    if (exists(repoDaemonEntry)) return [resolvedExec, ...startArgs([repoDaemonEntry])];
   }
 
   const pathDaemon = which('goodvibes-daemon');
@@ -1435,6 +1434,7 @@ export async function bootstrapDaemonConnection(input: {
   let ephemeralStandaloneDir: string | null = null;
   let wsUrl: string;
   let token: string;
+  if ((sshTarget || standalone) && process.stdout.isTTY) keepLauncher();
 
   if (sshTarget) {
     // ALWAYS isolate --ssh inside a fresh ephemeral dataDir seeded read-only with credentials and
@@ -1525,6 +1525,7 @@ export async function bootstrapDaemonConnection(input: {
           service = await untilStartedAnswers(effectiveDataDir, () => start(detachedCmd, spawnEnv), input.say, input.detachedPollIntervalMs);
         }
       }
+      if (!service && process.stdout.isTTY) keepLauncher();
       while (!service && !embeddedDaemon) {
         try {
           embeddedDaemon = await startDaemonFn({

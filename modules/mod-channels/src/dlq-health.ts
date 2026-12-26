@@ -32,6 +32,15 @@ const MOD_CHANNELS_DLQ_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       }
     },
   },
+  {
+    version: 2,
+    name: 'mod_channels_dlq_v2_once',
+    checksumSource: 'A message keeps the number it was sent with, and since when it may have arrived.',
+    up(db: Database): void {
+      db.exec('ALTER TABLE mod_channel_dlq ADD COLUMN once_id TEXT');
+      db.exec('ALTER TABLE mod_channel_dlq ADD COLUMN tried_at INTEGER');
+    },
+  },
 ];
 
 export function hashChannelTarget(rawTarget: string): string {
@@ -49,6 +58,10 @@ export interface ChannelDeadLetterRecord {
   readonly status: 'queued' | 'replayed' | 'discarded';
   readonly createdAt: number;
   readonly updatedAt: number;
+  /** The number it was sent with; 4.4.0 kept none. */
+  readonly onceId?: string | undefined;
+  /** Since when its beginning may have arrived; without it, it surely has not, or nobody knows since when. */
+  readonly triedAt?: number | undefined;
 }
 
 interface DeadLetterRow {
@@ -62,10 +75,12 @@ interface DeadLetterRow {
   readonly status: string;
   readonly created_at: number;
   readonly updated_at: number;
+  readonly once_id: string | null;
+  readonly tried_at: number | null;
 }
 
+/** With more than these, those that were sent or discarded are forgotten. One that waits stays until the user decides on it. */
 const MAX_DLQ_ROWS = 1_000;
-const MAX_DLQ_TEXT_CHARS = 32_768;
 
 export class ChannelDeadLetterStore {
   constructor(private readonly db: Database) {
@@ -80,22 +95,26 @@ export class ChannelDeadLetterStore {
     readonly rawTarget: string;
     readonly text: string;
     readonly errorReason: string;
+    readonly onceId?: string | undefined;
+    readonly triedAt?: number | undefined;
   }): ChannelDeadLetterRecord {
     const id = `dlq_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const text = firstChars(input.text, MAX_DLQ_TEXT_CHARS);
+    const { text, onceId, triedAt } = input;
     const errorReason = firstChars(input.errorReason, 500);
     const targetHash = hashChannelTarget(input.rawTarget);
     this.db.query(
-      `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, 'queued', ?, ?)`,
-    ).run(id, input.channelId, input.maskedTarget, targetHash, text, errorReason, now, now);
+      `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at, once_id, tried_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 'queued', ?, ?, ?, ?)`,
+    ).run(id, input.channelId, input.maskedTarget, targetHash, text, errorReason, now, now, onceId ?? null, triedAt ?? null);
     this.pruneOverflow();
     return {
       id,
       channelId: input.channelId,
       originalTarget: input.maskedTarget,
       originalTargetHash: targetHash,
+      onceId,
+      triedAt,
       text,
       errorReason,
       attempts: 1,
@@ -108,15 +127,11 @@ export class ChannelDeadLetterStore {
   private pruneOverflow(): void {
     const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_channel_dlq').get()?.c ?? 0;
     if (total <= MAX_DLQ_ROWS) return;
-    const excess = total - MAX_DLQ_ROWS;
-    // Prefer pruning already-resolved (replayed/discarded) rows first, then oldest queued rows
     this.db.query(
       `DELETE FROM mod_channel_dlq WHERE id IN (
-         SELECT id FROM mod_channel_dlq
-         ORDER BY CASE WHEN status = 'queued' THEN 1 ELSE 0 END ASC, created_at ASC, rowid ASC
-         LIMIT ?
+         SELECT id FROM mod_channel_dlq WHERE status <> 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?
        )`,
-    ).run(excess);
+    ).run(total - MAX_DLQ_ROWS);
   }
 
   deleteByChannel(channelId: string): void {
@@ -135,6 +150,8 @@ export class ChannelDeadLetterStore {
       status: r.status as 'queued' | 'replayed' | 'discarded',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      onceId: r.once_id ?? undefined,
+      triedAt: r.tried_at ?? undefined,
     };
   }
 
@@ -161,6 +178,11 @@ export class ChannelDeadLetterStore {
     return this.db.query(
       "UPDATE mod_channel_dlq SET status = 'replayed', attempts = attempts + 1, updated_at = ? WHERE id = ? AND status = 'queued'",
     ).run(Date.now(), id).changes > 0;
+  }
+
+  /** What is left of it while it is sent, and since when the beginning of that may have arrived. */
+  keepRest(id: string, text: string, triedAt: number | undefined): void {
+    this.db.query('UPDATE mod_channel_dlq SET text = ?, tried_at = ? WHERE id = ?').run(text, triedAt ?? null, id);
   }
 
   recordReplayFailure(id: string, reason: string): void {

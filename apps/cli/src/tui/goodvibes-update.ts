@@ -119,7 +119,7 @@ export function showVersions(tui: TuiSessionState, actions: Pick<TuiSessionActio
 export function chooseVersionEntry(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'renderNow'>, screen: SettingsScreen, id: string): void {
   if (screen.entries.some((row) => row.id === UPDATE_ID && row.value === RUNNING)) return;
   const visit = new Visit(tui, actions, screen);
-  void (id === UPDATE_ID ? visit.update() : visit.look(true));
+  void (id === UPDATE_ID ? visit.update() : visit.look(true)).finally(tui.onePress.spend());
 }
 
 /** `/update`: writes each new state of the update until it has ended. */

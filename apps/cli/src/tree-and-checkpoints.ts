@@ -79,7 +79,7 @@ export function formatCheckpointLine(cp: CheckpointRecord): string {
  * Format a list of checkpoints with explicit multi-repo group headers when checkpoints share `groupId`.
  */
 export function formatMultiRepoCheckpointList(checkpoints: readonly CheckpointRecord[]): string {
-  if (checkpoints.length === 0) return 'No checkpoints in active session.\n';
+  if (checkpoints.length === 0) return 'This chat has no checkpoints yet.\n';
   const groupCounts = new Map<string, number>();
   for (const cp of checkpoints) {
     if (cp.groupId) groupCounts.set(cp.groupId, (groupCounts.get(cp.groupId) ?? 0) + 1);

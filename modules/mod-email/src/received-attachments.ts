@@ -90,7 +90,8 @@ export function attachmentsInImapMail(content: MailContent<ImapPart>): ReceivedA
 export function keepReceivedAttachments(db: Database, emailId: string, attachments: readonly ReceivedAttachment[]): void {
   if (attachments.length === 0) return;
   if (db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_email_attachments WHERE email_id = ? LIMIT 1').get(emailId)) {
-    const place = db.query('UPDATE mod_email_attachments SET text_at = ? WHERE email_id = ? AND remote_place = ?');
+    // The same file can have got another link since.
+    const place = db.query("UPDATE mod_email_attachments SET text_at = ? WHERE email_id = ? AND json_remove(remote_place, '$.link') = json_remove(?, '$.link')");
     for (const a of attachments) place.run(a.textAt ?? null, emailId, JSON.stringify(a.place));
     return;
   }

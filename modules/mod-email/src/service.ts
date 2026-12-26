@@ -4,7 +4,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileText, firstChars, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 const MOD_EMAIL_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_emails (
@@ -113,7 +112,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_account ON mod_emails(account_id, received_at)');
     findFormerAccounts(db);
   },
-}, MAIL_WALKS_MIGRATION, GONE_DRAFTS_MIGRATION];
+}, MAIL_WALKS_MIGRATION, GONE_DRAFTS_MIGRATION, FILE_PIECES_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -164,14 +163,15 @@ import {
   formatDecodedAddressHeader,
   isForeignMail,
   normalizeEmailSessionId,
+  outgoingFile,
   parseRecipients,
+  readAttachment,
+  readLargeAttachment,
   replyAddresses,
   sanitizeInboundHeader,
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
   VALID_FOLDERS,
-  validateAttachmentsBatch,
-  validateAttachmentSize,
   type AttachmentPiece,
   type EmailFolder,
   type EmailMessageRecord,
@@ -183,6 +183,8 @@ import { fetchNewViaImap, walkInbox } from './imap-inbox.ts';
 import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
 import { appendDraftViaImap, type ImapFetchedMessage, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
+import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
+import { sendWithGmail, type Sending } from './mail-handover.ts';
 import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
 import {
   dropWalks,
@@ -197,15 +199,17 @@ import {
   type WalkWish,
 } from './mail-walks.ts';
 import {
+  base64Of,
   composeRfc5322Message,
   decodeRfc2047,
   isComposedMessageId,
   type MimeAttachmentSpec,
+  type OutgoingFile,
 } from './mime.ts';
 import { incompleteMail, keepAnswers, lookAtOldMails, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './old-mails.ts';
 import { OlderMails, type MailboxOnServer, type OnServer } from './older-mails.ts';
 import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
-import { pinnedEmailHttpsFetch } from './pinned-transport.ts';
+import { orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 import {
   attachmentsOfMails,
   keepReceivedAttachments,
@@ -216,17 +220,22 @@ import {
 import { sendViaSmtp } from './smtp.ts';
 
 /** So much of a file goes into one answer; as a multiple of three it leaves pieces that fit together as base64 too. */
-const FILE_PIECE_BYTES = 24 * 1024 * 1024;
+const FILE_PIECE_BYTES = 6 * 1024 * 1024;
 /** An opened file stays in memory this long, for its next piece or for saving it after a look. */
 const KEEP_OPENED_MS = 2 * 60_000;
 /** So much of a file is compared with what a session sends out later. */
 const MAX_COMPARED_BYTES = 192 * 1024;
 
 interface AttachmentRow extends ListedAttachment {
+  /** The file itself, for one that was stored before 4.5.0. */
   readonly contentBase64: string;
   /** Where the file lies in the mail account, for one that is not stored here. */
   readonly remotePlace: string | null;
 }
+
+const isKeptHere = ({ contentBase64, remotePlace }: AttachmentRow): boolean => !contentBase64 && remotePlace === null;
+
+const newFileId = (): string => `att_${randomUUID().slice(0, 13)}`;
 
 /** The id under which a fetched mail is stored; the same mail always gets the same one. */
 function externalMailId(externalId: string): string {
@@ -337,6 +346,7 @@ export class EmailService {
   private readonly pollingAccounts = new Set<string>();
   private readonly draftsOnTheWay = new Set<string>();
   private readonly goneDrafts: GoneDrafts;
+  private readonly keptFiles: KeptFiles;
   private pollIntervalMs = 60_000;
   private disposed = false;
   private isChangeOnItsWay = false;
@@ -410,6 +420,7 @@ export class EmailService {
       },
     );
     this.goneDrafts = new GoneDrafts(this.db, (draft) => this.deleteDraftInGmail(draft));
+    this.keptFiles = new KeptFiles(this.db, this.transport?.writeInSteps);
     this.older = new OlderMails({
       db: this.db,
       mailboxes: this.mailboxesOnServer,
@@ -455,6 +466,8 @@ export class EmailService {
 
   /** A mailbox was connected, or connected again with another sign-in: what went wrong before does not count any more. */
   mailboxConnected(accountId: string): void {
+    // Mails that were there twice are gone now, with their files.
+    this.keptFiles.clear();
     this.accountPollBackoff.delete(accountId);
     this.problems.delete(accountId);
     if (this.isPolling) void this.pollAccount(accountId);
@@ -783,9 +796,7 @@ export class EmailService {
     const references = input.references !== undefined
       ? (sanitizeInboundHeader(input.references) || undefined)
       : undefined;
-    if (input.attachments) {
-      validateAttachmentsBatch(input.attachments);
-    }
+    const files = input.attachments?.map(readAttachment) ?? [];
     const receivedAt = input.receivedAt ?? Date.now();
     const externalKey = input.externalId ? externalMailId(input.externalId) : undefined;
     if (externalKey) {
@@ -840,7 +851,7 @@ export class EmailService {
         this.db.query('UPDATE mod_emails SET thread_id = ? WHERE thread_id = ? AND account_id = ?')
           .run(derivedThreadId, localThread(acctScope, messageId), acctScope);
       }
-      for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
+      for (const file of files) this.addFile(finalId, file);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
 
@@ -925,13 +936,23 @@ export class EmailService {
   }
 
   storeAttachment(emailId: string, att: MimeAttachmentSpec): StoredEmailAttachment {
-    const id = `att_${randomUUID().slice(0, 10)}`;
-    const { filename, contentType, cleanB64, sizeBytes } = validateAttachmentSize(att);
+    const file = readAttachment(att);
+    return this.db.transaction(() => ({ ...this.addFile(emailId, file), contentBase64: base64Of(file.bytes) }))();
+  }
+
+  private addFile(emailId: string, file: OutgoingFile): ListedAttachment {
+    const id = newFileId();
+    this.keptFiles.add({ id, bytes: file.bytes });
+    return this.listFile(emailId, id, file);
+  }
+
+  /** Lists a file with its mail. Its bytes are among the kept files. */
+  private listFile(emailId: string, id: string, { filename, contentType, bytes }: OutgoingFile): ListedAttachment {
     const createdAt = Date.now();
     this.db.query(
-      'INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run(id, emailId, filename, contentType, sizeBytes, cleanB64, createdAt);
-    return { id, emailId, filename, contentType, sizeBytes, contentBase64: cleanB64, createdAt };
+      "INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at) VALUES (?, ?, ?, ?, ?, '', ?)",
+    ).run(id, emailId, filename, contentType, bytes.length, createdAt);
+    return { id, emailId, filename, contentType, sizeBytes: bytes.length, createdAt };
   }
 
   listEmailAttachments(emailId: string, sessionId?: string): ListedAttachment[] {
@@ -1020,7 +1041,8 @@ export class EmailService {
 
   /** The file itself: as it is stored here, or fetched from the mail account to be sent on up to `end`. */
   private async attachmentBytes(row: AttachmentRow, end: number, signal?: AbortSignal): Promise<Buffer> {
-    if (!row.remotePlace) return Buffer.from(row.contentBase64, 'base64');
+    if (isKeptHere(row)) return this.keptFiles.readWhole(row.id, row.sizeBytes);
+    if (row.remotePlace === null) return Buffer.from(row.contentBase64, 'base64');
     let bytes = this.openedFiles.get(row.id)?.bytes;
     if (!bytes) {
       const place = JSON.parse(row.remotePlace) as AttachmentPlace;
@@ -1051,9 +1073,11 @@ export class EmailService {
   }
 
   /** Opening a file from a mail marks the session as externally exposed, with as much of the file as can be compared. */
-  private recordOpened(sessionId: string | undefined, row: AttachmentRow, bytes: Buffer): void {
+  private recordOpened(sessionId: string | undefined, row: AttachmentRow, read: (from: number, to: number) => Buffer): void {
     const reader = normalizeEmailSessionId(sessionId);
     if (!reader || !this.isVerifiedSession(reader)) return;
+    // One more than is compared, which tells that there are more.
+    const bytes = read(0, MAX_COMPARED_BYTES + 1);
     const type = row.contentType.trim().toLowerCase().split(';')[0] ?? '';
     const isTextual = /^text\/|^application\/(?:json|xml|(?:x-)?javascript)$|\+(?:xml|json)$/.test(type)
       || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(row.filename.trim());
@@ -1073,14 +1097,15 @@ export class EmailService {
   async getAttachment(attachmentId: string, sessionId?: string, offset = 0, signal?: AbortSignal): Promise<AttachmentPiece> {
     const row = this.attachmentRow(attachmentId);
     const end = offset + FILE_PIECE_BYTES;
-    const bytes = await this.attachmentBytes(row, end, signal);
-    this.recordOpened(sessionId, row, bytes);
+    const bytes = isKeptHere(row) ? undefined : await this.attachmentBytes(row, end, signal);
+    const read = (from: number, to: number): Buffer => bytes?.subarray(from, to) ?? this.keptFiles.read(row.id, from, to);
+    this.recordOpened(sessionId, row, read);
     const { id, emailId, filename, contentType, createdAt } = row;
+    const sizeBytes = bytes?.length ?? row.sizeBytes;
     return {
-      id, emailId, filename, contentType, createdAt,
-      sizeBytes: bytes.length,
-      contentBase64: bytes.subarray(offset, end).toString('base64'),
-      ...(end < bytes.length ? { nextOffset: end } : {}),
+      id, emailId, filename, contentType, createdAt, sizeBytes,
+      contentBase64: read(offset, end).toString('base64'),
+      ...(end < sizeBytes ? { nextOffset: end } : {}),
     };
   }
 
@@ -1088,7 +1113,7 @@ export class EmailService {
   async openAttachment(attachmentId: string, sessionId?: string, signal?: AbortSignal): Promise<ListedAttachment & { readonly bytes: Buffer }> {
     const row = this.attachmentRow(attachmentId);
     const bytes = await this.attachmentBytes(row, Infinity, signal);
-    this.recordOpened(sessionId, row, bytes);
+    this.recordOpened(sessionId, row, (from, to) => bytes.subarray(from, to));
     const { id, emailId, filename, contentType, createdAt } = row;
     return { id, emailId, filename, contentType, createdAt, sizeBytes: bytes.length, bytes };
   }
@@ -1230,20 +1255,21 @@ export class EmailService {
     }
 
     const refsList = draft.references ? draft.references.split(/\s+/).filter(Boolean) : [];
-    const composed = composeRfc5322Message({
+    const mail = composeRfc5322Message({
       from: draft.fromAddr,
       to: draft.toAddr,
       subject: draft.subject,
       body: draft.body,
       ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
       ...(refsList.length > 0 ? { references: refsList } : {}),
+      files: await this.filesOfDraft(draft.id, this.disposeController.signal),
     });
     const res = await appendDraftViaImap({
       host,
       port,
       user,
       pass,
-      rawMessage: composed.raw,
+      mail,
       dnsLookupFn: this.transport?.dnsLookupFn,
       socketFactory: this.transport?.imapSocketFactory,
       signal: this.disposeController.signal,
@@ -1289,6 +1315,7 @@ export class EmailService {
       return this.db.query<{ id: string }, [string]>('DELETE FROM mod_email_attachments WHERE email_id = ? RETURNING id').all(id);
     })();
     if (!files) return false;
+    this.keptFiles.clear();
     this.forgetFiles(files.map((file) => file.id));
     this.mailsChanged();
     return true;
@@ -1300,6 +1327,7 @@ export class EmailService {
       'SELECT a.id FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id WHERE m.account_id = ?',
     ).all(id);
     const removed = this.accounts.removeAccount(id);
+    this.keptFiles.clear();
     this.forgetFiles(files.map((file) => file.id));
     return removed;
   }
@@ -1352,11 +1380,10 @@ export class EmailService {
   }
 
   /** The files of a draft, to go out with it. */
-  private async filesOfDraft(id: string): Promise<MimeAttachmentSpec[]> {
-    const files: MimeAttachmentSpec[] = [];
+  private async filesOfDraft(id: string, signal: AbortSignal | undefined): Promise<OutgoingFile[]> {
+    const files: OutgoingFile[] = [];
     for (const file of attachmentsOfMails(this.db, [id]).get(id) ?? []) {
-      const { filename, contentType, bytes } = await this.openAttachment(file.id);
-      files.push({ filename, contentType, contentBase64: bytes.toString('base64') });
+      files.push(outgoingFile(await this.openAttachment(file.id, undefined, signal)));
     }
     return files;
   }
@@ -1364,8 +1391,16 @@ export class EmailService {
   /** Before a draft goes over to another account, the files that are still in the old one are brought here. */
   private async bringFilesOfDraft(id: string): Promise<void> {
     for (const file of attachmentsOfMails(this.db, [id]).get(id) ?? []) {
-      const { bytes } = await this.openAttachment(file.id);
-      this.db.query('UPDATE mod_email_attachments SET content_base64 = ?, remote_place = NULL WHERE id = ?').run(bytes.toString('base64'), file.id);
+      const row = this.attachmentRow(file.id);
+      if (row.remotePlace === null) continue;
+      const bytes = await this.attachmentBytes(row, Infinity);
+      const kept = this.keptFiles.keep([{ id: row.id, bytes }]);
+      try {
+        await kept.written;
+        this.db.query('UPDATE mod_email_attachments SET remote_place = NULL, size_bytes = ? WHERE id = ?').run(bytes.length, row.id);
+      } finally {
+        kept.letGo();
+      }
     }
   }
 
@@ -2037,17 +2072,13 @@ export class EmailService {
     return (url, within, method) => this.askConfiguredGmail(token, url, { method, signal: within });
   }
 
+  private askOpenly(url: string, init: MailRequestInit): Promise<Response> {
+    return orLost(pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, init));
+  }
+
   /** Nothing is known to renew this token with, so the person hears what to do when it has run out. */
-  private async askConfiguredGmail(token: string, url: string, init: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string>;
-    readonly body?: string;
-    readonly signal?: AbortSignal | undefined;
-  }): Promise<Response> {
-    const resp = await pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
-      ...init,
-      headers: { ...init.headers, authorization: `Bearer ${token}` },
-    });
+  private async askConfiguredGmail(token: string, url: string, init: MailRequestInit): Promise<Response> {
+    const resp = await this.askOpenly(url, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
     if (resp.status !== 401) return resp;
     await resp.body?.cancel().catch(() => {});
     throw new SignInOverError('The access token of Google stored as GMAIL_ACCESS_TOKEN has run out. Connect the mailbox as an account with a refresh token and its client ID: they keep it signed in.');
@@ -2239,46 +2270,30 @@ export class EmailService {
     return { ...thread, accountId };
   }
 
-  /** Hand a mail to Gmail, into the conversation it belongs to there. */
-  private async sendViaGmail(
-    from: { readonly accountId: string } | { readonly configuredToken: string },
-    raw: string,
-    threadId: string | undefined,
-  ): Promise<{ readonly id?: string; readonly threadId?: string }> {
-    const url = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
-    const { signal } = this.disposeController;
-    const post = (conversation: { readonly threadId?: string }): Promise<Response> => {
-      const body = JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation });
-      if ('accountId' in from) return this.accounts.postToGmail(from.accountId, url, body, signal);
-      return this.askConfiguredGmail(from.configuredToken, url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal, body });
-    };
-    const isGmails = threadId !== undefined && !threadId.startsWith(LOCAL_THREAD);
-    let resp = await post(isGmails ? { threadId } : {});
-    if (isGmails && (resp.status === 404 || resp.status === 400)) {
-      // The conversation was deleted there, so nothing was sent.
-      await resp.body?.cancel().catch(() => {});
-      resp = await post({});
-    }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Gmail send failed: HTTP ${resp.status}`);
-    }
-    return (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string; threadId?: string };
-  }
-
-  async send(mail: OutgoingMail): Promise<SentMail> {
+  /** Sends a mail and keeps it as sent. With `signal` it can be stopped until its last step. */
+  async send(mail: OutgoingMail, { signal, onLastStep }: Sending = {}): Promise<SentMail> {
     const { draftId } = mail;
-    if (draftId === undefined) return this.handIn(mail);
-    if (this.draftsOnTheWay.has(draftId)) throw new Error('This draft is being sent already.');
-    this.draftsOnTheWay.add(draftId);
+    if (draftId !== undefined && this.draftsOnTheWay.has(draftId)) throw new Error('This draft is being sent already.');
+    signal?.throwIfAborted();
+    const stopping = new AbortController();
+    const onStop = (): void => stopping.abort(signal?.reason);
+    signal?.addEventListener('abort', onStop, { once: true });
+    if (draftId !== undefined) this.draftsOnTheWay.add(draftId);
     try {
-      return await this.handIn(mail);
+      return await this.handIn(mail, {
+        signal: AbortSignal.any([this.disposeController.signal, stopping.signal]),
+        onLastStep: () => {
+          signal?.removeEventListener('abort', onStop);
+          return onLastStep?.();
+        },
+      });
     } finally {
-      this.draftsOnTheWay.delete(draftId);
+      signal?.removeEventListener('abort', onStop);
+      if (draftId !== undefined) this.draftsOnTheWay.delete(draftId);
     }
   }
 
-  private async handIn(input: OutgoingMail): Promise<SentMail> {
+  private async handIn(input: OutgoingMail, { signal, onLastStep }: Sending): Promise<SentMail> {
     const { mailboxes, header: safeTo } = parseRecipients(assertNoHeaderInjection(input.to, 'to'));
     const draft = input.draftId === undefined ? undefined : this.readRawRow(input.draftId);
     if (draft === null || (draft && draft.folder !== 'drafts')) {
@@ -2294,14 +2309,8 @@ export class EmailService {
     }
     const safeSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!safeSubject) throw new Error('Email subject cannot be empty');
-    const attachments = draft ? [...await this.filesOfDraft(draft.id), ...input.attachments ?? []] : input.attachments;
-    const safeAttachments: MimeAttachmentSpec[] | undefined = attachments
-      ? validateAttachmentsBatch(attachments).map((v) => ({
-          filename: v.filename,
-          contentType: v.contentType,
-          contentBase64: v.cleanB64,
-        }))
-      : undefined;
+    const files = draft ? await this.filesOfDraft(draft.id, signal) : [];
+    for (const attachment of input.attachments ?? []) files.push(await readLargeAttachment(attachment));
     let gmailToken: string | undefined;
     let defaultSmtp: Awaited<ReturnType<EmailService['resolveDefaultSmtpConfigAsync']>> = null;
     if (!this.sender && !targetAccount) {
@@ -2328,124 +2337,123 @@ export class EmailService {
       : safeInReplyTo
         ? this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(safeInReplyTo, acctScope)?.thread_id ?? undefined
         : undefined;
-    const composed = composeRfc5322Message({
+    const mail = composeRfc5322Message({
       from: safeFrom,
       to: safeTo,
       subject: safeSubject,
       body: input.body,
       ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
       ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
-      ...(safeAttachments ? { attachments: safeAttachments } : {}),
+      files,
     });
 
+    // The files are written here while the mail is on its way, and it goes out only when they are.
+    const filesToKeep = files.map((file) => ({ ...file, id: newFileId() }));
+    const kept = this.keptFiles.keep(filesToKeep);
+    const sending: Sending = {
+      signal,
+      onLastStep: async () => {
+        await kept.written;
+        signal?.throwIfAborted();
+        await onLastStep?.();
+      },
+    };
     let result: { readonly messageId: string } | undefined;
-    let gmailExternalId: string | undefined;
-    let gmailThreadId: string | undefined;
-    if (this.sender) {
-      result = await this.sender({
-        to: mailboxes.map((m) => m.address).join(', '),
-        subject: safeSubject,
-        body: input.body,
-        ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
-        ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
-        ...(safeAttachments ? { attachments: safeAttachments } : {}),
-      });
-    } else if (targetAccount) {
-      if (targetAccount.provider === 'gmail-oauth') {
-        const sentData = await this.sendViaGmail({ accountId: targetAccount.id }, composed.raw, answeredThreadId);
-        result = { messageId: sentData.id ?? composed.messageId };
-        gmailThreadId = sentData.threadId;
-        if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
-      } else if (targetAccount.provider === 'msgraph-oauth') {
-        result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
-          to: safeTo,
+    let inGmail: Awaited<ReturnType<typeof sendWithGmail>> | undefined;
+    const gmailThread = answeredThreadId?.startsWith(LOCAL_THREAD) ? undefined : answeredThreadId;
+    const sendOverSmtp = (host: string, port: number, user: string, pass: string): Promise<{ readonly messageId: string }> => sendViaSmtp({
+      host,
+      port,
+      user,
+      pass,
+      from: safeFrom,
+      to: safeTo,
+      subject: safeSubject,
+      body: input.body,
+      mail,
+      dnsLookupFn: this.transport?.dnsLookupFn,
+      socketFactory: this.transport?.smtpSocketFactory,
+      ...sending,
+    });
+    try {
+      signal?.throwIfAborted();
+      if (this.sender) {
+        await sending.onLastStep?.();
+        result = await this.sender({
+          to: mailboxes.map((m) => m.address).join(', '),
           subject: safeSubject,
           body: input.body,
           ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
           ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
-          ...(safeAttachments ? { attachments: safeAttachments } : {}),
-          signal: this.disposeController.signal,
+          ...(files.length > 0 ? { attachments: files.map(({ filename, contentType, bytes }) => ({ filename, contentType, contentBase64: base64Of(bytes) })) } : {}),
         });
-      } else {
-        const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
-        if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
-          throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+      } else if (targetAccount) {
+        if (targetAccount.provider === 'gmail-oauth') {
+          inGmail = await sendWithGmail(await this.accounts.mailLine(targetAccount.id, 'gmail-oauth', sending), mail, gmailThread);
+        } else if (targetAccount.provider === 'msgraph-oauth') {
+          result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
+            to: safeTo,
+            subject: safeSubject,
+            body: input.body,
+            ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+            ...(safeReferences && safeReferences.length > 0 ? { references: safeReferences } : {}),
+            files,
+            ...sending,
+          });
+        } else {
+          const creds = await this.accounts.readCredentialsAsync(targetAccount.id);
+          if (!targetAccount.smtpHost || !creds?.username || !creds.password) {
+            throw new Error(`SMTP credentials incomplete for account "${targetAccount.id}"`);
+          }
+          result = await sendOverSmtp(targetAccount.smtpHost, targetAccount.smtpPort ?? 587, creds.username, creds.password);
         }
-        result = await sendViaSmtp({
-          host: targetAccount.smtpHost,
-          port: targetAccount.smtpPort ?? 587,
-          user: creds.username,
-          pass: creds.password,
-          from: safeFrom,
-          to: safeTo,
-          subject: safeSubject,
-          body: input.body,
-          rawRfc5322: composed.raw,
-          messageId: composed.messageId,
-          dnsLookupFn: this.transport?.dnsLookupFn,
-          socketFactory: this.transport?.smtpSocketFactory,
-          signal: this.disposeController.signal,
-        });
-      }
-    } else {
-      if (gmailToken) {
-        const sentData = await this.sendViaGmail({ configuredToken: gmailToken }, composed.raw, answeredThreadId);
-        result = { messageId: sentData.id ?? composed.messageId };
-        gmailThreadId = sentData.threadId;
-        if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;
+      } else if (gmailToken) {
+        inGmail = await sendWithGmail({
+          ...sending,
+          ask: (url, init) => this.askConfiguredGmail(gmailToken, url, init),
+          askOpenly: (url, init) => this.askOpenly(url, init),
+        }, mail, gmailThread);
       } else if (defaultSmtp) {
-        result = await sendViaSmtp({
-          host: defaultSmtp.host,
-          port: defaultSmtp.port,
-          user: defaultSmtp.user,
-          pass: defaultSmtp.pass,
-          from: safeFrom,
-          to: safeTo,
-          subject: safeSubject,
-          body: input.body,
-          rawRfc5322: composed.raw,
-          messageId: composed.messageId,
-          dnsLookupFn: this.transport?.dnsLookupFn,
-          socketFactory: this.transport?.smtpSocketFactory,
-          signal: this.disposeController.signal,
-        });
+        result = await sendOverSmtp(defaultSmtp.host, defaultSmtp.port, defaultSmtp.user, defaultSmtp.pass);
       }
-    }
+      if (inGmail) result = { messageId: inGmail.id ?? mail.messageId };
 
-    const gmailRowId = gmailExternalId ? sentMailId(gmailExternalId) : undefined;
-    const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
-    if (gmailExternalId) {
+      const copyInGmail = inGmail?.id ? gmailExternalId(acctScope, inGmail.id) : undefined;
+      const gmailRowId = copyInGmail ? sentMailId(copyInGmail) : undefined;
+      const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
       // A sync that ran in between can have fetched Gmail's own copy already
-      this.deleteMail(externalMailId(gmailExternalId), 'sent');
+      if (copyInGmail) this.deleteMail(externalMailId(copyInGmail), 'sent');
+      const receivedAt = Date.now();
+      const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
+      const threadId = inGmail?.threadId ?? answeredThreadId ?? localThread(acctScope, safeInReplyTo || bareSubject(safeSubject) || rowId);
+      this.db.transaction(() => {
+        this.db.query(
+          `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
+           VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(rowId, safeFrom, safeTo, safeSubject, input.body, receivedAt, acctScope, threadId, mail.messageId, safeInReplyTo ?? null, refsStr);
+        for (const { id, ...file } of filesToKeep) this.listFile(rowId, id, file);
+      })();
+      this.mailsChanged();
+      // The mail is out, so the answer doesn't wait for Gmail to delete the draft
+      const isDraftInGmail = draft !== undefined && this.dropDraft(draft).inGmail;
+      return {
+        ...(isDraftInGmail ? { stillIn: 'Gmail' as const } : {}),
+        id: rowId,
+        folder: 'sent',
+        fromAddr: safeFrom,
+        toAddr: safeTo,
+        subject: safeSubject,
+        body: input.body,
+        receivedAt,
+        accountId: acctScope,
+        threadId,
+        messageId: mail.messageId,
+        ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
+        ...(refsStr ? { references: refsStr } : {}),
+        ...(result?.messageId ? { relayMessageId: result.messageId } : {}),
+      };
+    } finally {
+      kept.letGo();
     }
-    const receivedAt = Date.now();
-    const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
-    const threadId = gmailThreadId ?? answeredThreadId ?? localThread(acctScope, safeInReplyTo || bareSubject(safeSubject) || rowId);
-    this.db.query(
-      `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
-       VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(rowId, safeFrom, safeTo, safeSubject, input.body, receivedAt, acctScope, threadId, composed.messageId, safeInReplyTo ?? null, refsStr);
-    if (safeAttachments) {
-      for (const att of safeAttachments) this.storeAttachment(rowId, att);
-    }
-    this.mailsChanged();
-    // The mail is out, so the answer doesn't wait for Gmail to delete the draft
-    const isDraftInGmail = draft !== undefined && this.dropDraft(draft).inGmail;
-    return {
-      ...(isDraftInGmail ? { stillIn: 'Gmail' as const } : {}),
-      id: rowId,
-      folder: 'sent',
-      fromAddr: safeFrom,
-      toAddr: safeTo,
-      subject: safeSubject,
-      body: input.body,
-      receivedAt,
-      accountId: acctScope,
-      threadId,
-      messageId: composed.messageId,
-      ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
-      ...(refsStr ? { references: refsStr } : {}),
-      ...(result?.messageId ? { relayMessageId: result.messageId } : {}),
-    };
   }
 }

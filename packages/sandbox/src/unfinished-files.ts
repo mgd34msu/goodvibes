@@ -1,21 +1,31 @@
 /* Files are written under another name until they are whole. Who is ended by force meanwhile, or has no power any more, leaves that one behind. */
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { processStartedAt } from './process-start.ts';
 
-/** What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be. */
-export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+/**
+ * What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be,
+ * and so that no other program can have called it that.
+ */
+export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.goodvibes.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+
+const UNFINISHED_NAME = /\.goodvibes\.tmp\.(\d+)\.[0-9a-f]{12}$/;
+
+export const hasUnfinishedName = (path: string): boolean => UNFINISHED_NAME.test(path);
 
 /** The number of the process that gave a file this unfinished name. */
 export function writerOf(name: string): number | undefined {
-  const pid = /\.tmp\.(\d+)\.[0-9a-f]{12}$/.exec(name)?.[1];
+  const pid = UNFINISHED_NAME.exec(name)?.[1];
   return pid === undefined ? undefined : Number(pid);
 }
 
-/** The same for the other names that are given in GoodVibes' own folders. Anywhere else, such a file may be somebody's. */
+/**
+ * The same for the other names that are given in GoodVibes' own folders. Version 4.4.0 and earlier ones gave them in
+ * projects too, but there they stay: other programs name their unfinished files the same way.
+ */
 function writerInOwnFolder(name: string): number | undefined {
-  const [, first, second] = /\.(?:tmp[.-](\d+)[.-][0-9a-f][0-9a-f.-]*|(\d+)\.[0-9a-f-]+\.tmp)$/.exec(name) ?? [];
+  const [, first, second] = /\.(?:tmp[.-](\d+)[.-][0-9a-f][0-9a-f.-]{11,}|(\d+)\.[0-9a-f]{8}-[0-9a-f-]{27}\.tmp)$/.exec(name) ?? [];
   const pid = first ?? second;
   return pid === undefined ? undefined : Number(pid);
 }
@@ -44,7 +54,7 @@ export function isLeftBehind(path: string): boolean {
   return pid !== undefined && (pid === process.pid || !isMakerRunning(pid, path));
 }
 
-/** Deletes what is left in a folder of files that nobody is writing any more. */
+/** Deletes what is left in a folder of files that nobody is writing any more. `own` only where GoodVibes names all files. */
 export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' = 'own'): void {
   const writer = whose === 'own' ? writerInOwnFolder : writerOf;
   for (const name of readdirSync(folder)) {
@@ -56,6 +66,29 @@ export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' =
     } catch {
       // The next start tries again.
     }
+  }
+}
+
+function isInRepository(path: string): boolean {
+  const folder = dirname(path);
+  return folder !== path && (existsSync(join(folder, '.git')) || isInRepository(folder));
+}
+
+/**
+ * For whoever comes across a file of a project anyway: deletes it if an earlier run of GoodVibes was writing it when that
+ * was ended, and says so. After a power cut nothing else may tell of it. In a repository only for the one who knows that
+ * it was not committed (`isUntracked`).
+ */
+export function removeIfUnfinished(path: string, isUntracked = false): boolean {
+  const pid = writerOf(path);
+  if (pid === undefined || (!isUntracked && isInRepository(path))) return false;
+  try {
+    // In a shared folder, another computer may be writing it now.
+    if (lstatSync(path).ctimeMs >= performance.timeOrigin || isMakerRunning(pid, path)) return false;
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
   }
 }
 

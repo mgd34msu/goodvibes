@@ -1,4 +1,5 @@
 /** Mails from Gmail: those that came in or were moved since the last time, and those further down. */
+import { PageTrail } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
   fetchGmailMail,
@@ -82,7 +83,8 @@ async function readHistory(
   const changes: GmailMailChange[] = [];
   const mails = new Set<string>();
   const deleted = new Set<string>();
-  const seenPageTokens = new Set<string>();
+  const entryIds = new Set<string | undefined>();
+  const trail = new PageTrail();
   let latest: string | undefined;
   let pageToken: string | undefined;
   let goesOn = false;
@@ -107,7 +109,9 @@ async function readHistory(
       }>;
     };
     latest = laterHistory(latest, page.historyId);
+    const entriesBefore = entryIds.size;
     for (const entry of page.history ?? []) {
+      entryIds.add(entry.id);
       const added: string[] = [];
       for (const { message } of entry.messagesAdded ?? []) {
         const labels = message?.labelIds ?? [];
@@ -131,8 +135,7 @@ async function readHistory(
       for (const id of added) if (isWanted(id)) mails.add(id);
     }
     pageToken = page.nextPageToken;
-    goesOn = pageToken !== undefined && (mails.size >= limit || seenPageTokens.has(pageToken));
-    if (pageToken !== undefined) seenPageTokens.add(pageToken);
+    goesOn = pageToken !== undefined && (mails.size >= limit || !trail.goesOnTo(pageToken, entryIds.size - entriesBefore));
   } while (pageToken !== undefined && !goesOn);
   // A draft gets a new id each time Gmail saves it; versions that are gone again need no fetching.
   return { entries, changes, mails: [...mails].filter((id) => !deleted.has(id)), latest, goesOn };

@@ -1,7 +1,6 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
-  firstChars,
   unrefTimer,
   type CheckpointRecord,
   type PermissionMode,
@@ -128,6 +127,8 @@ export interface DaemonExecutionRuntime {
     readonly leftAlone?: readonly string[] | undefined;
     /** What stays since it can have been there at the checkpoint, which does not hold it. */
     readonly notRemoved?: readonly string[] | undefined;
+    /** What was left as it is since it can't be read. */
+    readonly unreadable?: readonly string[] | undefined;
   }>;
   readonly cleanupSessionResources: (
     sessionId: string,
@@ -164,7 +165,8 @@ export interface DaemonExecutionRuntime {
 
 /** What is sent after a signal when whoever waited for it left no message of their own. */
 export function promptOfSignal(signalName: string, payload: unknown): string {
-  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : firstChars(JSON.stringify(payload), 2_000)}`;
+  const hasData = payload !== undefined && payload !== null && JSON.stringify(payload) !== '{}';
+  return `The signal "${signalName}" has come. Go on.${hasData ? `\n\n${typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)}` : ''}`;
 }
 
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
@@ -480,7 +482,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const restored = entries.length > 1 || groupCps.length > 1
       ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
       : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
-    return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved };
+    return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved, unreadable: restored.unreadable };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (
@@ -727,7 +729,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       if (!resumePrompt && opts?.signalName) {
         resumePrompt = promptOfSignal(opts.signalName, opts.signalPayload);
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
-        resumePrompt = `[Resumed after durable suspension "${suspension.reason}"]`;
+        resumePrompt = `The time to wait is over. Go on.\n\nYou waited for this: ${suspension.reason}`;
       }
       if (!resumePrompt) return { resumed: true, turnTriggered: false };
       // In a session that is paused the message waits in the queue.

@@ -99,6 +99,7 @@ import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
 import { requestsOfResult, SeenRequests, type TokenCounts } from './seen-requests.ts';
 import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
+import { ClaudeShellCommands } from './shell-commands.ts';
 import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
 import { claudeMcpResult, claudeToolLabel, claudeToolOutput } from './tool-display.ts';
@@ -191,6 +192,7 @@ interface Running {
   repeatsIdsBeforeResult: boolean;
   /** Work of its own: what it left running, and a reply it began by itself. */
   readonly work: ClaudeBackgroundWork;
+  readonly commands: ClaudeShellCommands;
   isInOwnReply: boolean;
   /** The user wants to see nothing of that reply, or of one that begins before this time. */
   skipsOwnReplyUntil: number;
@@ -553,6 +555,7 @@ export class ClaudeConversation implements DriverSession {
       work: new ClaudeBackgroundWork(() => {
         if (this.running === running) this.tellWork();
       }),
+      commands: new ClaudeShellCommands(this.setup.session.onShellCommand, this.setup.session.cwd),
       isInOwnReply: false,
       skipsOwnReplyUntil: 0,
       isStoppedByUser: false,
@@ -744,6 +747,7 @@ export class ClaudeConversation implements DriverSession {
     this.endingPrograms.add(claude.child);
     await stopChildGracefully(claude.child, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: 5_000 }).catch(() => {});
     this.endingPrograms.delete(claude.child);
+    running.commands.endAll();
   }
 
   /** Ends the program; the conversation goes on with a new one. */
@@ -1123,6 +1127,7 @@ export class ClaudeConversation implements DriverSession {
     }
     // Background tasks report between turns too.
     const goesOn = running.work.note(frame);
+    running.commands.note(frame);
     this.noteCompaction(frame);
     if (answeredMessages(frame).some((id) => running.sentUuids.has(id))) {
       running.repeatsIds = true;

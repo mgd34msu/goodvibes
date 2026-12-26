@@ -2,41 +2,93 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { runCommand } from '@goodvibes/driver-core';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit, runCommand } from '@goodvibes/driver-core';
+import { waitingFor, writeFileAtomic } from '@goodvibes/sandbox';
 
 export type ServiceManager = 'systemd' | 'launchd';
 
 export const SYSTEMD_UNIT = 'goodvibes-daemon.service';
 export const LAUNCHD_LABEL = 'dev.goodvibes.daemon';
 
+function escapeSystemdValue(value: string): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error('A path in the service file contains invalid control characters');
+  }
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/%/g, '%%');
+  return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
+}
+
+/** Only in a command does `$` stand for a variable. */
+const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
+
+/** The lines of a systemd entry that give the service a variable and say what it runs. */
+export const systemdVariable = (name: string, value: string): string => `Environment=${escapeSystemdValue(`${name}=${value}`)}`;
+export const systemdCommand = (words: readonly string[]): string => words.map(escapeSystemdExecArg).join(' ');
+
+/** With this, systemd ends only the service itself and leaves alone what that has started, also after a crash. */
+const ENDS_ITSELF = 'KillMode=process';
+
+/**
+ * systemd runs this whenever the service has ended. When that was a normal end, there is nothing left to do. After a
+ * crash, GoodVibes ends what the service had started. A version that doesn't know the variable, as after an older one was
+ * installed again, would start as a service here. So its file is asked first.
+ */
+const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" = 0 ] && exit; `
+  + `grep -qsF -e ${AFTER_A_CRASH} -- "$$@" && exec env ${AFTER_A_CRASH}=1 "$$@"' goodvibes `;
+
+/** The program that runs now is a file of its own, or part of a checkout. */
+function lineAfterTheEnd(): string {
+  const isRelease = import.meta.dir.startsWith('/$bunfs/');
+  // `whole-checkout.ts` says what the arguments are for. It is not loaded here, since it would finish an update first.
+  const words = isRelease
+    ? [process.execPath]
+    : [process.execPath, '--config=/dev/null', '--no-env-file', '--tsconfig-override=/dev', join(import.meta.dir, 'after-a-crash.ts')];
+  return AFTER_THE_END + systemdCommand(words);
+}
+
+interface LifeLine {
+  /** In an entry where something about it is said already, that stays as it is. */
+  readonly isSet: RegExp;
+  readonly lines: readonly string[];
+  /** Not for 4.4.0 and earlier, which leave it to systemd to end their programs. */
+  readonly endsItsPrograms?: true;
+}
+
 interface Life {
   /** The line that says when the service is started again. */
   readonly restart: string;
-  readonly rest: readonly { readonly isSet: RegExp; readonly line: string }[];
+  readonly rest: readonly LifeLine[];
 }
 
-const LIFE: Readonly<Record<ServiceManager, Life>> = {
-  systemd: {
+const LIFE: Readonly<Record<ServiceManager, () => Life>> = {
+  systemd: () => ({
     restart: 'RestartSec=3',
-    // A service that still stores what it has is not ended by force.
-    rest: [{ isSet: /TimeoutStopSec|TimeoutSec/, line: 'TimeoutStopSec=infinity' }],
-  },
-  launchd: {
+    rest: [
+      // A service that still stores what it has is not ended by force.
+      { isSet: /^\s*Timeout(?:Stop)?Sec\s*=/m, lines: ['TimeoutStopSec=infinity'] },
+      // It ends what it has started itself. systemd would kill all of that at once when the service has crashed, and not
+      // start it again before all has gone, which never happens to a program that hangs in the system.
+      { isSet: /^\s*KillMode\s*=/m, lines: [ENDS_ITSELF, lineAfterTheEnd()], endsItsPrograms: true },
+    ],
+  }),
+  launchd: () => ({
     restart: '  <key>KeepAlive</key><true/>',
     rest: [
-      // The same. The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
-      { isSet: /ExitTimeOut/, line: '  <key>ExitTimeOut</key><integer>600</integer>' },
+      // The same as `TimeoutStopSec`. The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
+      { isSet: /ExitTimeOut/, lines: ['  <key>ExitTimeOut</key><integer>600</integer>'] },
       // Otherwise macOS slows down the service, and with it everything the agent runs.
-      { isSet: /ProcessType/, line: '  <key>ProcessType</key><string>Interactive</string>' },
+      { isSet: /ProcessType/, lines: ['  <key>ProcessType</key><string>Interactive</string>'] },
     ],
-  },
+  }),
 };
 
-/** The part of an entry that says how the service is kept running, and how long its end may take. */
+/** The part of an entry that says how the service is kept running, and how it ends. */
 export function lifeOfService(kind: ServiceManager): readonly string[] {
-  const { restart, rest } = LIFE[kind];
-  return [restart, ...rest.map(({ line }) => line)];
+  const { restart, rest } = LIFE[kind]();
+  return [restart, ...rest.flatMap(({ lines }) => lines)];
 }
 
 export function resolveServiceFilePath(kind: ServiceManager): string {
@@ -45,11 +97,9 @@ export function resolveServiceFilePath(kind: ServiceManager): string {
     : join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
 }
 
-/** Entries that GoodVibes 4.4.0 and earlier wrote lack some of it. */
-export async function completeServiceEntry(): Promise<void> {
+async function changeServiceEntry(change: (text: string, kind: ServiceManager) => string): Promise<void> {
   const kind = process.platform === 'darwin' ? 'launchd' : 'systemd';
   const path = resolveServiceFilePath(kind);
-  const { restart, rest } = LIFE[kind];
   let text: string;
   try {
     // A link belongs to somebody who keeps the file elsewhere.
@@ -58,14 +108,74 @@ export async function completeServiceEntry(): Promise<void> {
   } catch {
     return;
   }
-  const lines = text.split('\n');
-  const at = lines.indexOf(restart);
-  const missing = rest.filter(({ isSet }) => !isSet.test(text)).map(({ line }) => line);
-  if (at === -1 || missing.length === 0) return;
-  lines.splice(at + 1, 0, ...missing);
-  writeFileAtomic(path, lines.join('\n'), { mode: 0o600, ensurePrivateParent: false });
+  const changed = change(text, kind);
+  if (changed === text) return;
+  writeFileAtomic(path, changed, { mode: 0o600, ensurePrivateParent: false });
   // launchd reads it at the next login.
   if (kind === 'launchd') return;
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
   await runCommand(['systemctl', '--user', 'daemon-reload'], { env });
+}
+
+const isLineAfterTheEnd = (line: string): boolean => line.startsWith(AFTER_THE_END);
+
+/**
+ * Entries that GoodVibes 4.4.0 and earlier wrote, and those written by hand, lack some of it. While the version before
+ * still runs, only what is right for its end, too, is added.
+ */
+export const completeServiceEntry = (running: 'this version' | 'version before'): Promise<void> => changeServiceEntry((text, kind) => {
+  const { restart, rest } = LIFE[kind]();
+  // The program may be another file than when the line was written.
+  const lines = text.split('\n').map((line) => (isLineAfterTheEnd(line) ? lineAfterTheEnd() : line));
+  const missing = rest
+    .filter(({ isSet, endsItsPrograms }) => !isSet.test(text) && (running === 'this version' || !endsItsPrograms))
+    .flatMap((one) => one.lines);
+  // Written by hand, an entry of systemd may lack that line, but not the heading of this part.
+  const at = lines.includes(restart) ? lines.indexOf(restart) : lines.findIndex((line) => line.trim() === '[Service]');
+  if (at !== -1) lines.splice(at + 1, 0, ...missing);
+  return lines.join('\n');
+});
+
+/** For when the version before comes back: only systemd ends the programs of 4.4.0 and earlier. A later one adds the lines again. */
+export const leaveServiceEntryToVersionBefore = (): Promise<void> => changeServiceEntry((text) => {
+  const lines = text.split('\n');
+  return lines.some(isLineAfterTheEnd) ? lines.filter((line) => line !== ENDS_ITSELF && !isLineAfterTheEnd(line)).join('\n') : text;
+});
+
+type Say = (line: string) => void;
+
+const hangs = (program: string): string => (
+  `${program} hangs in the system, as with a network folder that does not answer, and can't be ended before that goes on. GoodVibes does not wait for it any longer.`
+);
+
+/** Says of each program only once that it is waited for, and any other line once. */
+export function onceEach(say: Say): (line: string, program?: number) => void {
+  const said = new Set<number | string>();
+  return (line, program) => {
+    const what = program ?? line;
+    if (!said.has(what)) say(line);
+    said.add(what);
+  };
+}
+
+/** Ends what the service had started and has not ended itself. For the service, as the last it does, and for after a crash. */
+export async function endRestOfService(say: Say): Promise<void> {
+  for (const program of await endRestOfUnit(SYSTEMD_UNIT, say)) say(hangs(program));
+}
+
+/**
+ * For whoever waits until systemd has ended the service, and maybe started it again. Each time the function it returns is
+ * called, it says what else the service waits for. When the service has ended by a crash, or is a version that doesn't end
+ * its programs itself, one of them would hold that up for as long as it wants, so that one is ended.
+ */
+export function watchEndOfService(say: Say): () => Promise<void> {
+  const sayOnce = onceEach(say);
+  let before: ReadonlyMap<number, string> = new Map();
+  return async () => {
+    for (const program of await freeEndedUnit(SYSTEMD_UNIT, sayOnce).catch(() => [])) sayOnce(hangs(program));
+    const programs = await programsInEndingUnit(SYSTEMD_UNIT).catch(() => new Map<number, string>());
+    // Most end within a moment, and nobody has to know about those.
+    for (const [program, name] of programs) if (before.has(program)) sayOnce(waitingFor(name), program);
+    before = programs;
+  };
 }

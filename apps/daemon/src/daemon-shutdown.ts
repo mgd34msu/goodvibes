@@ -6,7 +6,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, HeldHomeLock, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { RelayReachabilityController } from '@goodvibes/mod-remote-access';
-import type { WrittenFolders } from '@goodvibes/sandbox';
+import { letCommandsFinish, type WrittenFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   stopAllBackgroundProcesses,
@@ -30,6 +30,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
+import { endRestOfService, onceEach } from './service-entry.ts';
 import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
@@ -191,6 +192,8 @@ export function createDaemonStopper(deps: {
     try { cleanupRefs.homeLock?.noteService('ending'); } catch { /* ignore */ }
     // Before the steps are cut off, so that their runs stay unfinished and go on after the restart.
     try { live.workflowsEngine?.dispose(); } catch { /* ignore */ }
+    const say = onceEach((line) => console.error(line));
+    const commandsFinished = letCommandsFinish(say);
     daemonShutdownAbort.abort();
     stopPromise = (async () => {
       const STOP_PHASE_DEADLINE_MS = 6_000;
@@ -338,6 +341,8 @@ export function createDaemonStopper(deps: {
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
+      // Last, because everything is stored now, however long this takes.
+      await Promise.all([commandsFinished(), endRestOfService(say)].map((job) => job.catch(() => {})));
       // Unlink discovery file BEFORE releasing `homeLock` so a replacement daemon cannot race and lose its new `daemon.json`
       if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
         try {
@@ -474,6 +479,8 @@ export async function cleanupFailedStartup(deps: {
     cleanupRefs.codeIndexStores.clear();
   }
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
+  const say = onceEach((line) => console.error(line));
+  const commandsFinished = letCommandsFinish(say);
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
   try { cleanupRefs.hub?.dispose(); } catch { /* ignore */ }
@@ -485,5 +492,6 @@ export async function cleanupFailedStartup(deps: {
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
   try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
+  await Promise.all([commandsFinished(), endRestOfService(say)].map((job) => job.catch(() => {})));
   try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
 }

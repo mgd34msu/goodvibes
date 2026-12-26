@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { PageTrail } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
@@ -165,9 +166,6 @@ function graphAddress(raw: string): string {
 }
 
 const GRAPH_PAGE_SIZE = 250;
-const MAX_GRAPH_VIEW_PAGES = 100;
-const MAX_GRAPH_EVENTS_PAGES = 8;
-const MAX_GRAPH_PAGE_BYTES = 8 * 1024 * 1024;
 
 export function maskSubscriptionUrl(rawUrl: string): string {
   try {
@@ -1015,7 +1013,7 @@ export class CalendarAccountRegistry {
       await getResp.body?.cancel().catch(() => {});
       throw new Error(`Google Calendar pre-RSVP fetch failed (HTTP ${getResp.status}); refusing PATCH to avoid overwriting existing attendees`);
     }
-    const existing = (await readBoundedJsonStrict(getResp, 256 * 1024, 'Google Calendar event')) as {
+    const existing = (await readBoundedJsonStrict(getResp, MAX_CALENDAR_BYTES, 'Google Calendar event')) as {
       etag?: string;
       attendees?: Array<Record<string, unknown>>;
     };
@@ -1067,24 +1065,29 @@ export class CalendarAccountRegistry {
     return { deleted: !alreadyGone };
   }
 
-  /** One Microsoft Graph list, page after page, up to `maxPages`. `complete` when Microsoft had no more to give. */
+  /** One Microsoft Graph list, page after page, all of it or up to `maxPages`. `complete` when Microsoft had no more to give. */
   private async listGraphPages(
     request: SignedRequest,
     firstUrl: string,
-    maxPages: number,
+    maxPages = Number.POSITIVE_INFINITY,
   ): Promise<{ readonly items: readonly GraphEventPayload[]; readonly complete: boolean }> {
-    const items: GraphEventPayload[] = [];
+    const items = new Map<string | undefined, GraphEventPayload>();
+    const trail = new PageTrail();
+    let complete = false;
     let url = firstUrl;
     for (let page = 0; page < maxPages; page += 1) {
       const data = await this.readGraphPage(request, url, 'outlook.timezone="UTC"');
       if (!data) throw refusedSync('Microsoft', 410, CONNECT_WITH_TOKENS);
-      if (!Array.isArray(data.value)) return { items, complete: false };
-      items.push(...data.value);
+      if (!Array.isArray(data.value)) break;
+      const before = items.size;
+      for (const item of data.value) items.set(item.id, item);
       const next = data['@odata.nextLink'];
-      if (!next) return { items, complete: true };
+      complete = !next;
+      if (!next) break;
       url = graphAddress(next);
+      if (!trail.goesOnTo(url, items.size - before)) break;
     }
-    return { items, complete: false };
+    return { items: [...items.values()], complete };
   }
 
   /** `null` when Microsoft does not know any more what this address asks for. */
@@ -1096,7 +1099,7 @@ export class CalendarAccountRegistry {
       if (resp.status === 410) return null;
       throw refusedSync('Microsoft', resp.status, CONNECT_WITH_TOKENS);
     }
-    const page = (await readBoundedJsonStrict(resp, MAX_GRAPH_PAGE_BYTES, 'Microsoft Graph calendar')) as GraphPage;
+    const page = (await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Microsoft Graph calendar')) as GraphPage;
     this.assertNotDisposed();
     return page;
   }
@@ -1143,8 +1146,8 @@ export class CalendarAccountRegistry {
     const viewUrl = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${new Date(fromMs).toISOString()}&endDateTime=${new Date(toMs).toISOString()}&$top=${GRAPH_PAGE_SIZE}&${fields}`;
     const [view, rest] = limit === undefined
       ? await Promise.all([
-          this.listGraphPages(request, viewUrl, MAX_GRAPH_VIEW_PAGES),
-          this.listGraphPages(request, eventsUrl, MAX_GRAPH_EVENTS_PAGES),
+          this.listGraphPages(request, viewUrl),
+          this.listGraphPages(request, eventsUrl),
         ])
       : [{ items: [], complete: false }, await this.listGraphPages(request, eventsUrl, 1)];
     const mapMsStatus = (s?: string): RsvpStatus => {

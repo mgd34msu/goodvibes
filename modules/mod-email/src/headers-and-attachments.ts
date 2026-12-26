@@ -3,17 +3,19 @@ import type * as tls from 'node:tls';
 import type { PdfQuestion } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
-import type { DnsLookupFn } from '@goodvibes/sandbox';
+import { Pace, type DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailAccountRecord, EmailSecretStorePort } from './accounts.ts';
 import {
   extractCanonicalEmailAddress,
   type InboundTriageNotice,
 } from './inbound-supervisor.ts';
+import type { WriteInSteps } from './kept-files.ts';
 import {
   decodeRfc2047,
   sanitizeMimeContentType,
   sanitizeMimeFilename,
   type MimeAttachmentSpec,
+  type OutgoingFile,
 } from './mime.ts';
 import type { ListedAttachment } from './received-attachments.ts';
 
@@ -99,15 +101,13 @@ export interface EmailTransportOptions {
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
   readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
+  /** Writes much into the database, a small piece at a time. */
+  readonly writeInSteps?: WriteInSteps | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
 /** The first dot of the host with something in front is found without going back, for others write these headers. */
 export const SINGLE_EMAIL_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\][^\s@<>(),;:"\\.]*\.[^\s@<>(),;:"\\]+$/;
-export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-export const MAX_ATTACHMENTS_PER_EMAIL = 10;
-export const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
-export const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 export const UNRESOLVED_MAIL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 export const DISALLOWED_INTERNAL_MAIL_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
 export const ALLOWED_OP_MAIL_SECRET_REF_RE = /^op:\/\//i;
@@ -328,60 +328,54 @@ export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
   return /exceeded \d+ byte limit/i.test(msg);
 }
 
-export function validateAttachmentSize(att: MimeAttachmentSpec): {
-  readonly filename: string;
-  readonly contentType: string;
-  readonly cleanB64: string;
-  readonly sizeBytes: number;
-} {
-  const filename = sanitizeMimeFilename(assertNoHeaderInjection(att.filename, 'attachment filename'));
-  const contentType = sanitizeMimeContentType(assertNoHeaderInjection(att.contentType || 'application/octet-stream', 'attachment content-type'));
-  if (/\0/.test(att.contentBase64)) {
-    throw new Error(`Email attachment "${filename}" contains invalid control characters in base64 content`);
-  }
-  const cleanB64 = att.contentBase64.replace(/\s+/g, '');
-  if (cleanB64.length > 0 && (cleanB64.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleanB64))) {
-    throw new Error(`Email attachment "${filename}" contains invalid base64 content`);
-  }
-  // Reject oversized attachments BEFORE allocating decoded buffer, transmitting, or writing to SQLite
-  const maxBase64Chars = Math.ceil((MAX_ATTACHMENT_BYTES * 4) / 3) + 4;
-  if (cleanB64.length > maxBase64Chars) {
-    throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
-  }
-  const sizeBytes = Buffer.from(cleanB64, 'base64').byteLength;
-  if (sizeBytes > MAX_ATTACHMENT_BYTES) {
-    throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
-  }
-  return { filename, contentType, cleanB64, sizeBytes };
+/** The name and kind of a file as they can stand in a mail. How large it may be is up to the mail service it goes out through. */
+export function outgoingFile({ filename, contentType, bytes }: OutgoingFile): OutgoingFile {
+  return {
+    filename: sanitizeMimeFilename(assertNoHeaderInjection(filename, 'attachment filename')),
+    contentType: sanitizeMimeContentType(assertNoHeaderInjection(contentType || 'application/octet-stream', 'attachment content-type')),
+    bytes,
+  };
 }
 
-export function validateAttachmentsBatch(attachments: readonly MimeAttachmentSpec[]): Array<{
-  readonly filename: string;
-  readonly contentType: string;
-  readonly cleanB64: string;
-  readonly sizeBytes: number;
-}> {
-  if (attachments.length > MAX_ATTACHMENTS_PER_EMAIL) {
-    throw new Error(`Too many email attachments (${attachments.length}; maximum allowed is ${MAX_ATTACHMENTS_PER_EMAIL})`);
-  }
-  const validated: Array<{
-    readonly filename: string;
-    readonly contentType: string;
-    readonly cleanB64: string;
-    readonly sizeBytes: number;
-  }> = [];
-  let totalBytes = 0;
-  for (const att of attachments) {
-    const v = validateAttachmentSize(att);
-    totalBytes += v.sizeBytes;
-    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-      throw new Error(
-        `Aggregate email attachments exceed maximum allowed total size (${MAX_TOTAL_ATTACHMENT_BYTES} bytes)`,
-      );
+const BASE64_STEP_CHARS = 1024 * 1024;
+
+/** Reads a file that is given as base64 text, a part of it with each step. */
+function* readingOf({ filename, contentType, contentBase64 }: MimeAttachmentSpec): Generator<void, OutgoingFile> {
+  const bytes = Buffer.allocUnsafe(Math.ceil(contentBase64.length / 4) * 3);
+  let size = 0;
+  let held = '';
+  for (let at = 0; at < contentBase64.length; at += BASE64_STEP_CHARS) {
+    const text = held + contentBase64.slice(at, at + BASE64_STEP_CHARS).replace(/\s+/g, '');
+    const isLast = at + BASE64_STEP_CHARS >= contentBase64.length;
+    // The four characters that come last can hold the end.
+    const end = isLast ? text.length : Math.max(0, Math.ceil(text.length / 4) - 1) * 4;
+    if (end % 4 !== 0 || !(isLast ? /^[A-Za-z0-9+/]*={0,2}$/ : /^[A-Za-z0-9+/]*$/).test(text.slice(0, end))) {
+      throw new Error(`Email attachment "${filename}" contains invalid base64 content`);
     }
-    validated.push(v);
+    size += bytes.write(text.slice(0, end), size, 'base64');
+    held = text.slice(end);
+    yield;
   }
-  return validated;
+  return outgoingFile({ filename, contentType, bytes: bytes.subarray(0, size) });
+}
+
+export function readAttachment(spec: MimeAttachmentSpec): OutgoingFile {
+  const reading = readingOf(spec);
+  for (;;) {
+    const step = reading.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** The same for one that can be large, with everything else going on in between. */
+export async function readLargeAttachment(spec: MimeAttachmentSpec): Promise<OutgoingFile> {
+  const reading = readingOf(spec);
+  const pace = new Pace();
+  for (;;) {
+    const step = reading.next();
+    if (step.done) return step.value;
+    if (pace.isDue()) await pace.rest();
+  }
 }
 
 export function normalizeEmailSessionId(sessionId?: string): string | undefined {

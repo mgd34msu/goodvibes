@@ -1,4 +1,5 @@
 /** Mails from the inbox of Outlook: those that came in since the last time, and those further down. */
+import { PageTrail } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
   mailApi,
@@ -219,11 +220,11 @@ export async function syncOutlook(request: AccountRequest, options: {
   }
   if (moreCameIn) {
     let link: string | undefined = `${INBOX}?$filter=receivedDateTime%20ge%20${second(since)}&$orderby=receivedDateTime%20asc&$top=50&${LISTED}`;
-    const seenLinks = new Set<string>();
-    paging: while (link !== undefined && !seenLinks.has(link)) {
+    const known = new Set<string | undefined>();
+    const trail = new PageTrail();
+    paging: while (link !== undefined) {
       isCutShort = messages.length > 0 && Date.now() > keepAt;
       if (isCutShort) break;
-      seenLinks.add(link);
       let page: Awaited<ReturnType<typeof listInbox>>;
       try {
         page = await listInbox(request, link, signal);
@@ -231,11 +232,14 @@ export async function syncOutlook(request: AccountRequest, options: {
         if (messages.length === 0) throw err;
         break;
       }
+      const knownBefore = known.size;
       for (const m of page.mails) {
         if (!(await take(m))) break paging;
+        known.add(m.id);
         until = Math.max(until ?? 0, receivedAt(m));
       }
       link = page.nextLink;
+      if (link !== undefined && !trail.goesOnTo(link, known.size - knownBefore)) break;
     }
   }
   return {
@@ -283,14 +287,15 @@ export async function walkOutlook(
   const from = place?.link ?? (isSearch
     ? searchUntil(day)
     : `${INBOX}?${place ? `$filter=receivedDateTime%20le%20${second(at + 1_000)}&` : ''}$orderby=receivedDateTime%20desc&$top=100&${LISTED}`);
-  const seenLinks = new Set<string>();
+  const known = new Set<string | undefined>();
+  const trail = new PageTrail();
   const wanted: OutlookMail[] = [];
   /** The page the next step begins with. */
   let link: string | undefined = from;
   while (link !== undefined && wanted.length < STEP_MAILS) {
-    if (seenLinks.has(link)) throw new Error('Outlook sent the same page of its inbox twice');
-    seenLinks.add(link);
     const page = await listInbox(request, link, signal);
+    const knownBefore = known.size;
+    for (const { id } of page.mails) known.add(id);
     const found = page.mails.filter(({ id }) => id !== undefined && isSafeRemotePathSegment(id) && !isStored(id));
     const room = STEP_MAILS - wanted.length;
     wanted.push(...found.slice(0, room));
@@ -302,6 +307,10 @@ export async function walkOutlook(
       day = dayOf(last);
       hits = 0;
       link = searchUntil(day);
+    }
+    if (link !== undefined && !trail.goesOnTo(link, known.size - knownBefore)) {
+      if (wanted.length === 0) throw new Error('Outlook sent the same page of its inbox again and again');
+      break;
     }
   }
   // Outlook answers four requests at a time, and a mail can take two.

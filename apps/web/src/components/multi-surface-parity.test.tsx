@@ -281,7 +281,7 @@ describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () =>
 });
 
 describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
-  test('parses DOCX, XLSX, and PPTX safely, rejects path traversal, and escapes XSS payloads in React output', async () => {
+  test('parses DOCX, XLSX, and PPTX safely, leaves out path traversal, and escapes XSS payloads in React output', async () => {
     // 1. DOCX parse + XSS-safe React rendering
     const docxZip = buildStoredZip({
       'word/document.xml': `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Architecture Spec</w:t></w:r></w:p><w:p><w:r><w:t>&lt;script&gt;alert("docx")&lt;/script&gt;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Col A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Col B</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>`,
@@ -324,11 +324,13 @@ describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
     expect(pptxHtml).toContain('Release Roadmap');
     expect(pptxHtml).not.toContain('<script>');
 
-    // 4. ZIP path-traversal attack MUST fail closed
+    // 4. What has a name that leads out of the archive is left out, however it is written
     const traversalZip = buildStoredZip({
       '../escape.xml': '<evil/>',
+      'word\\..\\..\\escape.xml': '<evil/>',
+      '\\word\\document.xml': '<x/>',
     });
-    await expect(Archive.open(partsOf(traversalZip))).rejects.toThrow('no safe name');
+    expect((await Archive.open(partsOf(traversalZip))).names()).toEqual(['word/document.xml']);
 
     // 5. ArtifactsPanel recognizes PDF & Office attachments cleanly
     expect(detectDocumentKind('application/pdf', 'a.pdf')).toBe('pdf');

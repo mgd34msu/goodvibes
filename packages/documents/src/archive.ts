@@ -26,6 +26,8 @@ const LOCAL_BYTES = 30;
 /** Stands where a number has no room. It is among the extra fields then. */
 const IS_ELSEWHERE = 0xffffffff;
 const LARGE_FIELD = 1;
+/** The only way in which Office files are packed. */
+const DEFLATED = 8;
 
 export class DamagedDocument extends Error {}
 
@@ -68,7 +70,9 @@ async function* inflated(packed: AsyncIterable<Uint8Array>): AsyncGenerator<Uint
 }
 
 interface Entry {
-  readonly isPacked: boolean;
+  readonly name: string;
+  /** How it is packed; 0 when it isn't. */
+  readonly method: number;
   readonly at: number;
   readonly packedBytes: number;
 }
@@ -78,8 +82,15 @@ const viewOf = (bytes: Uint8Array): DataView => new DataView(bytes.buffer, bytes
 /** A number of eight bytes. No file is so long that JavaScript can't count its bytes. */
 const largeNumber = (view: DataView, at: number): number => Number(view.getBigUint64(at, true));
 
-function isSafeName(name: string): boolean {
-  return name !== '' && !/^\/|[\0\\]/.test(name) && !name.split('/').includes('..');
+/** The same for all ways to write a name: with a slash before it, with `\` in it, in capitals, or with `%20` for a blank. */
+function keyOf(name: string): string {
+  let plain = name;
+  try {
+    plain = decodeURIComponent(name);
+  } catch {
+    // The sign for a percentage is part of the name itself.
+  }
+  return plain.replaceAll('\\', '/').replace(/^\/+/, '').toLowerCase();
 }
 
 /** Where the list of the files in an archive is. */
@@ -105,6 +116,10 @@ async function listPlace(file: FileParts): Promise<{ readonly from: number; read
 export interface ArchiveOptions {
   /** Unpacking for a thread that can be ended. Browsers can do it themselves. */
   readonly inflate?: Inflate | undefined;
+  /** Ends the reading. */
+  readonly signal?: AbortSignal | undefined;
+  /** Waited for after each piece that is unpacked, so that a page can go on meanwhile. */
+  readonly pause?: (() => Promise<void> | undefined) | undefined;
 }
 
 /** What is in an archive, by the names of the files. Folders are not listed. */
@@ -112,7 +127,7 @@ export class Archive {
   private constructor(
     private readonly file: FileParts,
     private readonly entries: ReadonlyMap<string, Entry>,
-    private readonly inflate: Inflate,
+    private readonly options: ArchiveOptions,
   ) {}
 
   static async open(file: FileParts, options: ArchiveOptions = {}): Promise<Archive> {
@@ -141,15 +156,21 @@ export class Archive {
         break;
       }
       at = next;
-      if (name.endsWith('/')) continue;
-      if (!isSafeName(name)) throw new DamagedDocument(`The file is refused: "${name}" in it is no safe name.`);
-      if (method === 0 || method === 8) entries.set(name, { isPacked: method === 8, at: place, packedBytes });
+      const key = keyOf(name);
+      // No Office file refers to anything by such a name.
+      if (key === '' || key.endsWith('/') || key.split('/').includes('..')) continue;
+      entries.set(key, { name, method, at: place, packedBytes });
     }
-    return new Archive(file, entries, options.inflate ?? inflated);
+    return new Archive(file, entries, options);
+  }
+
+  /** Throws once the reading is to end. */
+  throwIfAborted(): void {
+    this.options.signal?.throwIfAborted();
   }
 
   has(name: string): boolean {
-    return this.entries.has(name);
+    return this.entries.has(keyOf(name));
   }
 
   names(): readonly string[] {
@@ -157,7 +178,7 @@ export class Archive {
   }
 
   /** The bytes of one file as they lie in the archive. */
-  private async *packed({ at, packedBytes }: Entry, name: string): AsyncGenerator<Uint8Array> {
+  private async *packed({ at, packedBytes, name }: Entry): AsyncGenerator<Uint8Array> {
     const head = at + LOCAL_BYTES <= this.file.size ? viewOf(await this.file.part(at, at + LOCAL_BYTES)) : undefined;
     if (head?.getUint32(0, true) !== LOCAL) throw new DamagedDocument(`The file is damaged: "${name}" is not where it should be.`);
     let from = at + LOCAL_BYTES + head.getUint16(26, true) + head.getUint16(28, true);
@@ -168,14 +189,20 @@ export class Archive {
 
   /** The text of one file, piece by piece; none when it is not there. */
   async *pieces(name: string): AsyncGenerator<string> {
-    const entry = this.entries.get(name);
+    const entry = this.entries.get(keyOf(name));
     if (!entry) return;
+    if (entry.method !== 0 && entry.method !== DEFLATED) throw new DamagedDocument(`"${entry.name}" in the file is packed in a way that is not read here.`);
+    const { inflate = inflated, signal, pause } = this.options;
     const decoder = new TextDecoder();
-    const packed = this.packed(entry, name);
+    const packed = this.packed(entry);
     try {
-      for await (const piece of entry.isPacked ? this.inflate(packed) : packed) yield decoder.decode(piece, { stream: true });
+      for await (const piece of entry.method === DEFLATED ? inflate(packed) : packed) {
+        await pause?.();
+        signal?.throwIfAborted();
+        yield decoder.decode(piece, { stream: true });
+      }
     } catch (err) {
-      throw err instanceof DamagedDocument ? err : new DamagedDocument(`The file is damaged: "${name}" can't be unpacked.`);
+      throw err instanceof DamagedDocument || signal?.aborted ? err : new DamagedDocument(`The file is damaged: "${entry.name}" can't be unpacked.`);
     }
     yield decoder.decode();
   }
@@ -192,16 +219,18 @@ export class Archive {
 }
 
 /**
- * The elements with one of these names in the text of an XML file, each whole, in the order they stand there. What is
- * inside one of them is not looked at on its own. They can have any prefix, which is then left out inside as well, unless
- * the names have one themselves. What comes after the end of an element named `within` is not read.
+ * The elements with this name in the text of an XML file, each whole, in the order they stand there. None can be inside
+ * another, and what is inside one is not looked at. They can have any prefix, which is then left out inside as well. After
+ * the end of the element named `within` comes only the first one that is named `after`. For a million rows this is many
+ * times faster than to read every tag.
  */
-export async function* elementsOf(pieces: AsyncIterable<string>, names: readonly string[], within?: string): AsyncGenerator<readonly string[]> {
+export async function* elementsOf(pieces: AsyncIterable<string>, name: string, within?: string, after?: string): AsyncGenerator<readonly string[]> {
+  const openingOf = (which: string): RegExp => new RegExp(`<((?:[\\w.-]+:)?${which})(?=[\\s/>])`, 'g');
   const ending = within === undefined ? undefined : new RegExp(`</(?:[\\w.-]+:)?${within}>`);
   let isOver = false;
-  const hasPrefixes = names.some((name) => name.includes(':'));
-  const opening = new RegExp(`<(${hasPrefixes ? '' : '(?:[\\w.-]+:)?'}(?:${names.join('|')}))(?=[\\s/>])`, 'g');
-  const tooLong = (): Error => new DamagedDocument('The file is refused: one row, paragraph or table in it is too long to be real.');
+  let isDone = false;
+  let opening = openingOf(name);
+  const tooLong = (): Error => new DamagedDocument('The file is refused: one row or text in it is too long to be real.');
   let rest = '';
   // `rest` begins with an element that ends after `awaited`. What has come since is only put together once that is in it.
   let awaited = '';
@@ -225,15 +254,23 @@ export async function* elementsOf(pieces: AsyncIterable<string>, names: readonly
     rest = [rest, ...since, ...(awaited === '' ? [piece] : [])].join('');
     [awaited, since, seam] = ['', [], ''];
     const found: string[] = [];
+    const endAt = !isOver && ending !== undefined && rest.includes(`${within}>`) ? rest.search(ending) : -1;
     let at = 0;
     for (;;) {
       opening.lastIndex = at;
       const match = opening.exec(rest);
+      if (!isOver && endAt >= 0 && (!match || match.index > endAt)) {
+        isOver = true;
+        isDone = after === undefined;
+        if (after === undefined) break;
+        at = endAt;
+        opening = openingOf(after);
+        continue;
+      }
       if (!match) {
-        isOver = ending?.test(rest.slice(at)) ?? false;
         // A tag can have begun, as long as its name goes on.
         const last = rest.lastIndexOf('<');
-        at = last < at || rest.length - last > LONGEST_NAME || /[\s/>]/.test(rest.slice(last)) ? rest.length : last;
+        at = last < at || rest.length - last > LONGEST_NAME || /[\s/>]/.test(rest.slice(last + 2)) ? rest.length : last;
         break;
       }
       at = match.index;
@@ -247,9 +284,11 @@ export async function* elementsOf(pieces: AsyncIterable<string>, names: readonly
       }
       const end = isEmpty ? tagEnd + 1 : closed + closing.length;
       const element = rest.slice(at, end);
-      const prefix = hasPrefixes ? undefined : /^<([\w.-]+):/.exec(element)?.[1];
+      const prefix = /^<([\w.-]+):/.exec(element)?.[1];
       found.push(prefix === undefined ? element : element.replaceAll(`<${prefix}:`, '<').replaceAll(`</${prefix}:`, '</'));
       at = end;
+      isDone = isOver;
+      if (isDone) break;
     }
     rest = rest.slice(at);
     length = rest.length;
@@ -259,9 +298,10 @@ export async function* elementsOf(pieces: AsyncIterable<string>, names: readonly
     if (found.length > 0) {
       without = 0;
       yield found;
-    } else if (without > LONGEST_PART && !isOver) {
-      throw holdsNothing();
+    } else if (without > LONGEST_PART) {
+      if (!isOver) throw holdsNothing();
+      isDone = true;
     }
-    if (isOver) return;
+    if (isDone) return;
   }
 }

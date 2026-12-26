@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { runBackendSyncProbe } from './backends.ts';
 
@@ -29,6 +29,34 @@ export function processStartedAt(pid: number): number | undefined {
   const start = process.platform === 'darwin' ? startOnMac(pid) : startOnLinux(pid);
   if (start === null) return undefined;
   return process.platform === 'darwin' ? Date.parse(`${start} UTC`) : Date.now() - uptime() * 1000 + Number(start) * 10;
+}
+
+/** On Linux the ones that have locked it for writing, which it keeps a list of. */
+function lockersOnLinux(path: string): number[] {
+  const { ino } = statSync(path);
+  const locks = [...readFileSync('/proc/locks', 'utf8').matchAll(/ WRITE (\d+) \S+:(\d+) /g)];
+  // Files on other disks can have the same number.
+  return locks.filter(([, , file]) => file === String(ino)).map(([, pid]) => Number(pid)).filter((pid) => {
+    const files = `/proc/${pid}/fd`;
+    return readdirSync(files).some((fd) => {
+      try { return readlinkSync(`${files}/${fd}`) === path; } catch { return false; }
+    });
+  });
+}
+
+function openersOnMac(path: string): number[] {
+  const res = runBackendSyncProbe(['/usr/sbin/lsof', '-t', path], { stdout: 'pipe', stderr: 'ignore' });
+  return new TextDecoder().decode(res.stdout).split('\n').filter(Boolean).map(Number);
+}
+
+/** Another process that holds a file nobody opens but to lock it. Undefined when that can't be told. */
+export function lockHolder(path: string): number | undefined {
+  try {
+    const real = realpathSync(path);
+    return (process.platform === 'darwin' ? openersOnMac(real) : lockersOnLinux(real)).find((pid) => pid !== process.pid);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Names a running process for good, in a way that can be written down. */

@@ -98,11 +98,12 @@ async function whatRuns(dataDir: string): Promise<Running | undefined> {
   return runningAt(await readLiveDiscovery(dataDir) ?? undefined) ?? homeHolder(dataDir) ?? undefined;
 }
 
-type Stays = 'in a window' | 'kept by another' | 'a command';
+type Stays = 'in a window' | 'kept by another' | 'a command' | 'out of reach';
 
 /** Why it is not ended from here. Undefined when it can be. */
 async function whyItStays(running: Running, keptPid: number | undefined): Promise<Stays | undefined> {
-  if (running.service === undefined || running.pid <= 0) return 'a command';
+  if (running.service === undefined) return 'a command';
+  if (running.pid <= 0) return 'out of reach';
   if (running.pid === keptPid) return undefined;
   // It may just have ended.
   const program = await lookAt(running.pid).catch(() => undefined);
@@ -230,6 +231,7 @@ async function stop(place: Place): Promise<number> {
       'in a window': `${named(running)} runs in an open terminal window${numbered(running)}. Close the window to end it.`,
       'kept by another': keptByAnother(running),
       'a command': `Another GoodVibes program${numbered(running)} is at work on the data. It ends by itself.`,
+      'out of reach': 'GoodVibes is running, but this system does not say in which process, so it can\'t be ended from here.',
     }[stays]);
     return 1;
   }

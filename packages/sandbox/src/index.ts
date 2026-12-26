@@ -48,7 +48,7 @@ export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
-export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
+export { freeSpaceIn, freeText, isDiskFull, liesInMemory, sizeText, whyDiskFull, whyNoRoom } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export {
   commitHomeReplacement,
@@ -176,7 +176,7 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
-export { isProcessRunning, processName } from './process-start.ts';
+export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';

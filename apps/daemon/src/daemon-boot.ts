@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   METHOD_FIELD,
@@ -1310,11 +1310,12 @@ export function createDaemonAutoUpdater(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly bootRollback: BootRollbackCoordinator;
+  readonly dataDir: string;
   readonly runningModules: () => readonly string[];
   readonly isDaemonIdle: () => boolean;
   readonly getStopDaemon: () => (() => Promise<void>) | undefined;
 }): DaemonAutoUpdater {
-  const { options, sink, live, bootRollback, runningModules, isDaemonIdle, getStopDaemon } = deps;
+  const { options, sink, live, bootRollback, dataDir, runningModules, isDaemonIdle, getStopDaemon } = deps;
   const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath
     ? resolveRuntimeBinaryPath(options.autoUpdate.binaryPath)
     : resolveDefaultRollbackTargets(options)?.[0]?.path;
@@ -1343,8 +1344,8 @@ export function createDaemonAutoUpdater(deps: {
       }
       return active;
     }),
-    firstStartNeeds: options.autoUpdate?.firstStartNeeds
-      ?? (() => (defaultUpdaterBinaryPath ? bootRollback.dbBackupNeeds(dirname(defaultUpdaterBinaryPath)) : 0)),
+    firstStartNeeds: options.autoUpdate?.firstStartNeeds ?? ((folder) => bootRollback.dbBackupNeeds(folder)),
+    dataDir,
     getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
     stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await getStopDaemon()?.(); }),
     onInstalled: (fromVersion, toVersion) => {

@@ -1,12 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
-import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
-import { removeTree, removeTreeSync, SILENCE_MS, STUCK_AFTER_MS, writeFileAtomic } from '@goodvibes/sandbox';
+import { acquireHomeSingleWriterLock, HomeLockBusyError, waitsForRoom, type HeldHomeLock } from '@goodvibes/kernel';
+import { isDiskFull, removeTree, removeTreeSync, SILENCE_MS, STUCK_AFTER_MS, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
+import { holdUntil } from './hold-until.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -36,6 +38,8 @@ const WEB_APP = join('apps', 'web', 'dist');
 /** Where Bun keeps each package, whole. */
 const PACKAGES = join('node_modules', '.bun');
 const LOCK_LOOK_MS = 100;
+/** After a try that found no room on the disk, the next one comes after so many times as long as that has taken. */
+const REST_AFTER_TRY = 10;
 
 function named(files: readonly string[]): string {
   const rest = files.length - MAX_NAMED_FILES;
@@ -77,6 +81,8 @@ export class CheckoutUpdate {
   private readonly oldWebApp: string;
   /** Files of the user's that were in the way, and where they are now. */
   private readonly kept: string[] = [];
+  /** Why there was no room on the disk to go back, when that has failed for it. */
+  private noRoom: string | undefined;
 
   constructor(
     private readonly place: CheckoutPlace,
@@ -112,6 +118,21 @@ export class CheckoutUpdate {
 
   private git(...args: string[]): Promise<string> {
     return this.do(['git', ...args]);
+  }
+
+  /** Why the disk took nothing more, when that is why something failed. The packages also come into a folder of Bun's in the home. */
+  private noRoomFor(err: unknown, dataDir?: string): string | undefined {
+    for (const folder of [this.root, dataDir, homedir()]) {
+      const problem = folder && whyNoRoom(folder);
+      if (problem) return problem;
+    }
+    return isDiskFull(err) ? whyDiskFull(err, this.root) : undefined;
+  }
+
+  /** Throws when the change, or the first start after it, would not find the room it needs. `copy` is what that one's copy of the data takes. */
+  expectRoom(dataDir: string, copy: number): void {
+    const problem = whyNoRoom(this.root) ?? whyNoRoom(dataDir, copy || undefined);
+    if (problem !== undefined) throw new Error(problem);
   }
 
   /** All of them, also when the list is longer than what is kept of an output. */
@@ -168,8 +189,8 @@ export class CheckoutUpdate {
   /** Fetches the packages of the newest version and builds its web app, beside the checkout. */
   async prepare(newest: CheckoutVersion, signal: AbortSignal): Promise<void> {
     await this.cleanUp();
-    mkdirSync(this.workFolder, { recursive: true });
     try {
+      mkdirSync(this.workFolder, { recursive: true });
       await this.do(['git', '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--force', '--detach', '--quiet', this.prepared, newest.commit], { signal });
       await this.do([process.execPath, 'install', '--frozen-lockfile'], { cwd: this.prepared, signal });
       if (existsSync(join(this.root, WEB_APP))) {
@@ -178,8 +199,10 @@ export class CheckoutUpdate {
       }
       await this.flush();
     } catch (err) {
+      // While what was written still takes up the room.
+      const noRoom = this.noRoomFor(err);
       await this.cleanUp();
-      throw err;
+      throw noRoom === undefined ? err : new Error(noRoom);
     }
   }
 
@@ -188,9 +211,10 @@ export class CheckoutUpdate {
    * What came of it is in the receipts. Throws when nothing was changed.
    */
   async change(what: Pick<UpdatePlan, 'old' | 'newest' | 'dataDir' | 'modulesBefore'>, bootRollback: BootRollbackCoordinator): Promise<void> {
-    const unlock = this.lock();
-    if (!unlock) throw new Error('another update is running');
+    let unlock: (() => void) | undefined;
     try {
+      unlock = this.lock();
+      if (!unlock) throw new Error('another update is running');
       // Held so that nobody starts the service meanwhile.
       const home = acquireHomeSingleWriterLock(what.dataDir);
       try {
@@ -203,8 +227,11 @@ export class CheckoutUpdate {
       } finally {
         home.release();
       }
+    } catch (err) {
+      const noRoom = this.noRoomFor(err, what.dataDir);
+      throw noRoom === undefined ? err : new Error(noRoom);
     } finally {
-      unlock();
+      unlock?.();
     }
   }
 
@@ -218,23 +245,41 @@ export class CheckoutUpdate {
     while (unfinishedPlan(this.root) && !(unlock = this.lock())) await Bun.sleep(LOCK_LOOK_MS);
     if (!unlock) return undefined;
     try {
-      const plan = unfinishedPlan(this.root);
-      if (!plan) return undefined;
-      const head = await this.git('rev-parse', '--verify', 'HEAD').then((commit) => commit.trim(), () => undefined);
-      if (head !== undefined && head !== plan.old.commit && head !== plan.newest.commit) {
-        // The user has brought it to another version since.
-        await this.cleanUp();
-        return undefined;
-      }
-      const home = takeHome(plan.dataDir);
-      try {
-        const bootRollback = new BootRollbackCoordinator({ dataDir: plan.dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(plan.dataDir, 'goodvibes.db') });
-        return await this.carryOut(plan, bootRollback, home, true);
-      } finally {
-        home?.release();
+      while (true) {
+        const plan = unfinishedPlan(this.root);
+        if (!plan) return undefined;
+        const head = await this.git('rev-parse', '--verify', 'HEAD').then((commit) => commit.trim(), () => undefined);
+        if (head !== undefined && head !== plan.old.commit && head !== plan.newest.commit) {
+          // The user has brought it to another version since.
+          await this.cleanUp();
+          return undefined;
+        }
+        const { dataDir } = plan;
+        const begun = performance.now();
+        this.noRoom = undefined;
+        const told = await this.finishOnce(plan).catch((err: unknown) => {
+          this.noRoom = this.noRoomFor(err, dataDir);
+          if (this.noRoom === undefined) throw err;
+          return undefined;
+        });
+        // With files of two versions nothing can start.
+        if (this.noRoom === undefined || !this.isHalfChanged()) return told;
+        const next = performance.now() + REST_AFTER_TRY * (performance.now() - begun);
+        await holdUntil(dataDir, waitsForRoom(this.noRoom), () => performance.now() >= next && this.noRoomFor(undefined, dataDir) === undefined);
       }
     } finally {
       unlock();
+    }
+  }
+
+  private async finishOnce(plan: UpdatePlan): Promise<string> {
+    const { dataDir } = plan;
+    const home = takeHome(dataDir);
+    try {
+      const bootRollback = new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(dataDir, 'goodvibes.db') });
+      return await this.carryOut(plan, bootRollback, home, true);
+    } finally {
+      home?.release();
     }
   }
 
@@ -309,6 +354,11 @@ export class CheckoutUpdate {
     }
     await this.git('worktree', 'remove', '--force', '--force', this.prepared).catch(() => {});
     await removeTree(this.workFolder);
+    try {
+      rmdirSync(dirname(this.workFolder));
+    } catch {
+      // Something else is in it
+    }
   }
 
   private write(plan: UpdatePlan): void {
@@ -354,7 +404,9 @@ export class CheckoutUpdate {
         if (failure !== undefined && !(again = takeHome(dataDir))) failure = undefined;
       }
     } catch (err) {
-      failure = messageOf(err);
+      failure = this.noRoomFor(err, dataDir) ?? messageOf(err);
+      // That makes room to go back. When this is cut off, the next start begins with it, too.
+      await this.removeNewPackages(plan.packages, false).catch(() => {});
     }
     if (failure === undefined) {
       await this.flush(dataDir);
@@ -384,7 +436,11 @@ export class CheckoutUpdate {
       }
       await this.flush(plan.dataDir);
     } catch (err) {
-      return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`, failed);
+      this.noRoom = this.noRoomFor(err, plan.dataDir);
+      const next = this.noRoom === undefined
+        ? `Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`
+        : `${old.label} comes back as soon as there is room${why?.reason === this.noRoom ? '' : ` on the disk: ${this.noRoom}`}.`;
+      return this.tell(bootRollback, 'update-error', `${why?.message}. ${next}`, failed);
     }
     if (isRollback) bootRollback.noteCheckoutBack(why.needsRoom ? undefined : newest.label);
     const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.${kept}`, failed);
@@ -396,7 +452,11 @@ export class CheckoutUpdate {
     const kept = this.kept.splice(0);
     const told = kept.length > 0 ? `${message} What you had changed is in ${named(kept)}.` : message;
     // Each start tries again to finish it, and may fail for the same reason.
-    if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told, failed });
+    try {
+      if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told, failed });
+    } catch (err) {
+      console.warn(`[goodvibes-daemon] ${told} That could not be written down: ${messageOf(err)}`);
+    }
     return told;
   }
 
@@ -415,8 +475,10 @@ export class CheckoutUpdate {
   }
 
   private async goBackTo({ old, newest, packages }: UpdatePlan, wasCutOff: boolean): Promise<void> {
-    await this.bringFilesTo(old, newest, wasCutOff);
+    // First what makes room for the rest, as the disk may be full.
     await this.removeNewPackages(packages, wasCutOff);
+    removeTreeSync(this.newWebApp);
+    await this.bringFilesTo(old, newest, wasCutOff);
     await this.do([process.execPath, 'install', '--frozen-lockfile']);
     if (existsSync(this.oldWebApp)) {
       removeTreeSync(join(this.root, WEB_APP));

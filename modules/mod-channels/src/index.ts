@@ -17,7 +17,7 @@ import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hash
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
-import { inOrder, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
+import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { telegramMessageId, TelegramNumbers, textOnTelegram, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
@@ -28,7 +28,7 @@ import {
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
-import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
+import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
 import { errorText, lookedUp, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
@@ -1139,6 +1139,39 @@ export class ChannelManager implements MessageTaker {
     if (kind !== 'slack' && kind !== 'discord') return undefined;
     const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
     return token ? inOrder(await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), isUser, since)) : undefined;
+  }
+
+  /**
+   * Which of these replies of an earlier version stand in the chat, the oldest said at `since`. It has not kept under
+   * which numbers. True as well for one that is among the undelivered messages; undefined when the chat can't be asked.
+   */
+  async whichSaid(channelId: string, texts: readonly string[], since: number): Promise<readonly (boolean | undefined)[]> {
+    const isOneOf = (open: { readonly text: string }[], text: string): boolean => {
+      const at = open.findIndex((each) => isSameText(each.text, text));
+      if (at >= 0) open.splice(at, 1);
+      return at >= 0;
+    };
+    const undelivered = this.dlq.list(undefined, channelId).filter(({ createdAt }) => createdAt >= since);
+    const inTheApp = texts.map((text) => isOneOf(undelivered, text) || undefined);
+    const profile = this.getRawProfile(channelId);
+    if (!profile || inTheApp.every(Boolean)) return inTheApp;
+    // The clock of the service may go otherwise than the one here.
+    const from = since - SAID_BEFORE_MS;
+    const ask = async ([wait, ...later]: readonly number[]): Promise<readonly SaidInChat[] | undefined> => {
+      try {
+        return await this.lastSaid(profile, () => true, from);
+      } catch (err) {
+        // Told by the service itself that the app may not read there, or not reached often enough.
+        if (err instanceof z.ZodError || wait === undefined) return undefined;
+      }
+      await pause(wait, [this.end.signal]);
+      return this.end.signal.aborted ? undefined : ask(later);
+    };
+    const said = await Promise.race([ask(AGAIN_AFTER_MS), aborted(this.end.signal)]);
+    // A topic with nothing in it may be one that keeps nothing.
+    if (!said || (profile.kind === 'ntfy' && said.length === 0)) return inTheApp;
+    const open = said.filter(({ isReply, at }) => isReply && at >= from);
+    return texts.map((text, i) => inTheApp[i] ?? isOneOf(open, text));
   }
 
   async saidAround({ place, id: messageId, writtenAt, cameAt }: ArrivedMessage): Promise<readonly SaidAround[]> {

@@ -86,6 +86,7 @@ interface Piece {
 export class OtherComputer {
   private requests: ReturnType<typeof requestsToOther> | undefined;
   private wasReached = false;
+  private isThere = true;
   private largestPiece = LARGEST_PIECE_BYTES;
   private pieceBytes = FIRST_PIECE_BYTES;
 
@@ -99,11 +100,22 @@ export class OtherComputer {
   ) {}
 
   /** Makes a call there that may be made again when its answer got lost. */
-  call(method: string, params: unknown, asked?: Asked): Promise<unknown> {
-    return this.goOn(
-      async () => callOtherService(await this.line(), { method, params, token: this.token, signal: this.signal, mayHaveArrived }),
-      asked,
-    );
+  call(method: string, params: unknown, asked: Asked = {}): Promise<unknown> {
+    return this.goOn(async () => callOtherService(await this.line(), {
+      method,
+      params,
+      token: this.token,
+      signal: this.signal,
+      mayHaveArrived,
+      silenceMs: asked.isPatient === false ? 0 : undefined,
+      onConnection: (isThere) => this.tell(isThere),
+    }), asked);
+  }
+
+  private tell(isThere: boolean): void {
+    if (isThere === this.isThere) return;
+    this.isThere = isThere;
+    this.onConnection(isThere);
   }
 
   /** Sends a text to an address of its own there, in one piece. */
@@ -208,7 +220,7 @@ export class OtherComputer {
       try {
         const answer = await request();
         this.wasReached = true;
-        if (tries > 0) this.onConnection(true);
+        this.tell(true);
         return answer;
       } catch (err) {
         this.signal.throwIfAborted();
@@ -218,8 +230,8 @@ export class OtherComputer {
           throw this.withoutToken(err);
         }
         this.requests = undefined;
+        this.tell(false);
         if (!isPatient) throw new NoConnectionError();
-        if (tries === 0) this.onConnection(false);
         await pause(Math.min(LONGEST_PAUSE_MS, 500 * 2 ** Math.min(tries, 10)), this.signal);
       }
     }

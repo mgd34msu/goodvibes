@@ -273,7 +273,7 @@ class Found:
     self.offset = params["offset"]
     self.most = params["most"]
     self.name = params.get("search")
-    self.said_at = time.monotonic()
+    self.began = self.said_at = time.monotonic()
     self.lines = []
     self.others = []
     self.unreadable = []
@@ -292,7 +292,10 @@ class Found:
     first = self.total
     is_cut = False
     try:
-      if not stat.S_ISREG(os.fstat(fd).st_mode):
+      file = os.fstat(fd)
+      if not stat.S_ISREG(file.st_mode):
+        return
+      if any(is_secret(os.path.relpath(other, ROOT)) for other in other_names(os.path.join(ROOT, path), file, self.began)):
         return
       content = Content(fd)
       if b"\0" in content.read(0, PIECE)[:RULES["toldByBytes"]]:

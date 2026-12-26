@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, lstatSync, read, realpathSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, read, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -11,14 +11,15 @@ import {
   openOrMakeFolder,
   piecesOfBody,
   pinnedHttpRequestAnyAddress,
-  putWholeIn,
   requestUntilSilent,
   resolveSafePublicDestination,
   runContained,
+  saveIn,
   thoseInPlace,
+  whenWhole,
 } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
-import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
+import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
 import { callOfItsOwn, type PluginHostCall, type UnderWay } from './host-calls.ts';
 import { pluginFolders } from './plugin-folders.ts';
@@ -566,16 +567,25 @@ const READ_AT_ONCE = 4 * 1024 * 1024;
 /** For what was added since the file was opened. */
 const NEXT_BYTES = 64 * 1024;
 
+/** A file that a plugin may not have by one of its names it can't have by another one either. */
+async function refuseOtherNames(root: string, relPath: string, realPath: string, file: Stats): Promise<void> {
+  const isRefused = (path: string): boolean => isSensitiveWorkspaceFilePath(path) || path.split(sep).some(isSensitivePluginDotSegment);
+  if (await isSensitiveByOtherName(root, realPath, file, undefined, isRefused)) {
+    throw new Error(`Refused plugin access to "${relPath}", which is another name of a sensitive workspace file.`);
+  }
+}
+
 export async function defaultHostFsRead(ctx: HostConfinementContext, relPath: string, call = callOfItsOwn()): Promise<string> {
   const root = ctx.getEffectiveWorkspaceRoot();
   const safeFull = resolvePluginWorkspacePath(root, relPath, false);
   const fd = openInPlace(safeFull);
   const content = new AnswerForPlugin(call.underWay);
   try {
-    const st = fstatSync(fd);
+    const st = await whenWhole(fd, safeFull);
     if (!st.isFile()) {
       throw new Error(`Refused plugin read of non-regular file "${relPath}".`);
     }
+    await refuseOtherNames(root, relPath, safeFull, st);
     if (st.size > LIMITED_PLUGIN_MEMORY_BYTES) throw tooLargeForPlugin(`File "${relPath}"`);
     for (let at = 0; ;) {
       call.signal.throwIfAborted();
@@ -608,6 +618,7 @@ export async function defaultHostFsWrite(
     if (existing.isDirectory()) {
       throw new Error(`Refused plugin write over directory "${relPath}".`);
     }
+    await refuseOtherNames(root, relPath, safeFull, existing);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
       throw err;
@@ -615,7 +626,7 @@ export async function defaultHostFsWrite(
   }
   const folder = openOrMakeFolder(dirname(safeFull));
   try {
-    await putWholeIn(folder, basename(safeFull), Buffer.from(content), () => signal.throwIfAborted());
+    await saveIn(folder, basename(safeFull), Buffer.from(content), () => signal.throwIfAborted());
   } finally {
     folder.close();
   }

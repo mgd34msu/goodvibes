@@ -62,7 +62,7 @@ import {
   type EndedCommand,
 } from '@goodvibes/tools-core';
 import {
-  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  assertLeadsWhereAdded, notesOnChanges, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
   untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
@@ -2669,6 +2669,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onApprovalDetailed: evaluateTurnApproval,
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
+          for (const note of [...notesOnChanges(), ...tools.notes.splice(0)]) sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note);
           const runDriverTurn = () =>
             (isHeld && dSession.showOwnTurn
               ? dSession.showOwnTurn(turnCallbacks, ctx.signal)

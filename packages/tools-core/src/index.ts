@@ -33,6 +33,7 @@ import {
   startMarked,
   temporaryPath,
   watchMemory,
+  whenWhole,
   wrapContainedCommand,
   type DnsLookupFn,
   type GitPush,
@@ -86,7 +87,7 @@ export {
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
+export { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
@@ -635,16 +636,17 @@ export function createBuiltinCoreTools(options?: {
     | { readonly ok: true; readonly bytes: Buffer }
     | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
 
-  const readRegularFileNoFollowBounded = (
+  const readRegularFileNoFollowBounded = async (
     at: PlaceOfFile,
     maxBytes: number,
     label: string,
     actionLabel = 'read',
-  ): BoundedNoFollowReadResult => {
+  ): Promise<BoundedNoFollowReadResult> => {
     const opened = openRegularFile(at, label, actionLabel);
     if (!opened.ok) return opened;
-    const { fd, stat: st } = opened;
+    const { fd } = opened;
     try {
+      const st = await whenWhole(fd, at.realPath);
       if (st.size > maxBytes) {
         return {
           ok: false,
@@ -768,7 +770,7 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: notOpened(input.path, err) };
       }
       if (!inspected.ok) return { ok: false, output: '', error: inspected.error };
-      const textRead = readRegularFileNoFollowBounded(inspected, wholeSize(input.path), input.path, 'read');
+      const textRead = await readRegularFileNoFollowBounded(inspected, wholeSize(input.path), input.path, 'read');
       if (textRead.ok) return readBytes(input, textRead.bytes, ctx.signal);
       return textRead.reason === 'too-large'
         ? showFile(input, largeFile({ file: inspected.realPath }, rangeOf(input), ctx.signal), ctx.signal)
@@ -1319,7 +1321,7 @@ export function createBuiltinCoreTools(options?: {
           }
           return { ok: false, output: '', error: `Artifact "${safeName}" exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
         }
-        const artRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
+        const artRead = await readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
         if (!artRead.ok) {
           return { ok: false, output: '', error: artRead.error };
         }
@@ -1688,6 +1690,8 @@ export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
   /** For the tools of modules that open files. */
   sessionFiles: SessionFiles | undefined;
+  /** What the next conversation that goes on has to say of the files the tools change. */
+  notes: string[] = [];
 
   /**
    * `projectOf` tells the folder of a session's project, for tools that belong to one, `folderOf` that of the session

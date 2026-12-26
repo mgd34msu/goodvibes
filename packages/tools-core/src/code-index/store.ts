@@ -10,9 +10,7 @@ import { contentAt } from '../file-content.ts';
 import { readableFileText } from '../file-text.ts';
 import { IGNORE_LISTS } from '../ignored-files.ts';
 import type { CoreToolDefinition } from '../index.ts';
-import {
-  isSensitiveWorkspaceFilePath,
-} from '../sensitive-files.ts';
+import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import {
   breakText,
   EmbeddingProviderRegistry,
@@ -454,8 +452,9 @@ export class CodeIndexStore {
     const knowsMeaning = provider.semanticRetrievalAvailable;
     const byMeaning = new Set(knowsMeaning ? found.byVector?.map(({ piece }) => piece.rowid) : []);
     const hits: CodeIndexSearchHit[] = [];
+    const askedAt = performance.now();
     for (const { piece, score } of bestOf(found, limit, knowsMeaning)) {
-      const text = await this.textOf(piece);
+      const text = await this.textOf(piece, askedAt);
       this.expectOpen();
       hits.push(hitOf(piece, text, query, score, byMeaning.has(piece.rowid) ? 'semantic' : 'lexical'));
     }
@@ -468,7 +467,7 @@ export class CodeIndexStore {
   }
 
   /** What stands in a piece now. `isAsRead`: only when its file hasn't changed since it was read. */
-  private async textOf(piece: PieceRow, isAsRead = false): Promise<string | undefined> {
+  private async textOf(piece: PieceRow, askedAt: number, isAsRead = false): Promise<string | undefined> {
     if (isSensitiveWorkspaceFilePath(piece.path)) {
       return '';
     }
@@ -484,6 +483,7 @@ export class CodeIndexStore {
       fd = openInPlace(checked.fullPath);
       const st = fstatSync(fd);
       if (!st.isFile()) return undefined;
+      if (await isSensitiveByOtherName(this.workspaceRoot, checked.fullPath, st, askedAt)) return '';
       const isChanged = Math.abs(Math.floor(st.mtimeMs) - piece.mtime) > STALE_MTIME_TOLERANCE_MS;
       if (piece.start_byte !== null && piece.end_byte !== null) {
         // Its place in a large file is known in bytes, which only holds for the file as it was.
@@ -511,8 +511,9 @@ export class CodeIndexStore {
     const { byWords, files } = await this.ask(state, { words: wordsToFind(query), most: judgmentPort ? limit * 5 : limit });
     this.expectOpen(signal);
     const entries: Array<{ readonly piece: PieceRow; readonly text: string; score: number }> = [];
+    const askedAt = performance.now();
     for (const { piece, score } of byWords) {
-      const text = await this.textOf(piece, true) ?? `${piece.path}:${piece.symbol}`;
+      const text = await this.textOf(piece, askedAt, true) ?? `${piece.path}:${piece.symbol}`;
       this.expectOpen(signal);
       entries.push({ piece, text, score });
     }

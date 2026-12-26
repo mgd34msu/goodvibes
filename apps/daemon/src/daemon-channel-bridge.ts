@@ -673,7 +673,7 @@ export function createDaemonChannelBridge(deps: {
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
         chatLine(chat, text),
-        { explicitOwnerTurn: !fromOutside, messageId: msg.id },
+        { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId: msg.id },
       ));
       return true;
     });

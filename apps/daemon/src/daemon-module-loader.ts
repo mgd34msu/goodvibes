@@ -594,6 +594,7 @@ export function populateOptInCatalog(deps: {
       channelReplies,
       cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,

@@ -82,7 +82,7 @@ export class OwnReply {
     const stopCollecting = deps.sink.subscribe((env) => { earlier.push(env); });
     try {
       const { explicitOwnerTurn = true, attachments } = options;
-      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, attachments });
+      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn, beganByItself: false, attachments });
       return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier);
     } finally {
       stopCollecting();

@@ -1,11 +1,12 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
-  approvalChoices, approvalDetailLabel, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates, fleetNodeStatus,
-  newIdempotencyKey, type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
+  AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
+  fleetNodeStatus, nameOfProgram, newIdempotencyKey, stateWords, type ChangeableContract, type ClientRuntimeState,
+  type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
-import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
+import { firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
@@ -22,6 +23,7 @@ import {
   type TabDeepLinkRequest,
   type WorkSubTab,
 } from '../lib/work-deeplink.ts';
+import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
@@ -51,6 +53,7 @@ interface ContractTaskRow {
 
 type AttemptRow = ContractAttemptView;
 
+/** The states of a chat that aren't a plain word by themselves. */
 export function WorkView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -321,7 +324,7 @@ export function WorkView(props: {
     try {
       await callWithStepUp('modules.setEnabled', { moduleId, enabled: true });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Enabled ${moduleId}`, 'success');
+      onNotify('Switched on', 'success');
       if (moduleId === 'mod-contracts') await loadContracts();
       if (moduleId === 'mod-observe') setObserveEnabled(true);
     } catch (err) {
@@ -352,8 +355,8 @@ export function WorkView(props: {
     <div className="gv-dest-root">
       <div className="gv-dest-header">
         <div>
-          <h2><Briefcase size={18} /> Work &amp; Autonomy</h2>
-          <div className="gv-muted">Work contracts, DAG tasks, best-of-N attempts, approvals, fleet, and token spend.</div>
+          <h2><Briefcase size={18} /> Work</h2>
+          <div className="gv-muted">Contracts that several agents try, automations, what waits for your answer, running agents and what they used.</div>
         </div>
         <div className="gv-row-wrap">
           {(['contracts', 'automation', 'approvals', 'fleet', 'usage'] as const).map((t) => (
@@ -366,11 +369,11 @@ export function WorkView(props: {
               {t === 'contracts'
                 ? 'Contracts & Tasks'
                 : t === 'automation'
-                  ? 'Automation & Forges'
+                  ? 'Automation'
                   : t === 'approvals'
                     ? `Approvals (${state.approvals.length})`
                     : t === 'fleet'
-                      ? 'Fleet & Sessions'
+                      ? 'Agents & Chats'
                       : 'Usage & Support'}
             </button>
           ))}
@@ -393,13 +396,13 @@ export function WorkView(props: {
         ) : (
           <div className="gv-dest-grid">
             <div className="gv-card">
-              <strong>Create Work Contract</strong>
-              <input className="gv-input" placeholder="Contract title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
-              <textarea className="gv-input" rows={2} placeholder="Goal description..." value={newGoal} onChange={(e) => setNewGoal(e.target.value)} />
+              <strong>New Contract</strong>
+              <input className="gv-input" placeholder="Title" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} />
+              <textarea className="gv-input" rows={2} placeholder="What is to be reached" value={newGoal} onChange={(e) => setNewGoal(e.target.value)} />
               <textarea
                 className="gv-input"
                 rows={2}
-                placeholder="Acceptance criteria (one per line; defaults to goal)..."
+                placeholder="What must be true when it is done, one per line (empty: the goal)"
                 value={newCriteria}
                 onChange={(e) => setNewCriteria(e.target.value)}
               />
@@ -428,7 +431,7 @@ export function WorkView(props: {
                     setNewCriteria(emptied(newCriteria));
                     setSelectedContractId(created.id);
                     await loadContracts();
-                    if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created work contract', 'success');
+                    if (isCurrentHost(reqClient, reqHostGen)) onNotify('The contract was created.', 'success');
                   } catch (err) {
                     if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                   } finally {
@@ -458,21 +461,21 @@ export function WorkView(props: {
 
             <div className="gv-card">
               <div className="gv-row-between">
-                <strong>DAG Tasks &amp; Best-of-N Attempts</strong>
+                <strong>Tasks and Attempts</strong>
                 {selectedContractId && (
                   <div className="gv-row-wrap" style={{ gap: 6 }}>
                     <select
-                      aria-label="Candidate count"
+                      aria-label="Number of attempts"
                       className="gv-select"
                       value={String(bestOfCount)}
                       onChange={(e) => setBestOfCount(Math.max(2, Math.min(4, Number(e.target.value) || 2)))}
                     >
-                      {CANDIDATE_COUNTS.map((count) => <option key={count} value={count}>{count} candidates</option>)}
+                      {CANDIDATE_COUNTS.map((count) => <option key={count} value={count}>{count} attempts</option>)}
                     </select>
                     {Array.from({ length: bestOfCount }, (_, idx) => (
                       <select
                         key={idx}
-                        aria-label={`Candidate ${idx + 1} driver`}
+                        aria-label={`Program for attempt ${idx + 1}`}
                         className="gv-select"
                         value={bestOfDrivers[idx] ?? 'native'}
                         onChange={(e) => {
@@ -482,7 +485,7 @@ export function WorkView(props: {
                         }}
                       >
                         {CANDIDATE_DRIVERS.map((drv) => (
-                          <option key={drv} value={drv}>#{idx + 1}: {drv}</option>
+                          <option key={drv} value={drv}>{idx + 1}: {nameOfProgram(drv)}</option>
                         ))}
                       </select>
                     ))}
@@ -505,7 +508,7 @@ export function WorkView(props: {
                           }, { idempotencyKey: newIdempotencyKey() });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await loadContractDetail(reqContractId);
-                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');
+                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Started ${bestOfCount} attempts`, 'success');
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         } finally {
@@ -516,7 +519,7 @@ export function WorkView(props: {
                         }
                       }}
                     >
-                      {runningContract ? 'Launching…' : `Run Best-of-${bestOfCount}`}
+                      {runningContract ? 'Starting…' : `Start ${bestOfCount} Attempts`}
                     </button>
                   </div>
                 )}
@@ -534,18 +537,18 @@ export function WorkView(props: {
                     <input
                       className="gv-input"
                       style={{ flex: 1 }}
-                      placeholder="Add task to contract..."
+                      placeholder="New task"
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
                     />
                     {tasks.length > 0 && (
                       <select
-                        aria-label="Depends on task"
+                        aria-label="Task that has to be done first"
                         className="gv-select"
                         value={newTaskDep}
                         onChange={(e) => setNewTaskDep(e.target.value)}
                       >
-                        <option value="">No dependency</option>
+                        <option value="">Can start at once</option>
                         {tasks.map((t) => <option key={t.id} value={t.id}>After: {t.title}</option>)}
                       </select>
                     )}
@@ -590,7 +593,7 @@ export function WorkView(props: {
                     </button>
                   </div>
 
-                  <div className="gv-section-label">Task Dependency DAG ({tasks.length})</div>
+                  <div className="gv-section-label">Tasks ({tasks.length})</div>
                   {tasks.length > 0 && (
                     <div style={{ overflowX: 'auto', borderRadius: 8, border: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)' }}>
                       <svg
@@ -599,7 +602,7 @@ export function WorkView(props: {
                         viewBox={`0 0 ${Math.max(360, tasks.length * 165 + 16)} 112`}
                         style={{ display: 'block' }}
                         role="img"
-                        aria-label="Contract task dependency graph"
+                        aria-label="Which task waits for which"
                       >
                         {tasks.map((task, idx) => {
                           const x2 = 16 + idx * 160;
@@ -638,7 +641,7 @@ export function WorkView(props: {
                           return (
                             <g key={task.id} transform={`translate(${x}, 30)`}>
                               <rect width={132} height={52} rx={8} fill={fill} stroke="var(--border, #334)" />
-                              <text x={10} y={22} fill="#e6edf3" fontSize={11} fontWeight={600}>{task.title.slice(0, 16)}</text>
+                              <text x={10} y={22} fill="#e6edf3" fontSize={11} fontWeight={600}>{firstChars(task.title, 16)}{task.title.length > 16 ? '…' : ''}</text>
                               <text x={10} y={40} fill="#9aa7b8" fontSize={10}>{task.status}</text>
                             </g>
                           );
@@ -651,14 +654,14 @@ export function WorkView(props: {
                       <span>
                         <strong>{task.title}</strong>
                         {(task.dependsOn?.length ?? 0) > 0 && (
-                          <span className="gv-muted" style={{ fontSize: 11 }}> · depends on {task.dependsOn!.join(', ')}</span>
+                          <span className="gv-muted" style={{ fontSize: 11 }}> · after {task.dependsOn!.map((id) => tasks.find((t) => t.id === id)?.title ?? id).join(', ')}</span>
                         )}
                       </span>
                       <span className="gv-pill">{task.status}</span>
                     </div>
                   ))}
 
-                  <div className="gv-section-label">Best-of-N Attempts ({attempts.length}{hasAllAttempts ? '' : '+'})</div>
+                  <div className="gv-section-label">Attempts ({attempts.length}{hasAllAttempts ? '' : '+'})</div>
                   <AttemptComparison
                     key={selectedContractId}
                     client={client}
@@ -672,7 +675,7 @@ export function WorkView(props: {
                   />
                 </>
               ) : (
-                <div className="gv-muted">Select or create a work contract to manage tasks and attempts.</div>
+                <div className="gv-muted">Choose a contract to see its tasks and attempts, or create one.</div>
               )}
             </div>
           </div>
@@ -687,7 +690,7 @@ export function WorkView(props: {
       {subTab === 'approvals' && (
         <div className="gv-dest-stack">
           {state.approvals.length === 0 ? (
-            <div className="gv-card gv-muted"><ShieldAlert size={15} /> No pending approvals.</div>
+            <div className="gv-card gv-muted"><ShieldAlert size={15} /> Nothing waits for your answer.</div>
           ) : (
             state.approvals.map((app) => {
               const isFocused = focusApprovalId === app.id;
@@ -701,10 +704,10 @@ export function WorkView(props: {
                   style={isFocused ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent)' } : undefined}
                 >
                   <div className="gv-row-between">
-                    <strong>{app.askedBy ? `${app.askedBy} asks: ` : ''}{app.toolName} ({app.riskClass})</strong>
+                    <strong>{app.askedBy ? `${app.askedBy} asks: ` : ''}{app.toolName} ({approvalKind(app)})</strong>
                     <div className="gv-row">
                       {isFocused && <span className="gv-pill gv-pill-warn">From notification</span>}
-                      <span className="gv-pill">{app.sessionId}</span>
+                      <span className="gv-pill">{state.sessions.find(({ id }) => id === app.sessionId)?.title ?? app.sessionId}</span>
                     </div>
                   </div>
                   {!app.questions && <div>{app.summary}</div>}
@@ -714,25 +717,7 @@ export function WorkView(props: {
                   {app.detail && <pre className="gv-code">{app.detail}</pre>}
                   {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
                   {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
-                  {app.networkIsolated && (
-                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      <strong>Network isolated by default</strong>
-                      {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                        <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                      )}
-                      <div>
-                        <code>Approve Once (With Network)</code> applies only to this run and is never remembered.
-                      </div>
-                    </div>
-                  )}
-                  {!app.networkIsolated && app.networkIsolationUnavailable && (
-                    <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      <strong>External agent / unconfined host — GoodVibes cannot isolate network for this command</strong>
-                      {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                        <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                      )}
-                    </div>
-                  )}
+                  <ApprovalNetwork approval={app} />
                   {app.covers && (
                     <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
                   )}
@@ -763,10 +748,10 @@ export function WorkView(props: {
                       </button>
                     )}
                     {choices.includes('session') && (
-                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve Session</button>
+                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'session')}>Approve for This Chat</button>
                     )}
                     {choices.includes('workspace') && (
-                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve Workspace</button>
+                      <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'workspace')}>Approve for This Project</button>
                     )}
                     {choices.includes('always') && (
                       <button type="button" className="gv-btn" onClick={() => void resolveWorkApproval(app.id, app.sessionId, true, 'always')}>Approve Always</button>
@@ -792,23 +777,23 @@ export function WorkView(props: {
       {subTab === 'fleet' && (
         <div className="gv-dest-grid">
           <div className="gv-card">
-            <strong>Active Sessions ({state.sessions.length})</strong>
+            <strong>Chats ({state.sessions.length})</strong>
             {state.sessions.map((s) => (
               <button key={s.id} type="button" className="gv-nav-item" onClick={() => onSelectSession(s.id)}>
                 <span>{s.title}</span>
-                <span className="gv-pill">{s.driverId} · {s.status}</span>
+                <span className="gv-pill">{nameOfProgram(s.driverId)} · {stateWords(s.status)}</span>
               </button>
             ))}
           </div>
           <div className="gv-card">
-            <strong>Active Fleet Nodes ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>
+            <strong>Running Agents ({state.fleet.filter((n) => !n.isBackgroundService).length})</strong>
             {state.fleet.filter((n) => !n.isBackgroundService).map((n) => (
               <div key={n.id} className="gv-row-between">
                 <span>
-                  {n.label} ({n.kind})
-                  {n.hostNodeId ? ` · remote: ${n.hostNodeId}` : ''}
+                  {n.label} ({AGENT_WORDS[n.kind]})
+                  {n.hostNodeId ? ` · on ${n.hostNodeId}` : ''}
                 </span>
-                <span className="gv-pill">{fleetNodeStatus(state, n)}</span>
+                <span className="gv-pill">{stateWords(fleetNodeStatus(state, n))}</span>
               </div>
             ))}
           </div>
@@ -822,9 +807,9 @@ export function WorkView(props: {
           </Suspense>
           {!observeEnabled ? (
             <div className="gv-card">
-              <strong>A support bundle needs the Observability module (`mod-observe`), which is disabled.</strong>
+              <strong>The file for support needs the module “Measurements”, which is switched off.</strong>
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-observe')}>
-                Enable Observability
+                Switch On
               </button>
             </div>
           ) : (
@@ -842,7 +827,7 @@ export function WorkView(props: {
                       const res = await reqClient.call<{ bundle: Record<string, unknown> }>('support.bundle', { note: 'Exported from WebUI' });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       const blob = new Blob([JSON.stringify(res.bundle, null, 2)], { type: 'application/json' });
-                      await saveFile('goodvibes-support-bundle.json', blob, onNotify, 'Downloaded redacted support bundle');
+                      await saveFile('goodvibes-support-bundle.json', blob, onNotify, 'The file for support was saved.');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       if (isRpcNotFound(err)) setObserveEnabled(false);
@@ -850,9 +835,10 @@ export function WorkView(props: {
                     }
                   }}
                 >
-                  <Download size={13} /> Export Redacted Support Bundle
+                  <Download size={13} /> Save a File for Support
                 </button>
               </div>
+              <div className="gv-muted">Your version, system and usage of the last seven days. No chats, and no keys or passwords.</div>
             </div>
           )}
         </>

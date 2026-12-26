@@ -18,6 +18,7 @@ import {
   accountTrouble,
   approvalChoices,
   approvalDetailLabel,
+  approvalKind,
   approvedText,
   backgroundWorkLine,
   chooseProgramModel,
@@ -116,6 +117,7 @@ import {
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
@@ -1137,7 +1139,7 @@ export function ChatView(props: {
         return sid;
       }
       done = 'message';
-      if (isSteer && isHere()) onNotify('Steered active turn', 'info');
+      if (isSteer && isHere()) onNotify('Sent into the running reply', 'info');
     } catch (err) {
       failure = errMsg(err);
     } finally {
@@ -1302,7 +1304,7 @@ export function ChatView(props: {
         return;
       }
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-      onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
+      onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
         !unmountedRef.current
@@ -1365,9 +1367,9 @@ export function ChatView(props: {
         onRefused: (message, err) => putBack(reqSessionId, message, err),
       });
       if (retried && isStillActiveSession()) {
-        onNotify('Retrying turn…', 'info');
+        onNotify('Trying it again…', 'info');
       } else if (retried && !unmountedRef.current && isSameHost()) {
-        onNotify('Retrying turn in previous session…', 'info');
+        onNotify('Trying it again in the other chat…', 'info');
       }
     } catch (err) {
       if (!unmountedRef.current && isSameHost()) {
@@ -1392,7 +1394,7 @@ export function ChatView(props: {
         redactForExport: true,
       });
       const blob = new Blob([res.content], { type: format === 'json' ? 'application/json' : 'text/markdown' });
-      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, `Exported ${format.toUpperCase()} transcript`);
+      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, 'The chat is saved as a file');
     } catch (err) {
       notifyRpcErr(err);
     }
@@ -1413,7 +1415,7 @@ export function ChatView(props: {
     if (!sid || !client) return;
     try {
       const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
-      onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
+      onNotify(modelId ? `${modelId} answers from now on` : `${programName} takes the model it chooses itself`, 'success');
       if (notice) onNotify(notice);
     } catch (err) { notifyRpcErr(err); }
   };
@@ -1479,7 +1481,7 @@ export function ChatView(props: {
 
   const shortModelLabel = useMemo(() => {
     const raw = acpSelection(activeSession?.model).model?.trim();
-    if (!raw) return activeDriverId === 'native' ? 'Select model' : 'Default model';
+    if (!raw) return activeDriverId === 'native' ? 'Choose a model' : 'Its own model';
     const slashIdx = raw.lastIndexOf('/');
     return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
   }, [activeDriverId, activeSession?.model]);
@@ -1546,7 +1548,7 @@ export function ChatView(props: {
             <div className="gv-row">
               <GitBranch size={13} />
               <select
-                aria-label="Switch conversation branch"
+                aria-label="Branch of this chat"
                 className="gv-select"
                 value={activeSessionId ?? ''}
                 onChange={(e) => onSelectSession(e.target.value)}
@@ -1570,9 +1572,9 @@ export function ChatView(props: {
               <input
                 autoFocus
                 className="gv-input"
-                aria-label="Search in conversation"
+                aria-label="Search in this chat"
                 style={{ flex: 1, maxWidth: 280 }}
-                placeholder="Search in conversation..."
+                placeholder="Search in this chat"
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
                 onKeyDown={(e) => {
@@ -1588,7 +1590,7 @@ export function ChatView(props: {
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}
-              <button type="button" className="gv-icon-btn" aria-label="Close conversation search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
+              <button type="button" className="gv-icon-btn" aria-label="Close the search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
                 <X size={13} />
               </button>
             </div>
@@ -1850,7 +1852,7 @@ export function ChatView(props: {
       {sentWhileEditingDraft && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <span>That queued message was sent while you were editing it. Your edited draft was preserved.</span>
+            <span>This message was sent while you were changing it. Your changes are still here.</span>
             <div className="gv-row">
               <button
                 type="button"
@@ -1860,7 +1862,7 @@ export function ChatView(props: {
                   setSentWhileEditingDraft(null);
                 }}
               >
-                Move to composer
+                Write a New Message With Them
               </button>
               <button type="button" className="gv-btn" onClick={() => setSentWhileEditingDraft(null)}>
                 Dismiss
@@ -1890,11 +1892,11 @@ export function ChatView(props: {
                 role="alert"
               >
                 <div className="gv-approval-head">
-                  <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({app.riskClass})</strong>
+                  <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({approvalKind(app)})</strong>
                   <span className="gv-row" style={{ gap: 6 }}>
                     {isOtherSession && (
                       <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
-                        Session: {appSession?.title ?? app.sessionId.slice(0, 10)}
+                        Chat: {appSession?.title ?? app.sessionId}
                       </button>
                     )}
                     <span className="gv-pill">{app.toolName}</span>
@@ -1907,25 +1909,7 @@ export function ChatView(props: {
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
                 {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
                 {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
-                {app.networkIsolated && (
-                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    <strong>Network isolated by default</strong>
-                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                    )}
-                    <div>
-                      <code>Approve Once (With Network)</code> applies only to this run and is never remembered.
-                    </div>
-                  </div>
-                )}
-                {!app.networkIsolated && app.networkIsolationUnavailable && (
-                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    <strong>External agent / unconfined host — GoodVibes cannot isolate network for this command</strong>
-                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                    )}
-                  </div>
-                )}
+                <ApprovalNetwork approval={app} />
                 {app.covers && (
                   <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
                 )}
@@ -1963,7 +1947,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
                     >
-                      {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
+                      {isHotkeyTarget ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
                     </button>
                   )}
                   {choices.includes('workspace') && (
@@ -1972,14 +1956,14 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
                     >
-                      {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
+                      {isHotkeyTarget ? 'Approve for This Project (w)' : 'Approve for This Project'}
                     </button>
                   )}
                   {choices.includes('always') && (
                     <button
                       type="button"
                       className="gv-btn"
-                      title="Don't ask for this again, in any session"
+                      title="Don't ask for this again, in any chat"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
                     >
                       Approve Always
@@ -2001,10 +1985,10 @@ export function ChatView(props: {
       )}
 
       {queued.length > 0 && (
-        <section className="gv-queued-tray" aria-label="Queued follow-up messages">
+        <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
-            <strong>Queued Follow-Ups ({queued.length}) — will run in order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>Edit, delete, or press Ctrl+Enter to steer now</span>
+            <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
+            <span className="gv-muted" style={{ fontSize: 12 }}>Ctrl+Enter sends a message into the running reply instead</span>
           </div>
           {queued.map((item, idx) => {
             const saveQueuedEdit = async (): Promise<void> => {
@@ -2146,7 +2130,7 @@ export function ChatView(props: {
           )}
 
           {mentionFiles.length > 0 && slashMatches.length === 0 && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Workspace files">
+            <div className="gv-slash-popup" role="listbox" aria-label="Files of the project">
               {mentionFiles.map((filePath, i) => (
                 <button
                   key={filePath}
@@ -2196,7 +2180,7 @@ export function ChatView(props: {
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
             placeholder={
               isTurnActive
-                ? 'Type a follow-up (Enter queues, Ctrl+Enter steers)...'
+                ? 'Enter sends it after this reply, Ctrl+Enter into it'
                 : isNewChat
                   ? 'Ask GoodVibes anything'
                   : offeredText ?? 'Reply to GoodVibes'
@@ -2306,8 +2290,8 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title="Capture & annotate desktop screenshot"
-                  aria-label="Capture screenshot"
+                  title="Take a picture of your screen, draw on it and attach it"
+                  aria-label="Take a picture of your screen"
                   disabled={capturingScreenshot}
                   onClick={() => {
                     if (capturingScreenshot) return;
@@ -2318,7 +2302,7 @@ export function ChatView(props: {
                         if (shot) {
                           setPendingScreenshot(shot);
                         } else {
-                          onNotify('Screenshot capture returned no image', 'info');
+                          onNotify('No picture was taken', 'info');
                         }
                       })
                       .catch((err) => {
@@ -2361,15 +2345,15 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title="Search in conversation (Ctrl+F)"
-                  aria-label="Search in conversation"
+                  title="Search in this chat (Ctrl+F)"
+                  aria-label="Search in this chat"
                   onClick={() => setSearchOpen((v) => !v)}
                 >
                   <Search size={14} />
                 </button>
               )}
               {lastUsage && (
-                <span className="gv-pill" title={`Latest turn token & cost usage${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
+                <span className="gv-pill" title={`Tokens and cost of the last reply${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
                   {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
@@ -2422,7 +2406,7 @@ export function ChatView(props: {
                           acpAgentId: nextAgentId || null,
                         });
                         onNotify(
-                          nextAgentId ? `ACP agent set to ${nextAgentId}` : 'ACP agent reset to default command',
+                          nextAgentId ? `${acpAgents.find((a) => a.id === nextAgentId)?.displayName ?? nextAgentId} answers from now on` : 'The ACP agent of your settings answers from now on',
                           'success',
                         );
                       } catch (err) {
@@ -2431,7 +2415,7 @@ export function ChatView(props: {
                     })();
                   }}
                 >
-                  <option value="">Default ACP</option>
+                  <option value="">From the Settings</option>
                   {selectedAcpAgentId && !acpAgents.some((a) => a.id === selectedAcpAgentId) && (
                     <option value={selectedAcpAgentId}>{selectedAcpAgentId}</option>
                   )}
@@ -2446,7 +2430,7 @@ export function ChatView(props: {
                 type="button"
                 className="gv-composer-model-btn"
                 title={activeDriverId === 'native'
-                  ? `Model: ${activeSession?.model || 'Select model'} · Reasoning: ${reasoningEffort}`
+                  ? `Model: ${activeSession?.model || 'none chosen'} · Reasoning: ${reasoningEffort}`
                   : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >
@@ -2481,19 +2465,19 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title="Interrupt active turn and steer immediately (Ctrl+Enter)"
+                      title="Send it into the running reply (Ctrl+Enter)"
                       onClick={() => void handleSend(true)}
                     >
-                      <Zap size={13} /> Steer
+                      <Zap size={13} /> Send Now
                     </button>
-                    <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
+                    <StopButton isStopping={isBeingStopped} title="Stop the reply (Esc)" onStop={stopSession} />
                   </>
                 )}
                 <button
                   type="button"
                   className="gv-send-circle"
-                  aria-label={isTurnActive ? 'Queue message' : 'Send message'}
-                  title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
+                  aria-label={isTurnActive ? 'Send after this reply' : 'Send message'}
+                  title={isTurnActive ? 'Send it after this reply (Enter)' : 'Send message (Enter)'}
                   disabled={!composer.trim() && attachments.length === 0}
                   onClick={() => void handleSend(false)}
                 >
@@ -2591,7 +2575,7 @@ export function ChatView(props: {
                 try {
                   await callWithStepUp('session.update', { sessionId: sid, model });
                   await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
-                  onNotify(`Model set to ${model}`, 'success');
+                  onNotify(`${model} answers from now on`, 'success');
                 } catch (err) { notifyRpcErr(err); }
               })();
             }}
@@ -2640,7 +2624,7 @@ export function ChatView(props: {
                 },
               ]);
               setPendingScreenshot(null);
-              onNotify(`Attached ${name} to chat`, 'success');
+              onNotify(`Attached ${name}`, 'success');
             }}
           />
         </Suspense>

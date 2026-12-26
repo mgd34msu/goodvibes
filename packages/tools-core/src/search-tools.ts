@@ -319,7 +319,7 @@ export function isSensitiveIn(folder: SearchedFolder, path: string): boolean {
 /** Whether what is asked for may be read at all. */
 export const mayBeSearched = (folder: SearchedFolder): boolean => (!folder.file && folder.dir === folder.root) || !isSensitiveIn(folder, folder.file ?? '_');
 
-export const openIn =(folder: SearchedFolder, path: string) => (): number => openInPlace(join(folder.dir, path));
+export const openIn = (folder: SearchedFolder, path: string) => (): number => openInPlace(join(folder.dir, path));
 
 /** Searches the file that `open` gives, which is certain to be the one with this path. */
 async function searchIn(folder: SearchedFolder, file: SearchedFile, open: () => number, wanted: Wanted, search: Search, pace: SearchPace): Promise<void> {

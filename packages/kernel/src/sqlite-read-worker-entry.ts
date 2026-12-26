@@ -34,6 +34,7 @@ import {
   type SessionPart,
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
+import { tornTexts } from './torn-texts.ts';
 import { UNINDEXED_ROWS } from './search-index.ts';
 import { storedEvent } from './stored-events.ts';
 import {
@@ -620,6 +621,10 @@ if (isWorkerRuntime) {
         }
         case 'quickCheck': {
           workerPostMessage({ kind: 'quickCheck', id: req.id, ok: true, result: quickCheck(db) });
+          break;
+        }
+        case 'tornTexts': {
+          workerPostMessage({ kind: 'tornTexts', id: req.id, ok: true, result: tornTexts(db) });
           break;
         }
       }

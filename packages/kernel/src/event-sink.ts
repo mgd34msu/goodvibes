@@ -47,6 +47,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
 import {
   AUTONOMY_LEVELS,
@@ -378,6 +379,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     } catch (err) {
       if (err instanceof SqliteReadWorkerClosedError) return;
       console.error(`[goodvibes:event-sink] The database ${this.db.filename} could not be checked: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Gives back the texts that an earlier version has stored wrong, beside everything else, and says whether there were
+   * any. What a stop cuts off goes on at the next start.
+   */
+  async mendTexts(): Promise<boolean> {
+    if (!hasTextsToMend(this.db)) return false;
+    try {
+      const torn = this.checkWorker ? await this.checkWorker.tornTexts() : tornTexts(this.db);
+      await this.stepwise.run(mendTexts(this.db, torn));
+      if (!this.isToBeChecked) this.checkWorker?.close();
+      return torn.length > 0;
+    } catch (err) {
+      if (!this.closed) {
+        console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return false;
     }
   }
 

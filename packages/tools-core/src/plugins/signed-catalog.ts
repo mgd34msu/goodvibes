@@ -425,7 +425,7 @@ export function parseMarketplaceIndex(
   opts?: ParseMarketplaceIndexOptions,
 ): GovernedMarketplaceIndex {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Marketplace index must be a JSON object.');
+    throw new Error('This is no catalog of plugins: one is a JSON object.');
   }
   if (hasForbiddenKeysDeep(raw)) {
     throw new Error('Marketplace index contains forbidden prototype keys.');
@@ -433,7 +433,7 @@ export function parseMarketplaceIndex(
   const rec = raw as Record<string, unknown>;
   const version = rec['version'];
   if ((version !== 1 && version !== 2) || !Array.isArray(rec['bundles'])) {
-    throw new Error('Marketplace index must have version=1 or version=2 and a bundles array.');
+    throw new Error('This is no catalog of plugins: one has a "version" of 1 or 2 and a list "bundles".');
   }
 
   if (version === 1) {

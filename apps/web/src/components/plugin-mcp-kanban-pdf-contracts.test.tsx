@@ -40,6 +40,7 @@ const STRICT_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     ref: z.string().trim().min(1).optional(),
     bundleId: z.string().trim().min(1).optional(),
     catalogIndex: z.unknown().optional(),
+    manifestPubkeyFingerprint: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
     trustedPublisherFingerprints: z.array(z.string().trim().min(1)).optional(),
     publicKeyPem: z.string().trim().min(1).optional(),
     requireManifestSignature: z.boolean().optional(),
@@ -556,8 +557,10 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
 
     const { win, rootEl } = installMiniDom();
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
-    const v2Index = {
+    const catalog = {
+      ok: true,
       version: 2,
+      signed: true,
       catalogId: 'corp-v2',
       sequence: 12,
       publisherKeyFingerprint: 'f'.repeat(64),
@@ -607,7 +610,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         digest: { aggregateDigest: '4'.repeat(64), fileCount: 2 },
         trust: { effectiveTier: 'untrusted' },
       }),
-      'plugins.catalog.browse': () => ({ ok: true, version: 2, signed: true, index: v2Index, bundles: v2Index.bundles }),
+      'plugins.catalog.browse': () => catalog,
       'plugins.bundles.install': () => ({ ok: true, installed: true }),
       'plugins.trust.set': () => ({ ok: true }),
       'plugins.trust.revoke': () => ({ ok: true }),
@@ -670,8 +673,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         sha256: '2'.repeat(64),
       },
       bundleId: 'my-skill-bundle',
-      catalogIndex: v2Index,
-      trustedPublisherFingerprints: ['f'.repeat(64)],
+      manifestPubkeyFingerprint: '1'.repeat(64),
     });
 
     await act(async () => { root.unmount(); });

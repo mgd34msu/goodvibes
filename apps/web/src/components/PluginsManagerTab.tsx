@@ -7,8 +7,10 @@ import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog,StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -104,6 +106,7 @@ export interface CatalogBundleEntry {
   readonly version: string;
   readonly kind: string;
   readonly description: string;
+  readonly allowedByPolicy?: boolean | undefined;
   readonly manifestPubkeyFingerprint?: string | undefined;
   readonly source: {
     readonly kind?: string | undefined;
@@ -149,8 +152,7 @@ export function buildBundleInstallPayload(params: {
   readonly sourceKind?: string | undefined;
   readonly ref?: string | undefined;
   readonly bundleId?: string | undefined;
-  readonly catalogIndex?: unknown;
-  readonly trustedPublisherFingerprints?: readonly string[] | undefined;
+  readonly manifestPubkeyFingerprint?: string | undefined;
   readonly publicKeyPem?: string | undefined;
   readonly requireManifestSignature?: boolean | undefined;
 }): Record<string, unknown> {
@@ -160,9 +162,6 @@ export function buildBundleInstallPayload(params: {
   const sourceKind = inferBundleSourceKind(location, params.sourceKind, ref);
   const bundleId = params.bundleId?.trim();
   const publicKeyPem = params.publicKeyPem?.trim();
-  const fingerprints = (params.trustedPublisherFingerprints ?? [])
-    .map((fp) => fp.trim())
-    .filter((fp) => fp.length > 0);
 
   return {
     source: {
@@ -172,10 +171,7 @@ export function buildBundleInstallPayload(params: {
       ...(ref ? { ref } : {}),
     },
     ...(bundleId ? { bundleId } : {}),
-    ...(params.catalogIndex !== undefined ? { catalogIndex: params.catalogIndex } : {}),
-    ...(params.catalogIndex !== undefined && fingerprints.length > 0
-      ? { trustedPublisherFingerprints: fingerprints }
-      : {}),
+    ...(params.manifestPubkeyFingerprint ? { manifestPubkeyFingerprint: params.manifestPubkeyFingerprint } : {}),
     ...(publicKeyPem ? { publicKeyPem } : {}),
     ...(params.requireManifestSignature ? { requireManifestSignature: true } : {}),
   };
@@ -339,8 +335,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [catalogRequireSigned, setCatalogRequireSigned] = useState(true);
   const [catalogFingerprints, setCatalogFingerprints] = useState('');
   const [catalogBundles, setCatalogBundles] = useState<readonly CatalogBundleEntry[]>([]);
-  const [catalogRawIndex, setCatalogRawIndex] = useState<unknown>(undefined);
-  const [catalogBrowseFingerprints, setCatalogBrowseFingerprints] = useState<readonly string[]>([]);
+  const [catalogDrawn, setCatalogDrawn] = useState(LIST_PAGE_ROWS);
   const [catalogMeta, setCatalogMeta] = useState<string | null>(null);
   const [browsingCatalog, setBrowsingCatalog] = useState(false);
   const catalogAsked = useRef(0);
@@ -348,8 +343,6 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const forgetCatalog = (): void => {
     catalogAsked.current += 1;
     setCatalogBundles([]);
-    setCatalogRawIndex(undefined);
-    setCatalogBrowseFingerprints([]);
     setCatalogMeta(null);
     setBrowsingCatalog(false);
   };
@@ -492,8 +485,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     readonly sourceKind?: string | undefined;
     readonly ref?: string | undefined;
     readonly bundleId?: string | undefined;
-    readonly catalogIndex?: unknown;
-    readonly trustedPublisherFingerprints?: readonly string[] | undefined;
+    readonly manifestPubkeyFingerprint?: string | undefined;
   }): Promise<void> => {
     const location = params.location.trim();
     const sha = params.sha256.trim().toLowerCase();
@@ -514,8 +506,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         sourceKind: params.sourceKind,
         ref: params.ref,
         bundleId: params.bundleId,
-        catalogIndex: params.catalogIndex,
-        trustedPublisherFingerprints: params.trustedPublisherFingerprints,
+        manifestPubkeyFingerprint: params.manifestPubkeyFingerprint,
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
       await invokeAdminRpc('plugins.bundles.install', payload);
@@ -670,38 +661,23 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         .map((s) => s.trim())
         .filter(Boolean);
       const isHttp = /^https?:\/\//i.test(target);
-      const res = await invokeAdminRpc<{
-        readonly signed?: boolean | undefined;
-        readonly index?: {
-          readonly version?: number | undefined;
-          readonly catalogId?: string | undefined;
-          readonly sequence?: number | undefined;
-          readonly expiresAt?: string | undefined;
-          readonly publisherKeyFingerprint?: string | undefined;
-          readonly bundles?: readonly CatalogBundleEntry[] | undefined;
-        } | undefined;
-        readonly bundles?: readonly CatalogBundleEntry[] | undefined;
+      const { bundles, catalogId, publisherKeyFingerprint } = await invokeAdminRpc<{
+        readonly catalogId?: string | undefined;
+        readonly publisherKeyFingerprint?: string | undefined;
+        readonly bundles: readonly CatalogBundleEntry[];
       }>('plugins.catalog.browse', {
         ...(isHttp ? { url: target } : { path: target }),
         requireSigned: catalogRequireSigned,
         ...(fingerprints.length > 0 ? { trustedPublisherFingerprints: fingerprints } : {}),
       });
       if (!isWanted()) return;
-      const list = Array.isArray(res?.index?.bundles)
-        ? res.index.bundles
-        : Array.isArray(res?.bundles)
-          ? res.bundles
-          : [];
-      setCatalogBundles(list);
-      const idx = res?.index;
-      // Daemon enforces signed v2 verification whenever catalogIndex is supplied to plugins.bundles.install
-      setCatalogRawIndex(idx && (idx.version === 2 || res?.signed === true) ? idx : undefined);
-      setCatalogBrowseFingerprints(fingerprints);
+      setCatalogBundles(bundles);
+      setCatalogDrawn(LIST_PAGE_ROWS);
       setCatalogMeta(
         [
-          idx?.catalogId,
-          list.length === 1 ? '1 plugin' : `${list.length} plugins`,
-          idx?.publisherKeyFingerprint ? `signed with the key ${idx.publisherKeyFingerprint}` : undefined,
+          catalogId,
+          bundles.length === 1 ? '1 plugin' : `${bundles.length} plugins`,
+          publisherKeyFingerprint ? `signed with the key ${publisherKeyFingerprint}` : undefined,
         ].filter(Boolean).join(', '),
       );
     } catch (err) {
@@ -985,7 +961,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
               className="gv-btn gv-btn-accent"
               disabled={!connected || busyKey !== null || !installSource.trim() || !installSha256.trim()}
             >
-              <Download size={12} /> Install
+              <Download size={12} /> {busyKey === `install:${installSource.trim()}` ? 'Installing…' : 'Install'}
             </button>
           </span>
         </form>
@@ -1119,7 +1095,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         {catalogMeta && <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{catalogMeta}</div>}
         {catalogBundles.length > 0 && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {catalogBundles.map((entry) => (
+            {catalogBundles.slice(0, catalogDrawn).map((entry) => (
               <div
                 key={`${entry.kind}:${entry.id}:${entry.version}`}
                 data-catalog-entry={entry.id}
@@ -1135,27 +1111,31 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>{entry.description}</div>
                 </div>
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  data-catalog-install={entry.id}
-                  disabled={!connected || busyKey !== null}
-                  onClick={() =>
-                    void handleInstallBundle({
-                      location: entry.source.location,
-                      sha256: entry.source.sha256,
-                      sourceKind: entry.source.kind,
-                      ref: entry.source.ref,
-                      bundleId: entry.id,
-                      catalogIndex: catalogRawIndex,
-                      trustedPublisherFingerprints: catalogBrowseFingerprints,
-                    })
-                  }
-                >
-                  <Download size={12} /> Install
-                </button>
+                {entry.allowedByPolicy === false ? (
+                  <span className="gv-muted" style={{ fontSize: 12 }}>The managed policy of this computer does not allow it.</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    data-catalog-install={entry.id}
+                    disabled={!connected || busyKey !== null}
+                    onClick={() =>
+                      void handleInstallBundle({
+                        location: entry.source.location,
+                        sha256: entry.source.sha256,
+                        sourceKind: entry.source.kind,
+                        ref: entry.source.ref,
+                        bundleId: entry.id,
+                        manifestPubkeyFingerprint: entry.manifestPubkeyFingerprint,
+                      })
+                    }
+                  >
+                    <Download size={12} /> {busyKey === `install:${entry.source.location}` ? 'Installing…' : 'Install'}
+                  </button>
+                )}
               </div>
             ))}
+            <ListEnd shown={catalogDrawn} hasMore={catalogDrawn < catalogBundles.length} onMore={() => setCatalogDrawn((n) => n + LIST_PAGE_ROWS)} />
           </div>
         )}
       </div>

@@ -1090,28 +1090,26 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
         },
       }),
       'plugins.catalog.browse': () => ({
-        index: {
-          version: 2,
-          catalogId: 'official-catalog',
-          sequence: 7,
-          publisherKeyFingerprint: 'c'.repeat(64),
-          bundles: [
-            {
-              id: 'cat-bundle',
-              name: 'Catalog Bundle',
-              version: '2.0.0',
-              kind: 'plugin',
-              description: 'Signed bundle from catalog',
-              manifestPubkeyFingerprint: 'd'.repeat(64),
-              source: {
-                kind: 'url',
-                location: 'https://catalog.example.test/cat-bundle.tar',
-                sha256: 'e'.repeat(64),
-              },
-              capabilities: { runtime: ['register.panel'], highRisk: false },
+        version: 2,
+        catalogId: 'official-catalog',
+        sequence: 7,
+        publisherKeyFingerprint: 'c'.repeat(64),
+        bundles: [
+          {
+            id: 'cat-bundle',
+            name: 'Catalog Bundle',
+            version: '2.0.0',
+            kind: 'plugin',
+            description: 'Signed bundle from catalog',
+            manifestPubkeyFingerprint: 'd'.repeat(64),
+            source: {
+              kind: 'url',
+              location: 'https://catalog.example.test/cat-bundle.tar',
+              sha256: 'e'.repeat(64),
             },
-          ],
-        },
+            capabilities: { runtime: ['register.panel'], highRisk: false },
+          },
+        ],
       }),
     });
 
@@ -1298,13 +1296,12 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       stepUpCalls.some((c) => {
         if (c.method !== 'plugins.bundles.install') return false;
         const src = c.params?.['source'] as Record<string, unknown> | undefined;
-        const catIdx = c.params?.['catalogIndex'] as Record<string, unknown> | undefined;
         return (
           src?.['kind'] === 'url'
           && src?.['location'] === 'https://catalog.example.test/cat-bundle.tar'
           && src?.['sha256'] === 'e'.repeat(64)
           && c.params?.['bundleId'] === 'cat-bundle'
-          && catIdx?.['catalogId'] === 'official-catalog'
+          && c.params?.['manifestPubkeyFingerprint'] === 'd'.repeat(64)
           && c.params?.['kind'] === undefined
           && c.params?.['expectedPubkeyFingerprint'] === undefined
         );

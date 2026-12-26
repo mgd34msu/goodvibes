@@ -532,7 +532,7 @@ exports.activate = function(api) {
         source: { kind: 'file', location: signedBundle.tarPath, sha256: '0'.repeat(64) },
       });
       expect(badShaInstall.ok).toBe(false);
-      expect(badShaInstall.message ?? '').toMatch(/mismatch|pin/i);
+      expect(badShaInstall.message).toContain('This is not the plugin that was asked for');
 
       const ownerInstallEvt = ownerWs.waitForPluginChanged((e) => e['type'] === 'plugin.changed' && e['reason'] === 'install');
       const deviceInstallEvt = deviceWs.waitForPluginChanged((e) => e['type'] === 'plugin.changed' && e['reason'] === 'install');

@@ -49,10 +49,13 @@ const INTERPRETER_RE = /^(?:python[\d.]*|node|bun|perl|ruby|php)$/;
 /** Most commands delete nothing: this keeps them from being read a second time. */
 const mayDelete = (text: string): boolean =>
   text.includes("$'") || /rm|unlink|shred|delete|remove|clean/.test(text.replace(/['"\\\r\n]/g, ''));
+/** For what couldn't be read to its end. */
+const NAMES_DELETER_RE = /(?<![\w-])(?:rm|rmdir|unlink|shred)(?![\w-])|-delete\b|\bclean\b/;
 
 const notRun = (why: string): string => `Not run: a deletion has to name the actual path. ${why}`;
 const ROOT_OR_HOME = neverRunAtAll('deleting the whole system or your home folder');
 const HIDDEN = notRun("This command doesn't show which paths it deletes. List them first, then delete them by name with rm.");
+const TOO_MUCH = notRun('This one does too much to be read to its end. Do it in smaller parts.');
 const GIT_CLEAN = notRun('List what this deletes with `git clean -n` and the same options, then delete those paths by name.');
 const quoted = (raw: string): string => `\`${raw.length > 80 ? `${firstChars(raw, 80)}…` : raw}\``;
 const isWildcard = (raw: string): string =>
@@ -217,7 +220,9 @@ export function findDeletions(req: DeletionRequest): Deletions {
     const cwd = resolve(startsIn, folder ?? '');
     const isKnown = folder !== null && (isFolderKnown || isAbsolute(folder ?? ''));
     for (const deletion of found) {
-      if ('unnamed' in deletion) {
+      if ('isTooMuch' in deletion) {
+        refused ??= TOO_MUCH;
+      } else if ('unnamed' in deletion) {
         refused ??= deletion.unnamed ? isUnknown(deletion.unnamed) : HIDDEN;
       } else if ('command' in deletion) {
         const inside = findDeletions({ commands: [deletion.command], inlineCode: [], cwd });
@@ -244,8 +249,13 @@ export function findDeletions(req: DeletionRequest): Deletions {
     const add = ({ language, code }: Code): void => {
       given.push({ language, code, by });
     };
-    const { programs } = walkShellCommand(command, { cwd, readScripts: false }, { onProgram: (prog) => { by = prog; }, onCode: add, onStdinCode: add });
-    for (const prog of programs) readProgram(prog, machine);
+    const how = { cwd, readScripts: false };
+    const { isCutShort } = walkShellCommand(command, how);
+    const walked = walkShellCommand(command, isCutShort ? { ...how, isToItsEnd: true } : how, {
+      onProgram: (prog) => { by = prog; }, onCode: add, onStdinCode: add,
+    });
+    for (const prog of walked.programs) readProgram(prog, machine);
+    if (walked.tooDeep && NAMES_DELETER_RE.test(command.replace(/['"\\]/g, ''))) refused ??= TOO_MUCH;
     for (const code of given) {
       const folder = code.by?.cwd ?? cwd;
       if (code.language === 'shell') {

@@ -1002,7 +1002,7 @@ describe('mod-cluster regression suite', () => {
 
       // Stale ws1 fires 'open' after ws2 took ownership
       ws1.emitOpen();
-      await expect(p1).rejects.toThrow(/superseded or disconnected/i);
+      await expect(p1).rejects.toThrow('ended by a newer one');
       expect(ws1.closeCount).toBeGreaterThanOrEqual(2);
       expect(ws1.readyState).toBe(3);
 
@@ -1019,7 +1019,7 @@ describe('mod-cluster regression suite', () => {
 
       mesh.disconnectPeer('peer-y');
       ws3.emitOpen();
-      await expect(p3).rejects.toThrow(/superseded or disconnected/i);
+      await expect(p3).rejects.toThrow('ended by a newer one');
       expect(ws3.readyState).toBe(3);
       expect(mesh.connectedPeerIds()).not.toContain('peer-y');
     } finally {

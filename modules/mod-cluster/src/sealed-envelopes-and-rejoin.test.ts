@@ -853,7 +853,7 @@ describe('mod-cluster regression suite', () => {
     try {
       await expect(
         timeoutTransport.connectPeer({ peerId: 'slow-peer', url: 'ws://127.0.0.1:9999/mesh' }, { waitForOpenMs: 100 }),
-      ).rejects.toThrow(/Timed out/i);
+      ).rejects.toThrow('No GoodVibes answered at 127.0.0.1:9999.');
       expect(closedByTimeout).toBe(true);
       expect(timeoutTransport.outboundConnectionCount()).toBe(0);
     } finally {

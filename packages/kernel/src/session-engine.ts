@@ -59,7 +59,7 @@ import {
   type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { readTurnContinuation, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
+import { readTurnContinuation, type CommitEntry, type CutOffTurn, type EventSink, type OutboxLine, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { branchLeftOf } from './lost-parents.ts';
 import { copyModelConversation } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
@@ -907,6 +907,8 @@ export class SessionEngine {
       readonly attachments?: readonly AttachmentRecord[] | undefined;
       /** Its id, where whoever sends it has to find it again. */
       readonly messageId?: string | undefined;
+      /** Only in an idle session: the message it comes after, or null for none. All that was there since is taken out in the same step. */
+      readonly after?: string | null | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -920,6 +922,10 @@ export class SessionEngine {
     if (!trimmed) throw new Error('Message content cannot be empty');
     const explicitOwnerTurn = options?.explicitOwnerTurn ?? true;
     const beganByItself = options?.beganByItself ?? !explicitOwnerTurn;
+    const after = options?.after;
+    if (after !== undefined && (session.status !== 'idle' || session.activeTurnId)) {
+      throw new Error(`Cannot replace a message while the session is "${session.status}"`);
+    }
 
     // If a turn is running, suspended, or the session is paused, atomically enqueue — visible to EVERY client immediately.
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
@@ -933,7 +939,7 @@ export class SessionEngine {
         position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
         createdAt: Date.now(),
       };
-      this.sink.enqueueQueuedMessage(item, options?.attachments);
+      this.sink.enqueueQueuedMessage(item, options?.attachments, after === undefined ? [] : [this.sink.rewindEntry(sessionId, after)]);
       // A person who writes here waits only for this chat, so its turn no longer waits for others.
       if (!beganByItself && this.sink.takeOutOfWorkLine(sessionId)) void this.drainOutbox();
       return { queued: true, messageId: item.id };
@@ -949,6 +955,7 @@ export class SessionEngine {
       undefined,
       options?.messageId,
       beganByItself,
+      after,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1147,6 +1154,7 @@ export class SessionEngine {
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
     continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string, beganByItself = false,
+    after?: string | null,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
@@ -1157,7 +1165,9 @@ export class SessionEngine {
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
     const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
-    const parentMessage = (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
+    const parentMessage = after !== undefined
+      ? (after === null ? undefined : this.sink.getMessage(after))
+      : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
     const activeBranchId = parentMessage?.branchId;
     const userMessage: MessageRecord = {
       id: userMessageId, sessionId: session.id, turnId,
@@ -1168,8 +1178,8 @@ export class SessionEngine {
       ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
+    const events: CommitEntry[] = after === undefined ? [] : [this.sink.rewindEntry(session.id, after)];
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
-    const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
     if (dequeuedItemId) {
       events.push({ event: { type: 'queue.dequeued', sessionId: session.id, itemId: dequeuedItemId, turnId }, sessionId: session.id });
     }
@@ -2320,7 +2330,8 @@ export class SessionEngine {
     sourceSessionId: string,
     options?: {
       readonly title?: string | undefined;
-      readonly upToMessageId?: string | undefined;
+      /** Null for a copy without any of the messages. */
+      readonly upToMessageId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -2330,7 +2341,9 @@ export class SessionEngine {
     this.sink.flushStreamingDeltas();
     const srcMessages = this.sink.listMessages(sourceSessionId);
     let anchorIdx = srcMessages.length - 1;
-    if (options?.upToMessageId !== undefined) {
+    if (options?.upToMessageId === null) {
+      anchorIdx = -1;
+    } else if (options?.upToMessageId !== undefined) {
       anchorIdx = srcMessages.findIndex((m) => m.id === options.upToMessageId);
       if (anchorIdx === -1) throw new Error(`Anchor message not found in session ${sourceSessionId}: ${options.upToMessageId}`);
     }

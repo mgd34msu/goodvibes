@@ -114,4 +114,49 @@ describe("the conversation of GoodVibes' own model", () => {
     await say(id, 'after a restart', { text: 'Fine.' });
     expect(asked.at(-1)!.slice(0, running.length)).toEqual(running);
   });
+
+  test('a message sent again takes the place of the earlier one once, with its files, and in a copy leaves the chat as it is', async () => {
+    const project = daemon.engine.upsertProject({ name: 'p', path: dir });
+    const { id } = daemon.engine.createSession({ projectId: project.id, title: 't', model: 'openai/gpt-5.4', driverId: 'native' });
+    const resend = async (params: Record<string, unknown>, idempotencyKey: string) => {
+      const res = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}`, 'x-idempotency-key': idempotencyKey },
+        body: JSON.stringify({ method: 'turn.resend', params: { sessionId: id, ...params } }),
+      });
+      return await res.json() as { readonly ok: boolean; readonly result?: { readonly session?: { readonly id: string } } };
+    };
+    const chat = (sessionId: string): string[] =>
+      daemon.sink.listMessages(sessionId).map(({ content, attachments = [] }) => [content, ...attachments.map(({ name }) => name)].join(' + '));
+
+    await say(id, 'one', { text: 'first reply' });
+    answers = [{ fails: true }];
+    const failed = ended(id);
+    daemon.engine.sendMessage(id, 'two', { attachments: [{ id: 'f', name: 'two.txt', mimeType: 'text/plain', sizeBytes: 3, dataBase64: 'YWJj' }] });
+    expect(await failed).toBe('turn.failed');
+    const [one, , two] = daemon.sink.listMessages(id);
+
+    const timesAsked = asked.length;
+    answers = [{ text: 'second reply' }];
+    const answered = ended(id);
+    const [sent, sentAgain] = await Promise.all([resend({ messageId: two!.id, content: 'two' }, 'k'), resend({ messageId: two!.id, content: 'two' }, 'k')]);
+    expect(await answered).toBe('turn.completed');
+    expect(sent.ok).toBe(true);
+    expect(sentAgain).toEqual(sent);
+    expect(asked).toHaveLength(timesAsked + 1);
+    const all = ['one', 'first reply', 'two + two.txt', 'second reply'];
+    expect(chat(id)).toEqual(all);
+
+    expect((await resend({ messageId: two!.id, content: 'two' }, 'other')).ok).toBe(false);
+    let reply: (said: Said) => void = () => undefined;
+    answers = [new Promise<Said>((resolve) => { reply = resolve; })];
+    const { result } = await resend({ messageId: one!.id, content: 'another one', inCopy: true }, 'copy');
+    const copy = result!.session!.id;
+    const answeredThere = ended(copy);
+    reply({ text: 'another reply' });
+    expect(await answeredThere).toBe('turn.completed');
+    expect(chat(copy)).toEqual(['another one', 'another reply']);
+    expect(brief(asked.at(-1)!)).toEqual(['user: another one']);
+    expect(chat(id)).toEqual(all);
+  });
 });

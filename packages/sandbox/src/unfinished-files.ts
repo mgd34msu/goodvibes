@@ -72,7 +72,13 @@ export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' =
 
 function isInRepository(path: string): boolean {
   const folder = dirname(path);
-  return folder !== path && (existsSync(join(folder, '.git')) || isInRepository(folder));
+  return folder !== path && (isTopOfRepository(folder) || isInRepository(folder));
+}
+
+/** `.git` is a folder or a file. Git passes over an empty folder of that name and looks further up. */
+function isTopOfRepository(folder: string): boolean {
+  const own = join(folder, '.git');
+  return existsSync(join(own, 'HEAD')) || (existsSync(own) && !existsSync(`${own}/`));
 }
 
 /**

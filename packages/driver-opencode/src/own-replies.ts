@@ -1,19 +1,29 @@
 /**
- * What OpenCode 1 does by itself between two messages: when a helper has reported, OpenCode writes a message
- * into the conversation and answers it. That is kept until there is a turn to show it in.
+ * What OpenCode 1 does between two messages: when a helper has reported, OpenCode writes a message into the
+ * conversation and answers it, and in OpenCode's own app the user can write one. That is kept until there is a
+ * turn to show it in.
  */
 import { ownTurnName, type OwnTurnCause, type OwnTurnResult } from '@goodvibes/contracts';
-import { doneOrAborted, type DriverSessionOptions, type DriverTurnUsage } from '@goodvibes/driver-core';
+import {
+  doneOrAborted,
+  SILENCE_LIMIT_MS,
+  type DriverOwnTurnContent,
+  type DriverSessionOptions,
+  type DriverTurnUsage,
+  type DriverTypedMessage,
+} from '@goodvibes/driver-core';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
 import { isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
-import { SILENCE_LIMIT_MS } from './reply-watch.ts';
+import { typedIn } from './own-messages.ts';
 import { addOpenCodeStepUsage, pause, reopenDelayMs, withAnswerLimit, withOpeningLimit, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
 /** How long OpenCode may take to begin the answer to a message of its own. */
 const BEGIN_WAIT_MS = 10_000;
+/** So far back a message that GoodVibes knows is looked for, in messages of the user's side. */
+const MOST_MISSED = 20;
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -22,13 +32,17 @@ const words = (value: unknown): string | undefined => (typeof value === 'string'
 type Deferred = ReturnType<typeof Promise.withResolvers<void>>;
 
 interface OwnReply {
-  /** The message of OpenCode's own that it answers. */
+  /** The message it answers, which is not from GoodVibes. */
   readonly messageId: string;
   readonly kept: OpenCodeEvent[];
   /** OpenCode has begun to answer; before that it can still leave it. */
   hasBegun: boolean;
   /** Resolves when it has, or when it leaves it. */
   readonly begun: Deferred;
+  /** Something of the answer has come. */
+  isAnswer?: boolean;
+  /** A turn was asked for to show it in. */
+  isAsked?: boolean;
   isOver: boolean;
   over: Deferred;
   /** OpenCode does not work on it any more, and it has no end. */
@@ -39,6 +53,8 @@ interface OwnReply {
 
 /** A reply as it is shown: the events so far and those that come. */
 export interface ShownOwnReply {
+  /** The first message it answers. */
+  readonly messageId: string;
   readonly events: ReadableStream<Uint8Array>;
   /** Whether OpenCode has said that it is done. */
   readonly isOver: () => boolean;
@@ -54,7 +70,7 @@ export class OpenCodeOwnReplies {
   private stream: AbortController | undefined;
   /** The one the stream comes over now. */
   private connection: AbortController | undefined;
-  /** The stream broke off, and what happened since has not been read yet. */
+  /** What happened while the stream was not open has not been read yet. */
   private isCutOff = false;
   private own: OwnReply | undefined;
   /** The user wants to see nothing of what it does now. Resolves at the end of that. */
@@ -112,9 +128,18 @@ export class OpenCodeOwnReplies {
     if (this.stream || !this.input.session.onOwnTurn || this.input.serverExited.aborted) return;
     const stream = new AbortController();
     this.stream = stream;
-    const opening = this.open(stream);
-    void this.keepOpen(stream, opening.then(({ ended }) => ended));
-    await opening.catch(() => {});
+    this.isCutOff = true;
+    const read = Promise.withResolvers<void>();
+    // The user can have written something in OpenCode since the last reply, and a helper reported.
+    const ended = this.open(stream, () => this.readBefore(stream).catch(() => {}).finally(read.resolve)).then((opened) => opened.ended);
+    void this.keepOpen(stream, ended);
+    await doneOrAborted(Promise.race([read.promise, ended.catch(() => {})]), stream.signal);
+  }
+
+  /** Reads what happened before the stream was open. What comes over it meanwhile waits for that. */
+  private async readBefore(stream: AbortController): Promise<void> {
+    await this.readMissed(stream.signal);
+    if (this.stream === stream) this.isCutOff = false;
   }
 
   private open(
@@ -140,10 +165,6 @@ export class OpenCodeOwnReplies {
     const { signal } = stream;
     let ended = firstEnded;
     let reached = performance.now();
-    const onOpened = async (): Promise<void> => {
-      await this.readMissed(signal);
-      this.isCutOff = false;
-    };
     let failed = 0;
     for (let attempt = 1; ; attempt += 1) {
       const wasOpen = await ended.then(() => true, () => false);
@@ -157,30 +178,53 @@ export class OpenCodeOwnReplies {
       }
       await doneOrAborted(pause(reopenDelayMs(attempt)), signal);
       if (signal.aborted) return;
-      ended = this.open(stream, onOpened, failed).then((opened) => opened.ended);
+      ended = this.open(stream, () => this.readBefore(stream), failed).then((opened) => opened.ended);
     }
   }
 
   private async readMissed(signal: AbortSignal): Promise<void> {
-    const { server, sessionId, isAtWork: askForWork } = this.input;
-    // Asked before the messages are read: with nothing at work, those are complete.
-    const isAtWork = await askForWork(withAnswerLimit(signal));
+    const { server, sessionId } = this.input;
     const messageId = this.own?.messageId ?? this.skipped?.messageId;
-    const [{ events }, messages] = await Promise.all([
+    const [{ events }, { messages, isAtWork }] = await Promise.all([
       readOpenRequests(server, signal),
-      messageId === undefined ? [] : readMessagesFrom(server, sessionId(), ({ info }) => info['id'] === messageId, signal),
+      this.readWithWork(signal, () => (messageId === undefined
+        ? this.readUnknown(signal)
+        : readMessagesFrom(server, sessionId(), ({ info }) => info['id'] === messageId, signal))),
     ]);
-    if (signal.aborted) return;
-    if (messages.length > 0) {
-      for (const message of messages) if (message.info['role'] === 'user') this.tellOf(message);
-      this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
-      if (messages.some(({ info }) => info['role'] === 'assistant')) this.onOwnEvent({ type: 'session.status', data: { status: { type: 'busy' } } });
-    } else {
-      await this.catchUp(isAtWork !== false);
-    }
+    // Another reading can have told it all meanwhile.
+    if (signal.aborted || (messageId === undefined && (this.own || this.skipped))) return;
+    this.tell(messages, isAtWork);
     for (const event of events) this.onEvent(event);
-    if (isAtWork !== false) return;
-    if (this.own?.hasBegun && this.own.messageId === messageId && !this.own.isOver) this.own.isCut = isCutShort(messages);
+    if (!isAtWork) this.tellEnd(messages);
+  }
+
+  /** Reads messages, and whether OpenCode works on a reply to them. When it does not, they are complete. */
+  private async readWithWork(
+    signal: AbortSignal,
+    read: () => Promise<readonly OpenCodeMessage[]>,
+  ): Promise<{ readonly messages: readonly OpenCodeMessage[]; readonly isAtWork: boolean }> {
+    let openBefore: unknown;
+    for (;;) {
+      const isAtWork = await this.input.isAtWork(withAnswerLimit(signal)) !== false;
+      const messages = await read();
+      const newest = messages.at(-1);
+      const isOpen = newest !== undefined && (newest.info['role'] === 'user' || isCutShort([newest]));
+      if (isAtWork || !isOpen || newest.info['id'] === openBefore) return { messages, isAtWork };
+      // It can have begun with this one only after it was asked.
+      openBefore = newest.info['id'];
+    }
+  }
+
+  private tell(messages: readonly OpenCodeMessage[], isAtWork: boolean): void {
+    const hasBegun = isAtWork || messages.some(({ info }) => info['role'] === 'assistant');
+    if (messages.length === 0 || (!hasBegun && !this.own)) return;
+    for (const message of messages) if (message.info['role'] === 'user') this.tellOf(message);
+    this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
+    if (hasBegun) this.onOwnEvent({ type: 'session.status', data: { status: { type: 'busy' } } });
+  }
+
+  private tellEnd(messages: readonly OpenCodeMessage[]): void {
+    if (this.own?.hasBegun && !this.own.isOver) this.own.isCut = isCutShort(messages);
     this.onOwnEvent({ type: 'session.idle', data: {} });
   }
 
@@ -201,17 +245,32 @@ export class OpenCodeOwnReplies {
   }
 
   /** Reads what OpenCode did while nobody listened: a helper can report in the moment its reply ends. */
-  async catchUp(isAtWork: boolean): Promise<void> {
+  async catchUp(): Promise<void> {
     const { stream } = this;
     if (this.own || this.skipped || !stream) return;
+    const { messages, isAtWork } = await this.readWithWork(stream.signal, () => this.readUnknown(stream.signal));
+    if (this.own || this.stream !== stream) return;
+    this.tell(messages, isAtWork);
+    if (!isAtWork) this.tellEnd(messages);
+  }
+
+  /** The newest messages, from the first one GoodVibes does not know. */
+  private async readUnknown(signal: AbortSignal): Promise<readonly OpenCodeMessage[]> {
+    const { server, sessionId } = this.input;
     const isOfUser = ({ info }: OpenCodeMessage): boolean => info['role'] === 'user';
-    const messages = await readMessagesFrom(this.input.server, this.input.sessionId(), isOfUser, stream.signal);
-    const id = words(messages[0]?.info['id']);
-    if (this.own || this.stream !== stream || !id || this.isKnown(id)) return;
-    for (const message of messages) if (isOfUser(message)) this.tellOf(message);
-    this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
-    this.onOwnEvent({ type: 'session.status', data: { status: { type: 'busy' } } });
-    if (!isAtWork) this.onOwnEvent({ type: 'session.idle', data: {} });
+    const isKnown = ({ info }: OpenCodeMessage): boolean => this.isKnown(String(info['id']));
+    let unknown = 0;
+    const isLastKnown = (message: OpenCodeMessage): boolean => {
+      if (!isOfUser(message)) return false;
+      if (isKnown(message)) return true;
+      unknown += 1;
+      return unknown === MOST_MISSED;
+    };
+    let read = await readMessagesFrom(server, sessionId(), isLastKnown, signal);
+    // Without a known one nobody can tell what is new, apart from the last.
+    if (!read[0] || !isKnown(read[0])) read = await readMessagesFrom(server, sessionId(), isOfUser, signal);
+    const from = read.findIndex((message) => isOfUser(message) && !isKnown(message));
+    return from < 0 ? [] : read.slice(from);
   }
 
   private tellOf({ info, parts }: OpenCodeMessage): void {
@@ -242,7 +301,7 @@ export class OpenCodeOwnReplies {
         if (!this.stream) own.over.resolve();
       },
     });
-    return { events, isOver: () => own.isOver, isCut: () => own.isCut === true };
+    return { messageId: own.messageId, events, isOver: () => own.isOver, isCut: () => own.isCut === true };
   }
 
   private isKnown(messageId: string): boolean {
@@ -289,12 +348,16 @@ export class OpenCodeOwnReplies {
       if (!own.hasBegun) {
         own.hasBegun = true;
         own.begun.resolve();
-        this.askForTurn(own);
       }
     } else if (type === 'session.idle') {
       own.isOver = true;
       own.over.resolve();
     }
+    own.isAnswer ||= info['role'] === 'assistant' || type === MISSED_MESSAGES || type === 'session.idle' || type === 'session.error';
+    // Only now, when the message it answers has been told of with all its parts.
+    if (!own.hasBegun || !own.isAnswer || own.isAsked) return;
+    own.isAsked = true;
+    this.askForTurn(own);
   }
 
   private keep(own: OwnReply, event: OpenCodeEvent): void {
@@ -303,9 +366,10 @@ export class OpenCodeOwnReplies {
   }
 
   private askForTurn(own: OwnReply): void {
+    if (own.show) return;
     try {
       this.input.session.onOwnTurn?.({
-        now: () => (this.own === own && !own.show ? { reason: { isHeld: true, causes: this.causesOf(own) } } : undefined),
+        now: () => (this.own === own && !own.show ? this.contentOf(own) : undefined),
         onDropped: () => {
           if (this.own !== own || own.show) return;
           if (!own.isOver && this.stream) {
@@ -350,6 +414,24 @@ export class OpenCodeOwnReplies {
     }
   }
 
+  private contentOf(own: OwnReply): DriverOwnTurnContent {
+    const typed = this.typedOf(own);
+    const causes = this.causesOf(own);
+    return typed
+      ? { reason: { isHeld: true, causes: causes.length > 0 ? causes : [{ kind: 'program', result: 'unknown' }] }, typed }
+      : { reason: { isHeld: true, causes: causes.length > 0 ? causes : [{ kind: 'helper', result: 'unknown' }] } };
+  }
+
+  /** The message it answers, when the user wrote it. */
+  private typedOf({ messageId, kept }: OwnReply): DriverTypedMessage | undefined {
+    const parts = new Map<unknown, Fields>();
+    for (const { data } of kept) {
+      const part = record(data['part']);
+      if (part['messageID'] === messageId) parts.set(part['id'], part);
+    }
+    return typedIn(messageId, [...parts.values()], this.input.session.sessionId);
+  }
+
   /** The message OpenCode wrote names the helpers that have reported, by their sessions. */
   private causesOf({ kept }: OwnReply): readonly OwnTurnCause[] {
     const own = new Set(kept.flatMap(({ data }) => {
@@ -360,12 +442,11 @@ export class OpenCodeOwnReplies {
       const part = record(data['part']);
       return own.has(String(part['messageID'])) ? words(part['text']) ?? [] : [];
     });
-    const causes = [...this.helpers].flatMap(([sessionId, { name, callId }]): readonly OwnTurnCause[] => {
+    return [...this.helpers].flatMap(([sessionId, { name, callId }]): readonly OwnTurnCause[] => {
       const report = reports.findLast((text) => text.includes(sessionId));
       if (!report) return [];
       return [{ kind: 'helper', result: reportedResult(report, sessionId), ...ownTurnName(name), ...(callId ? { callId } : {}) }];
     });
-    return causes.length > 0 ? causes : [{ kind: 'helper', result: 'unknown' }];
   }
 }
 

@@ -414,6 +414,8 @@ export class CalendarAccountRegistry {
     }
 
     const now = Date.now();
+    const formerKeys = this.secretStore?.get(`calendar.account.${id}`);
+    let hasNewKeys = false;
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
     try {
@@ -442,6 +444,7 @@ export class CalendarAccountRegistry {
       );
       if (input.credentials) {
         this.secretStore!.set(`calendar.account.${id}`, JSON.stringify(input.credentials));
+        hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
     } catch (err) {
@@ -449,6 +452,11 @@ export class CalendarAccountRegistry {
         this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } catch { /* ignore rollback cleanup error */ }
+      try {
+        // The calendar keeps its former server, so the new password must not be sent there.
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`calendar.account.${id}`, formerKeys);
+        else if (hasNewKeys) this.secretStore!.delete(`calendar.account.${id}`);
+      } catch { /* what went wrong first is told */ }
       throw err;
     }
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);

@@ -2,6 +2,8 @@
 export interface UpdateJob {
   readonly status: 'running' | 'done' | 'failed';
   readonly message: string;
+  /** Nobody has been shown yet how it ended. */
+  readonly isUntold?: boolean | undefined;
 }
 
 /** Why the newest version is not installed here. */

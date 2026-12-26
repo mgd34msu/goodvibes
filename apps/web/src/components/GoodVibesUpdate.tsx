@@ -38,7 +38,7 @@ export function GoodVibesUpdate(props: {
     setFailure(undefined);
     setIsAsking(false);
     const show = async (): Promise<void> => {
-      const now = await readUpdate(quietly(client));
+      const now = await readUpdate(quietly(client), true);
       if (open.current !== client) return;
       setOverview(now);
       if (now.job?.status === 'running') await follow(client, now);

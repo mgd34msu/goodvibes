@@ -573,7 +573,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, `Search ${input.title.toLowerCase()}`,input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
+  searchRow(frame, frame.top, input.query, `Search ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.54) : frame.r;

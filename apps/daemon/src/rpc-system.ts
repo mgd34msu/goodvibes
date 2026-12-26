@@ -1737,11 +1737,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     method: 'daemon.update.status',
     riskClass: 'read',
     description: 'Return the installed and the newest known version, how an update goes on, auto-updater state, rejected version, and update/rollback receipts',
-    inputSchema: z.object({}).optional(),
-    handler: async () => ({
+    inputSchema: z.object({
+      isShown: z.boolean().optional().describe('The user sees how an update ended. Until then it stays in the answer'),
+    }).optional(),
+    handler: async (p) => ({
       ...autoUpdater.getStatus(),
       receipts: bootRollback.getReceipts(),
-      ...await updates.overview(),
+      ...await updates.overview(p?.isShown),
     }),
   });
 

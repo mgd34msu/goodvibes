@@ -93,7 +93,7 @@ import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
-import { writeUpdate } from './tui/goodvibes-update.ts';
+import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import {
   CHANGES_OVER_SSH,
@@ -2227,6 +2227,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
           return;
         }
+        await writeUntoldEnd(call, writeLine);
         const found = await lookForUpdate(call, true);
         writeLine(`GoodVibes ${versionLine(found)}`);
         if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);
@@ -2584,6 +2585,11 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.
+    if (/not a git repository \(or any/i.test(msg)) {
+      ctx.exit();
+      return;
+    }
     ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }

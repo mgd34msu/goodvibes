@@ -946,7 +946,7 @@ export class SessionEngine {
       ownTurn: storedOwnTurn(reason),
       position: last ? last.position + 1 : 0,
       createdAt: Date.now(),
-    });
+    }, request.attachments);
     return {};
   }
 
@@ -1102,7 +1102,7 @@ export class SessionEngine {
     const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? messageId ?? randomUUID();
     const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
-    const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
+    const resolvedAttachments = attachments ?? ownTurn?.attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
     const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
@@ -1114,7 +1114,7 @@ export class SessionEngine {
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
       role: 'user', content, driverId, deliveryState: 'sent',
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
-      ...(ownTurn ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
+      ...(ownTurn && !ownTurn.isTyped ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
     const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;

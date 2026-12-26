@@ -32,6 +32,14 @@ function nameOf(key: string): string {
   return kind === undefined ? key : `${kind} for ${service}`;
 }
 
+/**
+ * What one write to the stored keys and passwords changes, all of it or nothing. `null` removes one, `undefined`
+ * leaves it as it is.
+ */
+export type SecretChanges = Readonly<Record<string, string | null | undefined>>;
+
+export const KEEPS_NO_KEYS = 'Keys and passwords cannot be saved here, as this service keeps none.';
+
 export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;

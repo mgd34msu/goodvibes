@@ -39,6 +39,7 @@ import { claudeCompaction, claudeConfigDir } from '@goodvibes/driver-claude-code
 import { accountEnv, AccountUnavailableError, codexHomeDir, expandHome, type AccountStart } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { saveWithKeys } from './save-with-keys.ts';
 
 export interface StoredAccount {
   readonly name?: string | undefined;
@@ -454,30 +455,21 @@ export class ProgramAccounts {
   private save(program: ProgramRef, stored: StoredAccount | undefined, changes: readonly SecretChange[]): void {
     const { secrets, sink } = this.deps;
     const formerIds = changes.length > 0 ? this.formerIds(program) : [];
-    const all = changes.flatMap(({ kind, of, value }) =>
-      [undefined, ...formerIds].map((id) => ({ name: accountSecretName(program, kind, of, id), value })));
-    const before = all.map(({ name }) => ({ name, value: this.secret(name) }));
-    const put = ({ name, value }: (typeof before)[number]): void => {
-      if (value) secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
-      else secrets.delete(`drivers.account.${name}`);
-    };
-    try {
-      all.forEach(put);
-      const { driverId, acpAgentId = '' } = program;
+    const secretChanges = Object.fromEntries(changes.flatMap(({ kind, of, value }) =>
+      [undefined, ...formerIds].map((id) => [`drivers.account.${accountSecretName(program, kind, of, id)}`, value || null])));
+    const { driverId, acpAgentId = '' } = program;
+    saveWithKeys(sink.db, () => {
       if (stored) {
         sink.db.query(
           `INSERT INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, ?, ?)
            ON CONFLICT (driver_id, acp_agent_id) DO UPDATE SET account_json = excluded.account_json`,
         ).run(driverId, acpAgentId, JSON.stringify(stored));
-        this.rows.set(keyOf(program), { program, stored });
       } else {
         sink.db.query('DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ?').run(driverId, acpAgentId);
-        this.rows.delete(keyOf(program));
       }
-    } catch (err) {
-      before.reverse().forEach(put);
-      throw err;
-    }
+    }, () => secrets.setAll(secretChanges));
+    if (stored) this.rows.set(keyOf(program), { program, stored });
+    else this.rows.delete(keyOf(program));
   }
 }
 

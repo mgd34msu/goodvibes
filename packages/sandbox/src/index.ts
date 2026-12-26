@@ -52,7 +52,6 @@ export {
   type DiscoverOpenAiModelsOptions,
   type LocalRuntimeDescriptor,
 } from './local-discovery.ts';
-export { untilSilent } from './silence.ts';
 export {
   compileSafeRegex,
   SafeRegex,

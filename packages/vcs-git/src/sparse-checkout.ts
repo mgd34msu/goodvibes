@@ -7,6 +7,18 @@ import { filesHiddenFromStatus } from './submodules.ts';
 /** So many characters of names surely fit on one command line. */
 const MAX_NAMES_PER_CALL = 100_000;
 
+/** Divides the arguments for any number of files among as many calls as they need. Each entry holds those for one file. */
+export function* inCalls(names: readonly (readonly string[])[]): Generator<readonly string[]> {
+  for (let at = 0; at < names.length;) {
+    const args: string[] = [];
+    for (let length = 0; at < names.length && length < MAX_NAMES_PER_CALL; at += 1) {
+      args.push(...names[at]!);
+      length += names[at]!.join(' ').length + 1;
+    }
+    yield args;
+  }
+}
+
 /** Runs `git update-index` for any number of files. Each entry of `names` holds the arguments for one of them. */
 export async function updateIndex(
   cwd: string,
@@ -14,12 +26,7 @@ export async function updateIndex(
   names: readonly (readonly string[])[],
   indexOptions: GitExecOptions,
 ): Promise<void> {
-  for (let at = 0; at < names.length;) {
-    const args: string[] = [];
-    for (let length = 0; at < names.length && length < MAX_NAMES_PER_CALL; at += 1) {
-      args.push(...names[at]!);
-      length += names[at]!.join(' ').length + 1;
-    }
+  for (const args of inCalls(names)) {
     const res = await execHardenedGit(cwd, ['update-index', ...options, ...args], indexOptions);
     if (!res.ok) throw new Error(`git update-index failed: ${res.stderr || res.stdout}`);
   }

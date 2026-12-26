@@ -1363,6 +1363,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                         safetyCheckpointId: safetyCheckpoint?.id,
                         safetyCheckpoint,
                         leftAlone: group.leftAlone,
+                        notRemoved: group.notRemoved,
                       };
                     };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;

@@ -663,15 +663,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      let workspaceRestored = false;
-      let leftAlone: readonly string[] = [];
-      if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
-        const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
-        if (restored) {
-          workspaceRestored = restored.workspaceRestored;
-          leftAlone = restored.leftAlone ?? [];
-        }
-      }
+      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
+        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
+        : undefined;
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
@@ -691,8 +685,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return {
         ok: true,
         removedMessages: removed,
-        workspaceRestored,
-        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+        workspaceRestored: false,
+        ...restored,
       };
     }),
   });
@@ -1474,6 +1468,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
+          notRemoved: multiRes.notRemoved,
         };
       } else {
         const result = await restoreHiddenCheckpoint({

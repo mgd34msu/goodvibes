@@ -720,7 +720,10 @@ export function populateOptInCatalog(deps: {
         void svc.manager.startConnector().catch(() => {});
       }
     },
-    onChannelsReady: (mgr) => { live.channelManager = mgr; },
+    onChannelsReady: (mgr) => {
+      live.channelManager = mgr;
+      if (mgr) mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+    },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onHookWarning: (sessionId, warning) => {

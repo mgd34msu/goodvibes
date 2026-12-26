@@ -20,7 +20,7 @@ import {
 } from '../modals.ts';
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
-import { followAccountCodes, openChannel } from '../channel-screen.ts';
+import { openChannel } from '../channel-screen.ts';
 import { openContractChange } from '../contract-change.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -56,6 +56,8 @@ import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
 type ChangesActions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'refreshGitDirty'>;
+
+const REFRESHING = 'Refreshing…';
 
 export async function openChangesModal(tui: TuiSessionState, actions: ChangesActions): Promise<void> {
   const wm: ChangesModal = {
@@ -729,19 +731,20 @@ export function handleInspectorModalKey(
     const hostGen = tui.hostGen;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
-    wm.statusNotice = 'Refreshing…';
+    wm.statusNotice = REFRESHING;
     actions.renderNow();
     const refreshTask = wm.resourceKind === 'skills'
       ? callAutoEnableRpc(tui, 'mod-skills', 'skills.discover', { projectRoot: projectFolder(tui) }).catch(() => {}).then(() => loadResourceInspector(tui, wm.resourceKind))
       : loadResourceInspector(tui, wm.resourceKind);
     void refreshTask
       .then((fresh) => {
-        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || inspectorRefreshTicketMap.get(wm) !== ticket) return;
-        showItems(wm, fresh);
+        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+        // Otherwise something newer is shown already.
+        if (inspectorRefreshTicketMap.get(wm) === ticket) showItems(wm, fresh);
+        else if (wm.statusNotice !== REFRESHING) return;
         wm.primaryHint = fresh.primaryHint;
         wm.statusNotice = fresh.problem === undefined ? doneNotice(`Refreshed (${fresh.items.length} items)`) : failure(fresh.problem, 'Refresh failed');
         actions.renderNow();
-        followAccountCodes(tui, actions, wm);
         if (foundItems(wm)) void searchMemories(tui, actions, wm);
       })
       .catch((err) => {

@@ -109,6 +109,7 @@ const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
+const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
 const SLACK_ALLOWED_SUBTYPES = new Set(['file_share', 'thread_broadcast']);
 
@@ -351,8 +352,18 @@ export class ChannelManager implements MessageTaker {
   private readonly telegramPollControllers = new Map<string, AbortController>();
   private readonly telegramPollGen = new Map<string, number>();
   private readonly telegramPollInFlight = new Set<string>();
+  /** The channels that are polled again and again. */
+  private readonly telegramPolling = new Set<string>();
   private readonly dlqReplayInFlight = new Set<string>();
-  private restoreTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Something about the channels has changed that a screen shows. */
+  onChanged: (() => void) | undefined;
+  /** From the start of the module on, a channel that is saved begins to listen by itself. */
+  private isRunning = false;
+  /** The last attempt of each channel to begin to listen; the next one waits for it. */
+  private readonly beginning = new Map<string, Promise<boolean>>();
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The connections that are not there yet. */
+  private readonly connecting = new Set<object>();
   /** The bot of the token that was read last. */
   private telegramBotId: string | undefined;
 
@@ -674,7 +685,8 @@ export class ChannelManager implements MessageTaker {
       nextAccountCode ?? null,
       now,
     )!;
-    this.options?.sharing?.placesChanged();
+    this.changed();
+    if (enabled && this.isRunning) void this.listen(id);
     return {
       id,
       kind: input.kind,
@@ -705,7 +717,7 @@ export class ChannelManager implements MessageTaker {
     this.offsets.deleteOffset(id);
     this.health.deleteByChannel(id);
     this.db.query('DELETE FROM mod_channel_messages WHERE channel_id = ?').run(id);
-    this.options?.sharing?.placesChanged();
+    this.changed();
     return deletedRow || deletedSecret;
   }
 
@@ -744,13 +756,19 @@ export class ChannelManager implements MessageTaker {
   }
 
   isListenerActive(channelId: string): boolean {
-    return (
-      this.telegramPollTimers.has(channelId)
-      || this.telegramPollInFlight.has(channelId)
-      || this.slackSockets.has(channelId)
-      || this.discordGateways.has(channelId)
-      || this.ntfySubscribers.has(channelId)
-    );
+    if (this.telegramPolling.has(channelId)) return true;
+    const connection = this.connectionOf(channelId);
+    return connection !== undefined && !this.connecting.has(connection);
+  }
+
+  /** What listens to a channel, also when it is still connecting. */
+  private connectionOf(channelId: string): SlackSocketModeClient | DiscordGatewayClient | NtfySubscriber | undefined {
+    return this.slackSockets.get(channelId) ?? this.discordGateways.get(channelId) ?? this.ntfySubscribers.get(channelId);
+  }
+
+  private changed(): void {
+    this.options?.sharing?.placesChanged();
+    this.onChanged?.();
   }
 
   getProfile(id: string): ChannelProfile | undefined {
@@ -774,13 +792,14 @@ export class ChannelManager implements MessageTaker {
     }
     const code = newAccountCode();
     this.db.query('UPDATE mod_channel_profiles SET account_code = ? WHERE id = ?').run(code, channelId);
+    this.onChanged?.();
     return { channelId, code };
   }
 
   private setListenerEnabledFlag(channelId: string, enabled: boolean): void {
     try {
       this.db.query('UPDATE mod_channel_profiles SET listener_enabled = ? WHERE id = ?').run(enabled ? 1 : 0, channelId);
-      this.options?.sharing?.placesChanged();
+      this.changed();
     } catch {
       // Ignore if profile was deleted or db is closing
     }
@@ -935,87 +954,85 @@ export class ChannelManager implements MessageTaker {
 
   /**
    * Restore enabled polling/socket/stream listeners cleanly at module startup without blocking boot.
-   * Profiles explicitly stopped by the operator (`listener_enabled = 0`) remain stopped across restarts.
-   * A service that can't be reached, as when the computer has no network yet, is tried again until it can.
+   * From then on, a channel that is saved begins to listen in the same way.
    */
-  async restoreEnabledListeners(attempt = 0): Promise<{ readonly started: readonly string[]; readonly skipped: readonly string[] }> {
+  async restoreEnabledListeners(): Promise<{ readonly started: readonly string[]; readonly skipped: readonly string[] }> {
     const started: string[] = [];
     const skipped: string[] = [];
-    let hasFailed = false;
     if (this.disposed) return { started, skipped };
-    const rows = this.db.query<
-      { id: string; kind: string; listener_enabled: number | null },
-      []
-    >('SELECT id, kind, listener_enabled FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
-
-    for (const row of rows) {
-      if (this.disposed) break;
-      if (row.listener_enabled === 0) {
-        skipped.push(row.id);
-        continue;
-      }
-      if (this.isListenerActive(row.id)) {
-        started.push(row.id);
-        continue;
-      }
-      let raw: ChannelProfile | undefined;
-      try {
-        raw = this.getRawProfile(row.id);
-      } catch {
-        skipped.push(row.id);
-        continue;
-      }
-      if (!raw || !raw.enabled) {
-        skipped.push(row.id);
-        continue;
-      }
-      const isUrl = /^https?:\/\//i.test(raw.target);
-      try {
-        if (raw.kind === 'telegram' && !isUrl) {
-          const tok = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN').catch(() => undefined);
-          if (this.disposed) break;
-          if (tok && TELEGRAM_TOKEN_RE.test(tok.trim())) {
-            this.setTelegramBot(tok.trim());
-            this.startTelegramPolling(raw.id);
-            started.push(raw.id);
-          } else {
-            skipped.push(raw.id);
-          }
-        } else if (raw.kind === 'slack' && !isUrl) {
-          const tok = await this.lookupSecretAsync('SLACK_APP_TOKEN').catch(() => undefined);
-          if (this.disposed) break;
-          if (tok) {
-            await this.startSlackSocketMode(raw.id);
-            started.push(raw.id);
-          } else {
-            skipped.push(raw.id);
-          }
-        } else if (raw.kind === 'discord' && !isUrl && /^\d{1,32}$/.test(raw.target.trim())) {
-          const tok = await this.lookupSecretAsync('DISCORD_BOT_TOKEN').catch(() => undefined);
-          if (this.disposed) break;
-          if (tok) {
-            await this.startDiscordGateway(raw.id);
-            started.push(raw.id);
-          } else {
-            skipped.push(raw.id);
-          }
-        } else if (raw.kind === 'ntfy' && isUrl && row.listener_enabled === 1) {
-          await this.startNtfySubscriber(raw.id);
-          started.push(raw.id);
-        } else {
-          skipped.push(raw.id);
-        }
-      } catch {
-        skipped.push(raw.id);
-        hasFailed = true;
-      }
-    }
-    if (hasFailed && !this.disposed) {
-      const delayMs = Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5));
-      this.restoreTimer = setTimeout(() => void this.restoreEnabledListeners(attempt + 1).catch(() => {}), delayMs);
-      unrefTimer(this.restoreTimer);
-    }
+    this.isRunning = true;
+    const rows = this.db.query<{ id: string }, []>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
+    const isListening = await Promise.all(rows.map(({ id }) => this.listen(id)));
+    rows.forEach(({ id }, idx) => (isListening[idx] ? started : skipped).push(id));
     return { started, skipped };
+  }
+
+  /**
+   * Begins to listen to a channel, unless it is off, was stopped by the user or has no token. A service that can't be
+   * reached, as when the computer has no network yet, is tried again until it can.
+   */
+  private listen(id: string, attempt = 0): Promise<boolean> {
+    const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
+      clearTimeout(this.retries.get(id));
+      this.retries.delete(id);
+      try {
+        const isListening = await this.beginToListen(id);
+        if (!isListening && this.connectionOf(id)) throw new Error('The user is starting it, and it is not known yet whether that works');
+        return isListening;
+      } catch {
+        if (!this.isListenerWanted(id)) return false;
+        const delayMs = Math.min(LISTENER_RETRY_MAX_MS, LISTENER_RETRY_MS * 2 ** Math.min(attempt, 5));
+        const retry = setTimeout(() => void this.listen(id, attempt + 1), delayMs);
+        unrefTimer(retry);
+        this.retries.set(id, retry);
+        return false;
+      }
+    });
+    this.beginning.set(id, begun);
+    void begun.then(() => {
+      if (this.beginning.get(id) === begun) this.beginning.delete(id);
+    });
+    return begun;
+  }
+
+  private async beginToListen(id: string): Promise<boolean> {
+    if (!this.isListenerWanted(id)) return false;
+    if (this.isListenerActive(id) || this.connectionOf(id)) return this.isListenerActive(id);
+    let profile: ChannelProfile | undefined;
+    try {
+      profile = this.getRawProfile(id);
+    } catch {
+      // Its address can't be read; it has to be entered again.
+    }
+    if (!profile) return false;
+    const { kind, target } = profile;
+    const isUrl = /^https?:\/\//i.test(target);
+    if (kind === 'ntfy') {
+      if (isUrl) await this.startNtfySubscriber(id);
+      return this.isListenerActive(id);
+    }
+    if (isUrl || (kind !== 'telegram' && kind !== 'slack' && kind !== 'discord')) return false;
+    if (kind === 'discord' && !/^\d{1,32}$/.test(target.trim())) return false;
+    const token = (await this.lookupSecretAsync(LISTENER_TOKENS[kind]).catch(() => undefined))?.trim();
+    // It may have been turned off or stopped meanwhile.
+    if (!token || !this.isListenerWanted(id)) return false;
+    if (kind === 'telegram') {
+      if (!TELEGRAM_TOKEN_RE.test(token)) return false;
+      this.setTelegramBot(token);
+      this.startTelegramPolling(id);
+    } else {
+      await (kind === 'slack' ? this.startSlackSocketMode(id) : this.startDiscordGateway(id));
+    }
+    return this.isListenerActive(id);
+  }
+
+  /** Whether a channel is on and was not stopped by the user. An ntfy topic is only listened to once the user has started that. */
+  private isListenerWanted(id: string): boolean {
+    if (this.disposed) return false;
+    const row = this.db.query<{ kind: string; enabled: number; listener_enabled: number | null }, [string]>(
+      'SELECT kind, enabled, listener_enabled FROM mod_channel_profiles WHERE id = ?',
+    ).get(id);
+    return row?.enabled === 1 && (row.kind === 'ntfy' ? row.listener_enabled === 1 : row.listener_enabled !== 0);
   }
 
   /** Add the account that sent the channel's one-time code. The code is spent in the same step. */
@@ -1024,9 +1041,11 @@ export class ChannelManager implements MessageTaker {
     if (!id) return false;
     const known = profile.allowedSenderIds ?? [];
     const next = isKnownAccount(profile, sender) ? known : [...known, id];
-    return this.db.query(
+    const isAdded = this.db.query(
       'UPDATE mod_channel_profiles SET allowed_sender_ids_json = ?, account_code = NULL WHERE id = ? AND account_code = ?',
     ).run(JSON.stringify(next), profile.id, code).changes > 0;
+    if (isAdded) this.onChanged?.();
+    return isAdded;
   }
 
   /**
@@ -1430,6 +1449,7 @@ export class ChannelManager implements MessageTaker {
       allowedSenderIds: opts?.allowedSenderIds,
       quarantineNonOwner: opts?.quarantineNonOwner,
     });
+    this.telegramPolling.add(channelId);
     this.setListenerEnabledFlag(channelId, true);
     const gen = this.bumpStartGen(this.telegramPollGen, channelId);
     const rawInterval = opts?.intervalMs ?? 5_000;
@@ -1492,6 +1512,7 @@ export class ChannelManager implements MessageTaker {
   }
 
   stopTelegramPolling(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
+    this.telegramPolling.delete(channelId);
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
     }
@@ -1650,6 +1671,23 @@ export class ChannelManager implements MessageTaker {
     return out;
   }
 
+  private async connect(connection: { start(): Promise<void> }): Promise<void> {
+    this.connecting.add(connection);
+    try {
+      await connection.start();
+    } finally {
+      this.connecting.delete(connection);
+    }
+  }
+
+  /** The service refuses a connection for good, for example because its token was withdrawn. */
+  private refused(connections: Map<string, { stop(): void }>, channelId: string, connection: { stop(): void }): void {
+    if (connections.get(channelId) !== connection) return;
+    connections.delete(channelId);
+    connection.stop();
+    this.changed();
+  }
+
   async startSlackSocketMode(
     channelId: string,
     sessionId?: string,
@@ -1684,6 +1722,7 @@ export class ChannelManager implements MessageTaker {
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
       webSocketFactory: this.options?.webSocketFactory,
+      onStateChange: (state) => { if (state === 'fatal') this.refused(this.slackSockets, channelId, client); },
       onEvent: (ev) => {
         // Explicit event-type allowlist: only ingest user message / app_mention events
         if (!SLACK_ALLOWED_EVENT_TYPES.has(ev.type)) return;
@@ -1716,7 +1755,7 @@ export class ChannelManager implements MessageTaker {
     });
     this.slackSockets.set(channelId, client);
     try {
-      await client.start();
+      await this.connect(client);
     } catch (err) {
       if (this.slackSockets.get(channelId) === client) {
         this.slackSockets.delete(channelId);
@@ -1783,6 +1822,7 @@ export class ChannelManager implements MessageTaker {
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
       webSocketFactory: this.options?.webSocketFactory,
+      onStateChange: (state) => { if (state === 'fatal') this.refused(this.discordGateways, channelId, gw); },
       onMessage: (msg) => {
         if (msg.isBot || msg.isSystem || !msg.content.trim()) return;
         // Strict channel scoping: ignore messages from guild/DM channels other than profile.target
@@ -1798,7 +1838,7 @@ export class ChannelManager implements MessageTaker {
     });
     this.discordGateways.set(channelId, gw);
     try {
-      await gw.start();
+      await this.connect(gw);
     } catch (err) {
       if (this.discordGateways.get(channelId) === gw) {
         this.discordGateways.delete(channelId);
@@ -1956,6 +1996,7 @@ export class ChannelManager implements MessageTaker {
       ...(accessToken ? { accessToken } : {}),
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
+      onRefused: () => { this.refused(this.ntfySubscribers, channelId, sub); },
       ...this.ntfyIntake(channelId, isListening, (ev) => this.pass({
         place: `ntfy:${profile.target}`,
         id: `ntfy_${ev.id}`,
@@ -1968,7 +2009,7 @@ export class ChannelManager implements MessageTaker {
     this.ntfySubscribers.set(channelId, sub);
     try {
       // Propagate SSRF/auth/HTTP/timeout errors synchronously before returning!
-      await sub.start();
+      await this.connect(sub);
     } catch (err) {
       if (this.ntfySubscribers.get(channelId) === sub) {
         this.ntfySubscribers.delete(channelId);
@@ -2440,7 +2481,9 @@ export class ChannelManager implements MessageTaker {
     this.telegramPollControllers.clear();
     for (const timer of this.telegramPollTimers.values()) clearTimeout(timer);
     this.telegramPollTimers.clear();
-    clearTimeout(this.restoreTimer);
+    this.telegramPolling.clear();
+    for (const timer of this.retries.values()) clearTimeout(timer);
+    this.retries.clear();
   }
 }
 

@@ -234,7 +234,7 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     id,
     label: label || id,
     desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
-    right: needsAccount(channel) ? 'no account' : enabled ? 'on' : 'off',
+    right: needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening',
     status: needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [

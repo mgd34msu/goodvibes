@@ -38,6 +38,7 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, TO_READ, writeAllSync, writeInPlace, type HeldFolder } from './held-folder.ts';
+export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {

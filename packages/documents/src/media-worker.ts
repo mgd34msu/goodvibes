@@ -34,11 +34,10 @@ process.on('message', (message) => {
     thread = own;
     const answer = (data) => {
       if (thread !== own) return;
-      if (!data.wants) {
-        thread = undefined;
-        own.terminate();
-      }
-      process.send(data);
+      if (data.wants) return process.send(data);
+      thread = undefined;
+      // Bun can come down when a thread is ended. By then the answer has to be on its way as a whole.
+      process.send(data, undefined, undefined, () => own.terminate());
     };
     own.onmessage = ({ data }) => answer(data);
     own.onerror = (event) => answer({ error: event.message || 'It could not be read.' });

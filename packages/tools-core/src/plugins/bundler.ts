@@ -11,6 +11,7 @@ import {
   PLUGIN_PANEL_SLOTS,
   SAFE_PLUGIN_CAPABILITIES,
 } from '@goodvibes/plugin-sdk';
+import { inBackground, isThreadEnding } from '@goodvibes/sandbox/in-thread';
 import {
   addressInStyleSheet,
   isStyleSheetImport,
@@ -1375,7 +1376,7 @@ export async function bundleLimitedPluginSource(
 
   let built: Awaited<ReturnType<typeof Bun.build>>;
   try {
-    built = await Bun.build({
+    built = await inBackground(() => Bun.build({
       entrypoints: [virtualEntry],
       files: virtualFilesMap,
       format: 'cjs',
@@ -1437,6 +1438,8 @@ export async function bundleLimitedPluginSource(
               };
             });
             build.onLoad({ filter: /.*/, namespace: 'confined' }, (args) => {
+              // Unloaded meanwhile. Its thread can only end when Bun is done with this.
+              if (isThreadEnding()) return captureReject(new Error('The plugin was unloaded.'));
               const contents = virtualSourceCache.get(args.path);
               if (contents === undefined || !validatedVirtualFiles.has(args.path)) {
                 return captureReject(new Error(`Unvalidated plugin source requested: "${args.path}"`));
@@ -1453,7 +1456,7 @@ export async function bundleLimitedPluginSource(
           },
         },
       ],
-    });
+    }));
   } catch (err) {
     if (pluginRejection) throw pluginRejection;
     throw new Error(`Failed to bundle sandboxed plugin: ${bundleErrorText(err)}`);
@@ -1464,8 +1467,11 @@ export async function bundleLimitedPluginSource(
     const msgs = built.logs.map((l) => l.message).join('; ');
     throw new Error(`Failed to bundle sandboxed plugin: ${msgs || 'unknown build error'}`);
   }
-  const code = await built.outputs[0]!.text();
-  const sheet = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
+  const { outputs } = built;
+  const [code, sheet] = await inBackground(() => Promise.all([
+    outputs[0]!.text(),
+    outputs.find((output) => output.path.endsWith('.css'))?.text(),
+  ]));
   const css = sheet === undefined ? undefined : styleSheetAddresses.writeInto(sheet);
   return { code, ...(css !== undefined ? { css } : {}), files: relPosixList, leftOut: styleSheetAddresses.leftOut };
 }

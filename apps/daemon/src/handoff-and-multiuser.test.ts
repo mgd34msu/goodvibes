@@ -197,7 +197,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
     expect(authorizePrincipalRpc(userEditor, 'session.create').ok).toBe(true);
     expect(authorizePrincipalRpc(userEditor, 'secrets.set').ok).toBe(false);
     expect(authorizePrincipalRpc(userAdmin, 'secrets.set').ok).toBe(true);
-    expect(authorizePrincipalRpc(userAdmin, 'custom.ownerOnly', { authPolicy: { access: 'owner-only', peerAllowed: false, sessionScoped: 'forbidden', stepUp: 'never' } }).ok).toBe(false);
+    expect(authorizePrincipalRpc(userAdmin, 'custom.ownerOnly', { authPolicy: { access: 'owner-only', peerAllowed: false, sessionScoped: 'forbidden' } }).ok).toBe(false);
 
     // Snapshot & Event sanitization: zero host paths, zero approvals/previews, strict workspace filtering
     const fakeSnap = {

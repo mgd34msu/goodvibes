@@ -23,6 +23,7 @@ import {
   type ClusterPowerSummary,
   type ClusterRoutesFetchResult,
 } from '../lib/cluster-routes.ts';
+import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { asNewestOf, insteadOf, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -499,15 +500,16 @@ export function InfraView(props: {
   const runGuardedStepUp = async (
     method: string,
     params: Record<string, unknown>,
-    onSuccess?: () => void | Promise<void>,
+    onSuccess?: (emptied: Emptied) => void | Promise<void>,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
+    const emptied = emptiedSince();
     try {
       await callWithStepUp(method, params);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (onSuccess) await onSuccess();
+      if (onSuccess) await onSuccess(emptied);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -689,8 +691,8 @@ export function InfraView(props: {
                     onClick={() => void runGuardedStepUp(
                       'browser.open',
                       { url: browserUrl.trim() },
-                      async () => {
-                        setBrowserUrl('');
+                      async (emptied) => {
+                        setBrowserUrl(emptied(browserUrl));
                         await loadTab();
                         onNotify('Opened browser page', 'success');
                       },
@@ -874,9 +876,9 @@ export function InfraView(props: {
                     onClick={() => void runGuardedStepUp(
                       'cloudflare.tunnels.create',
                       { accountId: cfAccountId.trim(), name: cfTunnelName.trim() },
-                      async () => {
+                      async (emptied) => {
                         const createdAccountId = cfAccountId.trim();
-                        setCfTunnelName('');
+                        setCfTunnelName(emptied(cfTunnelName));
                         await loadCloudflareTunnels(createdAccountId);
                         onNotify('Created Cloudflare tunnel', 'success');
                       },
@@ -936,6 +938,7 @@ export function InfraView(props: {
                     const reqHostGen = hostGenRef.current;
                     creatingPeerLinkRef.current = true;
                     setCreatingPeerLink(true);
+                    const emptied = emptiedSince();
                     try {
                       const res = await callWithStepUp<{ bearerToken: string }>('peers.createLink', {
                         label: peerLabel.trim(),
@@ -947,7 +950,9 @@ export function InfraView(props: {
                       if (activeTabRef.current === 'peers') {
                         showIssuedPeerToken(res.bearerToken);
                       }
-                      setPeerLabel(''); setPeerUrl(''); setPeerOrigin('');
+                      setPeerLabel(emptied(peerLabel));
+                      setPeerUrl(emptied(peerUrl));
+                      setPeerOrigin(emptied(peerOrigin));
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created peer link (save token now — auto-clears in 5 min)', 'success');
                     } catch (err) {
@@ -1016,8 +1021,9 @@ export function InfraView(props: {
                       endpoint: nodeEndpoint.trim(),
                       capabilities: nodeCaps.split(',').map((s) => s.trim()).filter(Boolean),
                     },
-                    async () => {
-                      setNodeLabel(''); setNodeEndpoint('');
+                    async (emptied) => {
+                      setNodeLabel(emptied(nodeLabel));
+                      setNodeEndpoint(emptied(nodeEndpoint));
                       await loadTab();
                       onNotify('Registered cluster node', 'success');
                     },

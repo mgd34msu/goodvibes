@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, RefusedError } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { ensurePrivateSafeTmpCwd, KeptInMemory, runContained } from '@goodvibes/sandbox';
 
@@ -127,7 +127,7 @@ export class TailscaleService {
   constructor(
     private readonly runner: TailscaleRunner = async (args) => {
       if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
-        throw new Error('Tailscale is not installed on this computer.');
+        throw new RefusedError('NO_TAILSCALE', 'Tailscale is not installed on this computer.');
       }
       const kept = new KeptInMemory('The answer of Tailscale');
       const pieces: Uint8Array[] = [];

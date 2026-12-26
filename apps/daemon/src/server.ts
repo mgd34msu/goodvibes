@@ -21,6 +21,7 @@ import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
+  clearWaiting,
   CORE_MIGRATIONS,
   EventSink,
   KernelWsHub,
@@ -50,6 +51,7 @@ import {
   ensurePrivateDir,
   hasOsContainmentBackend,
   isDiskFull,
+  isSandboxBeingTried,
   keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
@@ -57,10 +59,11 @@ import {
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
+  untilSandboxIsKnown,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { clearBackupLeftovers, EncryptedSecretsStore } from '@goodvibes/secrets';
+import { clearBackupLeftovers, EncryptedSecretsStore, KeyOutOfReachError, type KeychainWait } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -155,6 +158,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
 import { ModuleStartError } from './module-start.ts';
+import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
@@ -177,7 +181,7 @@ import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
-import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { IS_STARTING, KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
@@ -233,7 +237,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
     );
   }
-  const hasOsContainment = (): boolean => hasOsContainmentBackend();
+  const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
     if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
       const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
@@ -280,6 +284,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       clearBackupLeftovers(dataDir);
       // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
       removeUnfinishedFiles(dataDir);
+      clearWaiting(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
       serviceId = readServiceId(dataDir);
@@ -328,7 +333,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   /** A trial start and one that keeps nothing never bring the version before back. */
   const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof NoRoomForCopyError || isDiskFull(err)) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -349,7 +354,20 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   /** Has the next start go back, and says so; not when there is nothing to go back to. */
   let noteGoingBack: ((err: ModuleStartError | NoRoomForCopyError) => Promise<string | undefined>) | undefined;
 
+  let saidWaiting: string | undefined;
+  /** Says wherever a person may look for what the start waits. */
+  const sayWaiting = (why: string): void => {
+    if (why === saidWaiting) return;
+    saidWaiting = why;
+    cleanupRefs.homeLock?.noteService('waiting', why);
+    console.warn(`[goodvibes-daemon] ${why}`);
+    if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = why;
+    else cleanupRefs.startNotice = new StartNotice(host, requestedPort, why);
+  };
+
   try {
+    // Beside the rest: whatever needs the sandbox waits for it, and the start itself doesn't.
+    void untilSandboxIsKnown();
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
@@ -390,9 +408,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             console.warn(`[goodvibes-daemon] The start could not be noted: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`);
           }
         }
-        // A trial start may be undone, so it leaves them alone.
-        keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       }
+      // Before anything is changed: the copy from before the update of the later version would be gone, too.
+      const usedBy = newerVersionIn(dataDir, dbPath);
+      if (usedBy !== undefined) throw new NewerDataError(usedBy);
+      // A trial start may be undone, so it leaves them alone.
+      if (isCounted) keptDatabases = new KeptDatabases(mainDatabase(dbPath));
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
@@ -408,7 +429,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             const notice = new StartNotice(host, requestedPort, KEEPS_COPY);
             cleanupRefs.startNotice = notice;
             await write();
-            notice.message = 'GoodVibes is starting…';
+            notice.message = IS_STARTING;
             cleanupRefs.homeLock?.noteService('starting');
           },
         });
@@ -422,11 +443,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
 
     bootTimer.startPhase('vaultMs');
-    const secrets = await EncryptedSecretsStore.open(dataDir, {
+    const openVault = (wait?: KeychainWait): Promise<EncryptedSecretsStore> => EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
       needsKeyAtEveryStart: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
+      ...(wait ? { wait } : {}),
     });
+    const secrets = await (options.start
+      ? options.start.mayWait((signal, onWaiting) => openVault({ signal, onWaiting: (why) => { onWaiting(); sayWaiting(why); } }))
+      : openVault());
+    if (saidWaiting !== undefined) {
+      cleanupRefs.homeLock?.noteService('starting');
+      if (cleanupRefs.startNotice) cleanupRefs.startNotice.message = IS_STARTING;
+    }
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
@@ -554,7 +583,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
     policyRef = policy;
     const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
-    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    // Until it is known whether there is a sandbox, nothing is done in a folder that leads somewhere else now.
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && (isSandboxBeingTried() || hasOsContainmentBackend()) && !isSandboxOff());
     cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
@@ -741,6 +771,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+      dataDir,
     );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
@@ -1290,7 +1321,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
-      let answering: DriverId | undefined;
+      let answering: DriverId;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1299,15 +1330,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           sessionId: session.id,
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
-        assertDriverAllowedByManagedPolicy(driver.id);
         answering = driver.id;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Managed policy (')) {
-          throw err;
-        }
+      } catch {
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
+        return;
       }
-      if (answering === undefined || answering === 'native') return;
+      assertDriverAllowedByManagedPolicy(answering);
+      if (answering === 'native') return;
       const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
@@ -2081,6 +2110,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 }
 
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
+export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { completeSearchPath } from './daemon-cli.ts';
 export {

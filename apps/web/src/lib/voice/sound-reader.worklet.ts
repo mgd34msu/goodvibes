@@ -11,7 +11,8 @@ registerProcessor('sound-reader', class extends AudioWorkletProcessor {
   private samples = new Int16Array(SAMPLES);
   private count = 0;
 
-  process([[sound] = []]: readonly (readonly Float32Array[])[]): boolean {
+  process(inputs: readonly (readonly Float32Array[])[]): boolean {
+    const sound = inputs[0]?.[0];
     // There is none until the microphone gives something
     if (sound) {
       for (const sample of sound) {

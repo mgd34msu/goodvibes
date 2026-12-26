@@ -3,11 +3,13 @@ import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError } from '@goodvibes/kernel';
 import { endProgram } from '@goodvibes/sandbox';
+import { KeyOutOfReachError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
+import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 import { isStartCheck, ownCheckout, relaunchDaemonDetached, relaunchWhenUnwatched } from './relaunch.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
-import { isDaemonSupervised, START_AGAIN } from './supervised.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -122,6 +124,8 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       },
     });
   } catch (err) {
+    // Up to there the new version starts, and the service will wait for the key.
+    if (isStartCheck() && err instanceof KeyOutOfReachError) endProgram(0);
     if (err instanceof BootRollbackTriggeredError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)
@@ -131,6 +135,12 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
     }
     // Another one was faster. The next start waits for it.
     if (err instanceof HomeLockBusyError && isDaemonSupervised()) endProgram(START_AGAIN);
+    if (err instanceof NewerDataError) {
+      console.error(`[goodvibes-daemon] ${err.message}`);
+      if (isStartCheck() || !isDaemonSupervised()) endProgram(1);
+      await untilDataMayBeReadable(resolveGoodVibesV4Home());
+      endProgram(START_AGAIN);
+    }
     throw err;
   }
   if (isStartCheck()) {

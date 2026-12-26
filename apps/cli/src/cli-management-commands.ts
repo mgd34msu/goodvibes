@@ -18,9 +18,11 @@ import {
   beginProgramSetup,
   followProgramSetup,
   GoodVibesClient,
-  GoodVibesRpcError,
   groupProgramModels,
+  isRefused,
+  isUnknownMethod,
   loadProgramSetups,
+  nameOfProgram,
   newIdempotencyKey,
   readUpdate,
   versionLine,
@@ -54,6 +56,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -121,9 +124,9 @@ async function discoverTailscale(client: GoodVibesClient): Promise<DiscoveredTai
       words: online ? `online (${host ?? 'ready'})` : (TAILSCALE_STATES[status.backendState] ?? 'offline'),
     };
   } catch (err) {
-    if (err instanceof GoodVibesRpcError && err.code === 'METHOD_NOT_FOUND') return null;
+    if (isUnknownMethod(err)) return null;
     const error = err instanceof Error ? err.message : String(err);
-    const installed = !error.includes('is not installed');
+    const installed = !isRefused(err, 'NO_TAILSCALE');
     return {
       report: { installed, online: false, host: null, state: null, error },
       words: installed ? `no answer (${error})` : 'not installed',
@@ -372,6 +375,8 @@ export async function handleDoctorCommand(input: {
   const dbDiagnostics = shouldCollectDbDiagnostics
     ? await collectDoctorDbDiagnostics(dataDir, discovery, process.stderr.isTTY ? (line) => errOut(`\r\x1b[K${line}`) : undefined)
     : undefined;
+  const usedBy = discovery ? undefined : newerVersionIn(dataDir);
+  const newerData = usedBy === undefined ? [] : newerDataText(usedBy);
   const acpPresets = discoverAcpPresets();
   const agyInstalled = Boolean(resolveHarnessBinary('agy'));
   const report = {
@@ -411,6 +416,7 @@ export async function handleDoctorCommand(input: {
       ...(containmentCaps.problem === undefined ? {} : { problem: containmentCaps.problem }),
     },
     ...(dbDiagnostics ? { dbDiagnostics } : {}),
+    ...(usedBy === undefined ? {} : { dataUsedBy: usedBy, problem: newerData.join(' ') }),
     ...(subView ? { view: subView } : {}),
   };
   if (parsed.output === 'json') {
@@ -473,7 +479,7 @@ export async function handleDoctorCommand(input: {
         } catch { /* ignore */ }
       }
     }
-    out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${sanitizeDisplayText(dataDir)} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
+    out(`Hooks: ${hookCount} (${sanitizeDisplayText(dataDir)}). \`goodvibes hooks\` shows, adds and removes them.\n`);
   } else {
     const dbLine = !dbDiagnostics || dbDiagnostics.source === 'absent'
       ? `  Database:  not initialized yet (${sanitizeDisplayText(join(dataDir, 'goodvibes.db'))})`
@@ -487,12 +493,14 @@ export async function handleDoctorCommand(input: {
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', waiting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      ...(holder?.why === undefined ? [] : [`             ${sanitizeDisplayText(holder.why)}`]),
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
       ...(report.sandbox.problem === undefined ? [] : [`             ${sanitizeDisplayText(report.sandbox.problem)}`]),
       dbLine,
+      ...newerData.map((line, i) => `  ${i === 0 ? 'WARNING:  ' : '          '} ${sanitizeDisplayText(line)}`),
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
       lines.push(
@@ -502,7 +510,7 @@ export async function handleDoctorCommand(input: {
     lines.push('');
     out(lines.join('\n'));
   }
-  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
+  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || usedBy !== undefined || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
   return 0;
 }
 
@@ -546,7 +554,7 @@ export async function handleDaemonManagementCommand(input: {
     const version = update && { installed: update.installed, newest: update.newest, problem: update.problem?.message };
     out(parsed.output === 'json'
       ? `${JSON.stringify({ ...summary, version }, null, 2)}\n`
-      : `Daemon: connected (cursor ${summary.cursor}) | Mode: ${summary.permissionMode} | Driver: ${summary.defaultDriver} | Sessions: ${summary.sessions} | Active Fleet: ${summary.activeFleet}\n${
+      : `The GoodVibes service runs.\nPermission mode: ${summary.permissionMode}\nProgram for new chats: ${nameOfProgram(summary.defaultDriver)}\nChats: ${summary.sessions}\nAgents at work: ${summary.activeFleet}\n${
         update ? `GoodVibes ${sanitizeDisplayText(versionLine(update))}\n` : ''}`);
     return 0;
   }
@@ -674,7 +682,7 @@ export async function handleDaemonManagementCommand(input: {
     const sub = parsed.subArgs[0];
     /** What the service answers about a session, or null when it has no such session. */
     const askAbout = <T>(answer: Promise<T>): Promise<T | null> => answer.catch((err: unknown) => {
-      if (err instanceof Error && err.message.startsWith('Session not found')) return null;
+      if (isRefused(err, 'SESSION_NOT_FOUND')) return null;
       throw err;
     });
     const noSession = async (sessionId: string): Promise<number> => {
@@ -779,7 +787,7 @@ export async function handleDaemonManagementCommand(input: {
       if (parsed.readStdin) {
         val = typedSecret(options.stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
-        errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
+        errOut('Warning: a key or password in the command itself stays in the history of your shell, and other programs can read it. Leave <VALUE> out to type it hidden, or give it with --stdin.\n');
         val = positionalVal;
       } else if ((options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) && parsed.output === 'text') {
         const entered = await readHiddenSecretFromTty(parsed.subArgs[1], out, options.stdin);
@@ -1014,7 +1022,7 @@ export async function handleDaemonManagementCommand(input: {
       }
     };
     const loopbackWarning = isLoopbackPairingUrl(qr.url) || isLoopbackPairingUrl(baseUrl)
-      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`--origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
+      ? `Warning: the address ${sanitizeDisplayText(baseUrl)} works only on this computer, so a phone can't open it. In the web app, Places, Remote Access makes this computer reachable and shows a code for it. From here, start the service with \`goodvibes daemon --hostname 0.0.0.0\`, or give the address of your tunnel with \`--origin https://...\`.`
       : undefined;
     if (parsed.output === 'json') {
       out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
@@ -1022,7 +1030,7 @@ export async function handleDaemonManagementCommand(input: {
       if (loopbackWarning) {
         errOut(`${loopbackWarning}\n`);
       }
-      out(`Single-use pairing code: ${sanitizeDisplayText(qr.code)} (expires ${new Date(qr.expiresAt).toISOString()})\nURL: ${sanitizeDisplayText(qr.url)}\n${loopbackWarning ? `\n${loopbackWarning}\n` : ''}\n${stripAllAnsi(qr.ascii)}\n`);
+      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n${loopbackWarning ? `\n${loopbackWarning}\n` : ''}\n${stripAllAnsi(qr.ascii)}\n`);
     }
     return 0;
   }

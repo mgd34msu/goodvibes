@@ -5,6 +5,7 @@ import { detectBubblewrapPath } from './backends.ts';
 import { listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { removeSessionFolder, removeWithContents, sessionFolder } from './session-folder.ts';
+import { untilSandboxIsKnown } from './spawn.ts';
 
 /** What runs in a sandbox for one run of Git sees the same `/tmp`: what `sessionFolder` makes under the path of its private folder. */
 const temporaryPlace = (folder: string): [name: string, dataDir: string] => [join(basename(dirname(folder)), basename(folder)), dirname(dirname(folder))];
@@ -35,6 +36,7 @@ export class PrivateFolder {
     const root = inDataFolder(kind);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     for (const entry of readdirSync(root)) if (isAbandoned(root, entry)) remove(join(root, entry));
+    await untilSandboxIsKnown();
     // Without Bubblewrap programs see the real `/tmp`: what the ones of an earlier run have there goes first.
     if (!detectBubblewrapPath()) await Promise.all(removals.values());
     return new PrivateFolder(root);

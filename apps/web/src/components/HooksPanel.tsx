@@ -125,7 +125,7 @@ function HookEnd({ hook: { name, timeout: before }, onSet }: {
   }
   const timeout = hookTimeoutOf(typed);
   const save = async (): Promise<void> => {
-    if (timeout !== undefined && await onSet(timeout)) setTyped(undefined);
+    if (timeout !== undefined && await onSet(timeout)) setTyped((now) => (now === typed ? undefined : now));
   };
   return (
     <form className="gv-row-wrap" onSubmit={(event) => { event.preventDefault(); void save(); }}>
@@ -145,7 +145,8 @@ function NewHook({ onMake }: {
   const change = (part: Partial<HookDraft>): void => setDraft((before) => ({ ...before, ...part }));
   const { input } = newHookOf(draft);
   const make = async (): Promise<void> => {
-    if (input && await onMake(input)) change({ name: '', message: '', command: '', url: '', timeout: '' });
+    if (!input || !await onMake(input)) return;
+    setDraft((now) => (now === draft ? { ...now, name: '', message: '', command: '', url: '', timeout: '' } : now));
   };
 
   return (

@@ -25,10 +25,9 @@ import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
-import { copyToClipboard } from '../selection-clipboard.ts';
+import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
-  formatCopyReceipt,
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,
@@ -566,7 +565,7 @@ export function handleChangesModalKey(
           actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
         }
       } catch (err) {
-        actions.setTransientStatus(`Cannot open file: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(`${cur.path} could not be opened: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   } else if (ev.char === 'm') {
@@ -575,7 +574,7 @@ export function handleChangesModalKey(
     if (cur) {
       const nextRev = !cur.reviewed;
       wm.files[wm.selectedIndex] = { ...cur, reviewed: nextRev };
-      wm.statusNotice = doneNotice(`${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`);
+      wm.statusNotice = doneNotice(nextRev ? `Marked ${cur.path} as reviewed` : `${cur.path} is not marked as reviewed any more`);
       actions.renderNow();
     }
   } else if (ev.char === 'g') {
@@ -647,7 +646,7 @@ export function handleBookmarksModalKey(
     }
   } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
     if (wm.query.length > 0 && ev.name === 'delete') {
-      actions.setTransientStatus('Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove bookmark');
+      actions.setTransientStatus('Empty the search with Ctrl+U first, or press Ctrl+D twice to remove the bookmark');
       actions.renderNow();
       return;
     }
@@ -710,7 +709,7 @@ export function handleInspectorModalKey(
   nav: ModalNav,
 ): void {
   if (isForItemBefore(wm, ev, nav)) {
-    wm.statusNotice = 'The list has only just changed. Press the key again if you mean this one.';
+    wm.statusNotice = 'Press the key again: the list has just changed';
     actions.renderNow();
     return;
   }
@@ -918,10 +917,10 @@ export function handleInspectorModalKey(
         void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus([`Restored checkpoint ${target.id}`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
+            actions.setTransientStatus([`The files are as they were at "${focused.label}"`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
           })
           .catch((err) => {
-            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`Restore failed: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`The files could not be put back: ${err instanceof Error ? err.message : String(err)}`);
           })
           .finally(() => {
             setModalInFlight(wm, opKey, false);
@@ -934,7 +933,7 @@ export function handleInspectorModalKey(
     }
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && focused) {
     if (wm.query.length > 0 && wm.readFrom === undefined && ev.name === 'delete') {
-      wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove';
+      wm.statusNotice = 'Empty the search with Ctrl+U first, or press Ctrl+D twice to remove it';
       actions.renderNow();
       return;
     }

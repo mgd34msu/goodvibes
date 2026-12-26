@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -360,6 +360,8 @@ export function App() {
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
+  const renameTextRef = useRef(renameText);
+  renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pluginPromptQueue, setPluginPromptQueue] = useState<readonly PluginPromptItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
@@ -866,7 +868,7 @@ export function App() {
     if (approvals.length > prevApprovalsRef.current) {
       const latest = approvals[0];
       if (latest) {
-        void sendDesktopNotification('GoodVibes Approval Required', latest.summary);
+        void sendDesktopNotification('GoodVibes Asks for Your Approval', latest.summary);
       }
     }
     prevApprovalsRef.current = approvals.length;
@@ -954,7 +956,7 @@ export function App() {
         setFreshSessionId((prev) => (prev === targetSid ? undefined : prev));
       }).catch((err) => {
         if (hostEpochRef.current !== reqEpoch) return;
-        if (/not found|unknown session|does not exist/i.test(errMsg(err))) {
+        if (isRefused(err, 'SESSION_NOT_FOUND')) {
           setActiveSessionId((prev) => (prev === targetSid ? undefined : prev));
         } else if (!cancelled) {
           setChatLoadError(errMsg(err));
@@ -1033,8 +1035,8 @@ export function App() {
       setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
-          ? `Trusted workspace ${path} — repo-local skills activated, Git hooks run on commits`
-          : `Kept workspace ${path} restricted — repo-local skills and Git hooks remain inactive`,
+          ? `GoodVibes trusts ${path} now: its skills are on, and its Git hooks run when you commit`
+          : `GoodVibes doesn't trust ${path}: its skills stay off, and its Git hooks don't run`,
         trusted ? 'success' : 'info',
       );
     } catch (err) {
@@ -1092,6 +1094,27 @@ export function App() {
       return undefined;
     }
   }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
+
+  /** Sends to the chat what was written on another page. When that fails, it stands in the message box. */
+  const sendToChat = async (text: string): Promise<void> => {
+    const client = clientRef.current;
+    const reqEpoch = hostEpochRef.current;
+    const sentAt = performance.now();
+    navigate('chat');
+    const sid = await ensureSession();
+    let failure: string | undefined;
+    try {
+      if (hostEpochRef.current !== reqEpoch) return;
+      if (sid) {
+        await callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() });
+        return;
+      }
+    } catch (err) {
+      if (!isStepUpCancelledError(err)) failure = errMsg(err);
+    }
+    const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
+  };
 
   const handleNewChat = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
@@ -1321,7 +1344,7 @@ export function App() {
         path: newProjectPath.trim(),
       });
       if (hostEpochRef.current !== reqEpoch) return;
-      setNewProjectPath('');
+      setNewProjectPath((now) => (now === newProjectPath ? '' : now));
       notify('The project was added.', 'success');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
@@ -1336,11 +1359,13 @@ export function App() {
     try {
       await callWithStepUp('session.update', { sessionId, title: nextTitle });
     } catch (err) {
-      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
-        notify(errMsg(err), 'error');
-      }
+      if (hostEpochRef.current !== reqEpoch) return;
+      if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+      // The new title is still typed there. The field takes the focus, so it stays closed while something else is being written.
+      if (!isEditableKeyTarget(document.activeElement)) setRenamingSessionId((now) => now ?? sessionId);
+      return;
     }
-    if (hostEpochRef.current === reqEpoch) {
+    if (hostEpochRef.current === reqEpoch && renameTextRef.current === renameText) {
       setRenamingSessionId((prev) => (prev === sessionId ? null : prev));
     }
   }, [callWithStepUp, notify, renameText]);
@@ -1519,7 +1544,7 @@ export function App() {
           <button
             type="button"
             className="gv-mobile-backdrop"
-            aria-label="Close navigation drawer"
+            aria-label="Close the menu"
             onClick={() => {
               setSidebarOpen(false);
               setInspectorOpen(false);
@@ -1622,12 +1647,12 @@ export function App() {
             <div
               className="gv-banner"
               role="region"
-              aria-label="Workspace trust prompt"
+              aria-label="Do you trust this folder?"
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
             >
               <span>
-                <strong>Trust workspace {workspaceTrustPrompt.path}?</strong>{' '}
-                Its repo-local skills and Git hooks stay inactive until you trust this folder once.
+                <strong>Do you trust the folder {workspaceTrustPrompt.path}?</strong>{' '}
+                Until you do, its skills stay off and its Git hooks don't run.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <button
@@ -1644,7 +1669,7 @@ export function App() {
                   disabled={workspaceTrustBusy}
                   onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
                 >
-                  Keep Restricted
+                  Not This Folder
                 </button>
               </span>
             </div>
@@ -1766,17 +1791,7 @@ export function App() {
                     state={state}
                     activeCwd={activeCwd}
                     onNotify={notify}
-                    onInsertPrompt={(text) => {
-                      const reqEpoch = hostEpochRef.current;
-                      navigate('chat');
-                      void ensureSession().then((sid) => {
-                        if (sid && hostEpochRef.current === reqEpoch) {
-                          void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
-                            if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                          });
-                        }
-                      });
-                    }}
+                    onInsertPrompt={(text) => void sendToChat(text)}
                   />
                 )}
               </ClientStateBridge>
@@ -1838,7 +1853,7 @@ export function App() {
         </main>
 
         {inspectorOpen && clientRef.current && (
-          <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading Cockpit…</div></aside>}>
+          <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading the Side Panel…</div></aside>}>
             <ClientStateBridge store={clientStore}>
               {(state) => (
                 <InspectorPanels
@@ -1861,17 +1876,7 @@ export function App() {
                   trustChanges={workspaceTrustChanges}
                   onTrustFolder={trustFolder}
                   onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                  onSendToChat={(text) => {
-                    const reqEpoch = hostEpochRef.current;
-                    navigate('chat');
-                    void ensureSession().then((sid) => {
-                      if (sid && hostEpochRef.current === reqEpoch) {
-                        void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
-                          if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                        });
-                      }
-                    });
-                  }}
+                  onSendToChat={(text) => void sendToChat(text)}
                 />
               )}
             </ClientStateBridge>

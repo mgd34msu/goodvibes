@@ -134,8 +134,11 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
   return bestFsType;
 }
 
-/** `copying`: it is starting, and keeps a copy of the data from before an update first. */
-const SERVICE_STATES = ['starting', 'copying', 'running', 'ending'] as const;
+/**
+ * `copying`: it is starting, and keeps a copy of the data from before an update first. `waiting`: it is starting, and goes on
+ * as soon as something outside of GoodVibes lets it, such as a keychain that is locked.
+ */
+const SERVICE_STATES = ['starting', 'copying', 'waiting', 'running', 'ending'] as const;
 export type ServiceState = (typeof SERVICE_STATES)[number];
 
 /**
@@ -153,12 +156,14 @@ export interface HomeOwnerClaim {
   readonly claimedAt: number;
   /** How far the service is that holds it. A command that works on the data, or a service older than this, says nothing. */
   readonly service?: ServiceState | undefined;
+  /** For `waiting`: for what, as a sentence. */
+  readonly why?: string | undefined;
 }
 
 export interface HeldHomeLock {
   readonly lockPath: string;
   readonly claimPath: string;
-  noteService(state: ServiceState): void;
+  noteService(state: ServiceState, why?: string): void;
   release(): void;
 }
 
@@ -193,6 +198,7 @@ function readAdvisoryClaim(claimPath: string): HomeOwnerClaim | null {
         pid: parsed.pid,
         claimedAt: typeof parsed.claimedAt === 'number' && Number.isFinite(parsed.claimedAt) ? parsed.claimedAt : 0,
         ...(service ? { service } : {}),
+        ...(typeof parsed.why === 'string' ? { why: parsed.why } : {}),
       };
     }
   } catch {
@@ -342,8 +348,8 @@ function holdOf(lockPath: string, record: ActiveLocalClaim): HeldHomeLock {
   return {
     lockPath,
     claimPath: record.claimPath,
-    noteService(service) {
-      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service });
+    noteService(service, why) {
+      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service, ...(why === undefined ? {} : { why }) });
     },
     release() {
       if (released) return;

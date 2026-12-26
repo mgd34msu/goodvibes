@@ -483,7 +483,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           });
           if (!hostGuard.isCurrent(req)) return;
           if (resp.status < 200 || resp.status >= 300) {
-            throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
+            throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
           }
           if (resp.body.byteLength > MAX_SANDBOXED_HTML_BYTES) {
             throw new SandboxedHtmlTooLargeError(resp.body.byteLength, MAX_SANDBOXED_HTML_BYTES);
@@ -499,7 +499,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
         }), abort?.signal);
         if (!hostGuard.isCurrent(req)) return;
         if (!resp.ok) {
-          throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);
+          throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
         }
         const contentLenHeader = resp.headers?.get?.('content-length');
         if (contentLenHeader) {
@@ -675,7 +675,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
 
             {structured.markdown && (
               <div data-plugin-panel-markdown="true" style={{ fontSize: 13 }}>
-                <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Rendering markdown…</div>}>
+                <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Loading…</div>}>
                   <MarkdownMessage content={structured.markdown} />
                 </Suspense>
               </div>
@@ -858,17 +858,17 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
             {structured.hasUiHtml && (
               authHtmlLoading && authHtmlDoc === null ? (
                 <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
-                  Loading the panel…
+                  Loading the page…
                 </div>
               ) : authHtmlDoc !== null ? (
                 <PageFrame
-                  title={`${panelTitle} (sandboxed plugin view)`}
+                  title={panelTitle}
                   panelId={qualifiedPanelId}
                   html={authHtmlDoc}
                   onLeft={() => {
                     shownHtml.current = null;
                     setAuthHtmlDoc(null);
-                    setAuthHtmlError('Blocked unexpected plugin view iframe navigation.');
+                    setAuthHtmlError('The page tried to go to another address, so it is closed. Plugins can only show pages of their own here.');
                   }}
                   style={{
                     width: '100%',

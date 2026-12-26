@@ -4,13 +4,13 @@
  */
 import { writeSync } from 'node:fs';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { bytesMoved, Progress, STUCK_AFTER_MS } from '@goodvibes/sandbox/progress';
+import { bytesMoved, Progress, STUCK_AFTER_MS, waitsForDisk } from '@goodvibes/sandbox/progress';
 
 const progress = new Progress(STUCK_AFTER_MS);
 
 setInterval(() => {
   const { user, system } = process.cpuUsage();
-  if (!progress.isStuck((user + system) / 1_000, bytesMoved(process.pid))) return;
+  if (!progress.isStuck((user + system) / 1_000, bytesMoved(process.pid), () => waitsForDisk(process.pid))) return;
   try {
     writeSync(2, `[goodvibes-daemon] The start of GoodVibes ${GOODVIBES_VERSION} hangs: it has not got on for ${STUCK_AFTER_MS / 60_000} minutes. It is ended.\n`);
   } finally {

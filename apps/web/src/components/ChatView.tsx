@@ -18,6 +18,7 @@ import {
   accountTrouble,
   approvalChoices,
   approvalDetailLabel,
+  approvalKind,
   approvedText,
   backgroundWorkLine,
   chooseProgramModel,
@@ -90,8 +91,9 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, putInBox, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
+import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -116,6 +118,7 @@ import {
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
+import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
@@ -169,6 +172,8 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
   incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
 };
 
+const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
   message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
@@ -186,8 +191,10 @@ export async function retryFailedTurn(params: {
   readonly messages: readonly MessageRecord[];
   readonly shouldContinue?: (() => boolean) | undefined;
   readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
+  /** The message is out of the conversation by then, and isn't in it again. Without an error, another computer was gone to. */
+  readonly onRefused?: ((message: MessageRecord, err: unknown) => void) | undefined;
 }): Promise<boolean> {
-  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind } = params;
+  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind, onRefused } = params;
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === 'user') {
@@ -204,17 +211,28 @@ export async function retryFailedTurn(params: {
     sessionId,
     ...(beforeUser !== undefined ? { upToMessageId: beforeUser.id } : { clearAll: true }),
   }, { idempotencyKey: newIdempotencyKey() });
-  const postRewindGuard = shouldContinueAfterRewind ?? shouldContinue;
-  if (postRewindGuard && !postRewindGuard()) return false;
-  await client.loadSessionDetail(sessionId);
-  if (postRewindGuard && !postRewindGuard()) return false;
-  await client.call('turn.send', {
-    sessionId,
-    content: targetUser.content,
-    ...(targetUser.attachments && targetUser.attachments.length > 0
-      ? { attachments: targetUser.attachments }
-      : {}),
-  }, { idempotencyKey: newIdempotencyKey() });
+  const mayGoOn = (): boolean => {
+    const guard = shouldContinueAfterRewind ?? shouldContinue;
+    if (!guard || guard()) return true;
+    onRefused?.(targetUser, undefined);
+    return false;
+  };
+  try {
+    if (!mayGoOn()) return false;
+    await client.loadSessionDetail(sessionId);
+    if (!mayGoOn()) return false;
+    await client.call('turn.send', {
+      sessionId,
+      content: targetUser.content,
+      ...(targetUser.attachments && targetUser.attachments.length > 0
+        ? { attachments: targetUser.attachments }
+        : {}),
+    }, { idempotencyKey: newIdempotencyKey() });
+  } catch (err) {
+    if (!onRefused) throw err;
+    onRefused(targetUser, err);
+    return false;
+  }
   return true;
 }
 
@@ -357,7 +375,7 @@ export function ChatView(props: {
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
   const draft = useDraft(activeSessionId, hostId, client, stateProp ? stateProp.serviceId : storeServiceId);
-  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
+  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments, edited, setEdited, endEdited } = draft;
   const isSending = draft.sending.length > 0;
   useEffect(() => {
     if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
@@ -365,11 +383,13 @@ export function ChatView(props: {
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [editingQueueText, setEditingQueueText] = useState('');
-  const [sentWhileEditingDraft, setSentWhileEditingDraft] = useState<string | null>(null);
-  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
-  const [editingMsgText, setEditingMsgText] = useState('');
+  const editedRef = useRef(edited);
+  editedRef.current = edited;
+  /** The queued message whose Edit was pressed. Its field takes the focus then, and not when it is there again later. */
+  const pressedEditRef = useRef<string | undefined>(undefined);
+  /** A queued message that went out while it was being changed. */
+  const sentWhileEdited = isLoading ? undefined : Object.entries(edited)
+    .find(([id, one]) => one.isQueued && one.text.trim() !== '' && !queued.some((item) => item.id === id));
   const [confirmRewind, setConfirmRewind] = useState<{
     readonly msg: MessageRecord;
     readonly sessionId: string;
@@ -449,7 +469,6 @@ export function ChatView(props: {
   const activeSessionIdRef = useRef<string | undefined>(activeSession?.id);
   activeSessionIdRef.current = activeSession?.id;
   const prevSessionIdRef = useRef<string | undefined>(activeSession?.id);
-  const editingQueueSessionIdRef = useRef<string | undefined>(undefined);
   const hostGenRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -463,12 +482,6 @@ export function ChatView(props: {
     branchActionInFlightRef.current = false;
     setBranchActionBusy(false);
     inFlightApprovalIdsRef.current.clear();
-    editingQueueSessionIdRef.current = undefined;
-    setEditingQueueId(null);
-    setEditingQueueText('');
-    setSentWhileEditingDraft(null);
-    setEditingMsgId(null);
-    setEditingMsgText('');
     setConfirmRewind(null);
     setSearchQuery('');
     setSearchCursor(0);
@@ -483,8 +496,8 @@ export function ChatView(props: {
     };
   }, []);
 
-  // Reset per-session editing/search/draft/rewind state whenever active session changes so drafts,
-  // edit buffers, or rewind confirmations from Session A can never leak into Session B.
+  // Reset per-session search/rewind state whenever active session changes so a search or a
+  // rewind confirmation from Session A can never leak into Session B.
   useEffect(() => {
     const currentSessionId = activeSession?.id;
     if (prevSessionIdRef.current !== currentSessionId) {
@@ -492,12 +505,6 @@ export function ChatView(props: {
       branchActionGenRef.current += 1;
       branchActionInFlightRef.current = false;
       setBranchActionBusy(false);
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      setEditingQueueText('');
-      setSentWhileEditingDraft(null);
-      setEditingMsgId(null);
-      setEditingMsgText('');
       setConfirmRewind(null);
       setSearchQuery('');
       setSearchCursor(0);
@@ -663,26 +670,6 @@ export function ChatView(props: {
       return next;
     });
   }, [activeSessionId, activeTrailingStatusKey, failureSessionKeys, sessions, sessionListAuthoritative]);
-
-  // Reconcile queued-message edit if the edited item is dequeued and sent mid-edit
-  // (strictly within the SAME session — never treat a session switch as a sent queue item)
-  useEffect(() => {
-    if (!editingQueueId) return;
-    if (editingQueueSessionIdRef.current !== activeSessionId) {
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      setEditingQueueText('');
-      return;
-    }
-    if (!queued.some((item) => item.id === editingQueueId)) {
-      const preserved = editingQueueText.trim();
-      editingQueueSessionIdRef.current = undefined;
-      setEditingQueueId(null);
-      if (preserved) {
-        setSentWhileEditingDraft(preserved);
-      }
-    }
-  }, [activeSessionId, editingQueueId, editingQueueText, queued]);
 
   // Full ancestor/descendant lineage for the active session (multi-level forks + cousins)
   const branchSiblings = useMemo(
@@ -1120,12 +1107,12 @@ export function ChatView(props: {
         const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
         const isAnswered = reason === undefined || isPasskeyMissing(reason) || (reason instanceof GoodVibesRpcError && reason.code !== undefined);
         if (isAnswered) forgetUnanswered(sid);
-        if (reason === undefined ? unmountedRef.current : isPasskeyMissing(reason)) failure = 'Your confirmation with the passkey is still needed. Send the message again.';
+        if (reason === undefined ? unmountedRef.current : isPasskeyMissing(reason)) failure = PASSKEY_WANTED;
         else if (reason !== undefined) throw reason;
         return sid;
       }
       done = 'message';
-      if (isSteer && isHere()) onNotify('Steered active turn', 'info');
+      if (isSteer && isHere()) onNotify('Sent into the running reply', 'info');
     } catch (err) {
       failure = errMsg(err);
     } finally {
@@ -1224,20 +1211,40 @@ export function ChatView(props: {
     }
   };
 
+  /** A message that was to go out again and was refused stands in the box of its chat, where the reason is told too. */
+  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
+    // Once this page was left, the reason is inside
+    const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
+      text: content,
+      files: attachments,
+      failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
+      sentAt,
+    });
+  };
+
   const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    if (!reqClient || !reqSessionId || !newText.trim() || branchActionInFlightRef.current) return;
+    const editedId = list[msgIndex]?.id;
+    if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
+    // A reply that is asked for again sends the message as it was
+    const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
+    if (change?.isBusy) return;
     const reqHostGen = hostGenRef.current;
     const reqBranchGen = ++branchActionGenRef.current;
+    const sentAt = performance.now();
+    /** Sent there, or in its message box. */
+    let isInBranch = false;
+    let isSent = false;
+    if (change) setEdited(editedId, { ...change, isBusy: true });
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const editedId = list[msgIndex]?.id;
       const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
       if (!known) return;
-      const edited = known.find((m) => m.id === editedId);
-      const attachments = edited && (await withItsFiles(reqClient, edited)).attachments;
+      const original = known.find((m) => m.id === editedId);
+      const attachments = original && (await withItsFiles(reqClient, original)).attachments;
       const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
       const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
@@ -1258,23 +1265,29 @@ export function ChatView(props: {
           ...(activeSession?.model ? { model: activeSession.model } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
       }
+      // Another chat that was opened meanwhile stays open. The message goes out in its own.
       if (
-        unmountedRef.current
-        || activeClientRef.current !== reqClient
-        || hostGenRef.current !== reqHostGen
-        || activeSessionIdRef.current !== reqSessionId
+        !unmountedRef.current
+        && activeClientRef.current === reqClient
+        && hostGenRef.current === reqHostGen
+        && activeSessionIdRef.current === reqSessionId
       ) {
-        return;
+        onSelectSession(targetBranch.id, { freshlyCreated: true });
       }
-      setEditingMsgId(null);
-      onSelectSession(targetBranch.id, { freshlyCreated: true });
-      await callWithStepUp('turn.send', {
-        sessionId: targetBranch.id,
-        content: newText.trim(),
-        ...(attachments?.length ? { attachments } : {}),
-      }, { idempotencyKey: newIdempotencyKey() });
-      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-      onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
+      try {
+        await callWithStepUp('turn.send', {
+          sessionId: targetBranch.id,
+          content: newText.trim(),
+          ...(attachments?.length ? { attachments } : {}),
+        }, { idempotencyKey: newIdempotencyKey() });
+        isSent = true;
+      } catch (err) {
+        putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
+      }
+      isInBranch = true;
+      if (change) endEdited(editedId);
+      if (!isSent || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
         !unmountedRef.current
@@ -1285,6 +1298,7 @@ export function ChatView(props: {
         notifyRpcErr(err);
       }
     } finally {
+      if (change && !isInBranch && !hasSignedOutSince(sentAt)) setEdited(editedId, change);
       if (branchActionGenRef.current === reqBranchGen) {
         branchActionInFlightRef.current = false;
         if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
@@ -1313,6 +1327,7 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || retryingTurnRef.current) return;
     const reqHostGen = hostGenRef.current;
     const reqRetryGen = ++retryGenRef.current;
+    const sentAt = performance.now();
     retryingTurnRef.current = true;
     setRetryingTurn(true);
     const isSameHost = (): boolean =>
@@ -1334,11 +1349,12 @@ export function ChatView(props: {
         messages: known.map((m) => (whole && m === prompt ? whole : m)),
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
+        onRefused: (message, err) => putBack(reqSessionId, message, sentAt, err),
       });
       if (retried && isStillActiveSession()) {
-        onNotify('Retrying turn…', 'info');
+        onNotify('Trying it again…', 'info');
       } else if (retried && !unmountedRef.current && isSameHost()) {
-        onNotify('Retrying turn in previous session…', 'info');
+        onNotify('Trying it again in the other chat…', 'info');
       }
     } catch (err) {
       if (!unmountedRef.current && isSameHost()) {
@@ -1363,7 +1379,7 @@ export function ChatView(props: {
         redactForExport: true,
       });
       const blob = new Blob([res.content], { type: format === 'json' ? 'application/json' : 'text/markdown' });
-      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, `Exported ${format.toUpperCase()} transcript`);
+      await saveFile(`goodvibes-${activeSessionId}.${format === 'json' ? 'json' : 'md'}`, blob, onNotify, 'The chat is saved as a file');
     } catch (err) {
       notifyRpcErr(err);
     }
@@ -1384,7 +1400,7 @@ export function ChatView(props: {
     if (!sid || !client) return;
     try {
       const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
-      onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
+      onNotify(modelId ? `${modelId} answers from now on` : `${programName} takes the model it chooses itself`, 'success');
       if (notice) onNotify(notice);
     } catch (err) { notifyRpcErr(err); }
   };
@@ -1450,7 +1466,7 @@ export function ChatView(props: {
 
   const shortModelLabel = useMemo(() => {
     const raw = acpSelection(activeSession?.model).model?.trim();
-    if (!raw) return activeDriverId === 'native' ? 'Select model' : 'Default model';
+    if (!raw) return activeDriverId === 'native' ? 'Choose a model' : 'Its own model';
     const slashIdx = raw.lastIndexOf('/');
     return slashIdx >= 0 ? raw.slice(slashIdx + 1) : raw;
   }, [activeDriverId, activeSession?.model]);
@@ -1466,12 +1482,12 @@ export function ChatView(props: {
     setExpandedTools((prev) => ({ ...prev, [callId]: !prev[callId] }));
   }, []);
   const handleStartEditMsg = useCallback((messageId: string, content: string) => {
-    setEditingMsgId(messageId);
-    setEditingMsgText(content);
-  }, []);
-  const handleCancelEditMsg = useCallback(() => {
-    setEditingMsgId(null);
-  }, []);
+    // With what it was changed to while it was still in the queue
+    setEdited(messageId, { text: editedRef.current[messageId]?.text ?? content, isQueued: false });
+  }, [setEdited]);
+  const handleChangeEditingText = useCallback((messageId: string, text: string) => {
+    setEdited(messageId, { text, isQueued: false });
+  }, [setEdited]);
   const handleRequestRewindMsg = useCallback((msg: MessageRecord) => {
     const sid = activeSessionIdRef.current;
     if (sid) setConfirmRewind({ msg, sessionId: sid });
@@ -1517,7 +1533,7 @@ export function ChatView(props: {
             <div className="gv-row">
               <GitBranch size={13} />
               <select
-                aria-label="Switch conversation branch"
+                aria-label="Branch of this chat"
                 className="gv-select"
                 value={activeSessionId ?? ''}
                 onChange={(e) => onSelectSession(e.target.value)}
@@ -1541,9 +1557,9 @@ export function ChatView(props: {
               <input
                 autoFocus
                 className="gv-input"
-                aria-label="Search in conversation"
+                aria-label="Search in this chat"
                 style={{ flex: 1, maxWidth: 280 }}
-                placeholder="Search in conversation..."
+                placeholder="Search in this chat"
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
                 onKeyDown={(e) => {
@@ -1559,7 +1575,7 @@ export function ChatView(props: {
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}
-              <button type="button" className="gv-icon-btn" aria-label="Close conversation search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
+              <button type="button" className="gv-icon-btn" aria-label="Close the search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
                 <X size={13} />
               </button>
             </div>
@@ -1720,7 +1736,7 @@ export function ChatView(props: {
                   ? failedTrailingDisplay.displayContent
                   : m.content;
                 const thinkingText = thinkingByMessage[m.id] ?? m.thinking;
-                const isEditing = editingMsgId === m.id;
+                const change = edited[m.id]?.isQueued === false ? edited[m.id] : undefined;
                 const turnInjection =
                   m.role === 'assistant' && m.deliveryState === 'sent'
                     ? matchTurnInjectionForMessage(m, activeTurnInjections)
@@ -1737,12 +1753,11 @@ export function ChatView(props: {
                     isThinkingExpanded={Boolean(expandedThinking[m.id])}
                     expandedTools={expandedTools}
                     isSearchHit={searchMatchSet.has(m.id)}
-                    isEditing={isEditing}
-                    editingText={isEditing ? editingMsgText : ''}
+                    editingText={change?.text}
                     isTurnActive={isTurnActive}
                     ownTurn={ownTurns.byMessage.get(m.id)}
                     isGoingOn={ownTurns.goingOn.has(m.id)}
-                    branchActionBusy={branchActionBusy}
+                    branchActionBusy={branchActionBusy || change?.isBusy === true}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
                     notes={notes}
@@ -1752,9 +1767,9 @@ export function ChatView(props: {
                     onToggleThinking={handleToggleThinking}
                     onToggleTool={handleToggleTool}
                     onStartEdit={handleStartEditMsg}
-                    onChangeEditingText={setEditingMsgText}
+                    onChangeEditingText={handleChangeEditingText}
                     onSaveEdit={handleSaveEditStable}
-                    onCancelEdit={handleCancelEditMsg}
+                    onCancelEdit={endEdited}
                     onRegenerate={handleRegenerateStable}
                     onForkAt={handleForkAtStable}
                     onRequestRewind={handleRequestRewindMsg}
@@ -1818,22 +1833,23 @@ export function ChatView(props: {
         </div>
       )}
 
-      {sentWhileEditingDraft && (
+      {sentWhileEdited && (
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <span>That queued message was sent while you were editing it. Your edited draft was preserved.</span>
+            <span>This message was sent while you were changing it. Your changes are still here.</span>
             <div className="gv-row">
               <button
                 type="button"
                 className="gv-btn gv-btn-accent"
                 onClick={() => {
-                  setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${sentWhileEditingDraft}` : sentWhileEditingDraft));
-                  setSentWhileEditingDraft(null);
+                  const [id, { text }] = sentWhileEdited;
+                  setComposer((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+                  endEdited(id);
                 }}
               >
-                Move to composer
+                Write a New Message With Them
               </button>
-              <button type="button" className="gv-btn" onClick={() => setSentWhileEditingDraft(null)}>
+              <button type="button" className="gv-btn" onClick={() => endEdited(sentWhileEdited[0])}>
                 Dismiss
               </button>
             </div>
@@ -1861,11 +1877,11 @@ export function ChatView(props: {
                 role="alert"
               >
                 <div className="gv-approval-head">
-                  <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({app.riskClass})</strong>
+                  <strong>{app.askedBy ? `${app.askedBy} asks` : 'Approval Required'} ({approvalKind(app)})</strong>
                   <span className="gv-row" style={{ gap: 6 }}>
                     {isOtherSession && (
                       <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
-                        Session: {appSession?.title ?? app.sessionId.slice(0, 10)}
+                        Chat: {appSession?.title ?? app.sessionId}
                       </button>
                     )}
                     <span className="gv-pill">{app.toolName}</span>
@@ -1878,25 +1894,7 @@ export function ChatView(props: {
                 {app.detail && <pre className="gv-code">{app.detail}</pre>}
                 {app.folder && <div className="gv-muted" style={{ fontSize: 12 }}>Folder: {app.folder}</div>}
                 {app.reason && <div className="gv-muted" style={{ fontSize: 12 }}>Reason: {app.reason}</div>}
-                {app.networkIsolated && (
-                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    <strong>Network isolated by default</strong>
-                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                    )}
-                    <div>
-                      <code>Approve Once (With Network)</code> applies only to this run and is never remembered.
-                    </div>
-                  </div>
-                )}
-                {!app.networkIsolated && app.networkIsolationUnavailable && (
-                  <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>
-                    <strong>External agent / unconfined host — GoodVibes cannot isolate network for this command</strong>
-                    {app.detectedDestinations && app.detectedDestinations.length > 0 && (
-                      <span> · Destinations: {app.detectedDestinations.join(', ')}</span>
-                    )}
-                  </div>
-                )}
+                <ApprovalNetwork approval={app} />
                 {app.covers && (
                   <div className="gv-muted" style={{ fontSize: 12, marginTop: 4 }}>Longer answers cover: {app.covers}</div>
                 )}
@@ -1934,7 +1932,7 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'session')}
                     >
-                      {isHotkeyTarget ? 'Approve Session (a)' : 'Approve Session'}
+                      {isHotkeyTarget ? 'Approve for This Chat (a)' : 'Approve for This Chat'}
                     </button>
                   )}
                   {choices.includes('workspace') && (
@@ -1943,14 +1941,14 @@ export function ChatView(props: {
                       className="gv-btn"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'workspace')}
                     >
-                      {isHotkeyTarget ? 'Approve Workspace (w)' : 'Approve Workspace'}
+                      {isHotkeyTarget ? 'Approve for This Project (w)' : 'Approve for This Project'}
                     </button>
                   )}
                   {choices.includes('always') && (
                     <button
                       type="button"
                       className="gv-btn"
-                      title="Don't ask for this again, in any session"
+                      title="Don't ask for this again, in any chat"
                       onClick={() => void resolveApprovalWithStepUp(app.id, app.sessionId, true, 'always')}
                     >
                       Approve Always
@@ -1972,44 +1970,48 @@ export function ChatView(props: {
       )}
 
       {queued.length > 0 && (
-        <section className="gv-queued-tray" aria-label="Queued follow-up messages">
+        <section className="gv-queued-tray" aria-label="Messages waiting to be sent">
           <div className="gv-row-between">
-            <strong>Queued Follow-Ups ({queued.length}) — will run in order</strong>
-            <span className="gv-muted" style={{ fontSize: 12 }}>Edit, delete, or press Ctrl+Enter to steer now</span>
+            <strong>Waiting to Be Sent ({queued.length}), in this order</strong>
+            <span className="gv-muted" style={{ fontSize: 12 }}>Ctrl+Enter sends a message into the running reply instead</span>
           </div>
           {queued.map((item, idx) => {
+            const changed = edited[item.id]?.text;
             const saveQueuedEdit = async (): Promise<void> => {
-              if (!client || !activeSessionId || !editingQueueText.trim()) return;
+              if (!client || !activeSessionId || !changed?.trim()) return;
               try {
                 await callWithStepUp('queue.edit', {
                   sessionId: activeSessionId,
                   itemId: item.id,
-                  content: editingQueueText.trim(),
+                  content: changed.trim(),
                 });
-                setEditingQueueId(null);
+                endEdited(item.id, changed);
               } catch (err) {
                 notifyRpcErr(err);
               }
             };
             return (
               <div key={item.id} className="gv-queued-item">
-                {editingQueueId === item.id ? (
+                {changed !== undefined ? (
                   <div className="gv-row" style={{ flex: 1 }}>
-                    <input
-                      autoFocus
+                    <textarea
+                      autoFocus={pressedEditRef.current === item.id}
+                      data-kept
                       className="gv-input"
                       style={{ flex: 1 }}
-                      value={editingQueueText}
-                      onChange={(e) => setEditingQueueText(e.target.value)}
+                      aria-label={`Queued message ${idx + 1}`}
+                      rows={Math.min(changed.split('\n').length, 6)}
+                      value={changed}
+                      onChange={(e) => setEdited(item.id, { text: e.target.value, isQueued: true })}
                       onKeyDown={(e) => {
                         if (isInputMethodKey(e)) return;
-                        if (e.key === 'Enter') {
+                        if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
                           void saveQueuedEdit();
                         } else if (e.key === 'Escape') {
                           e.preventDefault();
                           e.stopPropagation();
-                          setEditingQueueId(null);
+                          endEdited(item.id);
                         }
                       }}
                     />
@@ -2020,7 +2022,7 @@ export function ChatView(props: {
                     >
                       Save
                     </button>
-                    <button type="button" className="gv-btn" onClick={() => setEditingQueueId(null)}>Cancel</button>
+                    <button type="button" className="gv-btn" onClick={() => endEdited(item.id)}>Cancel</button>
                   </div>
                 ) : (
                   <>
@@ -2030,9 +2032,8 @@ export function ChatView(props: {
                         type="button"
                         className="gv-btn"
                         onClick={() => {
-                          editingQueueSessionIdRef.current = activeSessionId;
-                          setEditingQueueId(item.id);
-                          setEditingQueueText(item.content);
+                          pressedEditRef.current = item.id;
+                          setEdited(item.id, { text: item.content, isQueued: true });
                         }}
                       >
                         Edit
@@ -2116,7 +2117,7 @@ export function ChatView(props: {
           )}
 
           {mentionFiles.length > 0 && slashMatches.length === 0 && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Workspace files">
+            <div className="gv-slash-popup" role="listbox" aria-label="Files of the project">
               {mentionFiles.map((filePath, i) => (
                 <button
                   key={filePath}
@@ -2166,7 +2167,7 @@ export function ChatView(props: {
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
             placeholder={
               isTurnActive
-                ? 'Type a follow-up (Enter queues, Ctrl+Enter steers)...'
+                ? 'Enter sends it after this reply, Ctrl+Enter into it'
                 : isNewChat
                   ? 'Ask GoodVibes anything'
                   : offeredText ?? 'Reply to GoodVibes'
@@ -2276,8 +2277,8 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title="Capture & annotate desktop screenshot"
-                  aria-label="Capture screenshot"
+                  title="Take a picture of your screen, draw on it and attach it"
+                  aria-label="Take a picture of your screen"
                   disabled={capturingScreenshot}
                   onClick={() => {
                     if (capturingScreenshot) return;
@@ -2288,7 +2289,7 @@ export function ChatView(props: {
                         if (shot) {
                           setPendingScreenshot(shot);
                         } else {
-                          onNotify('Screenshot capture returned no image', 'info');
+                          onNotify('No picture was taken', 'info');
                         }
                       })
                       .catch((err) => {
@@ -2331,15 +2332,15 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn"
-                  title="Search in conversation (Ctrl+F)"
-                  aria-label="Search in conversation"
+                  title="Search in this chat (Ctrl+F)"
+                  aria-label="Search in this chat"
                   onClick={() => setSearchOpen((v) => !v)}
                 >
                   <Search size={14} />
                 </button>
               )}
               {lastUsage && (
-                <span className="gv-pill" title={`Latest turn token & cost usage${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
+                <span className="gv-pill" title={`Tokens and cost of the last reply${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
                   {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
@@ -2392,7 +2393,7 @@ export function ChatView(props: {
                           acpAgentId: nextAgentId || null,
                         });
                         onNotify(
-                          nextAgentId ? `ACP agent set to ${nextAgentId}` : 'ACP agent reset to default command',
+                          nextAgentId ? `${acpAgents.find((a) => a.id === nextAgentId)?.displayName ?? nextAgentId} answers from now on` : 'The ACP agent of your settings answers from now on',
                           'success',
                         );
                       } catch (err) {
@@ -2401,7 +2402,7 @@ export function ChatView(props: {
                     })();
                   }}
                 >
-                  <option value="">Default ACP</option>
+                  <option value="">From the Settings</option>
                   {selectedAcpAgentId && !acpAgents.some((a) => a.id === selectedAcpAgentId) && (
                     <option value={selectedAcpAgentId}>{selectedAcpAgentId}</option>
                   )}
@@ -2416,7 +2417,7 @@ export function ChatView(props: {
                 type="button"
                 className="gv-composer-model-btn"
                 title={activeDriverId === 'native'
-                  ? `Model: ${activeSession?.model || 'Select model'} · Reasoning: ${reasoningEffort}`
+                  ? `Model: ${activeSession?.model || 'none chosen'} · Reasoning: ${reasoningEffort}`
                   : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >
@@ -2451,19 +2452,19 @@ export function ChatView(props: {
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
                       disabled={!composer.trim() && attachments.length === 0}
-                      title="Interrupt active turn and steer immediately (Ctrl+Enter)"
+                      title="Send it into the running reply (Ctrl+Enter)"
                       onClick={() => void handleSend(true)}
                     >
-                      <Zap size={13} /> Steer
+                      <Zap size={13} /> Send Now
                     </button>
-                    <StopButton isStopping={isBeingStopped} title="Stop active turn (Esc)" onStop={stopSession} />
+                    <StopButton isStopping={isBeingStopped} title="Stop the reply (Esc)" onStop={stopSession} />
                   </>
                 )}
                 <button
                   type="button"
                   className="gv-send-circle"
-                  aria-label={isTurnActive ? 'Queue message' : 'Send message'}
-                  title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
+                  aria-label={isTurnActive ? 'Send after this reply' : 'Send message'}
+                  title={isTurnActive ? 'Send it after this reply (Enter)' : 'Send message (Enter)'}
                   disabled={!composer.trim() && attachments.length === 0}
                   onClick={() => void handleSend(false)}
                 >
@@ -2561,7 +2562,7 @@ export function ChatView(props: {
                 try {
                   await callWithStepUp('session.update', { sessionId: sid, model });
                   await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
-                  onNotify(`Model set to ${model}`, 'success');
+                  onNotify(`${model} answers from now on`, 'success');
                 } catch (err) { notifyRpcErr(err); }
               })();
             }}
@@ -2610,7 +2611,7 @@ export function ChatView(props: {
                 },
               ]);
               setPendingScreenshot(null);
-              onNotify(`Attached ${name} to chat`, 'success');
+              onNotify(`Attached ${name}`, 'success');
             }}
           />
         </Suspense>

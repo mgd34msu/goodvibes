@@ -3,6 +3,7 @@ import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import {
   PUBLIC_AGENTS_URL,
+  RefusedError,
   type ModuleContext,
   type PermissionMode,
   type PublicAgent,
@@ -673,7 +674,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           rawInput: { uri: trimmedUri },
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
           signal,
@@ -701,7 +702,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           mode: effectiveMode,
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
         });
         if (decision.action !== 'allow') {
           throw new Error(`This page may not load that: ${decision.reason}`);
@@ -788,11 +789,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(sessionId);
       const wsRoot = wsCtx?.primaryCwd ?? daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
       const riskClass: RiskClass = tool.riskClass;
-      const approvalNeeded = `Explicit user approval (approved: true) is required for ${riskClass === 'read' ? '' : 'non-read '}MCP App tool "${p.toolName}" (riskClass="${riskClass}")`;
+      const approvalNeeded = (): Error => new RefusedError('APPROVAL_NEEDED', `"${p.toolName}" runs only once you allow it.`);
       // Off and Low always ask. From Medium on the level decides first, in the session the app is open in.
       const mode = p.sessionId ? daemon.engine.permissionModeOf(p.sessionId) : 'ask';
       if (p.approved !== true && (mode === 'ask' || mode === 'plan') && (riskClass !== 'read' || p.approved === false)) {
-        throw new Error(approvalNeeded);
+        throw approvalNeeded();
       }
 
       const argsObj = p.args ?? {};
@@ -836,7 +837,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
             goodvibesHomes: [daemon.dataDir],
-            sandboxed: daemon.hasOsContainment(),
+            sandboxed: await daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
             signal,
@@ -844,7 +845,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         } finally {
           unsubApproval?.();
         }
-        if (gate.needsApproval) throw new Error(approvalNeeded);
+        if (gate.needsApproval) throw approvalNeeded();
         if (!gate.allowed) {
           throw new Error(`"${p.toolName}" may not run: ${gate.reason}`);
         }
@@ -871,12 +872,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           rawInput: argsObj,
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
         });
         if (decision.action === 'deny') {
           throw new Error(`"${p.toolName}" may not run: ${decision.reason}`);
         }
-        if (decision.action === 'ask' && p.approved !== true) throw new Error(approvalNeeded);
+        if (decision.action === 'ask' && p.approved !== true) throw approvalNeeded();
         isolateNetwork = decision.isolateNetwork === true;
       }
 

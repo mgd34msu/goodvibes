@@ -29,6 +29,7 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   spawnContainedProcess,
   stopChildGracefully,
+  untilSandboxIsKnown,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -399,6 +400,7 @@ export type HookCommandRunnerFn = (
 ) => Promise<HookCommandRunResult>;
 
 const runHookCommandWithStdin: HookCommandRunnerFn = async (command, stdinPayload, options) => {
+  await untilSandboxIsKnown();
   if (options.signal?.aborted) {
     return {
       exitCode: -1,

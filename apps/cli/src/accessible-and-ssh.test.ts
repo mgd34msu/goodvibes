@@ -1,9 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
+import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
 import {
   CURSOR_MARKER,
   exitCodeForStopReason,
@@ -22,6 +23,7 @@ import {
   validatePtyOpenOptions,
   type IntakeBinding,
 } from './cli.ts';
+import { installSshToolOverrides } from './ssh-remote.ts';
 
 function createEchoStubDriver(): AgentDriver {
   return {
@@ -442,16 +444,19 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
         await expect(client.invokeTool('read', { path: '.GoodVibes/secrets.enc' })).rejects.toThrow();
         await expect(client.invokeTool('read', { path: '.goodvibes/worktrees/wt1/.goodvibes/secrets.enc' })).rejects.toThrow();
         await expect(client.invokeTool('read', { path: 'sneaky-link/secrets.enc' })).rejects.toThrow();
-        await expect(client.invokeTool('write', { path: 'sneaky-link/pwn.txt', content: 'x' })).rejects.toThrow();
+        await expect(client.invokeTool('write', { path: 'sneaky-link/pwn.txt', content: 'x', change: '1' })).rejects.toThrow('symlink');
+        expect(existsSync(join(dir, '.goodvibes', 'pwn.txt'))).toBe(false);
 
         // Real `edit`, `find`, and `pty_open`/`pty_write`/`pty_read`/`pty_resize`/`pty_close` work cleanly
-        const editRes = (await client.invokeTool('edit', {
-          path: 'hello.txt',
-          oldString: 'remote-ok',
-          newString: 'remote-edited',
-        })) as { ok: boolean; replacements: number };
-        expect(editRes.ok).toBe(true);
-        expect(editRes.replacements).toBe(1);
+        const registry = new ToolRegistry();
+        registry.registerAll(createBuiltinCoreTools());
+        installSshToolOverrides(registry, client);
+        const edited = await registry.get('edit')!.execute(
+          { path: 'hello.txt', target: 'remote-ok', replacement: 'remote-edited' },
+          { sessionId: 's-ssh', workspaceRoot: dir, signal: new AbortController().signal },
+        );
+        expect(edited.output).toBe('Updated hello.txt (1 replacement)');
+        expect(readFileSync(join(dir, 'hello.txt'), 'utf8')).toBe('remote-edited\n');
 
         const findRes = (await client.invokeTool('find', { path: '.', pattern: '*.txt' })) as { files: string[] };
         expect(findRes.files).toContain('hello.txt');

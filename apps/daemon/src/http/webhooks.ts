@@ -1,5 +1,5 @@
 import type { ModuleHttpRequest } from '@goodvibes/contracts';
-import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent, runOfCheckRun, runOfCommitStatus, runOfWorkflow } from '@goodvibes/forge-github';
+import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent, runOfCheckRun, runOfCommitStatus, runOfWorkflow, verifyGitHubWebhookSignature } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
@@ -186,17 +186,20 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       if (live.daemonStopped || sink.isClosed()) {
         return withCors(new Response('Service Unavailable', { status: 503 }));
       }
-      let event;
-      try {
-        event = parseGitHubWebhookEvent(req.headers, rawText, { secret: webhookSecret });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const isSigErr = /signature/i.test(msg);
+      if (!verifyGitHubWebhookSignature(rawText, req.headers.get('x-hub-signature-256'), webhookSecret)) {
         return withCors(
           Response.json(
-            { ok: false, code: isSigErr ? 'INVALID_SIGNATURE' : 'INVALID_WEBHOOK', message: msg },
-            { status: isSigErr ? 401 : 400 },
+            { ok: false, code: 'INVALID_SIGNATURE', message: 'Invalid GitHub webhook HMAC-SHA256 signature' },
+            { status: 401 },
           ),
+        );
+      }
+      let event;
+      try {
+        event = parseGitHubWebhookEvent(req.headers, rawText);
+      } catch (err) {
+        return withCors(
+          Response.json({ ok: false, code: 'INVALID_WEBHOOK', message: err instanceof Error ? err.message : String(err) }, { status: 400 }),
         );
       }
       if (!githubWebhookDeduplicator.record(event.deliveryId)) {

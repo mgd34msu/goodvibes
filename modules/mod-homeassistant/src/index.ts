@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, StoppedError } from '@goodvibes/contracts';
+import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -17,6 +17,9 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { addressToSave, SAVED_ADDRESS, savedAddress } from './saved-address.ts';
+
+export { SAVED_ADDRESS, savedAddress } from './saved-address.ts';
 
 export interface HomeAssistantEntityState {
   readonly entity_id: string;
@@ -35,8 +38,7 @@ export interface HomeAssistantTaintLedgerPort {
 export interface HomeAssistantSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
-  set(key: string, value: string): void;
-  delete(key: string): boolean;
+  setAll(changes: SecretChanges): void;
 }
 
 export interface HomeAssistantClientOptions {
@@ -555,21 +557,21 @@ export class HomeAssistantClient {
     if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
       throw new Error('Enter the token itself, not where it is kept.');
     }
-    this.baseUrl = validUrl;
-    if (this.options?.secretStore) {
-      this.options.secretStore.set('HOME_ASSISTANT_TOKEN', validToken);
-      this.token = undefined;
-    } else {
-      this.token = validToken;
-    }
+    const secrets = this.options?.secretStore;
     const db = this.ensureConfigTable();
-    if (db) {
-      db.query(
+    const at = Date.now();
+    const save = (): void => {
+      db?.query(
         `INSERT INTO mod_homeassistant_config (id, base_url, updated_at)
          VALUES (1, ?, ?)
          ON CONFLICT(id) DO UPDATE SET base_url = excluded.base_url, updated_at = excluded.updated_at`,
-      ).run(validUrl, Date.now());
-    }
+      ).run(validUrl, at);
+      secrets?.setAll({ HOME_ASSISTANT_TOKEN: validToken, [SAVED_ADDRESS]: addressToSave(validUrl, at) });
+    };
+    if (db) db.transaction(save)();
+    else save();
+    this.baseUrl = secrets ? undefined : validUrl;
+    this.token = secrets ? undefined : validToken;
   }
 
   private async resolveExternalRefAsync(raw: string | undefined, kind: 'token' | 'url'): Promise<string | undefined> {
@@ -631,17 +633,6 @@ export class HomeAssistantClient {
   }
 
   private async getConfigAsync(): Promise<{ baseUrl: string; token: string }> {
-    let persistedUrl: string | undefined;
-    if (!this.baseUrl) {
-      const db = this.ensureConfigTable();
-      if (db) {
-        const row = db.query<{ base_url: string }, []>(
-          'SELECT base_url FROM mod_homeassistant_config WHERE id = 1',
-        ).get();
-        const trimmed = row?.base_url?.trim();
-        if (trimmed) persistedUrl = trimmed;
-      }
-    }
     const urlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
     const tokenKeys = [
       'HOME_ASSISTANT_TOKEN',
@@ -654,7 +645,7 @@ export class HomeAssistantClient {
 
     const configuredToken = this.token !== undefined ? await this.resolveExternalRefAsync(this.token, 'token') : undefined;
     const vaultToken = configuredToken ? undefined : await this.lookupFirstVaultAsync(tokenKeys, 'token');
-    const pinnedUrl = this.baseUrl ?? persistedUrl;
+    const pinnedUrl = this.baseUrl ?? savedAddress(this.options?.db, this.options?.secretStore?.get(SAVED_ADDRESS));
     let rawUrl: string | undefined;
     let rawToken: string | undefined;
     if (pinnedUrl) {

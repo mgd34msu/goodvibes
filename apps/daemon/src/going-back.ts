@@ -15,7 +15,7 @@ const messageOf = (err: unknown): string => (err instanceof Error ? err.message 
  * has to end. Nothing in the data folder may be open.
  */
 export async function goBack(dataDir: string, bootRollback: BootRollbackCoordinator, checkout: CheckoutUpdate | undefined): Promise<string | undefined> {
-  const otherVersion = bootRollback.finishCutOffInstallation();
+  const otherVersion = await bootRollback.untilInstalled() ?? bootRollback.finishCutOffInstallation();
   if (otherVersion !== undefined) return otherVersion;
   // Where it can't be done, the service still has to start.
   try {

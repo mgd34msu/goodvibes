@@ -367,6 +367,7 @@ class MiniDocument extends MiniNode {
   createElementNS(ns: string, tag: string): MiniElement { return new MiniElement(tag, this, ns); }
   createTextNode(data: string): MiniText { return new MiniText(data, this); }
   createComment(data: string): MiniComment { return new MiniComment(data, this); }
+  querySelectorAll(selector: string): MiniElement[] { return this.documentElement.querySelectorAll(selector); }
   getElementById(id: string): MiniElement | null {
     const walk = (n: MiniNode): MiniElement | null => {
       for (const c of n.childNodes) {
@@ -527,12 +528,12 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
       });
 
       // Click Restore on the checkpoint whose repoPath (/workspace/attached-repo) !== activeCwd (/workspace/primary-repo/packages/web)
-      const restoreBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.trim() === 'Restore');
+      const restoreBtn = rootEl.querySelectorAll('button').find((b) => b.textContent.trim() === 'Go Back to It');
       expect(restoreBtn).toBeDefined();
       await act(async () => { restoreBtn!.click(); });
 
       // Confirm in portal dialog -> MUST invoke session.restoreCheckpoint (not silently return!)
-      const confirmBtn = bodyEl.querySelectorAll('button').find((b) => b.textContent.trim() === 'Restore Checkpoint');
+      const confirmBtn = bodyEl.querySelectorAll('button').find((b) => b.textContent.trim() === 'Go Back');
       expect(confirmBtn).toBeDefined();
       await act(async () => {
         confirmBtn!.click();
@@ -545,7 +546,7 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
         sessionId: 'sess_sub_1',
         checkpointId: 'cp_attached_1',
       });
-      expect(notifications.some((m) => m.includes('Restored checkpoint 12345678'))).toBe(true);
+      expect(notifications.some((m) => m.includes('The files are as they were at “Attached Repo Snapshot”'))).toBe(true);
     } finally {
       await act(async () => { root.unmount(); });
     }

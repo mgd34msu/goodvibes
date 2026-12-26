@@ -23,8 +23,10 @@ import {
   endInstallation,
   exchangeWithPrevious,
   finishInstallation,
+  installingNow,
   isRealFolder,
   isSameAgain,
+  isUnfinished,
   keepAside,
   normalizeVersion,
   readPreviousVersionSidecar,
@@ -38,6 +40,8 @@ export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersi
 
 /** Default post-boot uptime window (ms) required before a newly started daemon clears its failed-start record. */
 export const DEFAULT_BOOT_STABILITY_WINDOW_MS = 30_000;
+
+const INSTALLER_LOOK_MS = 100;
 
 export interface ParsedSemver {
   readonly major: number;
@@ -92,6 +96,22 @@ export interface BootReceipt {
   readonly kind: 'rollback' | 'update' | 'update-error' | 'update-recovered';
   readonly message: string;
   readonly failed?: FailedVersion | undefined;
+  /** Whether it is still to be shown to the user. Those of 4.4.0 and earlier say nothing about it. */
+  readonly isUntold?: boolean | undefined;
+}
+
+const MAX_KEPT_RECEIPTS = 20;
+
+function withReceipt(receipts: readonly BootReceipt[], receipt: BootReceipt): readonly BootReceipt[] {
+  return [...receipts.slice(1 - MAX_KEPT_RECEIPTS), { ...receipt, isUntold: true }];
+}
+
+export const A_LATER_VERSION = 'a later version';
+
+/** The version that has left a database which `current` cannot read, as far as it is written down. */
+export function laterVersionIn({ version: lastTried, versionBefore, lastStartedVersion, rejectedVersion }: LifecycleMarker, current: string): string {
+  return [lastTried, versionBefore, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, current) > 0)
+    ?? A_LATER_VERSION;
 }
 
 /** A version that was not to be installed or did not run. */
@@ -523,6 +543,23 @@ export class BootRollbackCoordinator {
   }
 
   /**
+   * Waits while the installer puts a version in place, which would otherwise look like one that was cut off. Says so when
+   * it is another version that is in place then, and this start has to end.
+   */
+  async untilInstalled(): Promise<string | undefined> {
+    const [program] = this.targets;
+    if (!program) return undefined;
+    const folder = dirname(resolveCanonicalTargetPath(program.path));
+    const installing = installingNow(folder);
+    if (!installing) return undefined;
+    console.warn(`[goodvibes-daemon] The installer is putting GoodVibes ${installing.to} in place. The start goes on when it is done.`);
+    while (installingNow(folder)) await Bun.sleep(INSTALLER_LOOK_MS);
+    // It may have been cut off in the meantime.
+    if (isUnfinished(folder, installing.work) || this.isThisVersion(installing.to)) return undefined;
+    return `GoodVibes ${installing.to} is installed now and comes with the next start.`;
+  }
+
+  /**
    * Finishes an update that a power cut has stopped while its programs came into their places. To be called before
    * anything else of them is used. Says so when it is another version that is in place then, and this start has to end.
    */
@@ -764,7 +801,7 @@ export class BootRollbackCoordinator {
       ...(rejectedVersion !== undefined ? { rejectedVersion } : {}),
       ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
       undoNext,
-      receipts: [...prev.receipts.slice(-19), receipt],
+      receipts: withReceipt(prev.receipts, receipt),
     });
     return undoNext;
   }
@@ -834,7 +871,7 @@ export class BootRollbackCoordinator {
             ...(autoRollbackAt !== undefined ? { autoRollbackAt } : {}),
             ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
             // Without the one that says that it is done.
-            receipts: [...prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at).slice(-19), receipt],
+            receipts: withReceipt(prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at), receipt),
           });
         } catch {
           // Best-effort marker update; still allow boot to proceed cleanly
@@ -976,9 +1013,26 @@ export class BootRollbackCoordinator {
 
   /** The version that has left a database which this one cannot read, as far as it is written down. */
   laterVersion(): string {
-    const { version: lastTried, versionBefore, lastStartedVersion, rejectedVersion } = this.readMarker();
-    return [lastTried, versionBefore, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, this.currentVersion) > 0)
-      ?? 'a later version';
+    return laterVersionIn(this.readMarker(), this.currentVersion);
+  }
+
+  /**
+   * Puts the databases back as they were before the update to this version, with what was done since, for a person who
+   * wants an older version again. Nothing may have them open. Gives back nothing when there is no copy of them any more.
+   */
+  putDataBack(): { readonly to: string; readonly databases: readonly PutBack[] } | undefined {
+    const meta = this.mainBackup?.meta();
+    if (meta?.toVersion !== normalizeVersion(this.currentVersion)) return undefined;
+    const { fromVersion: to } = meta;
+    const databases = this.allBackups().flatMap((backup) => {
+      const { toVersion, createdAt } = backup.meta() ?? {};
+      return toVersion === meta.toVersion && createdAt !== undefined ? [backup.putBack(this.currentVersion, createdAt)] : [];
+    });
+    const { undoNext: _noMore, versionBefore: _thatOne, startUnderway: _none, ...marker } = this.readMarker();
+    this.writeMarker({ ...marker, version: to, lastStartedVersion: to, failedStartTimestamps: [] });
+    // Until then this can be done once more, should it be cut off.
+    for (const backup of this.allBackups()) if (backup.meta()?.toVersion === meta.toVersion) backup.drop();
+    return { to, databases };
   }
 
   /** How often the version that is in place since `at` has failed to start, once that is too often. */
@@ -1017,10 +1071,15 @@ export class BootRollbackCoordinator {
 
   appendReceipt(receipt: BootReceipt): void {
     const prev = this.readMarker();
-    this.writeMarker({
-      ...prev,
-      receipts: [...prev.receipts.slice(-19), receipt],
-    });
+    this.writeMarker({ ...prev, receipts: withReceipt(prev.receipts, receipt) });
+  }
+
+  /** Writes down whether the newest receipt is still to be shown. With it, those before it are done, too. */
+  noteNewestReceipt(isUntold: boolean): void {
+    const { receipts, ...marker } = this.readMarker();
+    const newest = receipts.at(-1);
+    if (!newest || newest.isUntold === isUntold) return;
+    this.writeMarker({ ...marker, receipts: [...receipts.slice(0, -1), { ...newest, isUntold }] });
   }
 
   getRejectedVersion(): string | null {

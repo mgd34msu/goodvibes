@@ -270,10 +270,12 @@ def open_outputs(name):
     for other in left:
       at = os.path.join(folder, other)
       try:
+        if other.startswith(("change-", "unfinished-")):
+          clear_up(at)
         # Of a session that was cut off
-        if other != name and os.lstat(at).st_mtime < time.time() - 30 * 86400:
+        elif other != name and os.lstat(at).st_mtime < time.time() - 30 * 86400:
           shutil.rmtree(at, ignore_errors=True)
-      except OSError:
+      except (OSError, ValueError, IndexError):
         pass
     return
 
@@ -503,6 +505,9 @@ def end_all_commands():
     except OSError:
       pass
 `;
+
+/** The connection was lost before the answer came. */
+export class LostLineError extends Error {}
 
 /** A command on the other machine that was stopped, or whose connection was lost. */
 export class RemoteCommandError extends Error {

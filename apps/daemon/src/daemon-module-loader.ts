@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -79,6 +78,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -292,17 +292,8 @@ export function createContractWorktreeTools(deps: {
         if (safeWorktreePath === safeProjectPath) {
           return { valid: false, reason: 'Worktree path cannot be the main repository root' };
         }
-        let expectedCommonGitDir: string | undefined;
-        try {
-          const dotGit = join(safeProjectPath, '.git');
-          const dotGitSt = lstatSync(dotGit);
-          if (!dotGitSt.isSymbolicLink() && dotGitSt.isDirectory()) {
-            expectedCommonGitDir = dotGit;
-          }
-        } catch {
-          // Fall back to `listWorktrees(safeProjectPath)` verification below when projectPath is a subdirectory/linked worktree
-        }
-        if (!isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
+        // Whether it is one of this project is seen in the list below.
+        if (!isMarkedProductWorktree(safeWorktreePath)) {
           return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
         }
         const worktrees = await listWorktrees(safeProjectPath, {
@@ -552,6 +543,7 @@ export function populateOptInCatalog(deps: {
     resolveCallerSessionId: () => requestPrincipalStorage.getStore()?.sessionId,
     getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     githubForge: github,
+    findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -560,6 +552,7 @@ export function populateOptInCatalog(deps: {
     secretPort: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      setAll: (changes) => { secrets.setAll(changes); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },
@@ -1274,6 +1267,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
     },
     isSandboxOff: daemonCtx.isSandboxOff,
+    forgeAddresses: () => forgeAddresses(secrets),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

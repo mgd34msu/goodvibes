@@ -1115,7 +1115,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Filter skills');
+      expect(gridText(ctrl!)).toContain('Search skills');
       pressAnew(ctrl!, '\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
@@ -1125,8 +1125,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
 
       ctrl!.feedInput('/memory\r');
       // The list is read page by page
-      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Filter memories'); i += 1) await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Filter memories');
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Search memories'); i += 1) await flushMicrotasks();
+      expect(gridText(ctrl!)).toContain('Search memories');
       expect(gridText(ctrl!)).toContain('Repo Rule');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
@@ -1253,6 +1253,9 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
     const gitDir = mkdtempSync(join(tmpdir(), 'gv-vim-git-'));
     try {
       mkdirSync(join(gitDir, '.git'), { recursive: true });
+      writeFileSync(join(gitDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      // An empty one is no repository
+      mkdirSync(join(nonGitDir, '.git'));
       const commands = createBuiltinSlashCommands();
       const slashMap = buildSlashCommandMap(commands);
 
@@ -1315,7 +1318,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.commit']);
       expect(gitCalls[1]!.params['paths']).toEqual(['.']);
       expect(gitCalls[2]!.params['message']).toBe('Update apps files');
-      expect(wqOut.join('')).toContain('Commit complete: abc1234 Update apps files');
+      expect(wqOut.join('')).toContain('Committed abc1234 Update apps files');
       expect(gitExited).toBe(true);
 
       // 4. Git commit failure: reports error and does NOT exit!
@@ -1337,7 +1340,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         } as unknown as GoodVibesClient,
       });
       expect(failedExited).toBe(false);
-      expect(failOut.join('')).toContain('[wq] Commit failed: pre-commit hook failed');
+      expect(failOut.join('')).toContain('Not committed: pre-commit hook failed');
 
       // 5. Full-screen TUI routes `:q` -> `/quit` and `:wq` -> `:wq` cleanly without rendering chat bubbles
       const executedLines: string[] = [];

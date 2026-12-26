@@ -720,8 +720,8 @@ describe('#6 (Cycle 8): Approval card ordering and single hotkey target labeling
     expect(html.indexOf('Active high-risk shell command')).toBeLessThan(html.indexOf('Background benign read'));
     // Exactly ONE card carries the (y)/(a)/(w)/(n) hotkey hints
     expect(html.match(/Approve Once \(y\)/g)?.length).toBe(1);
-    expect(html.match(/Approve Session \(a\)/g)?.length).toBe(1);
-    expect(html.match(/Approve Workspace \(w\)/g)?.length).toBe(1);
+    expect(html.match(/Approve for This Chat \(a\)/g)?.length).toBe(1);
+    expect(html.match(/Approve for This Project \(w\)/g)?.length).toBe(1);
     expect(html.match(/Deny \(n\)/g)?.length).toBe(1);
     // The other two cards render plain labels without misleading hotkey hints
     expect(html.match(/>Approve Once</g)?.length).toBe(2);

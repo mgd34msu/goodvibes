@@ -1,7 +1,7 @@
 /**
- * An empty file which a program and all it starts keep open. That says whose they are when they don't have their variables
- * any more, and on macOS, where the system hides those of its own programs, such as `sh` and `sleep`. Some programs close
- * it for what they start.
+ * An empty file which a program and all it starts keep open. That says whose they are on macOS, where the system hides the
+ * variables of its own programs, such as `sh` and `sleep`, and on Linux where a program can't be given a number (see
+ * "lock-limit.ts"). Some programs close it for what they start.
  */
 import { closeSync, constants, openSync, readlinkSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -21,18 +21,10 @@ function create(id: string): number | undefined {
   }
 }
 
-/** For a program that opens it itself, as 3. */
-export function makeOpenFile(id: string): string | undefined {
+/** Starts a program, which gets the descriptors `start` is called with beside its others. */
+export function startWithOpenFile<T>(id: string, start: (descriptors: readonly number[]) => T): T {
   const file = create(id);
-  if (file === undefined) return undefined;
-  closeSync(file);
-  return openFileOf(id);
-}
-
-/** Starts a program, which gets the descriptors `start` is called with beside the usual three. */
-export function startWithOpenFile<T>(id: string | undefined, start: (descriptors: readonly number[]) => T): T {
-  const file = id === undefined ? undefined : create(id);
-  if (id === undefined || file === undefined) return start([]);
+  if (file === undefined) return start([]);
   try {
     // Linux tells its name even then.
     if (process.platform === 'linux') rmSync(openFileOf(id), { force: true });
@@ -56,7 +48,7 @@ export function openFileIn(pid: number, ids: readonly string[]): string | undefi
   }
 }
 
-/** After the last look at who has it open. */
+/** After the last look at who has it open. On Linux it was gone at once. */
 export async function forgetOpenFile(id: string): Promise<void> {
-  await rm(openFileOf(id), { force: true }).catch(() => {});
+  if (process.platform !== 'linux') await rm(openFileOf(id), { force: true }).catch(() => {});
 }

@@ -58,7 +58,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         readonly nav: 'Work' | 'Places' | 'Library' | 'Personal' | 'Chat';
         readonly heading?: string;
       }> = [
-        { nav: 'Work', heading: 'Work & Autonomy' },
+        { nav: 'Work', heading: 'Work' },
         { nav: 'Places', heading: 'Places, Automation & Infrastructure' },
         { nav: 'Library', heading: 'Library' },
         { nav: 'Personal', heading: 'Personal' },
@@ -164,7 +164,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await expect(inspector).toBeVisible();
 
       await inspector.getByRole('button', { name: 'Terminal', exact: true }).click();
-      await inspector.getByRole('button', { name: /New Tab/i }).click();
+      await inspector.getByRole('button', { name: 'New Terminal' }).click();
 
       const xtermHost = inspector.locator('.gv-xterm-host[data-terminal-surface="true"]');
       await expect(xtermHost).toBeVisible({ timeout: 15_000 });
@@ -178,9 +178,9 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await page.keyboard.press('Control+b');
       expect(await page.locator('aside.gv-sidebar').isVisible()).toBe(sidebarVisibleBefore);
 
-      // Press Ctrl+K inside xterm — Command Palette MUST NOT open
+      // Press Ctrl+K inside xterm — Search and actions MUST NOT open
       await page.keyboard.press('Control+k');
-      await expect(page.getByRole('dialog', { name: 'Command Palette' })).toHaveCount(0);
+      await expect(page.getByRole('dialog', { name: 'Search and actions' })).toHaveCount(0);
 
       // The tab about the open chat loads without console errors
       await inspector.getByRole('button', { name: 'Chat', exact: true }).click();
@@ -191,7 +191,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
       await expect(inspector).toHaveCount(0);
       await page.locator('.gv-chat-root').click();
       await page.keyboard.press('Control+k');
-      const paletteDialog = page.getByRole('dialog', { name: 'Command Palette' });
+      const paletteDialog = page.getByRole('dialog', { name: 'Search and actions' });
       await expect(paletteDialog).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(paletteDialog).toHaveCount(0);

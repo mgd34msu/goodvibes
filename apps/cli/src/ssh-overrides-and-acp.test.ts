@@ -310,7 +310,7 @@ describe('ssh overrides and acp', () => {
 
       const fifoEditRes = await editTool.execute(editTool.inputSchema.parse({ path: 'hang.fifo', target: 'a', replacement: 'b' }), ctx);
       expect(fifoEditRes.ok).toBe(false);
-      expect(fifoEditRes.error).toMatch(/non-regular/i);
+      expect(fifoEditRes.error).toMatch(/not a regular file/i);
 
       // Grep across root dir containing hang.fifo must skip FIFO without hanging!
       const grepWithFifo = await grepTool.execute(grepTool.inputSchema.parse({ query: 'line2' }), ctx);
@@ -894,7 +894,7 @@ describe('ssh overrides and acp', () => {
     await ctrl!.openWorkspaceModal('changes');
     ctrl!.feedInput('c'); // enter comment draft mode
     ctrl!.feedInput('\x1b[200~fix\nedge case\x1b[201~');
-    expect(getModalText()).toContain('Comment draft: fix edge case');
+    expect(getModalText()).toContain('Comment: fix edge case');
     ctrl!.feedInput('\x1b'); // cancel comment draft
     ctrl!.feedInput('g'); // enter commit draft mode
     ctrl!.feedInput('\x1b[200~feat: clean\npaste\x1b[201~');

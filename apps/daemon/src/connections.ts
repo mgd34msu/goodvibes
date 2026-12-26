@@ -12,12 +12,14 @@ import {
   type ConnectionKey,
   type ConnectionList,
   type ConnectionTest,
+  type SecretChanges,
 } from '@goodvibes/contracts';
 import {
   askConnection,
   checkConnection,
   connectionKeyName,
   connectionKeyPart,
+  connectionsAsNow,
   keyProblem,
   nameStoredKey,
   readConnectionFile,
@@ -115,10 +117,10 @@ export class Connections {
   }
 
   remove(id: string): void {
-    const { path, native, onChanged } = this.options;
+    const { path, native, secrets, onChanged } = this.options;
     const { spec } = this.entry(id);
     // While the store is locked nothing goes, so that no key stays behind.
-    if (spec) this.deleteKeys(id);
+    if (spec) secrets.setAll(this.withoutKeys(id));
     if (!removeConnection(path, id)) throw new Error(GONE);
     this.forget(id);
     if (spec) native.connectionChanged(id);
@@ -193,19 +195,28 @@ export class Connections {
     const { address } = change;
     const key = typedKey?.trim();
     const isElsewhere = before?.spec !== undefined && !this.isAtItsServer(before, address);
+    const putFileBack = connectionsAsNow(path);
+    let putKeysBack: (() => void) | undefined;
     // A key that the file names belongs to the address too.
     const id = writeConnection(path, { ...change, withoutKey: typedKey === null || isElsewhere }, isTaken);
     try {
-      // What is left of a connection that was taken out of the file by hand goes when its id is given again.
-      if (typedKey === null || !before) this.deleteKeys(id);
-      const stays = !key && before?.spec && !isElsewhere && !secrets.has(connectionKeyName(id, address))
+      const stays = typedKey !== null && !key && before?.spec && !isElsewhere && !secrets.has(connectionKeyName(id, address))
         ? secrets.get(connectionKeyName(id, before.address))
         : undefined;
-      const value = key || stays;
-      if (value) secrets.set(`provider.connection.${connectionKeyPart(id, address)}`, value, 'daemon-needed');
+      putKeysBack = secrets.setAll({
+        // What is left of a connection that was taken out of the file by hand goes when its id is given again.
+        ...(typedKey === null || !before ? this.withoutKeys(id) : {}),
+        [`provider.connection.${connectionKeyPart(id, address)}`]: key || stays || (typedKey === null || !before ? null : undefined),
+      });
       nameStoredKey(path, id, (keyName) => secrets.has(keyName));
     } catch (error) {
-      if (!before) removeConnection(path, id);
+      for (const putBack of [putKeysBack, putFileBack]) {
+        try {
+          putBack?.();
+        } catch {
+          // What went wrong first is what the person has to know.
+        }
+      }
       throw error;
     }
     return id;
@@ -241,10 +252,10 @@ export class Connections {
     return isAtServerOf(address, own) || isAtServerOf(address, this.movedTo.get(id));
   }
 
-  private deleteKeys(id: string): void {
-    const { secrets } = this.options;
+  /** What takes the keys of a connection out of the store. */
+  private withoutKeys(id: string): SecretChanges {
     const names = connectionKeyName(id);
-    for (const { key } of secrets.list()) if (key.startsWith(names)) secrets.delete(key);
+    return Object.fromEntries(this.options.secrets.list().flatMap(({ key }) => (key.startsWith(names) ? [[key, null]] : [])));
   }
 
   private entry(id: string): ConnectionEntry {

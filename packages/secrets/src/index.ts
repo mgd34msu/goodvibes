@@ -15,8 +15,9 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { z } from 'zod';
-import { defineModule, type DeletedKey, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type DeletedKey, type GoodVibesModule, type SecretChanges, unrefTimer } from '@goodvibes/contracts';
 import {
   classifyCredentialScope,
   isBlockedInternalSecretRefKey,
@@ -35,6 +36,7 @@ import {
   type AsyncOsKeychainBackend,
   type KeychainCommandRunner,
   type OsKeychainBackend,
+  type OsKeychainErrorCode,
 } from './os-keychain.ts';
 
 export {
@@ -71,6 +73,7 @@ export {
   type MemoryKeychainOptions,
   type OsKeychainBackend,
   type OsKeychainErrorCode,
+  type PatientLook,
 } from './os-keychain.ts';
 
 export interface SecretMetadataRecord {
@@ -137,6 +140,15 @@ export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecrets
   readonly leaveKeyInPlace?: boolean | undefined;
   /** For the service: when it cannot reach the OS keychain, the next one to open the vault that can puts the key back into `secrets.key`. */
   readonly needsKeyAtEveryStart?: boolean | undefined;
+  /** For the service, which may start while nobody is there: waits for a keychain that is locked or out of reach. */
+  readonly wait?: KeychainWait | undefined;
+}
+
+export interface KeychainWait {
+  /** Ends the wait. */
+  readonly signal: AbortSignal;
+  /** Gets a sentence that says for what it waits, and another one when that changes. */
+  onWaiting(why: string): void;
 }
 
 interface InternalPreloadedKeychainState {
@@ -148,6 +160,20 @@ export class SecretStoreUnreadableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'SecretStoreUnreadableError';
+  }
+}
+
+type OutOfReach = Exclude<OsKeychainErrorCode, 'corrupt' | 'error'>;
+
+const whyOutOfReach = (err: unknown): OutOfReach | undefined => (
+  err instanceof OsKeychainError && err.code !== 'corrupt' && err.code !== 'error' ? err.code : undefined
+);
+
+/** The key lies in a keychain that is locked, does not answer or can't be reached from here. GoodVibes can't do anything about that. */
+export class KeyOutOfReachError extends SecretStoreUnreadableError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KeyOutOfReachError';
   }
 }
 
@@ -182,6 +208,9 @@ interface StoredSecretEntry {
   readonly scope: CredentialScopeClass;
   readonly updatedAt: number;
 }
+
+/** Under their names. `undefined` stands for one that isn't there. */
+type StoredSecretEntries = ReadonlyMap<string, StoredSecretEntry | undefined>;
 
 type PersistedSecretEntry = StoredSecretEntry | EncryptedSecretEntryV2;
 
@@ -764,6 +793,28 @@ function usualSessionBusEnv(
 const KEY_OUT_OF_REACH_HELP = 'Start GoodVibes once from a terminal on your desktop: '
   + 'it then puts the key back into secrets.key, where a service without the keychain can read it.';
 
+const WAITS_FOR: Readonly<Record<OutOfReach | 'answer', string>> = {
+  // Nobody can tell from outside whether it only takes long or shows a window.
+  answer: 'GoodVibes waits for your keychain, which holds the key to your stored passwords and API keys. If it asks for its password, enter it.',
+  locked: 'GoodVibes waits until you unlock your keychain, which holds the key to your stored passwords and API keys.',
+  dismissed: 'GoodVibes waits until your keychain is unlocked, which holds the key to your stored passwords and API keys. To be asked for its password again: goodvibes service restart',
+  silent: 'GoodVibes waits for your keychain, which does not answer. It holds the key to your stored passwords and API keys.',
+  unavailable: `GoodVibes waits for your keychain, which it can't reach from here. ${KEY_OUT_OF_REACH_HELP}`,
+};
+
+/** An unlocked keychain has answered by then. */
+const SAY_AFTER_MS = 1_000;
+const LOOK_AGAIN_MS = 5_000;
+
+/**
+ * For a program on the desktop while a service waits for a keychain that it can't reach: puts the key into `secrets.key`,
+ * where the service finds it. Does nothing while no service has asked for that.
+ */
+export async function bringKeyWithinReach(dataDir: string, keychainRunner: AsyncKeychainCommandRunner, signal: AbortSignal): Promise<void> {
+  if (!readKeyMetaFromPath(join(dataDir, 'secrets.key.meta'))?.keepInFile || statIdentity(join(dataDir, 'secrets.key')) !== null) return;
+  (await EncryptedSecretsStore.open(dataDir, { keychainRunner, wait: { signal, onWaiting: () => {} } })).dispose();
+}
+
 export function resolveKeyStorageMode(
   options?: Pick<EncryptedSecretsStoreOptions, 'keyStorage' | 'env'>,
 ): MasterKeyStorageMode {
@@ -996,18 +1047,82 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       try { keepKeyInFile(dataDir, null); } catch { return ''; }
       return `. ${KEY_OUT_OF_REACH_HELP}`;
     };
+    const keychainOnUsualBus = async (): Promise<AsyncOsKeychainBackend | null> => {
+      const busEnv = options?.asyncKeychain ? null : usualSessionBusEnv(options?.platform ?? process.platform, options?.env ?? process.env);
+      const onUsualBus = busEnv && createPlatformAsyncOsKeychainBackend({ dataDir, runner: effectiveRunner, platform: options?.platform, env: busEnv });
+      return onUsualBus && await onUsualBus.isAvailable() ? onUsualBus : null;
+    };
+    const keyThatFits = (key: Buffer | null, meta: MasterKeyMetaRecord): Buffer => {
+      if (!key) {
+        throw new SecretStoreUnreadableError(
+          `Missing master key in OS keychain (${meta.backend}) for existing vault`,
+        );
+      }
+      if (computeMasterKeyFingerprint(key) !== meta.fingerprint) {
+        zeroBuffer(key);
+        throw new SecretStoreUnreadableError(
+          `OS keychain (${meta.backend}) master key fingerprint mismatch`,
+        );
+      }
+      return key;
+    };
+
+    /** Opens the vault as soon as its key can be had, from the keychain or from `secrets.key`. */
+    const openOnceInReach = async (wait: KeychainWait, meta: MasterKeyMetaRecord): Promise<EncryptedSecretsStore> => {
+      let mayAsk = true;
+      let looksWithoutKeychain = 0;
+      let last: OutOfReach | undefined;
+      while (true) {
+        const isAsking = mayAsk && last !== 'silent' ? setTimeout(() => { wait.onWaiting(WAITS_FOR.answer); }, last ? LOOK_AGAIN_MS : SAY_AFTER_MS) : undefined;
+        try {
+          const keychain = available ? asyncKeychain : await keychainOnUsualBus();
+          if (!keychain) throw new OsKeychainError('unavailable', meta.backend, 'No session bus');
+          const key = keyThatFits(await keychain.getMasterKey({ mayAsk, signal: wait.signal }), meta);
+          try {
+            if (mode === 'keychain' || (available && !readKeyMetaFromPath(keyMetaPath)?.keepInFile)) {
+              return new EncryptedSecretsStore(dataDir, baseSyncOptions, { masterKey: key, backend: keychain.name });
+            }
+            keepKeyInFile(dataDir, key);
+            return openWithKeyFile();
+          } finally {
+            zeroBuffer(key);
+          }
+        } catch (err) {
+          wait.signal.throwIfAborted();
+          const why = whyOutOfReach(err);
+          if (why === undefined) {
+            throw err instanceof SecretStoreUnreadableError
+              ? err
+              : new SecretStoreUnreadableError(`Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}`);
+          }
+          // Whoever closes the window is not asked again and again.
+          if (why === 'dismissed') mayAsk = false;
+          last = why;
+          looksWithoutKeychain = why === 'unavailable' ? looksWithoutKeychain + 1 : 0;
+          // One that only just comes up, as after the login, needs no help.
+          if (looksWithoutKeychain === 2) askForKey();
+          if (looksWithoutKeychain !== 1) wait.onWaiting(WAITS_FOR[why]);
+        } finally {
+          clearTimeout(isAsking);
+        }
+        await pause(LOOK_AGAIN_MS, undefined, { signal: wait.signal });
+        if (statIdentity(keyPath) !== null) return openWithKeyFile();
+      }
+    };
+    if (options?.wait && existingMeta && !hasKeyFile && (available || mode === 'keychain' || statIdentity(storePath) !== null)) {
+      return openOnceInReach(options.wait, existingMeta);
+    }
+
     if (!available) {
       if (mode === 'keychain') {
-        throw new SecretStoreUnreadableError(
+        throw new KeyOutOfReachError(
           `OS keychain (${asyncKeychain.name}) is unavailable while keyStorage="keychain" is enforced`,
         );
       }
       if (existingMeta && statIdentity(storePath) !== null && !hasKeyFile) {
-        const busEnv = options?.asyncKeychain ? null : usualSessionBusEnv(options?.platform ?? process.platform, options?.env ?? process.env);
-        const onUsualBus = busEnv && createPlatformAsyncOsKeychainBackend({ dataDir, runner: effectiveRunner, platform: options?.platform, env: busEnv });
         let key: Buffer | null = null;
         try {
-          if (onUsualBus && await onUsualBus.isAvailable()) key = await onUsualBus.getMasterKey();
+          key = await (await keychainOnUsualBus())?.getMasterKey() ?? null;
           if (key && computeMasterKeyFingerprint(key) === existingMeta.fingerprint) {
             if (!options?.needsKeyAtEveryStart) return new EncryptedSecretsStore(dataDir, baseSyncOptions, { masterKey: key, backend: existingMeta.backend });
             keepKeyInFile(dataDir, key);
@@ -1018,7 +1133,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         } finally {
           zeroBuffer(key);
         }
-        throw new SecretStoreUnreadableError(
+        throw new KeyOutOfReachError(
           `Vault master key is stored in OS keychain (${existingMeta.backend}), which is currently unavailable${askForKey()}`,
         );
       }
@@ -1030,24 +1145,11 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       try {
         kcKey = await asyncKeychain.getMasterKey();
       } catch (err) {
-        throw new SecretStoreUnreadableError(
-          `Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}`
-          + (err instanceof OsKeychainError && err.code === 'unavailable' ? askForKey() : ''),
-        );
+        const why = whyOutOfReach(err);
+        const message = `Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}${why === 'unavailable' ? askForKey() : ''}`;
+        throw why ? new KeyOutOfReachError(message) : new SecretStoreUnreadableError(message);
       }
-      if (!kcKey) {
-        throw new SecretStoreUnreadableError(
-          `Missing master key in OS keychain (${meta.backend}) for existing vault`,
-        );
-      }
-      const fp = computeMasterKeyFingerprint(kcKey);
-      if (fp !== meta.fingerprint) {
-        zeroBuffer(kcKey);
-        throw new SecretStoreUnreadableError(
-          `OS keychain (${meta.backend}) master key fingerprint mismatch`,
-        );
-      }
-      return kcKey;
+      return keyThatFits(kcKey, meta);
     };
 
     let hydratedKey: Buffer | null = null;
@@ -1942,33 +2044,81 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * callers cannot downgrade a `daemon-needed` credential into a `surface-local` scope.
    */
   set(keyRaw: string, value: string, requestedScope?: CredentialScopeClass): SecretMetadataRecord {
-    const key = validateSecretKey(keyRaw);
     if (!value) throw new Error('Secret value cannot be empty');
+    return this.change([[keyRaw, value]], requestedScope).written[0]!;
+  }
+
+  /**
+   * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
+   * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
+   * back what stood there, for when something that belongs to them could not be saved.
+   */
+  setAll(changes: SecretChanges): () => void {
+    const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
+    if (given.length === 0) return () => {};
+    const { before } = this.change(given, 'daemon-needed');
+    return () => {
+      this.withWriteLock(() => {
+        this.syncFromDiskIfChanged(true);
+        this.putAll(before);
+      });
+    };
+  }
+
+  /** Writes these entries at once and returns what stood there before. */
+  private putAll(entries: StoredSecretEntries): StoredSecretEntries {
+    const before = new Map([...entries.keys()].map((name) => [name, Object.hasOwn(this.entries, name) ? this.entries[name] : undefined] as const));
+    if (entries.size === 0) return before;
+    const put = (all: StoredSecretEntries): void => {
+      for (const [name, entry] of all) {
+        if (entry) this.entries[name] = entry;
+        else delete this.entries[name];
+      }
+    };
+    put(entries);
+    try {
+      this.persist();
+    } catch (err) {
+      put(before);
+      throw err;
+    }
+    this.cacheGeneration += 1;
+    for (const entry of [...before.values(), ...entries.values()]) this.invalidateExternalRefCacheForValue(entry?.value);
+    return before;
+  }
+
+  private change(
+    changes: ReadonlyArray<readonly [key: string, value: string | null]>,
+    requestedScope?: CredentialScopeClass,
+  ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
+    const wanted = changes.map(([keyRaw, value]) => {
+      const key = validateSecretKey(keyRaw);
+      if (value === '') throw new Error('Secret value cannot be empty');
+      const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
+      return { key, value, scope };
+    });
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
-      const resolved = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      const effectiveScope: CredentialScopeClass = resolved.scope;
       const updatedAt = Date.now();
-      const hadPrevious = Object.prototype.hasOwnProperty.call(this.entries, key);
-      const previous = this.entries[key];
-      const from = this.formerNames.get(key);
-      const former = from === undefined ? undefined : this.entries[from];
-      this.entries[key] = { value, scope: effectiveScope, updatedAt };
-      if (from !== undefined && former) this.entries[from] = { ...former, value, updatedAt };
-      try {
-        this.persist();
-      } catch (err) {
-        if (hadPrevious && previous) this.entries[key] = previous;
-        else delete this.entries[key];
-        if (from !== undefined && former) this.entries[from] = former;
-        throw err;
+      const after = new Map<string, StoredSecretEntry | undefined>();
+      for (const { key, value, scope } of wanted) {
+        for (const name of [key, this.formerNames.get(key)]) {
+          if (name === undefined) continue;
+          const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
+          // What was stored under a former name goes along; nothing is added there.
+          if (!previous && (value === null || name !== key)) continue;
+          after.set(name, value === null ? undefined : { value, scope: name !== key && previous ? previous.scope : scope, updatedAt });
+        }
       }
-      this.cacheGeneration += 1;
-      this.invalidateExternalRefCacheForValue(previous?.value);
-      this.invalidateExternalRefCacheForValue(former?.value);
-      this.invalidateExternalRefCacheForValue(value);
-      this.endStandIn(key);
-      return { key, scope: effectiveScope, updatedAt };
+      const before = this.putAll(after);
+      const written: SecretMetadataRecord[] = [];
+      let hasRemoved = false;
+      for (const { key, value, scope } of wanted) {
+        const hasEnded = this.endStandIn(key);
+        if (value !== null) written.push({ key, scope, updatedAt });
+        else if (hasEnded || before.size > 0) hasRemoved = true;
+      }
+      return { written, hasRemoved, before };
     });
   }
 
@@ -2024,24 +2174,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   }
 
   delete(keyRaw: string): boolean {
-    const key = validateSecretKey(keyRaw);
-    return this.withWriteLock(() => {
-      this.syncFromDiskIfChanged(true);
-      const names = [key, this.formerNames.get(key)].filter((name): name is string => name !== undefined && Object.hasOwn(this.entries, name));
-      if (names.length === 0) return this.endStandIn(key);
-      const previous = names.map((name) => [name, this.entries[name]!] as const);
-      for (const name of names) delete this.entries[name];
-      try {
-        this.persist();
-      } catch (err) {
-        for (const [name, entry] of previous) this.entries[name] = entry;
-        throw err;
-      }
-      this.cacheGeneration += 1;
-      for (const [, entry] of previous) this.invalidateExternalRefCacheForValue(entry.value);
-      this.endStandIn(key);
-      return true;
-    });
+    return this.change([[keyRaw, null]]).hasRemoved;
   }
 
   /**

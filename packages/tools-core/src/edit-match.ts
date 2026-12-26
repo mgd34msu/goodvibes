@@ -123,9 +123,7 @@ export function resolveEditText(spec: Pick<EditSpec, 'find' | 'find_base64' | 'r
 
 function buildLineStarts(content: string): number[] {
   const starts = [0];
-  for (let i = 0; i < content.length; i += 1) {
-    if (content[i] === '\n') starts.push(i + 1);
-  }
+  for (let at = content.indexOf('\n'); at >= 0; at = content.indexOf('\n', at + 1)) starts.push(at + 1);
   return starts;
 }
 
@@ -211,33 +209,47 @@ function findExactSpans(content: string, find: string, caseSensitive: boolean): 
     return spans;
   }
 
-  const { lower: hay, lowerToOrigBoundary } = buildLowerCaseOffsetMap(content);
   const spans: EditMatchSpan[] = [];
-  let idx = 0;
-  while (idx <= hay.length - needle.length) {
-    const pos = hay.indexOf(needle, idx);
-    if (pos < 0) break;
-    const origStart = lowerToOrigBoundary[pos] ?? -1;
-    const origEnd = lowerToOrigBoundary[pos + needle.length] ?? -1;
-    if (origStart < 0 || origEnd < 0 || origEnd < origStart) {
+  for (let from = 0; from < content.length;) {
+    // A match that begins in this part of the text may end behind it.
+    const to = endOfPart(content, from);
+    const { lower: hay, lowerToOrigBoundary } = buildLowerCaseOffsetMap(from === 0 && to === content.length ? content : content.slice(from, to + needle.length + 16));
+    let next = to;
+    for (let pos = hay.indexOf(needle); pos >= 0;) {
+      const origStart = lowerToOrigBoundary[pos] ?? -1;
+      const origEnd = lowerToOrigBoundary[pos + needle.length] ?? -1;
+      if (from + origStart >= to) break;
       // Match starts or ends mid-way through a length-expanding code point (e.g. U+0130 -> i + U+0307).
-      idx = pos + 1;
-      continue;
+      const isWhole = origStart >= 0 && origEnd >= origStart;
+      if (isWhole) {
+        next = Math.max(to, from + origEnd);
+        spans.push({ start: from + origStart, end: from + origEnd, text: content.slice(from + origStart, from + origEnd) });
+      }
+      pos = hay.indexOf(needle, pos + (isWhole ? Math.max(1, needle.length) : 1));
     }
-    spans.push({ start: origStart, end: origEnd, text: content.slice(origStart, origEnd) });
-    idx = pos + Math.max(1, needle.length);
+    from = next;
   }
   return spans;
+}
+
+/** A long text is made lower case in parts of about this length, because that takes several times the memory of the text. */
+const PART_CHARS = 4 * 1024 * 1024;
+
+/** Where a part that begins at `from` ends: behind a line, if one ends in it, and not within a character. */
+function endOfPart(content: string, from: number): number {
+  const to = from + PART_CHARS;
+  if (to >= content.length) return content.length;
+  const lineEnd = content.lastIndexOf('\n', to - 1);
+  if (lineEnd >= from) return lineEnd + 1;
+  return (content.charCodeAt(to) & 0xfc00) === 0xdc00 ? to - 1 : to;
 }
 
 function detectDominantLineEnding(content: string): '\r\n' | '\n' {
   let crlfCount = 0;
   let lfCount = 0;
-  for (let i = 0; i < content.length; i += 1) {
-    if (content[i] === '\n') {
-      if (i > 0 && content[i - 1] === '\r') crlfCount += 1;
-      else lfCount += 1;
-    }
+  for (let at = content.indexOf('\n'); at >= 0; at = content.indexOf('\n', at + 1)) {
+    if (at > 0 && content.charCodeAt(at - 1) === 13) crlfCount += 1;
+    else lfCount += 1;
   }
   return crlfCount > 0 && crlfCount >= lfCount ? '\r\n' : '\n';
 }
@@ -252,16 +264,18 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
   const needleTokens = find.match(/\S+/g);
   if (!needleTokens || needleTokens.length === 0) return [];
   const normNeedle = caseSensitive ? needleTokens : needleTokens.map((t) => t.toLowerCase());
+  // Only as many words of the text as are looked for: all of them would take many times its memory.
   const hayTokens: Array<{ readonly tok: string; readonly start: number; readonly end: number }> = [];
-  const re = /\S+/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(content)) !== null) {
-    hayTokens.push({
-      tok: caseSensitive ? m[0] : m[0].toLowerCase(),
-      start: m.index,
-      end: m.index + m[0].length,
-    });
-  }
+  const words = content.matchAll(/\S+/g);
+  const hasEnoughWords = (): boolean => {
+    while (hayTokens.length < normNeedle.length) {
+      const { value: word } = words.next();
+      if (!word) return false;
+      const tok = word[0];
+      hayTokens.push({ tok: caseSensitive ? tok : tok.toLowerCase(), start: word.index, end: word.index + tok.length });
+    }
+    return true;
+  };
   // Preserve leading indentation and trailing line breaks when `find` includes them
   const leadingHorizMatch = /^[ \t]+/.exec(find);
   const leadingHorizLen = leadingHorizMatch ? leadingHorizMatch[0].length : 0;
@@ -270,19 +284,11 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
   const trailingHorizLen = trailingHorizMatch ? trailingHorizMatch[0].length : 0;
 
   const spans: EditMatchSpan[] = [];
-  let i = 0;
   let prevSpanEnd = 0;
-  while (i <= hayTokens.length - normNeedle.length) {
-    let ok = true;
-    for (let j = 0; j < normNeedle.length; j += 1) {
-      if (hayTokens[i + j]!.tok !== normNeedle[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) {
-      let start = hayTokens[i]!.start;
-      let end = hayTokens[i + normNeedle.length - 1]!.end;
+  while (hasEnoughWords()) {
+    if (hayTokens.every(({ tok }, i) => tok === normNeedle[i])) {
+      let start = hayTokens[0]!.start;
+      let end = hayTokens.at(-1)!.end;
       if (leadingHorizLen > 0) {
         let p = start;
         while (p > prevSpanEnd && (content[p - 1] === ' ' || content[p - 1] === '\t')) {
@@ -319,9 +325,9 @@ function findWhitespaceNormalizedSpans(content: string, find: string, caseSensit
       }
       spans.push({ start, end, text: content.slice(start, end) });
       prevSpanEnd = Math.max(prevSpanEnd, end);
-      i += normNeedle.length;
+      hayTokens.length = 0;
     } else {
-      i += 1;
+      hayTokens.shift();
     }
   }
   return spans;
@@ -1072,12 +1078,15 @@ function applySpansDescending(
       throw new Error(`Overlapping edit spans detected: [${lower.start}, ${lower.end}) overlaps [${higher.start}, ${higher.end}).`);
     }
   }
-  let out = content;
-  for (const s of sorted) {
-    const rep = s.replacement ?? defaultReplace;
-    out = `${out.slice(0, s.start)}${rep}${out.slice(s.end)}`;
+  // Put together once: a long text with many places would be copied again for each of them.
+  const parts: string[] = [];
+  let end = content.length;
+  for (const span of sorted) {
+    parts.push(content.slice(span.end, end), span.replacement ?? defaultReplace);
+    end = span.start;
   }
-  return out;
+  parts.push(content.slice(0, end));
+  return parts.reverse().join('');
 }
 
 function lineBigrams(line: string): Set<string> {
@@ -1103,41 +1112,6 @@ function diceSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number 
   return (2 * shared) / (a.size + b.size);
 }
 
-interface ContentLineRecord {
-  readonly text: string;
-  readonly startOffset: number;
-  readonly textEndOffset: number;
-  readonly fullEndOffset: number;
-}
-
-function splitContentLines(content: string): ContentLineRecord[] {
-  if (content.length === 0) return [];
-  const lines: ContentLineRecord[] = [];
-  let pos = 0;
-  while (pos < content.length) {
-    const nl = content.indexOf('\n', pos);
-    if (nl === -1) {
-      lines.push({
-        text: content.slice(pos),
-        startOffset: pos,
-        textEndOffset: content.length,
-        fullEndOffset: content.length,
-      });
-      break;
-    }
-    const hasCr = nl > pos && content[nl - 1] === '\r';
-    const textEndOffset = hasCr ? nl - 1 : nl;
-    const fullEndOffset = nl + 1;
-    lines.push({
-      text: content.slice(pos, textEndOffset),
-      startOffset: pos,
-      textEndOffset,
-      fullEndOffset,
-    });
-    pos = fullEndOffset;
-  }
-  return lines;
-}
 
 /**
  * Find the closest line windows using character-bigram Dice similarity across the first line
@@ -1147,40 +1121,44 @@ export function nearestWindows(content: string, find: string, count = 3): NearWi
   const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 3;
   if (safeCount === 0) return [];
 
-  const fileLines = splitContentLines(content);
+  const starts = buildLineStarts(content);
+  if (starts.at(-1) === content.length) starts.pop();
+  const lineEnd = (idx: number, isWithBreak = false): number => {
+    const end = starts[idx + 1] ?? content.length;
+    if (isWithBreak || content[end - 1] !== '\n') return end;
+    return content[end - 2] === '\r' && end - 2 >= starts[idx]! ? end - 2 : end - 1;
+  };
+  const gramsOf = (idx: number): Set<string> => lineBigrams(content.slice(starts[idx]!, lineEnd(idx)));
   const hasTrailingNewline = /\r?\n$/.test(find);
   const strippedFind = hasTrailingNewline
     ? find.slice(0, find.endsWith('\r\n') ? -2 : -1)
     : find;
   const findLines = strippedFind.replace(/\r\n/g, '\n').split('\n');
   const winLen = findLines.length;
-  if (winLen === 0 || fileLines.length < winLen) return [];
+  if (starts.length < winLen) return [];
 
-  const fileGrams = fileLines.map((l) => lineBigrams(l.text));
   const findGrams = findLines.map(lineBigrams);
   const firstFindGrams = findGrams[0]!;
 
+  // Of two that are as good, the first one in the file comes first. Only the best are kept, as a file can have many lines.
   const anchors: Array<{ readonly idx: number; readonly firstScore: number }> = [];
-  for (let i = 0; i <= fileLines.length - winLen; i += 1) {
-    const sc = diceSimilarity(fileGrams[i]!, firstFindGrams);
-    if (sc > 0) anchors.push({ idx: i, firstScore: sc });
+  for (let i = 0; i <= starts.length - winLen; i += 1) {
+    const firstScore = diceSimilarity(gramsOf(i), firstFindGrams);
+    if (firstScore === 0 || (anchors.length === NEAR_WINDOW_ANCHORS && firstScore <= anchors.at(-1)!.firstScore)) continue;
+    anchors.splice(anchors.findLastIndex((one) => one.firstScore >= firstScore) + 1, 0, { idx: i, firstScore });
+    if (anchors.length > NEAR_WINDOW_ANCHORS) anchors.pop();
   }
-  anchors.sort((a, b) => b.firstScore - a.firstScore);
-  const topAnchors = anchors.slice(0, NEAR_WINDOW_ANCHORS);
 
   const candidates: NearWindowCandidate[] = [];
-  for (const { idx } of topAnchors) {
+  for (const { idx } of anchors) {
     let sum = 0;
     for (let j = 0; j < winLen; j += 1) {
-      sum += diceSimilarity(fileGrams[idx + j]!, findGrams[j]!);
+      sum += diceSimilarity(gramsOf(idx + j), findGrams[j]!);
     }
     const score = sum / winLen;
     if (score < NEAR_WINDOW_SHOW_SCORE) continue;
-    const startLineRec = fileLines[idx]!;
-    const endLineIdx = idx + winLen - 1;
-    const endLineRec = fileLines[endLineIdx]!;
-    const startOffset = startLineRec.startOffset;
-    const endOffset = hasTrailingNewline ? endLineRec.fullEndOffset : endLineRec.textEndOffset;
+    const startOffset = starts[idx]!;
+    const endOffset = lineEnd(idx + winLen - 1, hasTrailingNewline);
     candidates.push({
       startLine: idx + 1,
       endLine: idx + winLen,
@@ -1338,6 +1316,26 @@ function findSymbolLines(content: string): Array<{ readonly name: string; readon
   return out;
 }
 
+/** A place that is only much like the one that was looked for, as the decision model is asked about it. */
+export interface EditSite {
+  readonly intent: string;
+  readonly candidate: string;
+  readonly file: string;
+  readonly lines: string;
+}
+
+/** Whether the decision model is sure that the edit means this place. */
+export async function isIntendedSite(port: JudgmentPort, { intent, candidate, file, lines }: EditSite, signal: AbortSignal | undefined): Promise<boolean> {
+  try {
+    const { readings } = await withBatteryAbortSignal(signal, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, (one) =>
+      editTargetBattery.run(port, { intent, candidate, file, lines }, { site: 'tools-core.edit-match.target', signal: one }));
+    return readings.intended_site.outcome === 'act' && readings.intended_site.verdict === 'yes';
+  } catch {
+    // Nothing is changed at a place that nobody has confirmed.
+    return false;
+  }
+}
+
 /**
  * Compute a single edit across `exact`, `fuzzy`, `regex`, `ast`, and `ast_pattern` modes,
  * including whitespace fallback, hint filtering (no-fallback when hints eliminate primary hits),
@@ -1349,8 +1347,12 @@ export async function computeSingleEdit(
   options?: {
     readonly judgmentPort?: JudgmentPort | undefined;
     readonly signal?: AbortSignal | undefined;
+    /** In a thread, which has no `judgmentPort` of its own. */
+    readonly isIntended?: ((site: EditSite) => Promise<boolean>) | undefined;
   },
 ): Promise<ComputeEditResult> {
+  const { judgmentPort } = options ?? {};
+  const isIntended = options?.isIntended ?? (judgmentPort && ((site: EditSite) => isIntendedSite(judgmentPort, site, options?.signal)));
   const warnings: string[] = [];
   const resolved = resolveEditText(spec);
   if (!resolved.ok) {
@@ -1540,7 +1542,7 @@ export async function computeSingleEdit(
 
   // 6. Nearest line-bigram windows + System One `editTargetBattery` tie-breaker in `fuzzy` mode
   const windows = nearestWindows(content, find, 5);
-  if (mode === 'fuzzy' && options?.judgmentPort && !options.signal?.aborted && windows.length > 0) {
+  if (mode === 'fuzzy' && isIntended && !options?.signal?.aborted && windows.length > 0) {
     // Filter candidate windows through location hints in one batch so `hints.near_line` can disambiguate ties
     let candidateWindows: readonly NearWindowCandidate[];
     if (spec.hints) {
@@ -1560,39 +1562,20 @@ export async function computeSingleEdit(
       const second = candidateWindows[1];
       const strictlyUniqueBest = best.score >= NEAR_WINDOW_SHOW_SCORE && (second === undefined || second.score < best.score);
       const windowText = content.slice(best.startOffset, best.endOffset);
-      if (strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS) {
-        try {
-          const run = await withBatteryAbortSignal(
-            options.signal,
-            DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
-            (signal) =>
-              editTargetBattery.run(
-                options.judgmentPort!,
-                {
-                  intent: `Replace target block:\n${find}`,
-                  candidate: windowText,
-                  file: spec.path ?? '',
-                  lines: `${best.startLine}-${best.endLine}`,
-                },
-                { site: 'tools-core.edit-match.target', signal },
-              ),
-          );
-          const reading = run.readings.intended_site;
-          if (reading.outcome === 'act' && reading.verdict === 'yes') {
-            const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
-            const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
-            warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
-            return {
-              status: 'applied',
-              updatedContent: applySpansDescending(content, [span], effectiveReplace),
-              replacements: 1,
-              warnings,
-              usedFallback: 'fuzzy_line',
-            };
-          }
-        } catch {
-          // Fail closed: never apply unconfirmed fuzzy line edits if judgment fails
-        }
+      if (
+        strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS
+        && await isIntended({ intent: `Replace target block:\n${find}`, candidate: windowText, file: spec.path ?? '', lines: `${best.startLine}-${best.endLine}` })
+      ) {
+        const span: EditMatchSpan = { start: best.startOffset, end: best.endOffset, text: windowText };
+        const effectiveReplace = dominantEol === '\r\n' ? adaptLineEndings(replace, dominantEol) : replace;
+        warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
+        return {
+          status: 'applied',
+          updatedContent: applySpansDescending(content, [span], effectiveReplace),
+          replacements: 1,
+          warnings,
+          usedFallback: 'fuzzy_line',
+        };
       }
     }
   }

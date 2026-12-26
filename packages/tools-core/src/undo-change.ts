@@ -1,42 +1,87 @@
 import { compareLines } from '@goodvibes/contracts';
+import { decodeFileText, type FileText } from './file-text.ts';
 
-export interface UndoEntry {
-  readonly path: string;
-  /** The file before the change, or null when the change made it. */
-  readonly before: Buffer | null;
-  /** The file after it: `before` up to `start`, then `added`, then the last `rest` bytes of `before`. */
-  readonly after: { readonly start: number; readonly rest: number; readonly added: Buffer } | null;
+type Bytes = Uint8Array<ArrayBuffer>;
+
+/** Where a change of a file is: behind the first `start` bytes and before the last `rest`, which are the same as before. */
+export interface PlaceOfChange {
+  readonly start: number;
+  readonly rest: number;
+}
+
+/** What a change of a file took out of it, and what else is needed to take it back when the file is changed further. */
+export interface KeptChange extends PlaceOfChange {
+  readonly removed: Bytes;
   readonly afterHash: string;
   /** Memory it takes. */
   readonly bytes: number;
-  readonly savedAt: number;
+  readonly added?: Bytes | undefined;
+  /** The whole file, if it isn't large. */
+  readonly before?: Bytes | undefined;
+  /** What stands above and below the change in a large file, so much of it that no other place there is like it. */
+  readonly around?: { readonly above: Bytes; readonly below: Bytes } | undefined;
+}
+
+export interface UndoEntry {
+  readonly path: string;
+  /** Not kept for a file that the change made, and where it took out more than the memory for it holds. */
+  readonly change: KeptChange | 'made' | 'too large';
+  readonly bytes: number;
 }
 
 const hashOf = (bytes: Uint8Array): string => Bun.hash(bytes).toString(36);
+const asBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-/** Notes a change to a file so that it can be taken back later. Past `maxBytes` only an unchanged file can be restored. */
-export function undoEntry(path: string, before: Buffer | null, after: Uint8Array, maxBytes: number): UndoEntry | undefined {
-  const size = before?.byteLength ?? 0;
-  if (size > maxBytes) return undefined;
-  const common = { path, before, afterHash: hashOf(after), savedAt: Date.now() };
-  if (!before) return { ...common, after: null, bytes: 0 };
-  const shorter = Math.min(size, after.byteLength);
-  let start = 0;
-  while (start < shorter && before[start] === after[start]) start += 1;
-  let rest = 0;
-  while (rest < shorter - start && before[size - 1 - rest] === after[after.byteLength - 1 - rest]) rest += 1;
-  const added = Buffer.from(after.subarray(start, after.byteLength - rest));
-  if (size + added.byteLength > maxBytes) return { ...common, after: null, bytes: size };
-  return { ...common, after: { start, rest, added }, bytes: size + added.byteLength };
+/** How often these bytes are in there, counted up to two. */
+function timesIn(all: Buffer, wanted: Uint8Array): number {
+  const first = all.indexOf(wanted);
+  return first < 0 ? 0 : all.includes(wanted, first + 1) ? 2 : 1;
 }
 
-/** True when the file is still as the change left it. */
-export const isUnchangedSince = (entry: UndoEntry, now: Uint8Array): boolean => hashOf(now) === entry.afterHash;
+/** This much on both sides of a change is enough to find it again, or else no amount is. */
+const MOST_AROUND = 4096;
 
-/** The file as the change left it, or null when that wasn't kept. */
-export function contentAfter({ before, after }: UndoEntry): Buffer | null {
-  if (!before || !after) return null;
-  return Buffer.concat([before.subarray(0, after.start), after.added, before.subarray(before.byteLength - after.rest)]);
+function aroundChange(after: Bytes, { start, rest }: PlaceOfChange): KeptChange['around'] {
+  const end = after.byteLength - rest;
+  for (let size = 64; size <= MOST_AROUND; size *= 4) {
+    const [from, to] = [Math.max(0, start - size), Math.min(after.byteLength, end + size)];
+    if (timesIn(asBuffer(after), after.subarray(from, to)) === 1) return { above: after.slice(from, start), below: after.slice(end, to) };
+  }
+  return undefined;
+}
+
+/** What to keep of a change so that it can be taken back later, within `maxBytes` of memory. */
+export function keptChange(before: Bytes, after: Bytes, place: PlaceOfChange, maxBytes: number): KeptChange | 'too large' {
+  const { start, rest } = place;
+  const removed = before.subarray(start, before.byteLength - rest);
+  const added = after.slice(start, after.byteLength - rest);
+  const common = { start, rest, afterHash: hashOf(after) };
+  if (before.byteLength + added.byteLength <= maxBytes) return { ...common, removed, added, before, bytes: before.byteLength + added.byteLength };
+  if (removed.byteLength > maxBytes) return 'too large';
+  const around = removed.byteLength + added.byteLength + 2 * MOST_AROUND > maxBytes ? undefined : aroundChange(after, place);
+  const others = around ? { added, around } : {};
+  return { ...common, removed: removed.slice(), ...others, bytes: removed.byteLength + (around ? added.byteLength + 2 * MOST_AROUND : 0) };
+}
+
+/** What a file is again without a change, or why that can't be told. `isLater`: it was changed further since, and that stays. */
+export type TakenBack = { readonly content: Bytes | FileText; readonly isLater: boolean } | 'gone' | 'mixed';
+
+/** Takes a change out of a file as it is `now`, if it is still there. */
+export function takeBack({ start, rest, removed, added, before, around, afterHash }: KeptChange, now: Bytes | undefined): TakenBack {
+  if (!now) return before ? { content: before, isLater: false } : 'gone';
+  const inPlaceOf = (from: number, to: number): Bytes => Buffer.concat([now.subarray(0, from), removed, now.subarray(to)]);
+  if (hashOf(now) === afterHash) return { content: inPlaceOf(start, now.byteLength - rest), isLater: false };
+  if (before && added) {
+    const after = Buffer.concat([before.subarray(0, start), added, before.subarray(before.byteLength - rest)]);
+    const { text, encoding } = decodeFileText(now);
+    const merged = takeBackChange(decodeFileText(before).text, decodeFileText(after).text, text);
+    return merged === null ? 'mixed' : { content: { text: merged, encoding }, isLater: true };
+  }
+  if (!added || !around) return 'mixed';
+  const wanted = Buffer.concat([around.above, added, around.below]);
+  if (timesIn(asBuffer(now), wanted) !== 1) return 'mixed';
+  const from = asBuffer(now).indexOf(wanted) + around.above.byteLength;
+  return { content: inPlaceOf(from, from + added.byteLength), isLater: true };
 }
 
 /** Lines `from` up to `to` replaced with others. With `from` equal to `to` lines are only added there. */
@@ -90,7 +135,7 @@ function overlap(a: Replacement, b: Replacement): boolean {
  * Takes the change from `before` to `after` out of `now`, which has been changed further since then, and keeps those
  * later changes. Returns null when they concern the same lines.
  */
-export function takeBackChange(before: string, after: string, now: string): string | null {
+function takeBackChange(before: string, after: string, now: string): string | null {
   const afterLines = after.split('\n');
   const undo = replacements(afterLines, before.split('\n'));
   const later = replacements(afterLines, now.split('\n'));

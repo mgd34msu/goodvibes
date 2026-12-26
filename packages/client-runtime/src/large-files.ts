@@ -2,8 +2,7 @@
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import type { GoodVibesClient } from './client.ts';
 import type { MailFile } from './mail-writing.ts';
-import type { GoodVibesRpcCallOptions } from './rpc-error.ts';
-import { isUnknownMethod } from './usage-machines.ts';
+import { isUnknownMethod, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 
 /** With what goes around it, it fits into one HTTP request. A multiple of three, so that each piece ends where its Base64 does. */
 const PIECE_BYTES = 1_500_000;

@@ -1,0 +1,59 @@
+/**
+ * Where the browser keeps what was written and isn't sent yet, and how it is forgotten. Signing out has to do that at
+ * once, so it is here from the start. All else about it is in `drafts.ts`, which comes with the chat.
+ */
+import { isOfService, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { safeGetLocalStorage, safeRemoveLocalStorage, withBrowserStore } from './safe-browser.ts';
+
+export const TEXT_PREFIX = 'gv_draft:';
+export const SENT_PREFIX = 'gv_sent:';
+export const EDITED_PREFIX = 'gv_edited:';
+export const SERVICE_PREFIX = 'gv_draft_for:';
+const PREFIXES = [TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, SERVICE_PREFIX];
+
+/** Runs one request on the kept files. Undefined where the browser keeps none. */
+export function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+  return withBrowserStore('goodvibes-drafts', 'files', mode, run);
+}
+
+/** What the names that begin with `prefix` go on with. */
+export function storedIn(prefix: string): readonly string[] {
+  try {
+    return Object.keys(window.localStorage).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
+  } catch {
+    // No storage, so nothing is kept in it.
+    return [];
+  }
+}
+
+/** The service whose session something was written in, if that is known. */
+export const serviceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
+
+let forgetShown = (_sessionId?: string): void => {};
+/** Has `forget` called for what the page itself still holds of a session, or of all of them when none is named. */
+export function alsoForget(forget: (sessionId?: string) => void): void {
+  forgetShown = forget;
+}
+
+export function forgetDraft(sessionId: string): void {
+  for (const prefix of PREFIXES) safeRemoveLocalStorage(prefix + sessionId);
+  void withFiles('readwrite', (store) => store.delete(sessionId));
+  forgetShown(sessionId);
+}
+
+/** The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of. */
+export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean): void {
+  if (isOfService(client.getState().serviceId, { service: serviceOf(sessionId) }, hasOthers)) forgetDraft(sessionId);
+}
+
+let signedOutAt = -Infinity;
+/** Whether somebody has signed out since `time`. What was under way then isn't kept any more. */
+export const hasSignedOutSince = (time: number): boolean => signedOutAt > time;
+
+/** For a sign-out. */
+export function forgetAllDrafts(): void {
+  signedOutAt = performance.now();
+  for (const prefix of PREFIXES) for (const key of storedIn(prefix)) safeRemoveLocalStorage(prefix + key);
+  void withFiles('readwrite', (store) => store.clear());
+  forgetShown();
+}

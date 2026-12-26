@@ -364,21 +364,32 @@ export function helperList(
 }
 
 /**
- * Told by PWR that GoodVibes ends, it doesn't end with the command but waits until the rest in the sandbox has ended too.
- * The helper in Perl hears that itself. In Bun, it would be another thread that gets the signal and forgets it.
+ * With job control, the command gets a process group of its own, and the terminal writes to that one. So what is typed there
+ * reaches neither bubblewrap, which Ctrl+C would end with all that is in it, nor a helper. Nobody could go on with a command
+ * that was stopped, so it goes on at once, as it does where the terminal is its own alone.
  */
-const SHELL_HOLDS = `# ${HELPER}
+const JOB = `set -m
+"$@"
+code=$?
+while jobs %% >/dev/null 2>&1; do fg >/dev/null; code=$?; done
+exec 2>/dev/null`;
+
+/**
+ * A shell in front of a command. Told by PWR that GoodVibes ends, it doesn't end with the command but waits until the rest
+ * in the sandbox has ended too. The helper in Perl hears that itself. In Bun, it would be another thread that gets the
+ * signal and forgets it.
+ */
+export const behindShell = (argv: readonly string[], hasOwnTerminal: boolean): readonly string[] => ['/bin/sh', '-c', `# ${HELPER}
 waits=
 trap : HUP INT QUIT TERM
 trap 'waits=1' PWR
-"$@"
-code=$?
+${hasOwnTerminal ? JOB : '"$@"\ncode=$?'}
 [ -z "$waits" ] || kill -s STOP $$
-exit "$code"`;
+exit "$code"`, 'sh', ...argv];
 
 /** Bubblewrap's last arguments for a command whose mounts the helper makes. `file` is where the list is. */
 export const helperArgs = (
-  { args, language }: MountHelper,
+  { args }: MountHelper,
   { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
   argv: readonly string[],
 ): string[] => {
@@ -387,6 +398,6 @@ export const helperArgs = (
     ...args.before,
     `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
     ...(!isMaking ? args.after.moving : watched.some(({ standIn }) => standIn) ? args.after.linking : args.after.making),
-    ...(language === 'bun' ? ['/bin/sh', '-c', SHELL_HOLDS, 'sh'] : []), ...argv,
+    ...argv,
   ];
 };

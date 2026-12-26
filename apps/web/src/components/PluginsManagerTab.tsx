@@ -5,7 +5,7 @@ import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { emptied } from '../lib/typed-text.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
@@ -487,6 +487,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       onNotify('A SHA-256 sum is 64 characters long, digits and the letters a to f.', 'error');
       return;
     }
+    const emptied = emptiedSince();
     await runMutating(`install:${location}`, async (reqClient, reqHostGen) => {
       const trimmedPem = verifyPubkeyPem.trim();
       const payload = buildBundleInstallPayload({

@@ -9,6 +9,7 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { SecretInput } from './SecretInput.tsx';
 
@@ -151,9 +152,10 @@ export function McpServerKey(props: {
 
   const send = async (change: Readonly<Record<string, unknown>>): Promise<void> => {
     setSaving(true);
+    const emptied = emptiedSince();
     try {
       if (!(await save(change))) return;
-      setValue('');
+      setValue(emptied(value));
       onClose?.();
     } finally {
       setSaving(false);

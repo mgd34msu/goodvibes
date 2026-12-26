@@ -1,4 +1,4 @@
-import { SECRET_WANTED, secretPromptIn } from '@goodvibes/client-runtime';
+import { nameOfProgram, SECRET_WANTED, secretPromptIn, stateWords } from '@goodvibes/client-runtime';
 import { firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
@@ -84,7 +84,7 @@ export function buildCommandPaletteModal(input: {
     isLight: input.isLight,
   });
   const totalCount = `${input.items.length} item${input.items.length === 1 ? '' : 's'}`;
-  searchRow(frame, frame.top, input.query, input.placeholder ?? 'Type a command, modal, setting, or key', totalCount);
+  searchRow(frame, frame.top, input.query, input.placeholder ?? 'Search the actions and settings', totalCount);
 
   const bodyTop = frame.top + 2;
 
@@ -105,9 +105,9 @@ export function buildCommandPaletteModal(input: {
           { text: cleanTitle, style: { fg: tokens.text, bold: true } },
           { text: [focused.category, cmdChip].filter(Boolean).join(' · '), style: { fg: tokens.brand } },
           { text: '' },
-          { text: focused.detail ?? 'Press Enter to run this action.', style: { fg: tokens.textMuted } },
+          { text: focused.detail ?? 'Press Enter to do this.', style: { fg: tokens.textMuted } },
         ]
-      : [{ text: 'Type to search commands, modals, settings, and shortcuts.', style: { fg: tokens.textMuted } }];
+      : [{ text: 'Type to search the actions, windows and settings.', style: { fg: tokens.textMuted } }];
     const cardH = Math.min(Math.max(3, frame.bottom - bodyTop + 1), Math.max(7, detailLines.length + 4));
     const p = inset(frame.canvas, listX1 + 3, bodyTop, detailW, cardH);
     insetLines(frame.canvas, p, p.l, p.top, detailLines);
@@ -209,7 +209,7 @@ export function buildSessionPickerModal(input: {
         label: s.title,
         ...(waitsForSecret(s)
           ? { right: SECRET_WANTED, rightFg: tokens.warning }
-          : { right: s.matches ?? `${s.driverId}${s.model ? `:${s.model}` : ''}` }),
+          : { right: s.matches ?? s.model ?? nameOfProgram(s.driverId) }),
         selected: idx === clamped,
         current: s.id === input.activeSessionId,
         hitId: `session:${idx}`,
@@ -227,17 +227,17 @@ export function buildSessionPickerModal(input: {
           { text: focused.title, style: { fg: tokens.text, bold: true } },
           { text: focused.id, style: { fg: tokens.textFaint } },
           { text: '' },
-          { text: `Driver: ${focused.driverId}`, style: { fg: tokens.brand } },
+          { text: `Program: ${nameOfProgram(focused.driverId)}`, style: { fg: tokens.brand } },
           { text: `Model: ${focused.model ?? 'default'}`, style: { fg: tokens.textMuted } },
           ...(focused.branchName ? [{ text: `Branch: ${focused.branchName}`, style: { fg: tokens.textMuted } }] : []),
           ...(typeof focused.messageCount === 'number' ? [{ text: `Messages: ${focused.messageCount}`, style: { fg: tokens.textMuted } }] : []),
-          { text: `Status: ${focused.status}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
+          { text: `Status: ${stateWords(focused.status)}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
           ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
           ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
-      : [{ text: 'Select a session to switch to it, or press Ctrl+N to start a new one.', style: { fg: tokens.textFaint } }];
+      : [{ text: 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

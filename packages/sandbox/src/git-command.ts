@@ -272,7 +272,9 @@ if [ -n "$gv_dir" ]; then
 else
   gv_top=$(CDPATH= cd -P -- "$gv_at" 2>/dev/null && pwd -P) || exec "$gv_git" "$@"
   while :; do
-    if [ -d "$gv_top/.git" ]; then
+    if [ -e "$gv_top/.git/HEAD" ] || [ -h "$gv_top/.git/HEAD" ]; then
+      # Git passes over one that has no more than that, but not with GIT_COMMON_DIR.
+      [ -d "$gv_top/.git/objects" ] || exec "$gv_git" "$@"
       gv_own=$gv_top/.git
       break
     fi

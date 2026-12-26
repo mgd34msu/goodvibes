@@ -143,7 +143,7 @@ export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
     { id: 'modal.bookmarks', label: 'Open Bookmarks', defaultBindings: ['leader b'] },
     { id: 'modal.mcp', label: 'Open MCP Servers', defaultBindings: ['leader p'] },
     { id: 'modal.setup', label: 'Open Setup', defaultBindings: ['leader s'] },
-    { id: 'palette.open', label: 'Open the Command Palette', defaultBindings: ['ctrl+k', 'ctrl+p'] },
+    { id: 'palette.open', label: 'Search the screens and actions', defaultBindings: ['ctrl+k', 'ctrl+p'] },
     { id: 'history.search', label: 'Search what you wrote before', defaultBindings: ['ctrl+r'] },
     { id: 'transcript.search', label: 'Search in this chat', defaultBindings: ['ctrl+f'] },
     { id: 'mode.cycle', label: 'Next autonomy level', defaultBindings: ['shift+tab'] },

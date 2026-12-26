@@ -100,7 +100,7 @@ export function RelayPairForm(props: RelayPairFormProps) {
         const redeemed = await redeemFn({
           pairing: raw,
           pairCode: cleanCode,
-          deviceName: props.deviceName.trim() || 'GoodVibes Client',
+          deviceName: props.deviceName.trim() || 'Browser',
         });
         if (!isCurrent()) return;
         if (redeemed.deviceId.trim()) {

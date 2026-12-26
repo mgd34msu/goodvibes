@@ -144,6 +144,8 @@ export interface Installation {
   readonly at: number;
   /** The name of the work folder. It is beside the programs, so that they only have to be renamed. */
   readonly work: string;
+  /** Written by `scripts/install.sh`, which removes the note when it is done. That of the service stays for its next start. */
+  readonly by?: 'installer' | undefined;
 }
 
 export interface FinishedInstallation extends Installation {
@@ -172,12 +174,23 @@ export function removeLeftovers(folder: string): void {
 
 function noteIn(folder: string): Installation | undefined {
   try {
-    const { from, to, at, work } = JSON.parse(readFileSync(join(folder, NOTE_FILE), 'utf8')) as Partial<Installation>;
+    const { from, to, at, work, by } = JSON.parse(readFileSync(join(folder, NOTE_FILE), 'utf8')) as Partial<Installation>;
     return typeof from === 'string' && typeof to === 'string' && typeof at === 'number' && typeof work === 'string' && WORK_FOLDER.test(work)
-      ? { from, to, at, work }
+      ? { from, to, at, work, by }
       : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** What the installer is putting in place at this moment. */
+export function installingNow(folder: string): Installation | undefined {
+  const note = noteIn(folder);
+  if (note?.by !== 'installer') return undefined;
+  try {
+    return isMakerRunning(Number(WORK_FOLDER.exec(note.work)?.[1]), join(folder, note.work)) ? note : undefined;
+  } catch {
+    return undefined; // Its folder is gone, so it is done
   }
 }
 

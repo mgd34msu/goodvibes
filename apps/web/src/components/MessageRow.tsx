@@ -158,8 +158,8 @@ export interface MessageRowProps {
   readonly isThinkingExpanded: boolean;
   readonly expandedTools: Readonly<Record<string, boolean>>;
   readonly isSearchHit: boolean;
-  readonly isEditing: boolean;
-  readonly editingText: string;
+  /** What it is being changed to. */
+  readonly editingText: string | undefined;
   readonly isTurnActive: boolean;
   /** For a reply of a turn the program began by itself. */
   readonly ownTurn?: OwnTurnPlace | undefined;
@@ -176,9 +176,9 @@ export interface MessageRowProps {
   readonly onToggleThinking: (messageId: string) => void;
   readonly onToggleTool: (callId: string) => void;
   readonly onStartEdit: (messageId: string, content: string) => void;
-  readonly onChangeEditingText: (text: string) => void;
+  readonly onChangeEditingText: (messageId: string, text: string) => void;
   readonly onSaveEdit: (msgIndex: number, newText: string) => void;
-  readonly onCancelEdit: () => void;
+  readonly onCancelEdit: (messageId: string) => void;
   readonly onRegenerate: (assistantIndex: number) => void;
   readonly onForkAt: (msg: MessageRecord) => void;
   readonly onRequestRewind: (msg: MessageRecord) => void;
@@ -197,7 +197,6 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     isThinkingExpanded,
     expandedTools,
     isSearchHit,
-    isEditing,
     editingText,
     isTurnActive,
     ownTurn,
@@ -389,13 +388,15 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         />
       ))}
 
-      {isEditing ? (
+      {editingText !== undefined ? (
         <div className="gv-dest-stack" style={{ marginTop: 6 }}>
           <textarea
+            data-kept
             className="gv-input"
             rows={3}
             value={editingText}
-            onChange={(e) => onChangeEditingText(e.target.value)}
+            readOnly={branchActionBusy}
+            onChange={(e) => onChangeEditingText(m.id, e.target.value)}
           />
           <div className="gv-row">
             <button
@@ -406,7 +407,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             >
               Save &amp; Resend
             </button>
-            <button type="button" className="gv-btn" disabled={branchActionBusy} onClick={onCancelEdit}>
+            <button type="button" className="gv-btn" disabled={branchActionBusy} onClick={() => onCancelEdit(m.id)}>
               Cancel
             </button>
           </div>

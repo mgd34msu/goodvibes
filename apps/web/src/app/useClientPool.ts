@@ -40,7 +40,7 @@ import {
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { aboutToChange } from '../lib/click-place.ts';
-import { forgetDeletedDraft, forgetDeletedDrafts } from '../lib/drafts.ts';
+import { forgetDeletedDraft } from '../lib/kept-drafts.ts';
 import { loadPart, noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
@@ -652,7 +652,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           }
         })
         .catch(() => {});
-    void refreshClusterMembership().then(() => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));
+    void refreshClusterMembership()
+      .then(() => loadPart(() => import('../lib/drafts.ts')))
+      .then(({ forgetDeletedDrafts }) => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';

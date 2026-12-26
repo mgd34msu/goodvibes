@@ -644,9 +644,9 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     });
     expect(resLoop).toEqual({ kind: 'handled', exitCode: 0 });
     expect(loopOut).toContain('Warning:');
-    expect(loopOut).toContain('loopback');
+    expect(loopOut).toContain('works only on this computer');
     expect(loopOut).toContain('goodvibes daemon --hostname 0.0.0.0');
-    expect(loopErr).toContain('loopback');
+    expect(loopErr).toContain('works only on this computer');
 
     // 2. JSON output includes `warning` field when loopback
     let jsonOut = '';
@@ -661,7 +661,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
     });
     expect(resJson).toEqual({ kind: 'handled', exitCode: 0 });
     const parsedJson = JSON.parse(jsonOut) as { readonly warning?: string };
-    expect(parsedJson.warning).toContain('loopback');
+    expect(parsedJson.warning).toContain('works only on this computer');
 
     // 3. Reachable remote origin (via --origin or remote wsUrl) emits no loopback warning
     let remoteOut = '';

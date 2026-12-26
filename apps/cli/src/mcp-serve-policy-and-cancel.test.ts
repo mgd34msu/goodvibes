@@ -466,12 +466,12 @@ describe('mcp serve policy and cancel', () => {
         });
 
         await expect(
-          sshClient.invokeTool('write', { path: 'prod/config.yaml', content: 'blocked: true\n' }),
+          sshClient.invokeTool('write', { path: 'prod/config.yaml', content: 'blocked: true\n', change: '1' }),
         ).rejects.toThrow(/denied locally/i);
         expect(existsSync(join(dir, 'prod/config.yaml'))).toBe(false);
 
-        const devWrite = (await sshClient.invokeTool('write', { path: 'dev/config.yaml', content: 'ok: true\n' })) as { ok: boolean };
-        expect(devWrite.ok).toBe(true);
+        const devWrite = (await sshClient.invokeTool('write', { path: 'dev/config.yaml', content: 'ok: true\n', change: '2' })) as { isMade: boolean };
+        expect(devWrite.isMade).toBe(true);
         expect(existsSync(join(dir, 'dev/config.yaml'))).toBe(true);
 
         // 2. Builtin catastrophic never-run blocks pty_open and mcp_spawn invoked via argv: ['rm', '-rf', '/']

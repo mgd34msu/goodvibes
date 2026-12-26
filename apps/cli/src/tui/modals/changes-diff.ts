@@ -150,7 +150,7 @@ function draftRows(
 ): { text: string; isNote: boolean }[] {
   const { commentDraft, commitDraft, commit } = input;
   return [
-    ...(commentDraft !== undefined ? [{ text: `Comment draft: ${sanitizeModalInput(commentDraft)}▏`, isNote: false }] : []),
+    ...(commentDraft !== undefined ? [{ text: `Comment: ${sanitizeModalInput(commentDraft)}▏`, isNote: false }] : []),
     ...(commitDraft !== undefined && commit?.hooksNote
       ? wrapLines(sanitizeModalInput(commit.hooksNote), width).slice(0, 3).map((text) => ({ text, isNote: true }))
       : []),
@@ -279,7 +279,7 @@ export function buildChangesModal(input: {
   const listBottom = Math.min(frame.bottom, draftLines.length > 0 ? draftStartY - 1 : frame.bottom);
 
   const fileRows: KitRow[] = input.files.length === 0
-    ? [{ label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Working tree clean in this scope.', muted: true }]
+    ? [{ label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Nothing was changed.', muted: true }]
     : input.files.map((f, idx) => ({
         mark: f.reviewed ? '✓' : f.staged ? '●' : f.partlyStaged ? '◐' : '○',
         markFg: f.reviewed || f.staged || f.partlyStaged ? tokens.success : tokens.textFaint,
@@ -318,7 +318,7 @@ export function buildChangesModal(input: {
         detail.push({ text: '' });
         for (const c of input.recentCommits.slice(0, 6)) detail.push({ text: c, style: { fg: tokens.textMuted } });
       } else if (!input.isLoading) {
-        detail.push({ text: 'No changed files in this scope.', style: { fg: tokens.textFaint } });
+        detail.push({ text: 'There are no commits yet.', style: { fg: tokens.textFaint } });
       }
       insetLines(frame.canvas, p, p.l, p.top, detail);
     } else {
@@ -436,7 +436,7 @@ export function buildBookmarksModal(input: {
           ...(focused.savedPath ? [{ text: `Saved file: ${focused.savedPath}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Saved: ${new Date(focused.createdAt).toLocaleString()}`, style: { fg: tokens.textFaint } },
         ]
-      : [{ text: 'Select a bookmark to inspect its saved path and key.', style: { fg: tokens.textFaint } }];
+      : [{ text: 'What a bookmark is about stands here.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

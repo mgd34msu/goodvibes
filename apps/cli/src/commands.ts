@@ -80,6 +80,7 @@ import { readKnowledge } from './knowledge-entries.ts';
 import { hasCommand, keepOrSay } from './limited-rights.ts';
 import {
   acpAgentLines,
+  askedRunLines,
   changedLine,
   changedSkillLine,
   channelLines,
@@ -1922,7 +1923,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(startedRunLine(started.runId, '/workflows runs'));
             return;
           }
-          ctx.write(endedRunLines(await waitForWorkflowRunCompletion(ctx.client, started.runId, started)));
+          ctx.write(endedRunLines(await waitForWorkflowRunCompletion(ctx.client, started.runId, started, {
+            onAsked: (step) => ctx.write(askedRunLines(started.runId, step)),
+          })));
           return;
         }
         if (args[0] === 'runs') {

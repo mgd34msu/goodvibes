@@ -188,6 +188,8 @@ interface CallingStep {
 
 const workflowCallStack = new AsyncLocalStorage<WorkflowExecutionFrame>();
 
+const withoutOutput = (run: WorkflowRunRecord): WorkflowRunRecord => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) });
+
 function isTerminalWorkflowRunStatus(status: string): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
@@ -517,7 +519,9 @@ export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
   /** The names of the deleted workflows, for whatever still wants to start one. */
   private readonly deleted = new Map<string, string>();
+  /** What each unfinished run works by. */
   private readonly runDefinitions = new Map<string, WorkflowDefinition>();
+  /** The runs of an engine without a database. */
   private readonly runs: WorkflowRunRecord[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeRunPromises = new Map<string, Promise<WorkflowRunRecord>>();
@@ -1057,10 +1061,7 @@ export class WorkflowEngine {
       return rows.map((r) => withWaits(this.hydrateRunRow(r, withOutput)));
     }
     const filtered = (workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs).slice(offset, offset + limit);
-    return (withOutput
-      ? filtered
-      : filtered.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
-    ).map(withWaits);
+    return (withOutput ? filtered : filtered.map(withoutOutput)).map(withWaits);
   }
 
   private withWaits(run: WorkflowRunRecord): WorkflowRunRecord {
@@ -1069,27 +1070,31 @@ export class WorkflowEngine {
   }
 
   /** A run to show, with what it waits for. */
-  readRun(runId: string): WorkflowRunRecord | null {
-    const run = this.getRunDetail(runId);
+  readRun(runId: string, withOutput = true): WorkflowRunRecord | null {
+    const run = this.getRunDetail(runId, withOutput);
     return run && this.withWaits(run);
   }
 
-  getRunDetail(runId: string): WorkflowRunRecord | null {
+  /** `withOutput` false leaves out what the steps wrote, which can be long. */
+  getRunDetail(runId: string, withOutput = true): WorkflowRunRecord | null {
     if (this.disposed) return null;
     if (this.db) {
       const r = this.db.query<RawWorkflowRunRow, [string]>(
         `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs WHERE run_id = ?`,
       ).get(runId);
       if (!r) return null;
-      return this.withDeletedWorkflow(this.hydrateRunRow(r));
+      return this.withDeletedWorkflow(this.hydrateRunRow(r, withOutput));
     }
     const run = this.runs.find((r) => r.runId === runId);
-    return run ? this.withDeletedWorkflow(run) : null;
+    return run ? this.withDeletedWorkflow(withOutput ? run : withoutOutput(run)) : null;
   }
 
   /** The session that started a run, if one did. */
   callerOf(runId: string): string | undefined {
-    return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+    if (this.disposed) return undefined;
+    if (!this.db) return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+    return this.db.query<{ caller: string | null }, [string]>('SELECT caller_session_id AS caller FROM mod_workflow_runs WHERE run_id = ?')
+      .get(runId)?.caller ?? undefined;
   }
 
   cancelRun(runId: string): boolean {
@@ -1126,7 +1131,7 @@ export class WorkflowEngine {
     };
     this.persistRunHeader(cancelledRecord, false);
     this.setRest(runId, undefined);
-    this.upsertInMemoryRun(cancelledRecord);
+    this.noteRun(cancelledRecord);
     return true;
   }
 
@@ -1172,12 +1177,12 @@ export class WorkflowEngine {
     const cached = this.runDefinitions.get(runId);
     if (cached) return snapshotWorkflowDefinition(cached);
     if (this.db) {
-      const row = this.db.query<{ definition_json: string | null }, [string]>(
-        'SELECT definition_json FROM mod_workflow_runs WHERE run_id = ?',
+      const row = this.db.query<{ status: string; definition_json: string | null }, [string]>(
+        'SELECT status, definition_json FROM mod_workflow_runs WHERE run_id = ?',
       ).get(runId);
       if (row && row.definition_json !== null) {
         const snap = this.parseRunDefinitionSnapshot(row.definition_json, runId);
-        this.runDefinitions.set(runId, snap);
+        if (!isTerminalWorkflowRunStatus(row.status)) this.runDefinitions.set(runId, snap);
         return snapshotWorkflowDefinition(snap);
       }
     }
@@ -1309,8 +1314,13 @@ export class WorkflowEngine {
     }
   }
 
-  private upsertInMemoryRun(record: WorkflowRunRecord): void {
+  /** Tells of a run as it is now. It is kept here only without a database, which holds all of them. */
+  private noteRun(record: WorkflowRunRecord): void {
     this.report(record);
+    if (this.db) {
+      if (isTerminalWorkflowRunStatus(record.status)) this.runDefinitions.delete(record.runId);
+      return;
+    }
     const idx = this.runs.findIndex((r) => r.runId === record.runId);
     if (idx >= 0) {
       this.runs[idx] = record;
@@ -1394,12 +1404,7 @@ export class WorkflowEngine {
       `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
       if (pruned.length > 0) {
         const tx = this.db.transaction(() => {
-          for (const p of pruned) {
-            if (!this.activeRunPromises.has(p.run_id) && !this.activeControllers.has(p.run_id)) {
-              this.runDefinitions.delete(p.run_id);
-            }
-            this.deleteRunRows(p.run_id);
-          }
+          for (const p of pruned) this.deleteRunRows(p.run_id);
         });
         tx();
       }
@@ -1682,7 +1687,7 @@ export class WorkflowEngine {
       ...(opts?.inputs ? { inputs: { ...opts.inputs } } : {}),
     };
     this.persistRunHeader(initialRecord, true, maxConcurrency, def);
-    this.upsertInMemoryRun(initialRecord);
+    this.noteRun(initialRecord);
     return { def, ordered, runId, startedAt, initialState, maxConcurrency, frame };
   }
 
@@ -1869,7 +1874,7 @@ export class WorkflowEngine {
         finishStep(step);
         this.persistPendingApprovals(runId, pendingApprovals);
         const run = progress();
-        this.upsertInMemoryRun(run);
+        this.noteRun(run);
         wake();
         return run;
       },
@@ -2110,7 +2115,7 @@ export class WorkflowEngine {
               // Persist pending_approvals_json immediately on mod_workflow_runs so a crash/restart
               // while sibling parallel branches are still running never drops the approval gate.
               this.persistPendingApprovals(runId, pendingApprovals);
-              if (!this.disposed) this.upsertInMemoryRun(progress());
+              if (!this.disposed) this.noteRun(progress());
             } catch (err) {
               pendingApprovals.delete(step.id);
               const errMsg = err instanceof Error ? err.message : String(err);
@@ -2276,7 +2281,7 @@ export class WorkflowEngine {
     if (!this.disposed) {
       this.persistRunHeader(record, finalStatus === 'waiting_approval', maxConcurrency);
       this.setRest(runId, finalStatus === 'waiting_approval' ? waitsForAnswer(def.name) : undefined);
-      this.upsertInMemoryRun(record);
+      this.noteRun(record);
     }
     return record;
   }
@@ -2542,7 +2547,7 @@ export class WorkflowEngine {
       };
       this.persistStepState(input.runId, resolvedStep);
       this.persistPendingApprovals(input.runId, new Map(stillAsked.map((each) => [each.stepId, each])));
-      this.upsertInMemoryRun(run);
+      this.noteRun(run);
       return { run, over: Promise.resolve(run) };
     }
 
@@ -2596,7 +2601,7 @@ export class WorkflowEngine {
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
     };
     this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
-    this.upsertInMemoryRun(resumingRecord);
+    this.noteRun(resumingRecord);
 
     const execPromise = this.executeDag(
       def,
@@ -2706,7 +2711,7 @@ export class WorkflowEngine {
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
     };
     this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
-    this.upsertInMemoryRun(resumingRecord);
+    this.noteRun(resumingRecord);
 
     const execPromise = this.executeDag(
       def,
@@ -3099,9 +3104,13 @@ export function createWorkflowsModule(
         method: 'workflows.runDetail',
         riskClass: 'read',
         description: 'Inspect per-step attempts, timings, and outputs for a persisted workflow run',
-        inputSchema: z.object({ runId: z.string().min(1) }),
+        inputSchema: z.object({
+          runId: z.string().min(1),
+          /** False leaves out what the steps wrote, for one who only looks whether it is over. */
+          withOutput: z.boolean().optional(),
+        }),
         handler: async (p) => {
-          const detail = assertActive().readRun(p.runId);
+          const detail = assertActive().readRun(p.runId, p.withOutput);
           if (!detail) throw new Error(`Workflow run not found: ${p.runId}`);
           return detail;
         },

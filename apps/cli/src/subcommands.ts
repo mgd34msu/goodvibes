@@ -41,6 +41,9 @@ import { LinesTogether, takeTerminalLine } from './cli/pasted-lines.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import {
+  answeredStepLine,
+  askedRunLines,
+  cancelledRunLine,
   changedLine,
   changedSkillLine,
   channelLines,
@@ -64,6 +67,7 @@ import {
   withProject,
   workflowLines,
   workflowRunLines,
+  type AskedStep,
   type ChangedSkill,
   type EndedStep,
   type ListedChannel,
@@ -103,6 +107,7 @@ export interface WorkflowRunWaitResult {
   readonly runId: string;
   readonly status: string;
   readonly results?: readonly EndedStep[] | undefined;
+  readonly pendingApprovals?: readonly AskedStep[] | undefined;
   readonly [key: string]: unknown;
 }
 
@@ -110,13 +115,18 @@ export interface WorkflowRunWaitResult {
  * Wait for a workflow run started via `workflows.start` to reach a terminal state
  * (`completed`, `failed`, or `cancelled`) by polling `workflows.runDetail` without
  * hitting the 30-second single-RPC timeout on long-running agent workflows.
- * After `timeoutMs` it returns the run as it is then; the run itself goes on.
+ * What the steps wrote is read only once, at the end. After `timeoutMs` it returns the
+ * run as it is then; the run itself goes on. `onAsked` is told of each step that waits for the person.
  */
 export async function waitForWorkflowRunCompletion(
   client: GoodVibesClient,
   runId: string,
   initial?: Partial<WorkflowRunWaitResult>,
-  options?: { readonly pollIntervalMs?: number | undefined; readonly timeoutMs?: number | undefined },
+  options?: {
+    readonly pollIntervalMs?: number | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly onAsked?: ((step: AskedStep) => void) | undefined;
+  },
 ): Promise<WorkflowRunWaitResult> {
   const givenUpAt = options?.timeoutMs ? performance.now() + options.timeoutMs : Infinity;
   const initialStatus = typeof initial?.status === 'string' ? initial.status : '';
@@ -124,12 +134,16 @@ export async function waitForWorkflowRunCompletion(
     return { ...(initial ?? {}), runId, status: initialStatus };
   }
   const pollIntervalMs = Math.max(10, Math.floor(options?.pollIntervalMs ?? 250));
+  const told = new Set<string>();
   while (true) {
-    const detail = await client.call<WorkflowRunWaitResult>('workflows.runDetail', { runId });
-    const status = typeof detail?.status === 'string' ? detail.status : '';
+    const { status, pendingApprovals = [] } = await client.call<WorkflowRunWaitResult>('workflows.runDetail', { runId, withOutput: false });
     const remainingMs = givenUpAt - performance.now();
     if (TERMINAL_WORKFLOW_RUN_STATUSES.has(status) || remainingMs <= 0) {
-      return { ...detail, runId: typeof detail.runId === 'string' ? detail.runId : runId, status };
+      return client.call<WorkflowRunWaitResult>('workflows.runDetail', { runId });
+    }
+    for (const step of pendingApprovals) {
+      if (!told.has(step.stepId)) options?.onAsked?.(step);
+      told.add(step.stepId);
     }
     await new Promise<void>((resolveWait) => {
       unrefTimer(setTimeout(resolveWait, Math.min(pollIntervalMs, remainingMs)));
@@ -1436,7 +1450,10 @@ export async function handleExtendedSubcommand(input: {
         show(started, ({ runId }) => startedRunLine(runId, 'goodvibes workflows runs'));
         return 0;
       }
-      const run = await waitForWorkflowRunCompletion(client, started.runId, started, { timeoutMs });
+      const run = await waitForWorkflowRunCompletion(client, started.runId, started, {
+        timeoutMs,
+        onAsked: (step) => errOut(askedRunLines(started.runId, step)),
+      });
       show(run, endedRunLines);
       if (run.status === 'completed') return 0;
       if (run.status === 'failed') return 1;
@@ -1452,6 +1469,32 @@ export async function handleExtendedSubcommand(input: {
         return { items: page.runs.map((run) => ({ id: run.runId, run })), total: page.total ?? page.runs.length };
       });
       show({ runs: runs.map(({ run }) => run) }, (all) => workflowRunLines(all.runs));
+      return 0;
+    }
+    if (act === 'approve' || act === 'reject') {
+      const [, runId, stepId, ...choice] = subArgs;
+      if (!runId || !stepId || (act === 'reject' && choice.length > 0)) {
+        return emitUsageError(`Usage: goodvibes workflows ${act} <runId> <stepId>${act === 'approve' ? ' [<choice>]' : ''}`, output, out, errOut);
+      }
+      show(
+        await ensureModuleRpc<WorkflowRunWaitResult>(
+          client,
+          'mod-workflows',
+          'workflows.approveStep',
+          { runId, stepId, decision: act, ...(choice.length > 0 ? { choice: choice.join(' ') } : {}), wait: false },
+          { autoEnable: false },
+        ),
+        () => answeredStepLine(stepId, act === 'approve'),
+      );
+      return 0;
+    }
+    if (act === 'cancel') {
+      const runId = subArgs[1];
+      if (!runId) return emitUsageError('Usage: goodvibes workflows cancel <runId>', output, out, errOut);
+      show(
+        await ensureModuleRpc<{ readonly cancelled: boolean }>(client, 'mod-workflows', 'workflows.cancel', { runId }, { autoEnable: false }),
+        ({ cancelled }) => cancelledRunLine(runId, cancelled),
+      );
       return 0;
     }
     if (act === 'delete') {
@@ -1477,7 +1520,7 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (act !== undefined && act !== 'list') {
-      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|delete <workflowId>]`, output, out, errOut);
+      return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|approve <runId> <stepId> [<choice>]|reject <runId> <stepId>|cancel <runId>|delete <workflowId>]`, output, out, errOut);
     }
     const listed = await ensureModuleRpc<{ readonly workflows: ReadonlyArray<ListedWorkflow & { readonly projectId?: string }> }>(
       client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false },

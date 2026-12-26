@@ -31,8 +31,9 @@ const PARTS: ReadonlySet<string> = new Set([
   // A file in many calls. It does nothing until a mail or a message is sent with it.
   'email.files.add',
   'session.addFile',
-  // A chat on its way to another machine, in many calls
+  // A chat on its way to another machine, in many calls. It does nothing until `session.handoff.commit` takes it in.
   'session.handoff.chunk',
+  'session.handoff.files',
   // A dictation in many calls. Its text is only given out by `voice.transcribe`.
   'voice.recordings.add',
   'voice.recordings.discard',

@@ -1278,6 +1278,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
+    if (nativeDriver) {
+      nativeDriver.modelCatalog.onChanged = () => {
+        if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'list.updated', list: 'models' });
+      };
+    }
     const connections = nativeDriver && new Connections({
       path: join(dataDir, 'providers.json'),
       secrets,
@@ -2183,6 +2188,7 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,

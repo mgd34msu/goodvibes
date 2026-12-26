@@ -136,7 +136,7 @@ export function AgentOnDevice({ client, executor, deviceId, deviceName, isPrimar
           {activity.slice(0, drawn).map(({ workId, at, capability, ok, detail }) => (
             <div key={workId} className="gv-row-between" style={SMALL}>
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                {ABILITY[capability]}{!ok && <span className="gv-muted">. {detail}</span>}
+                {ABILITY[capability]}{!ok && detail && <span className="gv-muted">. {detail}</span>}
               </span>
               <span className={`gv-pill ${ok ? 'gv-pill-ok' : ''}`} style={{ flexShrink: 0 }} title={new Date(at).toLocaleString()}>{ok ? 'done' : 'not done'}</span>
             </div>

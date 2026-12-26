@@ -130,7 +130,7 @@ export function numericOf(value: TriggerValue): number | null {
 }
 
 export function compileSafeTriggerRegex(pattern: string, label = 'Trigger regex'): SafeRegex {
-  return compileSafeRegex(pattern, { label, maxInputChars: Number.POSITIVE_INFINITY });
+  return compileSafeRegex(pattern, { label });
 }
 
 export function textHash(text: string): string {

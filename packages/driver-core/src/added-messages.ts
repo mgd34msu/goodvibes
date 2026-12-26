@@ -64,14 +64,15 @@ export interface AddedMessagesQuestion {
 
 /**
  * How far GoodVibes has a conversation of a program that lets no other write in it while it is open here: what was added to it
- * is read once each time it is opened.
+ * is read once each time it is opened, and as often as somebody asks while the program has let go of it.
  */
 export class KnownTurns {
   /** The turns that began here, for GoodVibes or for the program itself. */
   private readonly ours = new Set<string>();
   private newestId: string | undefined;
-  /** Nothing comes to it any more: the conversation is open here now. */
+  /** Something can have come to it that was not read yet. */
   private isToRead = false;
+  private isShared = false;
   private known: KnownPosition | undefined;
 
   reopened(known: KnownPosition | undefined): void {
@@ -101,11 +102,21 @@ export class KnownTurns {
     this.isAtEnd();
   }
 
+  /** The program runs on, and others can write in the conversation until `takenUp`. */
+  letGo(): void {
+    this.isShared = true;
+  }
+
+  takenUp(): void {
+    this.isShared = false;
+  }
+
   /** `ask` reads what came after what is known. */
   async read(
     ask: (known: KnownPosition, isOurs: (turnId: string) => boolean) => Promise<AddedMessages>,
   ): Promise<AddedMessages | undefined> {
     const { known } = this;
+    if (known && this.isShared) this.isToRead = true;
     if (!known || !this.isToRead) return undefined;
     const added = await ask(known, (turnId) => this.ours.has(turnId));
     if (added.messages.length === 0) this.has(added.position);

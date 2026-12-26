@@ -290,10 +290,10 @@ describe('mod-occasions', () => {
       // Fabricated/unknown sessionId is refused
       await expect(
         rpcs.get('occasions.save')!({ title: 'Forged Session', month: 1, day: 1, sessionId: 'sess-forged-clean' }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
       await expect(
         rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-forged-clean' }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
 
       // Known session can ack, delete plan, and delete occasion
       await rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, note: `Ack ${customSecret}`, sessionId: 'sess-clean' });
@@ -338,7 +338,7 @@ describe('mod-occasions', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toBe('Refused occasions_upcoming: non-owner / peer-exposed session cannot read private owner data.');
+      expect(denied.output).toBe("This chat is led by messages from a channel, so it can't use your dates.");
       expect(denied.output).not.toContain('Private Family Anniversary R28');
 
       // Positive control: owner session sees upcoming occasion
@@ -356,7 +356,7 @@ describe('mod-occasions', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedSave.isError).toBe(true);
-      expect(deniedSave.output).toMatch(/Refused occasions_save/);
+      expect(deniedSave.output).toMatch(/led by messages from a channel/);
 
       const okSave = await saveTool.execute(
         { title: 'Owner Team Offsite', month: 6, day: 15 },
@@ -399,7 +399,7 @@ describe('mod-occasions', () => {
       const directStore = new OccasionStore(db, {
         isNonOwnerSession: (sid) => sid === 'sess-peer-r33',
       });
-      expect(() => directStore.save({ title: 'Injected', month: 5, day: 1, sessionId: 'sess-peer-r33' })).toThrow(/non-owner session/i);
+      expect(() => directStore.save({ title: 'Injected', month: 5, day: 1, sessionId: 'sess-peer-r33' })).toThrow(/led by messages from a channel/);
 
       // Seed an owner occasion and plan
       const saved = (await rpcs.get('occasions.save')!({
@@ -416,19 +416,19 @@ describe('mod-occasions', () => {
       })) as { id: string };
 
       // Non-owner sessionId refused on read and write RPCs
-      await expect(rpcs.get('occasions.save')!({ title: 'X', month: 1, day: 1, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.edit')!({ id: saved.id, title: 'Y', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.classify')!({ title: 'X', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.list')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.upcoming')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.sweepDue')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.gifts.add')!({ occasionId: saved.id, year: 2026, item: 'Watch', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.gifts.list')!({ occasionId: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.plans.save')!({ title: 'X', startIso: '2026-08-01T00:00:00Z', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.plans.list')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.plans.delete')!({ id: plan.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
+      await expect(rpcs.get('occasions.save')!({ title: 'X', month: 1, day: 1, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.edit')!({ id: saved.id, title: 'Y', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.classify')!({ title: 'X', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.list')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.upcoming')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.sweepDue')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.ack')!({ occasionId: saved.id, year: 2026, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.gifts.add')!({ occasionId: saved.id, year: 2026, item: 'Watch', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.gifts.list')!({ occasionId: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.plans.save')!({ title: 'X', startIso: '2026-08-01T00:00:00Z', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.plans.list')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.plans.delete')!({ id: plan.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('occasions.delete')!({ id: saved.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
 
       // Owner session succeeds
       const listed = (await rpcs.get('occasions.list')!({ sessionId: 'sess-owner-r33' })) as { occasions: Array<{ id: string }> };

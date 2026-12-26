@@ -626,8 +626,8 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       await flushMicrotasks();
     });
 
-    expect(rootEl.querySelector('[data-trust-row="my-skill-bundle"]')).not.toBeNull();
-    const revokeBtn = rootEl.querySelector('[data-trust-revoke="my-skill-bundle"]')!;
+    expect(rootEl.querySelector('[data-trust-row="skill:my-skill-bundle"]')).not.toBeNull();
+    const revokeBtn = rootEl.querySelector('[data-trust-revoke="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(revokeBtn);
       await flushMicrotasks();
@@ -639,7 +639,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     });
     expect(client.calls.some((c) => c.method === 'plugins.trust.revoke' && c.params?.['id'] === 'my-skill-bundle' && c.params?.['kind'] === 'skill')).toBe(true);
 
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="my-skill-bundle"]')!;
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="skill:my-skill-bundle"]')!;
     await act(async () => {
       clickElement(verifyBtn);
       await flushMicrotasks();
@@ -807,7 +807,6 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         <EcosystemOpsPanel
           client={client}
           state={{ ...createInitialClientState(), connection: 'connected' }}
-          initialSection="kanban"
           onNotify={(msg, tone) => notices.push({ msg, tone })}
         />,
       );
@@ -827,10 +826,10 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
 
     await press('Take');
     expect(inColumn('In progress')).toBe(true);
-    expect(rootEl.textContent).toContain('Taken by You');
+    expect(rootEl.textContent).toContain('Taken by you');
     await press('Give back');
     expect(inColumn('Ready')).toBe(true);
-    expect(rootEl.textContent).not.toContain('Taken by You');
+    expect(rootEl.textContent).not.toContain('Taken by you');
 
     await act(async () => { root.unmount(); });
   });

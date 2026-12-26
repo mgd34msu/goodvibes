@@ -75,6 +75,7 @@ export interface ObserveServiceOptions {
 }
 
 const MAX_PERSISTED_SPANS = 2_000;
+const MAX_LISTED_SPANS = 1_000;
 
 function isValidPersistedVolumeBudget(item: unknown): item is JudgmentVolumeBudget {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
@@ -404,12 +405,17 @@ export class ObserveService {
     return record;
   }
 
-  listSpans(limit = 50): ObserveSpanRecord[] {
-    const cap = clampObserveInt(limit, 50, 1, 500);
+  countSpans(): number {
+    return this.db.query<{ total: number }, []>('SELECT COUNT(*) AS total FROM mod_observe_spans').get()?.total ?? 0;
+  }
+
+  /** The last ones first. */
+  listSpans(limit = 50, offset = 0): ObserveSpanRecord[] {
+    const cap = clampObserveInt(limit, 50, 1, MAX_LISTED_SPANS);
     return this.db.query<
       { id: string; trace_id: string; span_id: string; parent_span_id: string | null; name: string; kind: string; start_time_ms: number; end_time_ms: number; status: string; attributes_json: string },
-      [number]
-    >('SELECT * FROM mod_observe_spans ORDER BY start_time_ms DESC, rowid DESC LIMIT ?').all(cap).map((r) => ({
+      [number, number]
+    >('SELECT * FROM mod_observe_spans ORDER BY start_time_ms DESC, rowid DESC LIMIT ? OFFSET ?').all(cap, offset).map((r) => ({
       id: r.id,
       traceId: r.trace_id,
       spanId: r.span_id,
@@ -815,21 +821,27 @@ export function createObserveModule(
       ctx.registerRpc({
         method: 'observe.spans.list',
         riskClass: 'read',
-        description: 'List recent recorded telemetry spans',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => ({ spans: requireActiveSvc().listSpans(p?.limit ?? 50) }),
+        description: 'List the replies and tool calls that were measured, the last ones first',
+        inputSchema: z.object({
+          limit: z.number().int().min(1).max(MAX_LISTED_SPANS).optional(),
+          offset: z.number().int().min(0).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const service = requireActiveSvc();
+          return { spans: service.listSpans(p?.limit, p?.offset), total: service.countSpans() };
+        },
       });
       ctx.registerRpc({
         method: 'observe.judgment.accuracy',
         riskClass: 'read',
-        description: 'Compute System One decision accuracy, ECE, Brier score, and confidence-bin sweeps',
+        description: 'Work out how often the decision model was right, and how sure it was',
         inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
         handler: async (p) => requireActiveSvc().judgmentAccuracy(p?.windowHours ?? 168),
       });
       ctx.registerRpc({
         method: 'observe.judgment.drift',
         riskClass: 'read',
-        description: 'Detect System One outcome-mix TVD, mean-signal shift, and statistical calibration drift',
+        description: 'Tell whether the decision model answers differently than it used to',
         inputSchema: z.object({
           windowHours: z.number().int().min(1).max(8760).optional(),
           windowMs: z.number().int().min(1_000).max(MAX_DRIFT_WINDOW_MS).optional(),
@@ -852,14 +864,14 @@ export function createObserveModule(
       ctx.registerRpc({
         method: 'observe.judgment.volume',
         riskClass: 'read',
-        description: 'Evaluate System One decision volume budgets and return latest alert status',
+        description: 'Tell whether the decision model is asked more often than you want to be told about',
         inputSchema: z.object({}).optional(),
         handler: async () => requireActiveSvc().checkJudgmentVolume(),
       });
       ctx.registerRpc({
         method: 'observe.judgment.volume.configure',
         riskClass: 'admin',
-        description: 'Configure System One decision volume budgets and periodic monitor interval',
+        description: 'Set from how many decisions on you are told, and how often this is looked at',
         inputSchema: z.object({
           enabled: z.boolean().optional(),
           budgets: z.array(volumeBudgetSchema).max(100).optional(),

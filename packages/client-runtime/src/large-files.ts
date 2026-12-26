@@ -7,7 +7,7 @@ import { isUnknownMethod, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 /** With what goes around it, it fits into one HTTP request. A multiple of three, so that each piece ends where its Base64 does. */
 const PIECE_BYTES = 1_500_000;
 
-type Caller = Pick<GoodVibesClient, 'call'>;
+export type Caller = Pick<GoodVibesClient, 'call'>;
 
 export interface FileAtHand {
   readonly name: string;
@@ -25,13 +25,13 @@ export interface LargeFileHooks {
   readonly signal?: AbortSignal | undefined;
 }
 
-interface Arrived {
+export interface Arrived {
   /** How much of the file is there. The next piece begins there. */
   readonly received: number;
 }
 
 /** Sends one piece after the other, and gives the answer with which the file is there whole. */
-async function sendInPieces<Answer extends Arrived>(
+export async function sendInPieces<Answer extends Arrived>(
   { name, sizeBytes, read }: FileAtHand,
   { onBytes, signal }: LargeFileHooks,
   send: (piece: { readonly offset: number; readonly dataBase64: string }, options: GoodVibesRpcCallOptions) => Promise<Answer>,

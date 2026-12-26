@@ -171,7 +171,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
       // Non-owner session MUST be refused with error and zero leaked schedule details
       const denied = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' });
       expect(denied.isError).toBe(true);
-      expect(denied.output).toBe('Non-owner session cannot inspect owner schedules.');
+      expect(denied.output).toBe("This chat is led by messages from a channel, so it can't use your schedules.");
       expect(denied.output).not.toContain('Payroll');
       expect(denied.output).not.toContain('0 2 * * *');
 
@@ -189,7 +189,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' },
       );
       expect(deniedCreate.isError).toBe(true);
-      expect(deniedCreate.output).toBe('Non-owner session cannot create owner schedules.');
+      expect(deniedCreate.output).toBe(denied.output);
       expect(store.list()).toHaveLength(beforeCount);
 
       // Owner session can still create schedules via schedules_create

@@ -57,8 +57,11 @@ export function attachmentFilesDir(dataDir: string, sessionId: string): string {
   return dir;
 }
 
+/** How the hash of a file begins in its name. */
+const shortHash = (hash: string): string => hash.slice(0, 16);
+
 const keptPath = (dataDir: string, sessionId: string, name: string, hash: string): string =>
-  join(attachmentFilesDir(dataDir, sessionId), `${hash.slice(0, 16)}-${fileSafe(name)}`);
+  join(attachmentFilesDir(dataDir, sessionId), `${shortHash(hash)}-${fileSafe(name)}`);
 
 const hashOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
@@ -104,6 +107,18 @@ async function keptFile(dataDir: string, sessionId: string, { name, dataBase64, 
 }
 
 const hasContent = ({ dataBase64, storedAs }: AttachmentRecord): boolean => dataBase64 !== undefined || storedAs !== undefined;
+
+/** By what its copy for commands is called: the beginning of its hash, and its name. */
+export function copyNameOf({ name, dataBase64, storedAs }: AttachmentRecord): { readonly hash: string; readonly name: string } | undefined {
+  const hash = storedAs ?? (dataBase64 === undefined ? undefined : hashOf(Buffer.from(dataBase64, 'base64')));
+  return hash === undefined ? undefined : { hash: shortHash(hash), name: fileSafe(name) };
+}
+
+/** Makes the copy of a file that what the model was told names already. */
+export async function copyForCommands(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<void> {
+  const path = await keptFile(dataDir, sessionId, file);
+  if (path !== undefined) await workingCopy(dataDir, sessionId, path);
+}
 
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
 const shownFiles = new Map<string, Promise<string>>();

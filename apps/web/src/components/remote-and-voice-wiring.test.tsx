@@ -20,11 +20,8 @@ import {
   parseDispatchEnvelope,
   resetSharedPhoneNodeExecutorForTests,
 } from '../lib/phone-node.ts';
-import {
-  STEP_UP_ASSERTION_HEADER,
-  callRpcWithStepUp,
-  resolveStepUpRpcBinding,
-} from '../lib/step-up-rpc.ts';
+import { STEP_UP_ASSERTION_HEADER } from '../lib/step-up-answer.ts';
+import { callRpcWithStepUp, resolveStepUpRpcBinding } from '../lib/step-up-rpc.ts';
 import { VoiceStreamClient, type VoiceRpcCaller } from '../lib/voice-stream-client.ts';
 import { SignedOutGate } from '../app/SignedOutGate.tsx';
 import { buildClusterMembershipNodes } from '../App.tsx';

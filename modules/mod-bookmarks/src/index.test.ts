@@ -101,7 +101,7 @@ describe('mod-bookmarks', () => {
       for (const sessionId of ['fabricated-clean', 'sess-closed']) {
         await expect(
           rpcs.get('bookmarks.save')!({ url: 'https://example.test/doc', title: 'Ref', sessionId }),
-        ).rejects.toThrow(/unknown or closed sessionId/i);
+        ).rejects.toThrow(/closed or no longer exists/);
       }
 
       // Caller session mismatch MUST be refused
@@ -112,7 +112,7 @@ describe('mod-bookmarks', () => {
           title: 'Ref',
           sessionId: 'sess-clean',
         }),
-      ).rejects.toThrow(/does not match caller session/i);
+      ).rejects.toThrow(/only act in its own name/);
 
       // Verified clean session succeeds
       callerSessionId = undefined;
@@ -126,15 +126,15 @@ describe('mod-bookmarks', () => {
       // Delete with fabricated sessionId MUST be refused
       await expect(
         rpcs.get('bookmarks.delete')!({ id: saved.id, sessionId: 'fabricated-clean' }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
 
       // H6: bookmarks.list, bookmarks.search, and bookmarks_search tool MUST refuse unknown/closed sessionIds
       for (const badSid of ['fabricated-clean', 'sess-closed']) {
-        await expect(rpcs.get('bookmarks.list')!({ sessionId: badSid })).rejects.toThrow(/unknown or closed sessionId/i);
-        await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: badSid })).rejects.toThrow(/unknown or closed sessionId/i);
+        await expect(rpcs.get('bookmarks.list')!({ sessionId: badSid })).rejects.toThrow(/closed or no longer exists/);
+        await expect(rpcs.get('bookmarks.search')!({ query: 'hook', sessionId: badSid })).rejects.toThrow(/closed or no longer exists/);
         const toolRes = await searchTool.execute({ query: 'hook' }, { sessionId: badSid });
         expect(toolRes.isError).toBe(true);
-        expect(toolRes.output).toMatch(/unknown or closed/i);
+        expect(toolRes.output).toMatch(/closed or no longer exists/);
       }
 
       // Verified clean session reads succeed

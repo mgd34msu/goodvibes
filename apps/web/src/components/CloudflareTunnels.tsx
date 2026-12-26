@@ -23,7 +23,7 @@ type InAccount = CloudflarePart & { readonly accountId: string };
 
 export function CloudflareTunnels(part: InAccount) {
   const { call, act, isOff, accountId } = part;
-  const list = useCloudflareRead<Tunnel>(part,'cloudflare.tunnels.list', { accountId }, ({ tunnels }: { readonly tunnels: readonly Tunnel[] }) => tunnels);
+  const list = useCloudflareRead<Tunnel>(part, 'cloudflare.tunnels.list', { accountId }, ({ tunnels }: { readonly tunnels: readonly Tunnel[] }) => tunnels);
   const [name, setName] = useState('');
   const [open, setOpen] = useState<string>();
   const [leaving, setLeaving] = useState<Tunnel>();
@@ -32,7 +32,7 @@ export function CloudflareTunnels(part: InAccount) {
     event.preventDefault();
     const emptied = emptiedSince();
     void act(async () => {
-      await call('cloudflare.tunnels.create',{ accountId, name: name.trim() });
+      await call('cloudflare.tunnels.create', { accountId, name: name.trim() });
       return `Made the tunnel ${name.trim()}.`;
     }).then((isDone) => {
       if (!isDone) return;

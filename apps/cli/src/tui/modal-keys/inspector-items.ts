@@ -1,5 +1,5 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
-import type { HooksThatCannotRun, RunningHook } from '@goodvibes/contracts';
+import { hookStageText, type HooksThatCannotRun, type RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -39,14 +39,14 @@ function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
   return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
 }
 
-const runningHookItem = ({ id, name, stage, target, startedAt }: RunningHook): ResourceInspectorItem => ({
+const runningHookItem = ({ id, name, stage, target, startedAt, isBackground }: RunningHook): ResourceInspectorItem => ({
   id,
   isRunning: true,
   label: name,
-  desc: `runs since ${new Date(startedAt).toLocaleTimeString()}`,
+  desc: `began at ${new Date(startedAt).toLocaleTimeString()}`,
   right: 'running',
   status: 'warn',
-  detailLines: [`Stage: ${stage}`, `For: ${target}`, '', 'Press Enter to stop it.'],
+  detailLines: [`${hookStageText(stage)}: ${target}`, ...(isBackground ? ['It runs in the background.'] : []), '', 'Press Enter to stop it.'],
 });
 
 const hooksOfPlugin = ({ name, why }: HooksThatCannotRun): ResourceInspectorItem => ({

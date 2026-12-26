@@ -48,11 +48,12 @@ export {
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
-export { fetchPublicFile } from './public-file.ts';
+export { fetchPublicFile, piecesOfBody } from './public-file.ts';
 export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
+export { terminalLine, type TerminalLine } from './terminal-line.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
@@ -79,6 +80,8 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  safeRegexOrWhy,
+  type SafeRegexOptions,
 } from './safe-regex.ts';
 export { beforeIn, PatternScan } from './pattern-scan.ts';
 export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';

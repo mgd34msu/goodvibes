@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/client-runtime/hosts';
 import {
   loadSavedHostProfiles,
+  savedHostsProblem,
   type CliHostSummary,
   type CliHostSwitchResult,
 } from '../../cli-hosts.ts';
@@ -160,6 +161,7 @@ export async function openHostsWorkspaceModal(
   const loaded = await loadHostsForModal(tui);
   if (isStaleOpen?.() || tui.closed) return;
   const activeIdx = Math.max(0, loaded.hosts.findIndex((h) => h.active));
+  const problem = savedHostsProblem(tui.dataDir);
   tui.activeWorkspaceModal = {
     kind: 'hosts',
     mode: 'browse',
@@ -167,6 +169,7 @@ export async function openHostsWorkspaceModal(
     query: opts?.initialQuery ?? '',
     selectedIndex: activeIdx,
     ...(loaded.powerSummary ? { powerSummary: loaded.powerSummary } : {}),
+    ...(problem === undefined ? {} : { statusNotice: failedNotice(problem) }),
     formField: 0,
     form: emptyHost(),
   };
@@ -187,7 +190,8 @@ function refreshHostsIntoModal(
       wm.powerSummary = loaded.powerSummary;
       const filtered = filterHostModalEntries(wm.hosts, wm.query);
       wm.selectedIndex = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex)) : 0;
-      wm.statusNotice = doneNotice(notice ?? 'Loaded the hosts again');
+      const problem = savedHostsProblem(tui.dataDir);
+      wm.statusNotice = problem === undefined ? doneNotice(notice ?? 'Loaded the hosts again') : failedNotice(problem);
       actions.renderNow();
     })
     .catch((err) => {

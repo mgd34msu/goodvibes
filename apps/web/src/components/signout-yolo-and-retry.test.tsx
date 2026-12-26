@@ -309,7 +309,7 @@ describe('#2: Gate ALL 3 unguarded yolo permission-mode entry points behind Conf
         onNotify={noop}
       />,
     );
-    expect(html).toContain('aria-label="Underlying Permission Mode"');
+    expect(html).toContain('aria-label="Permission mode behind this level"');
     expect(html).toContain('<option value="yolo">yolo</option>');
 
     // Verify shared SettingsModal guard rejects direct transition into yolo without confirmation

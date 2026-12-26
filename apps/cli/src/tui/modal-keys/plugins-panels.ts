@@ -465,9 +465,9 @@ function setTrust(tui: TuiSessionState, actions: TuiSessionActions, wm: Extract<
       if (tui.activeWorkspaceModal !== wm) return;
       const now = (Array.isArray(res?.plugins) ? res.plugins : [])
         .find((p) => p.id === pluginId && (p.kind ?? 'plugin') === kind);
-      wm.statusNotice = tier !== 'untrusted' && now !== undefined && now.state !== 'active'
-        ? failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`)
-        : doneNotice(done);
+      if (tier === 'untrusted' || !now || (now.state === 'active' && !now.reason)) wm.statusNotice = doneNotice(done);
+      else if (now.state === 'active') wm.statusNotice = failedNotice(sanitizeDisplayText(`${done}. ${now.reason}`));
+      else wm.statusNotice = failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`);
       await refreshActivePluginModal(tui, actions);
     })
     .catch((err) => {
@@ -529,8 +529,8 @@ function loadPlugin(
       if (isGone()) return;
       await actions.refreshPluginCommands?.();
       if (isGone() || tui.activeWorkspaceModal !== wm) return;
-      const { isRunning, text } = loadedPluginText(res, `${kind}:${id}`, id);
-      wm.statusNotice = isRunning ? doneNotice(text) : failedNotice(text);
+      const { isWhole, text } = loadedPluginText(res, `${kind}:${id}`, id);
+      wm.statusNotice = isWhole ? doneNotice(text) : failedNotice(text);
       await refreshActivePluginModal(tui, actions);
     })
     .catch((err) => {

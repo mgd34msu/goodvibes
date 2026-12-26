@@ -653,7 +653,7 @@ export async function runPluginHooks(
       hookIdx += 1;
       if (!matchesPluginHookPattern(hook.pattern, stage, target)) continue;
       const currentPayload = buildEffectivePayload();
-      if (hook.match && !matchesHookPackPredicate(hook.match, currentPayload, stage, target, attachedFolders)) {
+      if (hook.match && !await matchesHookPackPredicate(hook.match, currentPayload, stage, target, attachedFolders, signal)) {
         continue;
       }
       invoked += 1;
@@ -781,7 +781,7 @@ export async function runPluginHooks(
         continue;
       }
       const currentPayload = buildEffectivePayload();
-      if (!matchesHookPackPredicate(entry.match, currentPayload, stage, target, attachedFolders)) {
+      if (!await matchesHookPackPredicate(entry.match, currentPayload, stage, target, attachedFolders, signal)) {
         continue;
       }
       invoked += 1;

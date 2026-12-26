@@ -2393,13 +2393,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true, project }));
               skillsDeltaBlock = delta.renderedDelta;
             }
-            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt, { project });
-            if (triggered.length > 0) {
-              const lines = triggered.map(
-                (m) => `- **${m.skill.name}** (id: \`${m.skill.id}\`, matched: ${m.matchedTriggers.join(', ')}): ${m.skill.description}`,
-              );
-              triggeredSkillsBlock = `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
-            }
+            triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
           const promptBlocks: string[] = [];
           if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);

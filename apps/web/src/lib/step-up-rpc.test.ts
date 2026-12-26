@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { cacheStepUpMintedWsTicket } from './step-up-answer.ts';
 import {
-  cacheStepUpMintedWsTicket,
   clearCachedStepUpWsTickets,
   createStepUpAwareFetch,
   extractStepUpPrompt,

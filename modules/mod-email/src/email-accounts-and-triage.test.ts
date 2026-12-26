@@ -2694,12 +2694,12 @@ describe('mod-email', () => {
 
       const deniedList = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedList.isError).toBe(true);
-      expect(deniedList.output).toBe('Refused email_list: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedList.output).toBe("This chat is led by messages from a channel, so it can't use your email.");
       expect(deniedList.output).not.toContain('Owner Private Tax Return R28');
 
       const deniedRead = await readTool({ id: msg.id }, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedRead.isError).toBe(true);
-      expect(deniedRead.output).toBe('Refused email_read: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedRead.output).toBe(deniedList.output);
       expect(deniedRead.output).not.toContain('PRIVATE_EMAIL_BODY_R28_SECRET_9911');
 
       // Positive control: owner session reads both normally
@@ -2757,7 +2757,7 @@ describe('mod-email', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedSend.isError).toBe(true);
-      expect(deniedSend.output).toMatch(/Refused email_send/);
+      expect(deniedSend.output).toMatch(/led by messages from a channel/);
       expect(sentCount).toBe(0);
 
       // Positive control: owner session sends successfully
@@ -2949,11 +2949,11 @@ describe('mod-email', () => {
       expect(atts.length).toBe(1);
 
       // 2. P1-3: Non-owner sessionId is refused on all session-scoped email read RPCs
-      await expect(rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.read')!({ id: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.thread.get')!({ threadId: inbound.threadId!, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.attachments.list')!({ emailId: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.attachments.get')!({ attachmentId: atts[0]!.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
+      await expect(rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.read')!({ id: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.thread.get')!({ threadId: inbound.threadId!, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.attachments.list')!({ emailId: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.attachments.get')!({ attachmentId: atts[0]!.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
 
       // Positive control: owner session succeeds
       const ownerList = (await rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-owner-r33' })) as { messages: unknown[] };

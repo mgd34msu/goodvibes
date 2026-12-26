@@ -45,6 +45,8 @@ interface SkillItem {
   readonly enabled?: boolean | undefined;
   readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
   readonly sourceTier?: string | undefined;
+  /** Why some of its triggers don't bring it up. */
+  readonly problem?: string | undefined;
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
@@ -580,6 +582,7 @@ export function LibraryView(props: {
                               </span>
                             </div>
                             <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
+                            {s.problem && <div style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{s.problem}</div>}
                             {isDbBacked ? <div className="gv-muted" style={{ fontSize: 12 }}>Kept in GoodVibes</div> : <code style={{ fontSize: 11 }}>{s.path}</code>}
                           </div>
                           <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -718,7 +721,7 @@ export function LibraryView(props: {
                 </div>
               )}
               <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
+                <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
           )}

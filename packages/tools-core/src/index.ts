@@ -88,6 +88,7 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
+export { allFilesIn } from './all-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, countLines, readTextPart, type TextPart } from './large-files.ts';

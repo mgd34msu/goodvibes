@@ -1,17 +1,19 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { readableErrorBody } from '@goodvibes/contracts';
 import {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
-  discoverOpenAiModels,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  readFittingText,
+  requestUntilSilent,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
 import { FALLBACK_CONTEXT_WINDOW, listedModels, resolveModelPricing, type ModelLimits, type ModelPrice } from './catalog.ts';
-import { inputsOfEntry, inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
+import { ConnectionListError, readConnectionModels, whySilent } from './connection-check.ts';
+import { inputsOfKinds, KnownInputs, type ModelInputs } from './model-inputs.ts';
 import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import { atomicWriteJson } from './saved-json.ts';
@@ -73,7 +75,10 @@ export interface ProviderDiscoveryReport {
   readonly added: number;
   readonly removed: number;
   readonly listedAt?: number | undefined;
+  /** Why its list could not be read, in a sentence. */
   readonly error?: string | undefined;
+  /** Nobody has set it up: it was only looked for where such a server usually is on this computer. */
+  readonly isUnused?: boolean | undefined;
 }
 
 export interface ModelCatalogSnapshot {
@@ -86,6 +91,8 @@ export interface ModelCatalogSnapshot {
     readonly builtin: number;
   };
   readonly reports: readonly ProviderDiscoveryReport[];
+  /** Why the list of all providers' models could not be read the last time, in a sentence. */
+  readonly modelsDevProblem?: string | undefined;
 }
 
 export interface ModelCatalogRefreshResult extends ModelCatalogSnapshot {
@@ -141,8 +148,8 @@ export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
 export const CLOUD_PROVIDERS: ReadonlySet<string> = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_MODELS_TTL_MS = 60 * 60 * 1000;
-const MAX_MODELS_DEV_BYTES = 16 * 1024 * 1024;
-const MODELS_DEV_TIMEOUT_MS = 12_000;
+/** So long a provider still has to name its models once one after it has: usually one takes less than a second. */
+const YIELDS_AFTER_MS = 2_000;
 
 /** Map upstream `models.dev` provider slugs to GoodVibes built-in provider IDs. */
 const MODELS_DEV_PROVIDER_MAP: ReadonlyMap<string, string> = new Map<string, string>(Object.entries({
@@ -645,6 +652,8 @@ export class ModelCatalogService {
   private listed: { readonly from: ModelsDevCacheFile | null; readonly find: ReturnType<typeof listedModels<StoredModelsDevEntry>> } = { from: null, find: () => undefined };
   /** What the providers' own lists say of what their models read. */
   readonly inputs: KnownInputs;
+  /** Hears of something new in the catalog, and of another reason why a list could not be read. */
+  onChanged: (() => void) | undefined;
   private readonly providerCaches = new Map<string, ProviderModelsCacheFile>();
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
@@ -656,8 +665,13 @@ export class ModelCatalogService {
   private readonly providerRefreshSeq = new Map<string, number>();
   private readonly providerLastCommittedSeq = new Map<string, number>();
   private readonly inFlightProviders = new Map<string, Promise<void>>();
+  /** Providers that did not name their models in time for `automaticModel`: they are not waited for again until they do. */
+  private readonly silentOnes = new Set<string>();
   /** Subscriptions whose service has no model list; they show what `models.dev` has for exactly that plan. */
   private readonly withoutList = new Set<string>();
+  /** Why `models.dev` could not be read the last time. */
+  private modelsDevProblem: string | undefined;
+  private announcement: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly options: ModelCatalogServiceOptions) {
     this.inputs = new KnownInputs(options.cacheDir ? join(options.cacheDir, 'model-inputs.json') : undefined);
@@ -803,28 +817,79 @@ export class ModelCatalogService {
   /**
    * A model for a session that has none: of the first provider the user is signed in to, else of a server that
    * runs on this machine. A session keeps the one it has (`current`) while its provider is there.
+   *
+   * Those of which no model is known yet are asked side by side. One that is silent is waited for only while
+   * none after it has a model, and `YIELDS_AFTER_MS` longer, so that the same ones give the same model again.
    */
-  async automaticModel(current?: string): Promise<string | undefined> {
+  async automaticModel(current?: string, stop?: AbortSignal): Promise<string | undefined> {
     this.hydrateFromDisk();
-    const providers = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
+    const all = await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
+    const providers = all
       .filter((p) => p.configured)
       // Being signed in to a cloud on this machine doesn't mean that it has models to offer.
       .sort((a, b) => Number(CLOUD_PROVIDERS.has(a.id)) - Number(CLOUD_PROVIDERS.has(b.id)));
     if (current && providers.some((p) => current.toLowerCase().startsWith(`${p.id.toLowerCase()}/`))) return current;
-    for (const provider of providers) {
+    /** Out of its built-in names and its saved list. */
+    const modelOf = (provider: ProviderWithStatus): string | undefined => {
       const preferred = provider.id === 'openai' ? ['openai/gpt-4.1', ...provider.defaultModels] : provider.defaultModels;
-      if (preferred.length === 0 && !this.savedList(provider)?.models.length) {
-        await this.refresh({ providerId: provider.id, includeModelsDev: false }).catch(() => undefined);
-      }
       const listed = (this.savedList(provider)?.models ?? []).map((m) => qualifyModel(provider.id.toLowerCase(), m));
-      const model = preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
-      if (model) return model;
+      return preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
+    };
+    const modelHere = (): string | undefined => {
+      for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+        const model = this.loadProviderCacheFromDisk(id)?.models[0];
+        if (model) return qualifyModel(id.toLowerCase(), model);
+      }
+      return undefined;
+    };
+    /** The first that has a model, and those before it. */
+    const look = (): { readonly model: string | undefined; readonly before: readonly ProviderWithStatus[] } => {
+      const at = providers.findIndex((p) => modelOf(p) !== undefined);
+      return at < 0 ? { model: modelHere(), before: providers } : { model: modelOf(providers[at]!), before: providers.slice(0, at) };
+    };
+
+    const asked = new Map<ProviderWithStatus, Promise<void>>();
+    for (const provider of look().before) {
+      asked.set(provider, this.executeRefresh({ providerId: provider.id, includeModelsDev: false, providers: all })
+        .then(() => {
+          if (modelOf(provider) !== undefined) this.silentOnes.delete(provider.id);
+        }, () => undefined)
+        .finally(() => asked.delete(provider)));
     }
-    for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
-      const model = this.loadProviderCacheFromDisk(id)?.models[0];
-      if (model) return qualifyModel(id.toLowerCase(), model);
+    let next = Promise.withResolvers<void>();
+    const goOn = (): void => next.resolve();
+    let patience: ReturnType<typeof setTimeout> | undefined;
+    stop?.addEventListener('abort', goOn, { once: true });
+    try {
+      for (;;) {
+        const { model, before } = look();
+        const awaited = before.filter((p) => asked.has(p) && (model === undefined || !this.silentOnes.has(p.id)));
+        if (awaited.length === 0 || stop?.aborted) return model;
+        if (model !== undefined) {
+          patience ??= setTimeout(() => {
+            patience = undefined;
+            for (const { id } of asked.keys()) this.silentOnes.add(id);
+            goOn();
+          }, YIELDS_AFTER_MS);
+        }
+        next = Promise.withResolvers();
+        await Promise.race([next.promise, ...awaited.map((p) => asked.get(p))]);
+      }
+    } finally {
+      clearTimeout(patience);
+      stop?.removeEventListener('abort', goOn);
     }
-    return undefined;
+  }
+
+  /** Why `automaticModel` found none although providers are set up. */
+  async whyNoModel(): Promise<string | undefined> {
+    const reasons = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
+      .filter((p) => p.configured)
+      .map(({ id, displayName }) => {
+        const why = this.lastReports.get(id.toLowerCase())?.error ?? 'It has no list of its models';
+        return `${displayName}: ${why}${/[.!?]$/.test(why) ? '' : '.'}`;
+      });
+    return reasons.length > 0 ? `No model was found to answer with. ${reasons.join(' ')}` : undefined;
   }
 
   /** What the downloaded list says about how much a model can read and answer. */
@@ -876,6 +941,7 @@ export class ModelCatalogService {
   /** What is still on its way isn't saved any more: with the service, its folder can be gone or belong to the next one. */
   dispose(): void {
     this.isDisposed = true;
+    clearTimeout(this.announcement);
   }
 
   private save(path: string | undefined, saved: ProviderModelsCacheFile | ModelsDevCacheFile): void {
@@ -1146,6 +1212,7 @@ export class ModelCatalogService {
         builtin: builtinCount,
       },
       reports: [...this.lastReports.values()],
+      modelsDevProblem: this.modelsDevProblem,
     };
   }
 
@@ -1171,7 +1238,7 @@ export class ModelCatalogService {
     return configured.length > 0 ? configured : found.synthetic.backends.map((b) => b.id);
   }
 
-  /** Fetch/refresh `models.dev/api.json` with strict public HTTPS SSRF protection, IP-pinned egress, bounded JSON read, ETag 304, single-flight coalescing, and monotonic stale-overwrite prevention. */
+  /** Fetch/refresh `models.dev/api.json` with strict public HTTPS SSRF protection, IP-pinned egress, ETag 304, single-flight coalescing, and monotonic stale-overwrite prevention. */
   async refreshModelsDev(force = false): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
     this.hydrateFromDisk();
     if (!force && !this.isModelsDevStale()) {
@@ -1198,6 +1265,10 @@ export class ModelCatalogService {
   ): Promise<'fetched' | 'not-modified' | 'cache' | 'unavailable'> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const targetUrl = this.options.modelsDevUrl ?? DEFAULT_MODELS_DEV_URL;
+    const without = (problem: string): 'cache' | 'unavailable' => {
+      if (mySeq >= this.modelsDevLastCommittedSeq) this.noteModelsDev(problem);
+      return this.modelsDevCache ? 'cache' : 'unavailable';
+    };
     try {
       const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true });
       const headers: Record<string, string> = {
@@ -1207,27 +1278,16 @@ export class ModelCatalogService {
       if (!force && this.modelsDevCache?.etag && this.isListWhole()) {
         headers['if-none-match'] = this.modelsDevCache.etag;
       }
-      const timeoutSignal = AbortSignal.timeout(MODELS_DEV_TIMEOUT_MS);
-      const resp = fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'GET',
-            headers,
-            signal: timeoutSignal,
-          })
-        : await fetchImpl(dest.url.toString(), {
-            redirect: 'error',
-            headers,
-            signal: timeoutSignal,
-          });
-      if (resp.status >= 300 && resp.status < 400 && resp.status !== 304) {
-        await resp.body?.cancel().catch(() => {});
-        return this.modelsDevCache ? 'cache' : 'unavailable';
-      }
+      const { host } = dest.url;
+      const resp = await requestUntilSilent(host, (signal) => fetchImpl === fetch && dest.addresses.length > 0
+        ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', headers, signal, isPacked: true })
+        : fetchImpl(dest.url.toString(), { redirect: 'manual', headers, signal }));
       if (resp.status === 304 && this.modelsDevCache) {
         await resp.body?.cancel().catch(() => {});
         if (mySeq < this.modelsDevLastCommittedSeq) {
           return 'cache';
         }
+        this.noteModelsDev(undefined);
         this.modelsDevLastCommittedSeq = mySeq;
         const renewed: ModelsDevCacheFile = {
           ...this.modelsDevCache,
@@ -1237,16 +1297,16 @@ export class ModelCatalogService {
         this.save(this.getModelsDevCachePath(), renewed);
         return 'not-modified';
       }
+      const text = await readFittingText(resp, `The list of ${host}`);
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        return this.modelsDevCache ? 'cache' : 'unavailable';
+        const said = readableErrorBody(text);
+        return without(`${host} gave no list (HTTP ${resp.status}${said ? `: ${said}` : ''}).`);
       }
-      const rawJson = await readBoundedJsonStrict(resp, MAX_MODELS_DEV_BYTES, 'models.dev catalog');
+      let rawJson: unknown;
+      try { rawJson = JSON.parse(text); } catch { /* A page, or nothing at all. */ }
       const knownIds = new Set(this.options.listProviders().map((p) => p.id.toLowerCase()));
       const parsed = parseModelsDevApiJson(rawJson, knownIds);
-      if (parsed.length === 0) {
-        return this.modelsDevCache ? 'cache' : 'unavailable';
-      }
+      if (parsed.length === 0) return without(`${host} answers, but not with a list of models.`);
       if (mySeq < this.modelsDevLastCommittedSeq) {
         // A newer refresh already committed fresher data; discard stale response.
         return 'cache';
@@ -1265,10 +1325,35 @@ export class ModelCatalogService {
       };
       this.modelsDevCache = nextCache;
       this.save(this.getModelsDevCachePath(), nextCache);
+      this.noteModelsDev(undefined);
+      this.announce();
       return 'fetched';
-    } catch {
-      return this.modelsDevCache ? 'cache' : 'unavailable';
+    } catch (error) {
+      return without(whySilent(error, targetUrl));
     }
+  }
+
+  private noteModelsDev(problem: string | undefined): void {
+    if (problem === this.modelsDevProblem) return;
+    this.modelsDevProblem = problem;
+    this.announce();
+  }
+
+  /** Keeps what a provider answered. */
+  private report(report: ProviderDiscoveryReport): void {
+    const before = this.lastReports.get(report.providerId);
+    this.lastReports.set(report.providerId, report);
+    if (report.added > 0 || report.removed > 0 || report.error !== before?.error) this.announce();
+  }
+
+  /** One provider can take a minute longer than the others, so what comes is told at once; what comes together, once. */
+  private announce(): void {
+    if (!this.onChanged || this.announcement || this.isDisposed) return;
+    this.announcement = setTimeout(() => {
+      this.announcement = undefined;
+      this.onChanged?.();
+    }, 300);
+    this.announcement.unref();
   }
 
   /** Refresh live `/models` for a single provider or all configured providers + reachable local runtimes. */
@@ -1296,13 +1381,14 @@ export class ModelCatalogService {
     readonly force?: boolean | undefined;
     readonly providerId?: string | undefined;
     readonly includeModelsDev?: boolean | undefined;
+    /** The providers, for who has just listed them. */
+    readonly providers?: readonly ProviderWithStatus[] | undefined;
   } = {}): Promise<ModelCatalogRefreshResult> {
     this.hydrateFromDisk();
     const force = Boolean(opts.force);
     const includeModelsDev = opts.includeModelsDev !== false;
-    const providers = this.options.listProvidersAsync
-      ? await this.options.listProvidersAsync()
-      : this.options.listProviders();
+    const providers = opts.providers
+      ?? await (this.options.listProvidersAsync?.() ?? this.options.listProviders());
     const targetFilter = opts.providerId?.trim().toLowerCase();
 
     const targets = targetFilter
@@ -1312,6 +1398,22 @@ export class ModelCatalogService {
     let totalAdded = 0;
     let totalRemoved = 0;
     let refreshedProviders = 0;
+
+    /** Takes over a list that was just read. */
+    const keep = (pid: string, models: readonly string[], prev: ProviderModelsCacheFile | undefined, seq: number, account?: string): void => {
+      const unique = [...new Set(models.map((m) => qualifyModel(pid, m)).filter(Boolean))];
+      const before = new Set((prev?.models ?? []).map((m) => m.toLowerCase()));
+      const after = new Set(unique.map((m) => m.toLowerCase()));
+      let added = 0;
+      let removed = 0;
+      for (const m of after) if (!before.has(m)) added += 1;
+      for (const m of before) if (!after.has(m)) removed += 1;
+      totalAdded += added;
+      totalRemoved += removed;
+      const { fetchedAt } = this.saveList(pid, { models: unique, account }, seq);
+      refreshedProviders += 1;
+      this.report({ providerId: pid, count: unique.length, source: 'live', added, removed, listedAt: fetchedAt });
+    };
 
     const refreshOneProvider = async (spec: ProviderWithStatus): Promise<void> => {
       const pid = spec.id.toLowerCase();
@@ -1343,60 +1445,22 @@ export class ModelCatalogService {
             return;
           }
           this.withoutList.delete(pid);
-          const latestPrev = this.savedList(spec) ?? prev;
-          const unique = [...new Set(discovered.map((m) => qualifyModel(pid, m)).filter(Boolean))];
-          const defaultsSet = new Set(spec.defaultModels.map((m) => qualifyModel(pid, m).toLowerCase()));
-          const isOnlyFallbackDefaults =
-            !subscription
-            && !spec.isConnection
-            && unique.length === spec.defaultModels.length
-            && unique.every((m) => defaultsSet.has(m.toLowerCase()));
-          // Never cache fallback defaultModels with a 1-hour TTL or overwrite an existing richer cache
-          // (even on force: true) — preserve latestPrev when present, and let buildSnapshot Step 3
-          // supply built-in defaults while leaving the provider stale for immediate retry.
-          if (isOnlyFallbackDefaults) {
-            this.lastReports.set(pid, {
-              providerId: pid,
-              count: latestPrev ? latestPrev.models.length : unique.length,
-              source: latestPrev ? 'cache' : 'builtin',
-              added: 0,
-              removed: 0,
-              ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
-            });
-            return;
-          }
-          const prevSet = new Set((latestPrev?.models ?? []).map((m) => m.toLowerCase()));
-          const nextSet = new Set(unique.map((m) => m.toLowerCase()));
-          let added = 0;
-          let removed = 0;
-          for (const m of nextSet) if (!prevSet.has(m)) added += 1;
-          for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
-          totalAdded += added;
-          totalRemoved += removed;
-          const { fetchedAt: nowTs } = this.saveList(pid, { models: unique, account: spec.account }, mySeq);
-          refreshedProviders += 1;
-          this.lastReports.set(pid, {
-            providerId: pid,
-            count: unique.length,
-            source: isOnlyFallbackDefaults ? 'builtin' : 'live',
-            added,
-            removed,
-            listedAt: nowTs,
-          });
+          keep(pid, discovered, this.savedList(spec) ?? prev, mySeq, spec.account);
         } catch (err) {
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;
           }
           if (err instanceof NoModelListError) this.withoutList.add(pid);
           const latestPrev = this.savedList(spec) ?? prev;
-          this.lastReports.set(pid, {
+          this.report({
             providerId: pid,
             count: latestPrev?.models.length ?? spec.defaultModels.length,
             source: latestPrev ? 'cache' : subscription ? 'none' : 'builtin',
             added: 0,
             removed: 0,
             ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
-            error: err instanceof Error ? err.message : String(err),
+            // The built-in names are all there is to have of a service that never had a list.
+            ...(err instanceof NoModelListError && !subscription && !latestPrev ? {} : { error: err instanceof Error ? err.message : String(err) }),
           });
         }
       })();
@@ -1418,25 +1482,26 @@ export class ModelCatalogService {
       const localEntries: Array<{
         readonly pid: string;
         readonly baseUrl: string;
+        readonly isSetUp: boolean;
         readonly apiKeyEnv?: string | undefined;
       }> = [];
-      const addLocal = (pid: string, baseUrl: string, apiKeyEnv?: string): void => {
+      const addLocal = (pid: string, baseUrl: string, isSetUp: boolean, apiKeyEnv?: string): void => {
         const cleanUrl = baseUrl.trim();
         const norm = cleanUrl.replace(/\/+$/, '').toLowerCase();
         if (!norm || seenUrls.has(norm)) return;
         seenUrls.add(norm);
-        localEntries.push({ pid: pid.toLowerCase(), baseUrl: cleanUrl, apiKeyEnv });
+        localEntries.push({ pid: pid.toLowerCase(), baseUrl: cleanUrl, isSetUp, apiKeyEnv });
       };
 
       for (const rt of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
         const pid = rt.id.toLowerCase();
         if (targetFilter && pid !== targetFilter) continue;
         const baseUrl = (rt.baseUrlEnv && Object.hasOwn(env, rt.baseUrlEnv) ? env[rt.baseUrlEnv]?.trim() : undefined) || rt.defaultBaseUrl;
-        addLocal(pid, baseUrl, rt.apiKeyEnv);
+        addLocal(pid, baseUrl, providers.some((p) => p.id.toLowerCase() === pid && p.configured), rt.apiKeyEnv);
       }
       for (const localEp of parseLocalEnvEndpoints(env)) {
         if (targetFilter && localEp.id !== targetFilter) continue;
-        addLocal(localEp.id, localEp.baseUrl);
+        addLocal(localEp.id, localEp.baseUrl, true);
       }
 
       await Promise.all(
@@ -1471,62 +1536,41 @@ export class ModelCatalogService {
               const apiKey = rt.apiKeyEnv
                 ? await lookupCredentialAsync(rt.apiKeyEnv, env, this.options.secretResolverAsync, this.options.secretResolver)
                 : undefined;
-              const said: Array<readonly [string, ModelInputs]> = [];
-              const models = await discoverOpenAiModels(rt.baseUrl, {
-                ...(apiKey ? { apiKey } : {}),
-                timeoutMs: 1_200,
-                ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-                ...(this.options.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
-                onEntry: (id, entry) => said.push([qualifyModel(pid, id), inputsOfEntry(entry)]),
-              });
-              this.inputs.list(said);
-              if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
-                return;
-              }
+              const listed = await readConnectionModels(
+                { address: rt.baseUrl, format: 'openai', key: apiKey },
+                { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn },
+              );
+              this.inputs.list(listed.flatMap(({ id, inputs }) => (inputs ? [[qualifyModel(pid, id), inputs] as const] : [])));
+              if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
+              keep(pid, listed.map(({ id }) => id), this.loadProviderCacheFromDisk(pid) ?? prev, mySeq);
+            } catch (error) {
+              if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
-              if (models.length === 0) {
-                // Local server stopped or unloaded all models: evict stale memory & disk cache!
-                const removed = latestPrev?.models.length ?? 0;
-                totalRemoved += removed;
-                this.providerLastCommittedSeq.set(pid, mySeq);
-                this.providerCaches.delete(pid);
-                const cachePath = this.getProviderCachePath(pid);
-                if (cachePath) {
-                  try { rmSync(cachePath, { force: true }); } catch { /* non-fatal */ }
-                }
-                updatedLocalIds.add(pid);
-                this.lastReports.set(pid, {
+              const why = { error: error instanceof Error ? error.message : String(error), ...(rt.isSetUp ? {} : { isUnused: true }) };
+              if (!(error instanceof ConnectionListError) || error.isKeptBack) {
+                this.report({
                   providerId: pid,
-                  count: 0,
-                  source: 'live',
+                  count: latestPrev?.models.length ?? 0,
+                  source: latestPrev ? 'cache' : 'none',
                   added: 0,
-                  removed,
-                  listedAt: this.now(),
+                  removed: 0,
+                  ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
+                  ...why,
                 });
                 return;
               }
-              const unique = [...new Set(models.map((m) => qualifyModel(pid, m)).filter(Boolean))];
-              const prevSet = new Set((latestPrev?.models ?? []).map((m) => m.toLowerCase()));
-              const nextSet = new Set(unique.map((m) => m.toLowerCase()));
-              let added = 0;
-              let removed = 0;
-              for (const m of nextSet) if (!prevSet.has(m)) added += 1;
-              for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
-              totalAdded += added;
+              // Local server stopped or unloaded all models: evict stale memory & disk cache!
+              const removed = latestPrev?.models.length ?? 0;
               totalRemoved += removed;
-              const { fetchedAt: nowTs } = this.saveList(pid, { models: unique }, mySeq);
-              refreshedProviders += 1;
+              this.providerLastCommittedSeq.set(pid, mySeq);
+              this.providerCaches.delete(pid);
+              const cachePath = this.getProviderCachePath(pid);
+              if (cachePath) {
+                try { rmSync(cachePath, { force: true }); } catch { /* non-fatal */ }
+              }
+              this.report({ providerId: pid, count: 0, source: 'live', added: 0, removed, listedAt: this.now(), ...why });
+            } finally {
               updatedLocalIds.add(pid);
-              this.lastReports.set(pid, {
-                providerId: pid,
-                count: unique.length,
-                source: 'live',
-                added,
-                removed,
-                listedAt: nowTs,
-              });
-            } catch {
-              // Local probe failures are non-fatal
             }
           })();
           this.inFlightProviders.set(pid, runLocal);

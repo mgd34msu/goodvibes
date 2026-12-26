@@ -813,6 +813,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       status: 'running',
       summary: req.title,
       hostNodeId: nodeId,
+      hostName: machineName(clusterService, nodeId),
       remoteSessionId: agent.remoteSessionId,
       fencingToken: lease.fencingEpoch,
     };

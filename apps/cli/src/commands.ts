@@ -873,7 +873,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'delegate',
       category: 'fleet',
       summary: 'Give a task to another agent that works beside this chat, on this machine or another one',
-      usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
+      usage: '/delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
       async run(args, ctx) {
         if (ctx.sshActive) {
           ctx.write(`${DELEGATE_OVER_SSH}\n`);
@@ -942,7 +942,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = titleTokens.join(' ').trim();
         const prompt = promptTokens.join(' ').trim();
         if (!title || !prompt) {
-          ctx.write('Usage: /delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
+          ctx.write('Usage: /delegate [--node <machine>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
           return;
         }
         const hasPlacement =
@@ -956,7 +956,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               ...(fallbackLocal !== undefined ? { fallbackLocal } : {}),
             }
           : undefined;
-        const res = await ctx.client.call<{ sessionId: string; hostNodeId?: string }>('delegate.spawn', {
+        const res = await ctx.client.call<{ sessionId: string; hostName?: string }>('delegate.spawn', {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
@@ -964,7 +964,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...(targetNodeId ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
         });
-        const where = res.hostNodeId ? ` on the machine ${sanitizeDisplayText(res.hostNodeId)}` : '';
+        const where = res.hostName ? ` on the machine ${sanitizeDisplayText(res.hostName)}` : '';
         ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.\n`);
       },
     }),

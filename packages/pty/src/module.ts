@@ -12,10 +12,10 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
   return defineModule({
     manifest: {
       id: 'pty',
-      name: 'Integrated Terminal (PTY)',
+      name: 'Terminal',
       version: '4.4.0',
       kind: 'core',
-      description: 'Real kernel pseudo-terminal sessions with live SIGWINCH resize embedded in WebUI, Desktop, and CLI',
+      description: 'Shells in the web and desktop app',
       capabilities: ['pty.create', 'pty.write', 'pty.resize', 'pty.buffer', 'pty.list', 'pty.kill'],
     },
     setup(ctx) {

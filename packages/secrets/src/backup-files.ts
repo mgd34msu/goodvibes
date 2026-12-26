@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'nod
 import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { freeSpaceIn, isDiskFull, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { freeSpaceIn, isDiskFull, isMakerRunning, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import { processOfStage, stageFolderName } from './backup-content.ts';
 
@@ -15,16 +15,9 @@ const inUse = new Set<string>();
 
 function isLeftOver(path: string, pid: number | undefined): boolean {
   if (pid === undefined || inUse.has(path)) return false;
-  if (pid !== process.pid) {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return false;
-    }
-  }
   const there = lstatSync(path, { throwIfNoEntry: false });
-  return there !== undefined && (process.getuid === undefined || there.uid === process.getuid());
+  if (!there || (process.getuid && there.uid !== process.getuid())) return false;
+  return pid === process.pid || !isMakerRunning(pid, path);
 }
 
 function clearLeftovers(folder: string, processOf: (name: string) => number | undefined): void {

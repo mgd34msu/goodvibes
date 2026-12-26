@@ -39,20 +39,26 @@ function forEachIn(folder: string, putRight: (name: string) => void): void {
   }
 }
 
+const writtenAt = (file: string): number => lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+
 export function finishSwaps(ecosystemDir: string): void {
   const bundles = join(ecosystemDir, 'bundles');
   const receipts = join(ecosystemDir, 'installed');
   forEachIn(receipts, (name) => {
-    const [, plugin, mark] = /^(.+)\.json(\.tmp\.\d+\.[0-9a-f]{12})$/.exec(name) ?? [];
-    if (!plugin || !isLeftBehind(name)) return;
-    if (existsSync(join(bundles, `.staging-${plugin}${mark}`))) rmSync(join(receipts, name), { force: true });
-    // The new folder is in its place already.
-    else renameSync(join(receipts, name), join(receipts, `${plugin}.json`));
+    const [, plugin, mark, isOld] = /^(.+)\.json(\.tmp\.\d+\.[0-9a-f]+(-[0-9a-f-]+)?)$/.exec(name) ?? [];
+    const left = join(receipts, name);
+    if (!plugin || !isLeftBehind(left)) return;
+    const receipt = join(receipts, `${plugin}.json`);
+    // The names of GoodVibes 4.4.0 and earlier don't tell which folder a receipt is for. It was written after all that is in it.
+    const inPlace = writtenAt(join(bundles, plugin, 'goodvibes-bundle.json'));
+    const isInPlace = isOld ? inPlace > writtenAt(receipt) && inPlace <= writtenAt(left) : !existsSync(join(bundles, `.staging-${plugin}${mark}`));
+    if (isInPlace) renameSync(left, receipt);
+    else rmSync(left, { force: true });
   });
   forEachIn(bundles, (name) => {
-    // GoodVibes 4.4.0 and earlier named no process.
+    // The same versions named no process.
     const [, kind, plugin, mark] = /^\.(staging|backup)-(.+?)(\.tmp\.\d+\.[0-9a-f]{12}|-[0-9a-f]{8}-[0-9a-f]{3})$/.exec(name) ?? [];
-    if (!plugin || (mark?.startsWith('.tmp.') && !isLeftBehind(name))) return;
+    if (!plugin || (mark?.startsWith('.tmp.') && !isLeftBehind(join(bundles, name)))) return;
     const isMissing = !existsSync(join(bundles, plugin)) && existsSync(join(receipts, `${plugin}.json`));
     if (kind === 'backup' && isMissing) renameSync(join(bundles, name), join(bundles, plugin));
     else removeTreeSync(join(bundles, name));

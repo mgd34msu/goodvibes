@@ -364,6 +364,7 @@ def handle(req):
     if method in READERS:
       THIS_READ.rid = rid
       try:
+        finish_left()
         result = READERS[method](params)
       except OSError as err:
         raise NotRead(why_not_read(params, err))

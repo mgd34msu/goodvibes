@@ -291,6 +291,42 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     expect(typeof bundle.expiresAt).toBe('number');
   });
 
+  test('a key shows what its provider lists and nothing else, the newest first, and models.dev only where there is no list', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'goodvibes-key-list-'));
+    try {
+      let account = 'first key';
+      let listed: string[] | Error = ['openai/gpt-older', 'openai/gpt-newer', 'openai/only-for-this-key'];
+      const svc = new ModelCatalogService({
+        cacheDir,
+        listProviders: () => BUILTIN_PROVIDERS.filter((p) => p.id === 'openai').map((p) => ({ ...p, configured: true, account })),
+        discoverProviderModels: async () => {
+          if (listed instanceof Error) throw listed;
+          return listed;
+        },
+        env: {},
+        dnsLookupFn: PUBLIC_DNS_STUB,
+        fetchImpl: async (input) => {
+          if (!String(input).includes('models.dev')) throw new Error('unreachable');
+          const model = (release_date: string, input: number) => ({ release_date, cost: { input, output: 8 } });
+          return Response.json({
+            openai: { models: { 'gpt-older': model('2025-01-01', 2), 'gpt-newer': model('2026-05-01', 3), 'gpt-of-others': model('2025-06-01', 4) } },
+          });
+        },
+      });
+      const shown = () => svc.getSnapshot({ providerId: 'openai' }).models.map(({ id, inputPerMTok }) => [id, inputPerMTok]);
+      await svc.refresh({ force: true });
+      expect(shown()).toEqual([['openai/gpt-newer', 3], ['openai/gpt-older', 2], ['openai/only-for-this-key', undefined]]);
+
+      // The list belongs to the key it was asked with.
+      account = 'another key';
+      listed = new Error('The service answered with HTTP 404.');
+      await svc.refresh({ force: true });
+      expect(shown()).toEqual([['openai/gpt-newer', 3], ['openai/gpt-of-others', 4], ['openai/gpt-older', 2]]);
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
   test('a subscription shows the list of the signed-in account and nothing else, and says why when there is none', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'goodvibes-plan-list-'));
     try {

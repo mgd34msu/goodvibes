@@ -30,6 +30,7 @@ import {
   resolveSafeProbeCwd,
   isFullAccessLevel,
   isListedModel,
+  KnownTurns,
   sessionAutonomyLevel,
   readJsonLine,
   readTaskList,
@@ -42,6 +43,8 @@ import {
   SteerNotPossibleError,
   usableChoice,
   watchReply,
+  type AddedMessages,
+  type AddedMessagesQuestion,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverChoice,
@@ -59,6 +62,7 @@ import {
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, TooLargeError, type spawnContainedProcess, type TooLargeMessage } from '@goodvibes/sandbox';
+import { addedIn, hasGoneOn, newTurnId } from './added-turns.ts';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
@@ -398,6 +402,13 @@ export class MuseAgentDriver implements AgentDriver {
     return this.lastUsage;
   }
 
+  async mayHaveAdded({ left, known }: AddedMessagesQuestion): Promise<boolean> {
+    const env = this.options.env ?? process.env;
+    const { account, others } = this.recordFolders();
+    const data = getEnvCaseInsensitive(env, 'XDG_DATA_HOME') || join(getEnvCaseInsensitive(env, 'HOME') || homedir(), '.local', 'share');
+    return hasGoneOn([account, join(data, 'muse'), ...others], left.sessionId, known);
+  }
+
   async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
     signal?.throwIfAborted();
     const bin = this.options.binaryPath ?? 'muse';
@@ -483,6 +494,7 @@ export class MuseAgentDriver implements AgentDriver {
     let disconnected = false;
     const sessionAbort = new AbortController();
     const streamAbort = new AbortController();
+    const knownTurns = new KnownTurns();
     let museSessionId = '';
     let activeModel = sessionOpts.model;
     let chosen: DriverChoice = sessionOpts;
@@ -726,7 +738,7 @@ export class MuseAgentDriver implements AgentDriver {
         if (timer) unrefTimer(timer);
         pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
         // Muse takes a command id on everything that acts on a session.
-        const wireParams = method === 'initialize' ? params : { ...params, commandId: Bun.randomUUIDv7() };
+        const wireParams = method === 'initialize' ? params : { commandId: Bun.randomUUIDv7(), ...params };
         const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params: wireParams });
         if (!writeRes.ok && pending.delete(id)) {
           clearTimeout(timer);
@@ -1111,7 +1123,9 @@ export class MuseAgentDriver implements AgentDriver {
           : typeof notifItemObj?.['turnId'] === 'string'
             ? notifItemObj['turnId']
             : undefined;
+      if (method === 'turn/started' && notifTurnId) knownTurns.began(notifTurnId);
       if (method === 'turn/completed') {
+        knownTurns.isAtEnd();
         if (notifTurnId && activeAbortedTurnIds.has(notifTurnId)) {
           activeAbortedTurnIds.delete(notifTurnId);
           clearHardCancelForTurnId(notifTurnId);
@@ -1519,7 +1533,7 @@ export class MuseAgentDriver implements AgentDriver {
             const err = asRecord(msg['error']);
             if (err) {
               p.onRejectSync?.(true);
-              p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Muse RPC error')));
+              p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Muse RPC error'), { cause: asRecord(err['data'])?.['kind'] }));
             } else {
               p.onResolveSync?.(msg['result']);
               p.resolve(msg['result']);
@@ -1617,6 +1631,10 @@ export class MuseAgentDriver implements AgentDriver {
           resumed = true;
         } catch (err) {
           if (closed || stopping || disconnected) throw err;
+          if (err instanceof Error && err.cause === 'sessionInUse') {
+            // A new one, begun with the history as text, would part the conversation.
+            throw new Error(`This conversation is open in another Muse. Close it there, then send the message again. Muse says: ${err.message}`);
+          }
           started = null;
           resumed = false;
         }
@@ -1634,6 +1652,7 @@ export class MuseAgentDriver implements AgentDriver {
       } else {
         // Resumed session already retains its history on the agent; avoid duplicating handoff context on Turn 1
         handoffPrefix = '';
+        knownTurns.reopened(sessionOpts.resumeKnown);
       }
       museSessionId = (started ? extractParamSessionId(started) : undefined)
         ?? (resumed ? sessionOpts.resumeSessionId : undefined)
@@ -1691,7 +1710,16 @@ export class MuseAgentDriver implements AgentDriver {
       hasBackgroundWork: () => ownReplies.isWaiting || (!closed && !disconnected && ownReplies.hasWork),
       lastHeardAt: () => heardAt,
       commands: () => [COMPACT_COMMAND],
-      resumeState: () => (museSessionId ? { sessionId: museSessionId } : undefined),
+      resumeState: () => (museSessionId ? { sessionId: museSessionId, known: knownTurns.position } : undefined),
+      readAdded: async (): Promise<AddedMessages | undefined> => {
+        if (closed || disconnected || activeTurn || ownReplies.hasWork) return undefined;
+        const { sessionId, cwd } = sessionOpts;
+        return knownTurns.read(async (known) => {
+          const read = asRecord(await request('session/read', { sessionId: museSessionId, excludeItems: false }));
+          return addedIn(read ?? {}, { sessionId, cwd, known, readAt: Date.now() });
+        });
+      },
+      noteAdded: (_turns, position) => { knownTurns.has(position); },
       showOwnTurn: async (callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (activeTurn) throw new Error(`Muse session "${sessionOpts.sessionId}" already has a turn in flight`);
         const own = signal.aborted ? undefined : ownReplies.take();
@@ -1917,6 +1945,7 @@ export class MuseAgentDriver implements AgentDriver {
           void request(
             isCompaction ? 'session/compact' : 'turn/start',
             isCompaction ? { sessionId: museSessionId } : {
+              commandId: newTurnId(sessionOpts.sessionId),
               sessionId: museSessionId,
               input: museInput(effectivePrompt, callbacks.attachments),
               displayText: prompt,
@@ -1939,6 +1968,7 @@ export class MuseAgentDriver implements AgentDriver {
                   : typeof t?.['id'] === 'string'
                     ? t['id']
                     : undefined;
+                if (startedTurnId) knownTurns.began(startedTurnId);
                 if (activeTurn !== myTurn) {
                   if (abortRequested) {
                     if (startedTurnId) {

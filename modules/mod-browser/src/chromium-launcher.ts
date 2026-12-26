@@ -19,7 +19,7 @@ import { createServer as createHttpServer, request as httpRequest, type Incoming
 import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
   assertSafeServiceBaseUrl,
   buildSanitizedEnv,
@@ -892,15 +892,12 @@ export async function diagnoseLaunchFailure(
     };
   }
   if (judgmentPort) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('Launch cause diagnosis timed out', 'TimeoutError')), 15_000);
-    unrefTimer(timer);
     try {
-      const run = await browserLaunchCauseBattery.run(
+      const run = await withCallLimit(judgmentPort, CALL_LIMIT_MS, undefined, (signal) => browserLaunchCauseBattery.run(
         judgmentPort,
         { stderr: firstChars(stderr, 2_000) },
-        { site: 'mod-browser.launch-cause', signal: controller.signal },
-      );
+        { site: 'mod-browser.launch-cause', signal },
+      ));
       if (run.readings.cause.outcome === 'act') {
         return {
           cause: run.readings.cause.choice,
@@ -908,9 +905,7 @@ export async function diagnoseLaunchFailure(
           evaluatedBy: 'system-one',
         };
       }
-    } catch { /* fall through */ } finally {
-      clearTimeout(timer);
-    }
+    } catch { /* fall through */ }
   }
   return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown Chromium launch failure', evaluatedBy: 'deterministic' };
 }
@@ -933,21 +928,16 @@ export async function diagnoseProvisionFailure(
     return { cause: 'unsupported_arch', summary: 'Binary architecture does not match this host.', evaluatedBy: 'deterministic' };
   }
   if (judgmentPort) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('Provision failure diagnosis timed out', 'TimeoutError')), 15_000);
-    unrefTimer(timer);
     try {
-      const run = await browserProvisionFailureBattery.run(
+      const run = await withCallLimit(judgmentPort, CALL_LIMIT_MS, undefined, (signal) => browserProvisionFailureBattery.run(
         judgmentPort,
         { stderr: firstChars(stderr, 2_000) },
-        { site: 'mod-browser.provision-failure', signal: controller.signal },
-      );
+        { site: 'mod-browser.provision-failure', signal },
+      ));
       if (run.readings.cause.outcome === 'act') {
         return { cause: run.readings.cause.choice, summary: `Classified provisioning failure: ${run.readings.cause.choice}`, evaluatedBy: 'system-one' };
       }
-    } catch { /* fall through */ } finally {
-      clearTimeout(timer);
-    }
+    } catch { /* fall through */ }
   }
   return { cause: 'other', summary: firstChars(stderr.trim(), 240) || 'Unknown provisioning failure', evaluatedBy: 'deterministic' };
 }

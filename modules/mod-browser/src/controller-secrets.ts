@@ -1,4 +1,5 @@
 import { firstChars } from '@goodvibes/contracts';
+import { CALL_LIMIT_MS, withCallLimit } from '@goodvibes/judgment';
 import { browserCredentialPageBattery } from './batteries.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import {
@@ -16,7 +17,6 @@ import { FIND_ELEMENT_DEEP_HELPER } from './snapshot.ts';
 import {
   isAllowedBrowserSecretKey,
   parsePinnedHttpsOrigin,
-  runWithBatteryTimeout,
   UNRESOLVED_BROWSER_SECRET_REF_RE,
   validateExpectedSite,
   type BrowserPageSession,
@@ -326,15 +326,11 @@ export async function secretFillImpl(
       const safeLiveTitle = host.scrubForPage(livePage.title, pageId, livePage.sessionId);
       let credRun: Awaited<ReturnType<typeof browserCredentialPageBattery.run>>;
       try {
-        credRun = await runWithBatteryTimeout(
-          15_000,
-          'Credential page verification timed out',
-          (signal) => browserCredentialPageBattery.run(
-            port,
-            { url: safeLiveUrl, title: safeLiveTitle, expectedSite },
-            { site: 'mod-browser.credential-page', signal },
-          ),
-        );
+        credRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserCredentialPageBattery.run(
+          port,
+          { url: safeLiveUrl, title: safeLiveTitle, expectedSite },
+          { site: 'mod-browser.credential-page', signal },
+        ));
       } catch {
         throw new Error(`Refused browser.secretFill: page "${safeLiveUrl}" failed credential-surface legitimacy verification.`);
       }

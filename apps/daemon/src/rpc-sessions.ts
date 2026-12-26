@@ -103,7 +103,7 @@ import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
-import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
+import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
@@ -1617,7 +1617,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       maxChars: z.number().int().min(200).max(500_000).optional(),
-      focus: z.string().max(4000).optional(),
+      focus: z.string().optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1892,7 +1892,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       targetMessageId: z.string().min(1).optional(),
       targetIndex: z.number().int().min(0).optional(),
       replacementContent: z.string().optional(),
-      reason: z.string().max(400).optional(),
+      reason: z.string().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -2085,7 +2085,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           if (!resolvedToken) {
             throw new Error(
-              `No stored outbound credential found in vault for peer link "${matchedLink.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(matchedLink.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+              `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
             );
           }
         }

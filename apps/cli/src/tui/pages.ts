@@ -2,10 +2,10 @@
  * A screen of the terminal app that is made of pages: each has a few sentences and rows to choose from,
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
-import type { ClientRuntimeState, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failure } from './modals/notice.ts';
+import { doneNotice, failure, saysAway } from './modals/notice.ts';
 import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -60,10 +60,15 @@ export interface PagesOnScreen {
   readonly notice: string | undefined;
 }
 
+/** The person went on to another row, or typed what brought another one up. */
+const MOVED = { id: undefined, since: 0 } as const;
+
 /** The selection stays where it is when the rows of a page change by themselves: another one can come to stand under it. */
 function noteUnderSelection<Page, Visit>(screen: Pages<Page, Visit>, { rows }: View<Visit>): void {
   const id = rows[Math.min(rows.length - 1, screen.selectedIndex)]?.id;
-  if (id !== screen.underSelection?.id) screen.underSelection = { id, since: Date.now() };
+  const { underSelection } = screen;
+  if (underSelection === MOVED) screen.underSelection = { id, since: 0 };
+  else if (id !== underSelection?.id) screen.underSelection = { id, since: Date.now() };
 }
 
 /** What is drawn; everything that can change on the screen is in it. */
@@ -173,6 +178,7 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.screen.search = '';
     this.screen.scroll = 0;
     this.screen.statusNotice = undefined;
+    this.screen.underSelection = undefined;
   }
 
   edit(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>, text = editor.before): void {
@@ -221,6 +227,7 @@ export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string
   } else if (isSearchable) {
     screen.search += onOneLine(text);
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else {
     return false;
   }
@@ -302,10 +309,10 @@ export function pressOnPage<Page, Visit>(
   const selected = Math.min(last, screen.selectedIndex);
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     screen.selectedIndex = Math.max(0, selected - (ev.name === 'home' ? last : ev.name === 'pageup' ? 5 : 1));
-    screen.underSelection = { id: rows[screen.selectedIndex]?.id, since: 0 };
+    screen.underSelection = MOVED;
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     screen.selectedIndex = Math.min(last, selected + (ev.name === 'end' ? last : ev.name === 'pagedown' ? 5 : 1));
-    screen.underSelection = { id: rows[screen.selectedIndex]?.id, since: 0 };
+    screen.underSelection = MOVED;
   } else if (nav === 'choose' || ev.name === 'return') {
     screen.selectedIndex = selected;
     screen.statusNotice = undefined;
@@ -322,6 +329,7 @@ export function pressOnPage<Page, Visit>(
   } else if (ev.name === 'backspace' && screen.search) {
     screen.search = deleteLastCodePoint(screen.search);
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else if (ev.char && !ev.ctrl && !ev.alt) {
     return typeOnPage(screen, ev.char, search !== undefined);
   } else {
@@ -336,6 +344,7 @@ export interface PagesModal {
   /** The title of the whole screen. */
   readonly name: string;
   onScreen(): PagesOnScreen;
+  say(text: string | undefined): void;
   press(ev: ModalKeyEvent, nav: ModalNav): void;
   type(text: string): void;
   click(hitId: string): void;
@@ -343,6 +352,8 @@ export interface PagesModal {
   escape(): void;
   /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
   onChanges(kind?: 'mail' | 'calendar' | 'dates'): void;
+  /** Takes back that the service can't be reached. */
+  forgetAway(): void;
 }
 
 const CHANGES = [['mail', 'mailChanges'], ['calendar', 'calendarChanges'], ['dates', 'occasionChanges']] as const;
@@ -353,6 +364,15 @@ export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRun
   if (open?.kind !== 'pages') return;
   if (wasAway) open.onChanges();
   else for (const [kind, changes] of CHANGES) if (now[changes] !== before[changes]) open.onChanges(kind);
+}
+
+/** Whether nothing else takes the notice back once the connection is there again. What could not be loaded says so until it is. */
+const isLeftOver = (notice: string | undefined): boolean => saysAway(notice) && !loadsByItself(notice ?? '');
+
+/** The connection is back: no screen goes on saying that it isn't. */
+export function forgetAway(open: TuiSessionState['activeWorkspaceModal']): void {
+  if (open?.kind === 'pages') open.forgetAway();
+  else if (open && 'statusNotice' in open && isLeftOver(open.statusNotice)) open.statusNotice = undefined;
 }
 
 /** Something that is filled in on a page. */
@@ -386,6 +406,10 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   onChanges(_kind?: 'mail' | 'calendar' | 'dates'): void {}
+
+  forgetAway(): void {
+    if (isLeftOver(this.screen.statusNotice)) this.screen.statusNotice = undefined;
+  }
 
   /** The row for something that is filled in. */
   field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {
@@ -440,9 +464,11 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   protected work(doing: string, work: () => Promise<string>): void {
     if (this.isBusy) return;
     this.isBusy = true;
+    const spendAgain = this.tui.onePress.spend();
     this.say(`${doing}…`);
     void work().then(doneNotice, failure).then((said) => {
       this.isBusy = false;
+      spendAgain();
       this.say(said);
     });
   }

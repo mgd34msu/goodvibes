@@ -52,6 +52,7 @@ export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
+export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;

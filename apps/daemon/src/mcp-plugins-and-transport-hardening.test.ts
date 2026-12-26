@@ -24,7 +24,6 @@ import {
   type ToolExecutionContext,
 } from '@goodvibes/tools-core';
 import type { ActiveSubscriptionFlow, DaemonContext } from './daemon-context.ts';
-import { isLoopbackPeerSameUid } from './http-router.ts';
 import { findUntrustedMcpSecretRef, valueContainsMcpSecretRef } from './mcp-manager.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import { previewTunnelRequiresStepUp } from './preview-tunnel.ts';
@@ -665,194 +664,8 @@ describe('Subscription OAuth async cancel/logout/supersede race & providers.heal
   });
 });
 
-describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/preview/tunnel WebAuthn step-up', () => {
-  test('isLoopbackPeerSameUid fails closed on Linux when remotePort missing, /proc unreadable, or unmatched, while succeeding on matching same-UID loopback row', () => {
-    const tcpHeader = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode';
-    const remotePort = 54321;
-    const boundPort = 4878;
-    const lpHex = remotePort.toString(16).toUpperCase().padStart(4, '0');
-    const rpHex = boundPort.toString(16).toUpperCase().padStart(4, '0');
-
-    // Missing or invalid remotePort fails closed on Linux
-    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'linux', myUid: 1000 })).toBe(false);
-    expect(isLoopbackPeerSameUid('127.0.0.1', 0, boundPort, { platform: 'linux', myUid: 1000 })).toBe(false);
-    expect(isLoopbackPeerSameUid('10.0.0.5', remotePort, boundPort, { platform: 'linux', myUid: 1000 })).toBe(false);
-
-    // Unreadable /proc/net/tcp* fails closed on Linux
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        readProcFile: () => {
-          throw new Error('EACCES');
-        },
-      }),
-    ).toBe(false);
-
-    // No matching socket row fails closed on Linux
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        readProcFile: () => `${tcpHeader}\n`,
-      }),
-    ).toBe(false);
-
-    // Different UID row fails closed
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        readProcFile: (p) =>
-          p === '/proc/net/tcp'
-            ? `${tcpHeader}\n   0: 0100007F:${lpHex} 0100007F:${rpHex} 01 00000000:00000000 00:00000000 00000000  1001        0 12345\n`
-            : `${tcpHeader}\n`,
-      }),
-    ).toBe(false);
-
-    // Matching IPv4 loopback row with same UID succeeds
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        readProcFile: (p) =>
-          p === '/proc/net/tcp'
-            ? `${tcpHeader}\n   0: 0100007F:${lpHex} 0100007F:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
-            : `${tcpHeader}\n`,
-      }),
-    ).toBe(true);
-
-    // Matching IPv6 loopback row with same UID succeeds
-    expect(
-      isLoopbackPeerSameUid('::1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        readProcFile: (p) =>
-          p === '/proc/net/tcp6'
-            ? `${tcpHeader}\n   0: 00000000000000000000000001000000:${lpHex} 00000000000000000000000001000000:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
-            : `${tcpHeader}\n`,
-      }),
-    ).toBe(true);
-
-    // Matching little-endian dual-stack ::ffff:127.0.0.1 row with same UID succeeds
-    expect(
-      isLoopbackPeerSameUid('::ffff:127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        byteOrder: 'LE',
-        readProcFile: (p) =>
-          p === '/proc/net/tcp6'
-            ? `${tcpHeader}\n   0: 0000000000000000FFFF00000100007F:${lpHex} 0000000000000000FFFF00000100007F:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
-            : `${tcpHeader}\n`,
-      }),
-    ).toBe(true);
-
-    // Matching big-endian dual-stack ::ffff:127.0.0.1 row with same UID succeeds
-    expect(
-      isLoopbackPeerSameUid('::ffff:127.0.0.1', remotePort, boundPort, {
-        platform: 'linux',
-        myUid: 1000,
-        byteOrder: 'BE',
-        readProcFile: (p) =>
-          p === '/proc/net/tcp6'
-            ? `${tcpHeader}\n   0: 00000000000000000000FFFF7F000001:${lpHex} 00000000000000000000FFFF7F000001:${rpHex} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n`
-            : `${tcpHeader}\n`,
-      }),
-    ).toBe(true);
-
-    // macOS (darwin): deterministic same-owner, foreign-owner, and probe-failure checks via darwinSocketProbe
-    expect(isLoopbackPeerSameUid('127.0.0.1', undefined, boundPort, { platform: 'darwin', myUid: 501 })).toBe(false);
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '127.0.0.1',
-            localPort: remotePort,
-            remoteAddress: '127.0.0.1',
-            remotePort: boundPort,
-            state: 'ESTABLISHED',
-            ownerUid: 501,
-          },
-        ],
-      }),
-    ).toBe(true);
-    expect(
-      isLoopbackPeerSameUid('::1', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => [
-          {
-            family: 'ipv6',
-            localAddress: '::1',
-            localPort: remotePort,
-            remoteAddress: '::1',
-            remotePort: boundPort,
-            state: 'ESTABLISHED',
-            ownerUid: 501,
-          },
-        ],
-      }),
-    ).toBe(true);
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '127.0.0.1',
-            localPort: remotePort,
-            remoteAddress: '127.0.0.1',
-            remotePort: boundPort,
-            state: 'ESTABLISHED',
-            ownerUid: 502,
-          },
-        ],
-      }),
-    ).toBe(false);
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => null,
-      }),
-    ).toBe(false);
-    expect(
-      isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => {
-          throw new Error('darwin probe failed');
-        },
-      }),
-    ).toBe(false);
-    expect(
-      isLoopbackPeerSameUid('10.0.0.5', remotePort, boundPort, {
-        platform: 'darwin',
-        myUid: 501,
-        darwinSocketProbe: () => [
-          {
-            family: 'ipv4',
-            localAddress: '127.0.0.1',
-            localPort: remotePort,
-            remoteAddress: '127.0.0.1',
-            remotePort: boundPort,
-            state: 'ESTABLISHED',
-            ownerUid: 501,
-          },
-        ],
-      }),
-    ).toBe(false);
-
-    // Unsupported platforms (including native win32 and freebsd) fail closed
-    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'win32' })).toBe(false);
-    expect(isLoopbackPeerSameUid('127.0.0.1', remotePort, boundPort, { platform: 'freebsd' })).toBe(false);
-  });
-
-  test('GET /api/preview/tunnel enforces WebAuthn step-up when relayed and requireStepUpForMutations is enabled, while preserving local browser auto-connect', async () => {
+describe('Transport hardening: sign-in without a code and /api/preview/tunnel WebAuthn step-up', () => {
+  test('GET /api/preview/tunnel enforces WebAuthn step-up when relayed and requireStepUpForMutations is enabled, and a request of the service itself never signs in', async () => {
     expect(previewTunnelRequiresStepUp({ isRelayed: true, requireStepUpForMutations: true })).toBe(true);
     expect(previewTunnelRequiresStepUp({ isRelayed: true, requireStepUpForMutations: true, stepUpAlreadyVerified: true })).toBe(false);
     expect(previewTunnelRequiresStepUp({ isRelayed: false, requireStepUpForMutations: true })).toBe(false);
@@ -890,32 +703,10 @@ describe('Transport hardening: isLoopbackPeerSameUid fail-closed and /api/previe
     });
 
     try {
-      // 1. CRITICAL UX INVARIANT (F-18): Local same-owner loopback browser auto-connect works seamlessly
-      // on Linux (/proc/net/tcp*), macOS (libSystem.B.dylib), and Windows (iphlpapi.dll + advapi32.dll),
-      // and fails closed on unsupported platforms where OS peer-owner verification is unavailable.
+      // 1. The service calls addresses for the agent, so its own connections get no sign-in.
       const htmlResp = await fetch(`${daemon.url}/`);
       expect(htmlResp.status).toBe(200);
-      const html = await htmlResp.text();
-      const nonceMatch = /<meta\s+name="gv-local-bootstrap"\s+content="([^"]+)">/i.exec(html);
-      if (process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32') {
-        expect(nonceMatch).not.toBeNull();
-        const localSessResp = await fetch(`${daemon.url}/api/local-session`, {
-          method: 'POST',
-          headers: {
-            Origin: daemon.url,
-            'Sec-Fetch-Site': 'same-origin',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Dest': 'empty',
-            'Content-Type': 'application/json',
-            'X-GoodVibes-Local-Bootstrap': nonceMatch![1]!,
-          },
-          body: '{}',
-        });
-        expect(localSessResp.status).toBe(200);
-        expect(localSessResp.headers.get('set-cookie')).toContain('gv_session=');
-      } else {
-        expect(nonceMatch).toBeNull();
-      }
+      expect(await htmlResp.text()).not.toContain('gv-local-bootstrap');
 
       // 2. Enable mod-remote-access + WebAuthn step-up for mutations
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {

@@ -152,7 +152,8 @@ EOF
 
   STAGE_DIR="${WORK_DIR}/stage"
   mkdir "$STAGE_DIR"
-  tar -xzf "$ARCHIVE" -C "$STAGE_DIR"
+  # For root, tar would otherwise hand the files to the user of the computer that packed them.
+  tar -xzof "$ARCHIVE" -C "$STAGE_DIR"
   rm -f "$ARCHIVE"
 
   # Post-extraction defense-in-depth: refuse any symlink inside the staged tree

@@ -236,6 +236,7 @@ export function buildHostsModal(input: {
           selected: idx === clamped,
           current: h.active,
           hitId: `host:${idx}`,
+          of: h.id,
         };
       });
 

@@ -24,6 +24,9 @@ export interface SurfaceHitTarget {
   readonly height: number;
   readonly keys?: readonly string[] | undefined;
   readonly onClick?: (() => void) | undefined;
+  /** What stands there, for telling whether it is still the same. */
+  readonly what?: string | undefined;
+  readonly isSelected?: boolean | undefined;
 }
 
 export interface KitStyle {
@@ -65,7 +68,12 @@ export interface KitRow {
   readonly bold?: boolean | undefined;
   readonly muted?: boolean | undefined;
   readonly hitId?: string | undefined;
+  /** Which entry it is, where the label doesn't tell. */
+  readonly of?: string | undefined;
 }
+
+/** Not the text beside the label: that may change while the row stays the same. */
+const whatStandsIn = ({ of, label, spans }: KitRow): string | undefined => of ?? label ?? spans?.map(({ text }) => text).join('');
 
 export const NARROW_MODAL_BREAKPOINT = 90;
 const MAX_MODAL_WIDTH = 124;
@@ -744,7 +752,7 @@ export function drawRow(
   const span = Math.min(canvas.width - markX, x1 - markX + 1 + MODAL_MARK_INSET);
 
   if (row.hitId) {
-    canvas.hitTargets.push({ id: row.hitId, x: markX, y, width: Math.max(1, span), height: 1 });
+    canvas.hitTargets.push({ id: row.hitId, x: markX, y, width: Math.max(1, span), height: 1, what: whatStandsIn(row), isSelected: sel });
   }
 
   if (sel) {

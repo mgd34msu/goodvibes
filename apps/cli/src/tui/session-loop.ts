@@ -77,7 +77,7 @@ import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
+import { endLeftSearch, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -114,7 +114,6 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
   type ProviderModalEntry,
-  type SessionModalEntry,
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
@@ -127,8 +126,9 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
-import { openProgramAccounts } from './program-accounts.ts';
+import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
+import { openSshScreen } from './ssh-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
@@ -188,9 +188,9 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
-import { tellPages } from './pages.ts';
+import { forgetAway, tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
-import { openUsageScreen } from './usage-screen.ts';
+import { openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -1202,20 +1202,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'sessions') {
-      const st = tui.client.getState();
-      const sessions: SessionModalEntry[] = st.sessions.map((s) => ({
-        id: s.id,
-        title: s.title,
-        driverId: s.driverId,
-        model: s.model,
-        status: s.status,
-        branchName: s.branchName,
-        // Known once it was loaded
-        messageCount: st.loadedSessions?.[s.id]
-          ? (st.olderMessagesBySession?.[s.id] ?? 0) + (st.messagesBySession[s.id] ?? []).length
-          : undefined,
-        updatedAt: s.updatedAt,
-      }));
+      const sessions = sessionEntries(tui.client.getState());
       const query = opts?.initialQuery ?? '';
       const list: SessionsModal = {
         kind: 'sessions',
@@ -1271,6 +1258,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
+    if (kind === 'ssh') { openSshScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -3050,11 +3038,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     followList(tui, actions, st, prevState);
+    followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
+      refreshUsage(tui, actions);
+      refreshProgramAccounts(tui, actions);
       void fillOpenScreen();
+      forgetAway(tui.activeWorkspaceModal);
     }
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
@@ -3063,8 +3055,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
-    frameScheduler.batch(() => {
-      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    // What came from the service last must stand on the screen before a key or a click counts for it.
+    if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    tui.rowsOnScreen.byPerson(() => {
+      frameScheduler.batch(() => {
+        for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+      });
     });
   };
 

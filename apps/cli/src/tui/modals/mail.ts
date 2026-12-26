@@ -277,6 +277,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
       right: [...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []), dayOrTime(mail.receivedAt)].join(' · '),
       selected: index === selectedIndex && selectedAbove === undefined,
       hitId: `mail:${index}`,
+      of: mail.id,
     }];
   });
   const end = view.from + view.rows.length;

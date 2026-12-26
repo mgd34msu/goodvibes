@@ -523,8 +523,12 @@ function buildOpenItem(item: ResourceInspectorItem, view: ResourceInspectorView,
     frame.canvas.put(frame.l, y + index, line, style);
   });
   frame.hintRight = scrollCountText(from, maxScroll - from);
+  // Nothing to click, but what a key means.
+  frame.canvas.hitTargets.push({ id: 'insp-item', x: frame.l, y: frame.top, width: 0, height: 0, what: idOf(item), isSelected: true });
   return finishModal(frame);
 }
+
+const idOf = ({ project = '', id }: ResourceInspectorItem): string => `${project} ${id}`;
 
 export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
@@ -543,6 +547,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     muted: item.status === 'off',
     selected: idx === clamped,
     hitId: `insp:${idx}`,
+    of: idOf(item),
   }));
 
   const hints: KitHint[] = [

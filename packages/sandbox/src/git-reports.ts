@@ -62,9 +62,14 @@ interface Report {
   readonly isDone: boolean;
   /** Whether it could not write the settings. */
   readonly isRefused: boolean;
+  /** Whether the `git` before it has given it a copy of the settings that it can write. */
+  readonly isServed: boolean;
   /** In seconds, like the times in Git's own history. */
   readonly began: number;
 }
+
+/** A `git push`, whatever has called it. */
+export type GitPush = Pick<Report, 'args' | 'worktree' | 'isDone' | 'began'>;
 
 /** The words of a line as Git quotes them for a shell, up to the end of the line, and what follows. */
 function wordsAt(text: string): { readonly words: readonly string[]; readonly rest: string } {
@@ -91,16 +96,15 @@ function wordsAt(text: string): { readonly words: readonly string[]; readonly re
 
 const GLOBAL_WITH_VALUE = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--super-prefix']);
 
-/** Undefined for a Git that has nothing to do with branches. */
-function readReport(name: string, text: string): Report | undefined {
+/** Undefined for a Git that worked in no worktree. */
+export function readReport(name: string, text: string): Report | undefined {
   const start = text.indexOf('\nstart ');
   if (start < 0) return undefined;
   const { words, rest } = wordsAt(text.slice(start + '\nstart '.length));
   const line = (kind: string): string | undefined => new RegExp(`^${kind} (.*)$`, 'm').exec(rest)?.[1];
   const [, command = '', way = ''] = /^(\S+) \((.*)\)$/.exec(line('cmd_name') ?? '') ?? [];
   const worktree = wordsAt(line('worktree') ?? '').words[0];
-  // The `git` before the real one has given it a copy of the settings.
-  if (!worktree || way.startsWith(`${BY_NAME}/`)) return undefined;
+  if (!worktree) return undefined;
   const args = words.slice(1);
   let given = '';
   while (args[0]?.startsWith('-')) {
@@ -121,6 +125,7 @@ function readReport(name: string, text: string): Report | undefined {
     worktree,
     isDone: /^exit elapsed:\S+ code:0$/m.test(rest),
     isRefused: /^error .*config/m.test(rest),
+    isServed: way.startsWith(`${BY_NAME}/`),
     began: Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second)) / 1000 || 0,
   };
 }
@@ -470,6 +475,8 @@ const entrances = new Map<string, Entrance>();
 /** The reports of the Gits of one command. */
 export class GitReports {
   readonly folder: string;
+  /** Those whose reports have been read. */
+  readonly pushes: GitPush[] = [];
   private readonly gate: string;
   /** Without it, no Git waits: what one could not save is saved a little later. */
   private entrance: Entrance | undefined;
@@ -537,7 +544,7 @@ export class GitReports {
         const text = readFileAt(path).text.toString();
         if (!/^atexit /m.test(text) && isRunning(name) && !isLast) continue;
         report = readReport(name, text);
-        if (report) this.save(report);
+        if (report && !report.isServed) this.save(report);
       } catch (err) {
         // Another program is changing the settings now, or the command has closed a folder on the way to them.
         if ((codeOf(err) === 'EEXIST' || isRefused(err)) && !isLast) continue;
@@ -545,6 +552,7 @@ export class GitReports {
         // The worktree it was in can be gone since.
         else if (report?.isRefused && codeOf(err) !== 'ENOENT') this.notes.add(`What a Git has set for a branch could not be saved (${err instanceof Error ? err.message : String(err)}).`);
       }
+      if (report?.command === 'push') this.pushes.push(report);
       if (!removeIfPossible(path)) this.done.add(name);
     }
   }

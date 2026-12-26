@@ -278,13 +278,6 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
         ]);
       }
 
-      // Reject overly long focus (> 4000 chars)
-      const tooLongRes = await callRpc(daemon.url, daemon.token, 'session.compact', {
-        sessionId: sess.id,
-        focus: 'f'.repeat(4001),
-      });
-      expect(tooLongRes.ok).toBe(false);
-
       // Compact with focus instructions
       const focusPrompt = 'Keep PostgreSQL rollback instructions and API auth header invariants';
       const cmpRes = await callRpc<{

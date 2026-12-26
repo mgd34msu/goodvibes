@@ -33,6 +33,7 @@ import {
   sessionAutonomyLevel,
   readJsonLine,
   readTaskList,
+  ShellCommands,
   showTaskList,
   spawnExternalProgram,
   tooLargeText,
@@ -491,6 +492,7 @@ export class MuseAgentDriver implements AgentDriver {
     const itemAgentTexts = new Map<string, string>();
     const itemEmittedLen = new Map<string, number>();
     const itemKinds = new Map<string, string>();
+    const shell = new ShellCommands(sessionOpts.onShellCommand);
     let sawUnkeyedItemDelta = false;
     const abortedTurnIds = new Set<string>();
     const activeAbortedTurnIds = new Set<string>();
@@ -560,6 +562,7 @@ export class MuseAgentDriver implements AgentDriver {
       itemRevisions.clear();
       joinedTurnIds.clear();
       sawUnkeyedItemDelta = false;
+      shell.endAll();
     };
 
     const recordItemDelta = (key: string, delta: string): void => {
@@ -1265,6 +1268,10 @@ export class MuseAgentDriver implements AgentDriver {
         }
         // Its list of steps arrives by itself and shows as the plan.
         if ((item['toolName'] ?? item['tool']) === 'write_todos') return;
+        // What a helper runs isn't reported by itself.
+        if (method === 'item/started' && (kind === 'commandExecution' || kind === 'subagent' || item['commandText'] !== undefined)) {
+          shell.note(callId, { text: item['commandText'], folder: item['cwd'] });
+        }
         if (method === 'item/started') {
           const toolName = String(item['toolName'] ?? item['tool'] ?? item['name'] ?? kind);
           const labelSource = item['label'] ?? item['title'] ?? item['commandText'] ?? item['objective'] ?? `Muse ${toolName}`;
@@ -1280,6 +1287,7 @@ export class MuseAgentDriver implements AgentDriver {
           });
         } else if (method === 'item/completed' && callId) {
           const failed = item['status'] === 'failed' || item['status'] === 'declined' || item['status'] === 'error' || item['isError'] === true;
+          shell.end(callId, !failed);
           const detailRaw = item['detail'] ?? item['output'] ?? item['error'];
           const detail = typeof detailRaw === 'string' ? detailRaw.slice(0, 200) : undefined;
           const turnRef = activeTurn;

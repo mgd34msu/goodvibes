@@ -213,6 +213,7 @@ export function buildSessionPickerModal(input: {
         selected: idx === clamped,
         current: s.id === input.activeSessionId,
         hitId: `session:${idx}`,
+        of: s.id,
       }));
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;

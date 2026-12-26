@@ -22,6 +22,7 @@ import {
   hasOsContainmentBackend,
   isPathAtOrInside,
   JoinedOutput,
+  listenForPushes,
   openFolder,
   openInPlace,
   openOrMakeFolder,
@@ -40,6 +41,7 @@ import {
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
+  type GitPush,
   type HeldFolder,
   type ResolvedDestination,
   type SafeRegex,
@@ -616,6 +618,19 @@ export interface DelegateWaitResponse {
   readonly branchName?: string | undefined;
 }
 
+export interface EndedCommand {
+  readonly sessionId: string;
+  /** As the shell got it. None for code of another language. */
+  readonly text?: string | undefined;
+  readonly folder: string;
+  readonly startedAt: number;
+  readonly isDone: boolean;
+  /** The agent went on meanwhile. */
+  readonly isBackground?: boolean | undefined;
+  /** What every Git of it has pushed. Undefined when that can't be told, see `listenForPushes`. */
+  readonly pushes?: readonly GitPush[] | undefined;
+}
+
 export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
@@ -627,6 +642,8 @@ export function createBuiltinCoreTools(options?: {
   readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
+  /** Whether somebody wants to hear of a command that starts now, once it has ended. */
+  readonly whoWatches?: (() => ((command: EndedCommand) => void) | undefined) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -1521,6 +1538,7 @@ export function createBuiltinCoreTools(options?: {
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const folder = sessionState.folderOf(ctx.sessionId);
+      const tell = options?.whoWatches?.();
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContainedFn(resolveShellCommandArgv(input.command), {
@@ -1531,6 +1549,7 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.useSandbox ? { sessionFolder: folder } : {}),
+          ...(tell ? { pushesOf: folder } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -1550,6 +1569,10 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const durationMs = Date.now() - startedAt;
+      const isDone = res.exitCode === 0 && !res.timedOut && !res.aborted;
+      if (tell) {
+        void Promise.resolve(res.pushes).then((pushes) => tell({ sessionId: ctx.sessionId, text: input.command, folder: cwd, startedAt, isDone, pushes }));
+      }
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
       const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
       const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
@@ -1562,7 +1585,7 @@ export function createBuiltinCoreTools(options?: {
         {
           cmd: input.command,
           exit_code: res.exitCode,
-          success: res.exitCode === 0 && !res.timedOut && !res.aborted,
+          success: isDone,
           stdout: res.stdout,
           stderr: res.stderr,
           ...(res.wholeStdout ? { stdout_whole: res.wholeStdout } : {}),
@@ -2464,7 +2487,9 @@ export function createBuiltinCoreTools(options?: {
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const folder = sessionState.folderOf(ctx.sessionId);
       const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
+      const tell = options?.whoWatches?.();
       let release: (() => readonly string[]) | undefined;
+      let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
@@ -2483,9 +2508,11 @@ export function createBuiltinCoreTools(options?: {
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
+        const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+        hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
         proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
+          env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
@@ -2493,6 +2520,7 @@ export function createBuiltinCoreTools(options?: {
         }));
       } catch (err) {
         release?.();
+        void hearPushes?.();
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -2535,6 +2563,10 @@ export function createBuiltinCoreTools(options?: {
         }, 250);
         unrefTimer(drainGraceTimer);
         const newFileNotes = release?.() ?? [];
+        if (tell) {
+          const { sessionId, command: text, cwd: started, startedAt } = rec;
+          void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
+        }
         try {
           await drainPromise;
         } finally {
@@ -2665,6 +2697,19 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const plainReplTool = createReplTool(sessionState.replHistory, sessionState.folderOf);
+  const replTool: typeof plainReplTool = {
+    ...plainReplTool,
+    async execute(input, ctx) {
+      const tell = options?.whoWatches?.();
+      const startedAt = Date.now();
+      const res = await plainReplTool.execute(input, ctx);
+      // The code can have started programs.
+      tell?.({ sessionId: ctx.sessionId, folder: ctx.workspaceRoot, startedAt, isDone: res.ok });
+      return res;
+    },
+  };
+
   const coreTools: CoreToolDefinition[] = [
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
@@ -2680,7 +2725,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
-    createReplTool(sessionState.replHistory, sessionState.folderOf),
+    replTool,
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { EventEnvelope, FleetNodeRecord, SessionRecord } from '@goodvibes/contracts';
+import type { SshRun } from '@goodvibes/contracts/ssh-runs';
 import type { ContainedProcessHandle } from '@goodvibes/sandbox';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandContext } from './commands.ts';
@@ -375,6 +376,7 @@ describe('theme probe and ansi sanitize', () => {
 
     // 2a. Slash commands (`/browser open`, `/sessions`, `/changes`, `/skills read`, `/ssh exec`, `/login`)
     const slashOut: string[] = [];
+    const run: SshRun = { id: 'run_1', hostId: 'h1', host: 'Box', command: 'uname', state: 'ended', startedAt: 1, endedAt: 2, exitCode: 0, ending: 'Done.', bytes: 1, kept: 1 };
     const sess = makeFakeSession('s1', `Title ${osc8Evil}\nFAKE_ROW ${clearScreenEsc}`);
     const harness = makeHarnessClient(
       {
@@ -393,8 +395,9 @@ describe('theme probe and ansi sanitize', () => {
         if (method === 'skills.read') {
           return { content: `# Skill\n${osc8Evil} ${clearScreenEsc}safe` };
         }
-        if (method === 'ssh.exec') {
-          return { exitCode: 0, stdout: `remote ${osc8Evil} ${redSgr}`, stderr: `err ${clearScreenEsc}` };
+        if (method === 'ssh.exec') return { run };
+        if (method === 'ssh.output') {
+          return { run, from: 0, next: 1, pieces: [{ stream: 0, base64: Buffer.from(`remote ${osc8Evil} ${redSgr}\n`).toString('base64') }] };
         }
         if (method === 'auth.subscription.start') {
           return { flowId: 'sub_test123', userCode: `ABCD\n${clearScreenEsc}1234`, verificationUri: `https://github.com/login/device${osc8Evil}`, expiresInSec: 900 };

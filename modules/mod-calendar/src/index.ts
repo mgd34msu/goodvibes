@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, PageTrail, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -55,7 +55,7 @@ import {
   type IcsSurvey,
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
-import { asSyncError, CalendarSyncError, refusedSync } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, partlySynced, refusedSync } from './sync-errors.ts';
 import { FIRST_CALENDAR, FROM_ENVIRONMENT, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
 import {
@@ -2310,7 +2310,7 @@ export class CalendarStore {
     if (why) {
       throw new CalendarSyncError('other', `${leftOut.length === 1 ? 'One event' : `${leftOut.length} events`} of this calendar could not be read. ${why.message}`);
     }
-    if (!complete) throw new CalendarSyncError('other', 'The CalDAV server gave only a part of the events of this calendar.');
+    if (!complete) throw partlySynced('The CalDAV server');
     return { synced };
   }
 
@@ -2376,6 +2376,7 @@ export class CalendarStore {
     }));
     this.assertNotDisposed();
     this.assertAccountStillThere(accountId);
+    const isWhole = limit === undefined && listing.completeBetween !== undefined && listing.completeOtherwise;
     this.db.transaction(() => {
       if (listing.completeBetween) {
         // A day less on both sides: Microsoft counts an all-day event by its own calendar's clock, here it is stored by its date.
@@ -2396,8 +2397,9 @@ export class CalendarStore {
       // 4.3.0 stored a series once, as an event on its first date. Its dates are stored one by one now.
       for (const seriesId of listing.seriesIds) this.remove(msgraphEventId(calendarId, seriesId, accountId));
       const calendar: SyncedCalendar = { source: accountId, calendarId, address: '' };
-      if (limit === undefined) this.marks.wasRead(calendar, mark ?? undefined);
+      if (isWhole) this.marks.wasRead(calendar, mark ?? undefined);
     })();
+    if (limit === undefined && !isWhole) throw partlySynced('Microsoft');
     return { synced };
   }
 
@@ -2482,8 +2484,10 @@ export class CalendarStore {
     let lastStartMs = Number.NEGATIVE_INFINITY;
     let upcoming = 0;
     let ended = false;
+    const trail = new PageTrail();
     while (!ended) {
       if (upcoming >= 500 && lastStartMs > listToMs) break;
+      const listedBefore = listedIds.size;
       const answer = await this.askGoogle<{
         nextPageToken?: string;
         items?: Array<{
@@ -2503,7 +2507,7 @@ export class CalendarStore {
         `maxResults=250&singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(new Date(listFromMs).toISOString())}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
       );
       // Not a list of events: what it does not name is not gone.
-      if (!answer || !Array.isArray(answer.data.items)) return { synced };
+      if (!answer || !Array.isArray(answer.data.items)) throw partlySynced('Google');
       const { data, at } = answer;
       // A little earlier than Google's clock says, or than the own one when it doesn't, so that no change falls in between.
       mark ??= new Date(at === undefined ? nowMs - 5 * 60_000 : at - 60_000).toISOString();
@@ -2585,6 +2589,7 @@ export class CalendarStore {
       this.db.transaction(() => items.forEach(storeItem))();
       pageToken = data.nextPageToken;
       ended = !pageToken;
+      if (pageToken && !trail.goesOnTo(pageToken, listedIds.size - listedBefore)) throw partlySynced('Google');
     }
     // Where Google was not asked further, only the time up to the last event it listed is known. An all-day event is stored by
     // its date, which can be up to a day off the time Google counts with, so the first and the last day are left alone.

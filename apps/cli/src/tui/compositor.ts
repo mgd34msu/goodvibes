@@ -18,6 +18,7 @@ import { ComposerBuffer } from './composer.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import { buildTuiShortcutsHelpLines } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
+import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
@@ -961,10 +962,7 @@ export interface FooterHitTarget {
   readonly endCol: number;
 }
 
-export interface ModalScreenHitTarget {
-  readonly id: string;
-  readonly x: number;
-  readonly y: number;
+export interface ModalScreenHitTarget extends PlaceOnScreen {
   readonly width: number;
   readonly height: number;
 }
@@ -2017,6 +2015,8 @@ export function buildScreenFrame(
         y: layer.y + h.y,
         width: h.width,
         height: h.height,
+        what: h.what,
+        isSelected: h.isSelected,
       });
     }
   };

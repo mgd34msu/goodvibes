@@ -10,11 +10,15 @@ import {
   DARWIN_TCP_LPORT_OFFSET,
   DARWIN_TCP_STATE_OFFSET,
   DARWIN_TCP_VFLAG_OFFSET,
-  isLoopbackPeerSameOwner,
   normalizeLoopbackAddress,
+  ownLoopbackPeerSockets,
   parseDarwinSocketFdInfo,
   unsentTo,
 } from './index.ts';
+
+function isLoopbackPeerSameOwner(...asked: Parameters<typeof ownLoopbackPeerSockets>): boolean {
+  return ownLoopbackPeerSockets(...asked).length > 0;
+}
 
 function toNetPort(port: number): number {
   return ((port & 0xff) << 8) | ((port >> 8) & 0xff);
@@ -80,6 +84,18 @@ describe('Cross-OS loopback peer-owner verifier', () => {
         currentUid: 1000,
         byteOrder: 'LE',
         readProcFile,
+      }),
+    ).toBe(true);
+
+    // The same row as a big-endian host writes it
+    expect(
+      isLoopbackPeerSameOwner('::ffff:127.0.0.1', 0xc826, boundPort, {
+        platform: 'linux',
+        currentUid: 1000,
+        byteOrder: 'BE',
+        readProcFile: (path) => path === '/proc/net/tcp6'
+          ? tcp6Fixture.replaceAll('0000000000000000FFFF00000100007F', '00000000000000000000FFFF7F000001')
+          : null,
       }),
     ).toBe(true);
 

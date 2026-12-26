@@ -161,6 +161,7 @@ function mapRpcMcpServerEntry(
     signedIn: srv.signedIn,
     signIn: srv.signIn,
     afterCalls: srv.afterCalls,
+    notEnded: srv.notEnded,
     ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
       ? { lastError: redactLocalText(srv.lastError) }
       : {}),
@@ -556,21 +557,6 @@ async function readResourceInspector(
           desc: p.url,
           status: 'ok' as const,
           detailLines: [`URL: ${p.url}`, `Page ID: ${p.pageId}`, '', 'Press Ctrl+D to close this browser page.'],
-        })),
-      };
-    }
-    case 'ssh': {
-      const res = await callAutoEnableRpc<{ hosts?: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(tui, 'mod-ssh', 'ssh.hosts.list', {}).catch(otherwise({ hosts: [] }));
-      const list = Array.isArray(res?.hosts) ? res.hosts : [];
-      return {
-        title: 'SSH Hosts',
-        emptyMessage: 'No SSH hosts registered.',
-        items: list.map((h) => ({
-          id: h.id,
-          label: h.label || h.id,
-          desc: `${h.username}@${h.host}:${h.port}`,
-          status: 'ok' as const,
-          detailLines: [`Host: ${h.username}@${h.host}:${h.port}`, `ID: ${h.id}`, '', 'Use /ssh exec <hostId> <command> to run a remote command.'],
         })),
       };
     }

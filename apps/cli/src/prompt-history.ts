@@ -4,7 +4,7 @@
  */
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { constants, createReadStream, lstatSync, readdirSync, rmSync } from 'node:fs';
+import { constants, createReadStream, lstatSync, openSync, readdirSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
 import { assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from './private-state-file.ts';
@@ -49,8 +49,8 @@ export class LongPrompt {
   async readSmall(): Promise<string> {
     const parts: string[] = [];
     try {
-      const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-      for await (const part of createReadStream(this.path, { encoding: 'utf8', flags, highWaterMark: READ_ASIDE_BYTES })) {
+      const fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      for await (const part of createReadStream(this.path, { encoding: 'utf8', fd, highWaterMark: READ_ASIDE_BYTES })) {
         parts.push(String(part).toLowerCase());
       }
       return parts.join('');

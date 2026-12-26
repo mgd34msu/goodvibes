@@ -205,6 +205,7 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
         danger: row.isDanger === true,
         selected: !editor && idx === selected,
         hitId: `page:${idx}`,
+        of: `${view.title} ${row.id}`,
       },
     ]);
     const shown = drawList(frame.canvas, { rows, top, bottom: listBottom, x0: frame.l, x1: frame.r });

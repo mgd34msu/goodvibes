@@ -409,7 +409,7 @@ describe('mod-email', () => {
         credentials: { username: 'x', password: 'pw' },
       })).toThrow(/secret store is not configured/i);
       // Fail-closed send when no transport is configured
-      await expect(noSecretsSvc.send({ to: 'bob@example.test', subject: 'Hi', body: 'Hello' })).rejects.toThrow(/No outbound email transport/i);
+      await expect(noSecretsSvc.send({ to: 'bob@example.test', subject: 'Hi', body: 'Hello' })).rejects.toThrow('No mailbox is connected that can send mail.');
 
       const svc = new EmailService(db, undefined, undefined, {
         secretStore: secrets,
@@ -1167,7 +1167,7 @@ describe('mod-email', () => {
           emailAddress: 'ada@example.test',
           imapHost: 'user@mail.example.test',
         }),
-      ).toThrow(/Invalid IMAP host/i);
+      ).toThrow(/can't be the IMAP server/i);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1176,7 +1176,7 @@ describe('mod-email', () => {
           emailAddress: 'ada@example.test',
           smtpHost: '   ',
         }),
-      ).toThrow(/Invalid SMTP host/i);
+      ).toThrow(/can't be the SMTP server/i);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -2043,7 +2043,7 @@ describe('mod-email', () => {
           pass: 'pw-r18',
           socketFactory: sockFactory,
         }),
-      ).rejects.toThrow(/exceeded max length|exceeded buffer limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
 
       // 3. Aggregate response > 2 MiB is rejected with IMAP response size cap
       mode = 'aggregateCap';
@@ -2055,7 +2055,7 @@ describe('mod-email', () => {
           pass: 'pw-r18',
           socketFactory: sockFactory,
         }),
-      ).rejects.toThrow(/IMAP response exceeded size limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
     } finally {
       imapServer.close();
     }
@@ -2305,7 +2305,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/SMTP response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpLineSock?.destroyed).toBe(true);
 
       let smtpByteSock: net.Socket | undefined;
@@ -2327,7 +2327,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/SMTP response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpByteSock?.destroyed).toBe(true);
 
       let imapContSock: net.Socket | undefined;
@@ -2347,7 +2347,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/IMAP continuation response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(imapContSock?.destroyed).toBe(true);
     } finally {
       smtpFloodServer.close();
@@ -2973,7 +2973,7 @@ describe('mod-email', () => {
           subject: 'Test',
           body: 'Hi',
         }),
-      ).rejects.toThrow(/Invalid or blocked SMTP host/i);
+      ).rejects.toThrow(/can't be the SMTP server/i);
       await expect(
         fetchRecentViaImap({
           host: 'imap.example.test#frag',
@@ -2981,7 +2981,7 @@ describe('mod-email', () => {
           user: 'u',
           pass: 'p',
         }),
-      ).rejects.toThrow(/Invalid or blocked IMAP host/i);
+      ).rejects.toThrow(/can't be the IMAP server/i);
 
       svc.dispose();
       await mod.dispose?.();
@@ -3011,9 +3011,9 @@ describe('mod-email', () => {
         },
         imapSocketFactory: rejectingSocketFactory as never,
       });
-      await expect(imapMismatchSvc.syncInbound(5)).rejects.toThrow(/vault IMAP_PASSWORD requires vault IMAP_HOST/i);
+      await expect(imapMismatchSvc.syncInbound(5)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
       const draft = imapMismatchSvc.saveDraft({ toAddr: 'bob@example.test', subject: 'Draft', body: 'Body' });
-      await expect(imapMismatchSvc.syncDraftToImap(draft.id)).rejects.toThrow(/vault IMAP_PASSWORD requires vault IMAP_HOST/i);
+      await expect(imapMismatchSvc.syncDraftToImap(draft.id)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
       expect(socketOpened).toBe(0);
       imapMismatchSvc.dispose();
 
@@ -3037,7 +3037,7 @@ describe('mod-email', () => {
           subject: 'Blocked',
           body: 'Should never send vault password to env host',
         }),
-      ).rejects.toThrow(/vault SMTP_PASSWORD requires vault SMTP_HOST/i);
+      ).rejects.toThrow(/only set where GoodVibes was started \(SMTP_HOST\)/);
       expect(socketOpened).toBe(0);
       smtpMismatchSvc.dispose();
     } finally {

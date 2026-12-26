@@ -8,6 +8,7 @@ import {
   callAutoEnableRpc, inspectorRefreshTicketMap, loadResourceInspector, memoryItem,
   type MemoryEntry, type ModalKeyEvent, type ModalNav, type ResourceInspectorList,
 } from './loaders.ts';
+import { NEW_ENTRIES } from './new-entries.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
@@ -24,6 +25,12 @@ const NEW_HOOK: ResourceInspectorItem = {
   label: 'New hook…',
   detailLines: ['Runs by itself before or after a tool or a reply. It can warn, refuse or ask.'],
 };
+
+/** The last row of the other lists. Skills, workflows, channels and the computers of a cluster are not made here. */
+function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
+  const entry = NEW_ENTRIES[wm.resourceKind];
+  return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
+}
 
 const runningHookItem = ({ id, name, stage, target, startedAt }: RunningHook): ResourceInspectorItem => ({
   id,
@@ -56,7 +63,7 @@ export function foundItems(wm: InspectorModal): InspectorModal['found'] {
 
 export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[] {
   const found = foundItems(wm);
-  if (found) return found.items;
+  if (found) return [...found.items, ...newEntryRow(wm)];
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
   if (wm.resourceKind === 'hooks') {
@@ -69,13 +76,13 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
     ];
   }
   const query = wm.query.trim();
-  if (wm.resourceKind !== 'memory' || !query) return filtered;
+  if (wm.resourceKind !== 'memory' || !query) return [...filtered, ...newEntryRow(wm)];
   return [...filtered, {
     id: 'search',
     isSearch: true,
     label: `Search memories for "${query}"`,
     detailLines: ['Finds the memories that have any of these words or are similar, best match first.'],
-  }];
+  }, ...newEntryRow(wm)];
 }
 
 const isSame = (a: ResourceInspectorItem | undefined, b: ResourceInspectorItem | undefined): boolean => a?.id === b?.id && a?.project === b?.project;

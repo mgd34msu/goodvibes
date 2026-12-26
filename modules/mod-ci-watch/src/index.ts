@@ -1083,19 +1083,18 @@ export class CiWatchService {
     return active && `A CI repair continuation (${active.id}) is already running for watch ${target.id}`;
   }
 
-  /** Counts one more or one less repair of the branch a watch is for, and returns the watch. */
-  private countRepair(target: CiWatchTarget, by: 1 | -1 = 1): CiWatchTarget {
+  /** Counts one more or one less repair of the branch a watch is for. */
+  private countRepair(target: CiWatchTarget, by: 1 | -1): void {
     const updated: CiWatchTarget = { ...target, repairAttempts: Math.max(0, target.repairAttempts + by), updatedAt: Date.now() };
     this.targets.set(target.id, updated);
     this.persist(updated);
-    return updated;
   }
 
   /** Another machine that watches the same branch has begun the repair, which counts here too. */
   countRepairElsewhere(watchId: string): void {
     const target = this.targets.get(watchId);
     if (!target || this.whyNoRepair(watchId, target.policyRevision)) return;
-    this.countRepair(target);
+    this.countRepair(target, 1);
     this.countedElsewhere.set(watchId, (this.countedElsewhere.get(watchId) ?? 0) + 1);
   }
 
@@ -1113,9 +1112,9 @@ export class CiWatchService {
     const reason = this.whyNoRepair(input.watchId, input.expectedPolicyRevision);
     const known = this.targets.get(input.watchId);
     if (reason !== undefined || !known) return { allowed: false, reason };
-    const target = this.countRepair(known);
-    const attemptNumber = target.repairAttempts;
-    const now = target.updatedAt;
+    const now = Date.now();
+    const attemptNumber = known.repairAttempts + 1;
+    const target: CiWatchTarget = { ...known, repairAttempts: attemptNumber, updatedAt: now };
 
     const failingChecks = input.failingChecks
       .slice(0, MAX_FAILING_CHECKS_PER_TARGET)
@@ -1135,8 +1134,13 @@ export class CiWatchService {
       createdAt: now,
       updatedAt: now,
     };
+    // One that can't be stored has not begun: it would count, and hold up every later one.
+    this.db?.transaction(() => {
+      this.persist(target);
+      this.persistContinuation(cont);
+    })();
+    this.targets.set(target.id, target);
     this.continuations.set(cont.id, cont);
-    this.persistContinuation(cont);
 
     const effectiveLogs = input.logs && input.logs.trim().length > 0
       ? input.logs

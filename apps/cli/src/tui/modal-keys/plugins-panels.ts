@@ -11,7 +11,6 @@ import {
   type ProgramCommands,
 } from '@goodvibes/contracts';
 import {
-  extractPluginPanelsFromList,
   loadedPluginText,
   summarizePluginsReloadResponse,
   type RenderedPluginPanelData,
@@ -123,7 +122,8 @@ function parsePluginsStatusPayload(res: Record<string, unknown> | null | undefin
 
 /** The installed bundles with the trust they have now; what is noted at the install says "untrusted" for ever. */
 async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSummaryEntry[]> {
-  if (tui.deps.sshActive) return [];
+  // Only told where everything may be done
+  if (tui.deps.sshActive || tui.client.getState().rights) return [];
   const res = await tui.client
     .call<{
       readonly bundles?: ReadonlyArray<{
@@ -134,8 +134,7 @@ async function loadBundleSummaries(tui: TuiSessionState): Promise<PluginBundleSu
         readonly runtimeState?: string;
         readonly runtimeReason?: string;
       }>;
-    }>('plugins.bundles.list', {})
-    .catch(() => null);
+    }>('plugins.bundles.list', {});
   return (Array.isArray(res?.bundles) ? res.bundles : []).map((b) => ({
     id: b.id,
     version: b.version,
@@ -189,55 +188,41 @@ export async function refreshPluginCommandsLive(
 export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   readonly plugins: PluginModalEntry[];
   readonly bundles: PluginBundleSummaryEntry[];
-  /** Why the plugins could not be read. */
+  /** Why one of the two could not be read. */
   readonly problem?: string | undefined;
 }> {
-  let problem: string | undefined;
+  const problems: string[] = [];
+  const failed = (what: string) => (err: unknown): undefined => {
+    problems.push(failure(whyNotLoaded(err), `${what} could not be loaded`));
+  };
   const [statusRes, bundles] = await Promise.all([
     tui.client
       .call<Record<string, unknown>>('plugins.status', {})
       .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
-      .catch((err: unknown) => {
-        problem = failure(whyNotLoaded(err), 'The plugins could not be loaded');
-        return null;
-      }),
-    loadBundleSummaries(tui),
+      .catch(failed('The plugins')),
+    loadBundleSummaries(tui).catch(failed('The bundles')),
   ]);
-  return { plugins: parsePluginsStatusPayload(statusRes), bundles, problem };
+  return { plugins: parsePluginsStatusPayload(statusRes), bundles: bundles ?? [], problem: problems[0] };
 }
 
-export async function loadPanelsList(tui: TuiSessionState): Promise<PluginPanelModalEntry[]> {
+async function loadPanelsList(tui: TuiSessionState): Promise<{
+  readonly panels: PluginPanelModalEntry[];
+  /** Why they could not be read. */
+  readonly problem?: string | undefined;
+}> {
   try {
-    const res = await tui.client.call<{
-      readonly panels?: ReadonlyArray<{
-        readonly pluginId?: string;
-        readonly panelId?: string;
-        readonly id?: string;
-        readonly title?: string;
-        readonly hasActions?: boolean;
-      }>;
+    const { panels } = await tui.client.call<{
+      readonly panels: ReadonlyArray<{ readonly pluginId: string; readonly panelId: string; readonly title?: string; readonly hasActions?: boolean }>;
     }>('plugins.listPanels', {});
-    if (Array.isArray(res?.panels)) {
-      const out: PluginPanelModalEntry[] = [];
-      for (const p of res.panels) {
-        const id = (p.panelId ?? p.id ?? '').trim();
-        if (!id) continue;
-        const pluginId = (p.pluginId ?? '').trim();
-        const bareId = pluginId && id.startsWith(`${pluginId}:`) ? id.slice(pluginId.length + 1) : id;
-        out.push({
-          pluginId,
-          id: bareId,
-          title: (p.title ?? bareId).trim() || bareId,
-          hasActions: Boolean(p.hasActions),
-        });
-      }
-      return out;
-    }
-  } catch {
-    // Fall back to `plugins.list` when daemon does not expose `plugins.listPanels`
+    return {
+      panels: panels.map(({ pluginId, panelId, title, hasActions }) => {
+        const bareId = panelId.startsWith(`${pluginId}:`) ? panelId.slice(pluginId.length + 1) : panelId;
+        return { pluginId, id: bareId, title: title?.trim() || bareId, hasActions: Boolean(hasActions) };
+      }),
+    };
+  } catch (err) {
+    return { panels: [], problem: failure(whyNotLoaded(err), 'The pages of plugins could not be loaded') };
   }
-  const listRes = await tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null);
-  return extractPluginPanelsFromList(listRes);
 }
 
 function seedPanelFormValues(rendered: RenderedPluginPanelData | null): Record<string, string | boolean> {
@@ -387,7 +372,7 @@ export async function openPanelsWorkspaceModal(
   actions: TuiSessionActions,
   isStaleOpen: () => boolean,
 ): Promise<void> {
-  const panels = await loadPanelsList(tui);
+  const { panels, problem } = await loadPanelsList(tui);
   if (isStaleOpen()) return;
   const wm: Extract<ActiveWorkspaceModal, { kind: 'panels' }> = {
     kind: 'panels',
@@ -399,6 +384,7 @@ export async function openPanelsWorkspaceModal(
     selectedActionIndex: 0,
     formEditing: false,
     formValues: {},
+    statusNotice: problem,
   };
   tui.activeWorkspaceModal = wm;
   actions.renderNow();
@@ -431,8 +417,9 @@ export async function refreshActivePluginModal(
   if (wm.kind === 'panels') {
     const prevSelected = wm.panels[wm.selectedPanelIndex];
     const prevKey = prevSelected ? getPanelKey(prevSelected) : undefined;
-    const panels = await loadPanelsList(tui);
+    const { panels, problem } = await loadPanelsList(tui);
     if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+    if (problem) return problem;
     wm.panels = panels;
     if (panels.length === 0) {
       wm.selectedPanelIndex = 0;

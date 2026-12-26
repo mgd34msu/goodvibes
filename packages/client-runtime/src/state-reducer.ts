@@ -93,6 +93,8 @@ export interface ClientRuntimeState {
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
   /** The sessions whose messages were loaded. Of others, `messagesBySession` may hold what came in meanwhile. */
   readonly loadedSessions?: Readonly<Record<string, true>> | undefined;
+  /** The sessions that are here as they were before a gap in the events. They stay shown until they are loaded again. */
+  readonly behindSessions?: Readonly<Record<string, true>> | undefined;
   /** How many messages come before the loaded ones, for sessions of which only the newest part is loaded. */
   readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
@@ -332,7 +334,7 @@ export function createInitialClientState(): ClientRuntimeState {
   };
 }
 
-export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapshot, clearDetailCaches = false): ClientRuntimeState {
+export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapshot, isAfterGap = false): ClientRuntimeState {
   const nextCursor = typeof snap.cursor === 'number' && Number.isSafeInteger(snap.cursor) && snap.cursor >= 0
     ? snap.cursor
     : state.cursor;
@@ -348,26 +350,30 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   let lastSignalBySession: Record<string, SessionSignalSummary> | undefined;
   // Without a list the service is an older one, which tells of them only as they come up.
   const pendingSecretPrompts = snap.secretPrompts?.map(sanitizeSecretPromptRecord)
-    ?? (clearDetailCaches ? [] : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId)));
-  if (!clearDetailCaches) {
-    const validMessageIds = new Set<string>();
-    for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
-      if (validSessionIds.has(sid)) {
-        defineOwnProp(messagesBySession, sid, msgs);
-        for (const msg of msgs) validMessageIds.add(msg.id);
-      }
+    ?? (isAfterGap ? [] : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId)));
+  const behindSessions: Record<string, true> | undefined = isAfterGap ? {} : undefined;
+  const validMessageIds = new Set<string>();
+  for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
+    if (validSessionIds.has(sid)) {
+      defineOwnProp(messagesBySession, sid, msgs);
+      if (behindSessions) defineOwnProp(behindSessions, sid, true);
+      for (const msg of msgs) validMessageIds.add(msg.id);
     }
-    for (const [sid, q] of Object.entries(state.queuedBySession)) {
-      if (validSessionIds.has(sid)) defineOwnProp(queuedBySession, sid, q);
-    }
-    for (const [sid, cp] of Object.entries(state.checkpointsBySession)) {
-      if (validSessionIds.has(sid)) defineOwnProp(checkpointsBySession, sid, cp);
-    }
+  }
+  for (const [sid, q] of Object.entries(state.queuedBySession)) {
+    if (validSessionIds.has(sid)) defineOwnProp(queuedBySession, sid, q);
+  }
+  for (const [sid, cp] of Object.entries(state.checkpointsBySession)) {
+    if (validSessionIds.has(sid)) defineOwnProp(checkpointsBySession, sid, cp);
+  }
+  for (const [mid, thinking] of Object.entries(state.thinkingByMessage)) {
+    if (validMessageIds.has(mid)) defineOwnProp(thinkingByMessage, mid, thinking);
+  }
+  if (isAfterGap) {
+    for (const { id, lastUsage } of snap.sessions) if (lastUsage) defineOwnProp(lastUsageBySession, id, lastUsage);
+  } else {
     for (const [sid, u] of Object.entries(state.lastUsageBySession)) {
       if (validSessionIds.has(sid)) defineOwnProp(lastUsageBySession, sid, u);
-    }
-    for (const [mid, thinking] of Object.entries(state.thinkingByMessage)) {
-      if (validMessageIds.has(mid)) defineOwnProp(thinkingByMessage, mid, thinking);
     }
     if (state.suspendedBySession) {
       for (const [sid, sus] of Object.entries(state.suspendedBySession)) {
@@ -424,10 +430,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   if (deletedAtCursorBySession && Object.keys(deletedAtCursorBySession).length === 0) {
     deletedAtCursorBySession = undefined;
   }
-  const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
+  const nextResyncEpoch = isAfterGap ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
-    olderMessagesBySession: prevOlderMessages,
-    loadedSessions: prevLoadedSessions,
     switchedAtCursorBySession: prevSwitchedAt,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
@@ -441,7 +445,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   } = state;
   return {
     ...baseState,
-    ...(prevLoadedUpTo && !clearDetailCaches ? { loadedUpToBySession: prevLoadedUpTo } : {}),
+    ...(prevLoadedUpTo && !isAfterGap ? { loadedUpToBySession: prevLoadedUpTo } : {}),
+    ...(behindSessions ? { behindSessions } : {}),
     cursor: nextCursor,
     resyncEpoch: nextResyncEpoch,
     serviceId: snap.serviceId,
@@ -460,9 +465,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
-    ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
-    ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
-    ...(prevSwitchedAt && !clearDetailCaches ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
+    ...(prevSwitchedAt && !isAfterGap ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
     queuedBySession,
     checkpointsBySession,
     ptyOutputById: {},
@@ -477,7 +480,11 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   };
 }
 
-export function applySessionDetail(state: ClientRuntimeState, detail: SessionDetailSnapshot): ClientRuntimeState {
+/**
+ * Puts a session here as it was loaded. With `isAnew`, nothing that is here of it is good for more than to be shown until
+ * then, except older messages that lead up to the loaded ones.
+ */
+export function applySessionDetail(state: ClientRuntimeState, detail: SessionDetailSnapshot, isAnew = false): ClientRuntimeState {
   const sid = detail.session.id;
   const deletedAt = getOwn(state.deletedAtCursorBySession, sid);
   if (deletedAt !== undefined && detail.cursor <= deletedAt) {
@@ -491,7 +498,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const isStaleSnapshot = typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
   const existingMessages = getOwn(state.messagesBySession, sid) ?? [];
   const existingById = new Map<string, MessageRecord>();
-  for (const existing of existingMessages) {
+  for (const existing of isAnew ? [] : existingMessages) {
     existingById.set(existing.id, existing);
   }
   let incomingMessages: readonly MessageRecord[] = detail.messages;
@@ -602,7 +609,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     }
     return m;
   });
-  if (isStaleSnapshot) {
+  if (isStaleSnapshot && !isAnew) {
     const newestAt = isPart ? incomingMessages.at(-1)!.createdAt : 0;
     for (const existing of existingMessages) {
       if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt && isOfBranch(existing.id)) {
@@ -638,19 +645,23 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const knownRuns = getOwn(state.agentRunsBySession, sid) ?? [];
   const shownIds = new Set(messages.map((m) => m.id));
   const knownNotes = (getOwn(state.notesBySession, sid) ?? [])
-    .filter((note) => switchedAt === undefined || note.afterMessageId === undefined || shownIds.has(note.afterMessageId));
+    .filter((note) => (switchedAt === undefined && !isAnew) || note.afterMessageId === undefined || shownIds.has(note.afterMessageId));
   const {
     messageCursorById: _prevMsgCursors,
     olderMessagesBySession: _prevOlder,
     needsResync: _prevNeedsResync,
     resyncSessionIds: _prevResyncSessions,
+    messagesBySession,
+    loadedSessions,
+    behindSessions,
     ...baseState
-  } = state;
+  } = withRunningAgents(state, detail.agents);
   return {
     ...baseState,
+    ...(behindSessions ? { behindSessions: deleteOwnRecordEntry(behindSessions, sid) } : {}),
     sessions: nextSessions,
-    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, messages),
-    loadedSessions: getOwn(state.loadedSessions, sid) ? state.loadedSessions : setOwnRecordEntry(state.loadedSessions, sid, true as const),
+    messagesBySession: setOwnRecordEntry(messagesBySession, sid, messages),
+    loadedSessions: getOwn(loadedSessions, sid) ? loadedSessions : setOwnRecordEntry(loadedSessions, sid, true as const),
     ...withOlderCount(state, sid, olderMessages),
     agentRunsBySession: setOwnRecordEntry(
       state.agentRunsBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeAgentRuns(knownRuns, detail.agents ?? []) : detail.agents ?? [],
@@ -658,10 +669,10 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     notesBySession: setOwnRecordEntry(
       state.notesBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeNotes(knownNotes, detail.notes ?? [], messages) : detail.notes ?? [],
     ),
-    queuedBySession: isStaleSnapshot && hasOwn(state.queuedBySession, sid)
+    queuedBySession: isStaleSnapshot && !isAnew && hasOwn(state.queuedBySession, sid)
       ? state.queuedBySession
       : setOwnRecordEntry(state.queuedBySession, sid, detail.queued),
-    checkpointsBySession: isStaleSnapshot && hasOwn(state.checkpointsBySession, sid)
+    checkpointsBySession: isStaleSnapshot && !isAnew && hasOwn(state.checkpointsBySession, sid)
       ? state.checkpointsBySession
       : setOwnRecordEntry(state.checkpointsBySession, sid, detail.checkpoints),
     ...(detail.suggestion ? { suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, sid, detail.suggestion) } : {}),
@@ -727,13 +738,31 @@ export function applyOlderMessages(state: ClientRuntimeState, detail: SessionDet
   const notes = getOwn(state.notesBySession, sid) ?? [];
   const runIds = new Set(runs.map((r) => r.sessionId));
   const noteIds = new Set(notes.map((n) => n.id));
+  const withAgents = withRunningAgents(state, detail.agents);
   return {
-    ...state,
-    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, [...older, ...loaded]),
+    ...withAgents,
+    messagesBySession: setOwnRecordEntry(withAgents.messagesBySession, sid, [...older, ...loaded]),
     ...withOlderCount(state, sid, detail.olderMessages ?? 0),
     agentRunsBySession: setOwnRecordEntry(state.agentRunsBySession, sid, [...(detail.agents ?? []).filter((r) => !runIds.has(r.sessionId)), ...runs]),
     notesBySession: setOwnRecordEntry(state.notesBySession, sid, [...(detail.notes ?? []).filter((n) => !noteIds.has(n.id)), ...notes]),
     thinkingByMessage,
+  };
+}
+
+/** Puts the part of a session that ends before the message `before` in the place of the messages that were kept over a gap. */
+export function renewOlderMessages(state: ClientRuntimeState, detail: SessionDetailSnapshot, before: string): ClientRuntimeState {
+  const sid = detail.session.id;
+  const held = getOwn(state.messagesBySession, sid) ?? [];
+  const end = held.findIndex((m) => m.id === before);
+  if (end <= 0) return state;
+  const from = held.findIndex((m) => m.id === detail.messages[0]?.id);
+  const renewed = applyOlderMessages({ ...state, messagesBySession: setOwnRecordEntry(state.messagesBySession, sid, held.slice(end)) }, detail, before);
+  // Nothing is left before the part, or it goes back further than what was kept
+  if (from <= 0) return renewed;
+  return {
+    ...renewed,
+    messagesBySession: setOwnRecordEntry(renewed.messagesBySession, sid, [...held.slice(0, from), ...renewed.messagesBySession[sid]!]),
+    ...withOlderCount(renewed, sid, getOwn(state.olderMessagesBySession, sid) ?? 0),
   };
 }
 
@@ -793,15 +822,21 @@ function mergeNotes(known: readonly SessionNote[], incoming: readonly SessionNot
 }
 
 /** An agent that is still working goes on from its reply so far. */
-function withRunningAgents(
-  messages: ClientRuntimeState['messagesBySession'],
-  agents: readonly AgentRunRecord[] | undefined,
-): ClientRuntimeState['messagesBySession'] {
-  let next = messages;
+function withRunningAgents(state: ClientRuntimeState, agents: readonly AgentRunRecord[] | undefined): ClientRuntimeState {
+  let next = state;
   for (const { sessionId, status, message } of agents ?? []) {
-    if (status === 'running' && message && !getOwn(next, sessionId)?.some((m) => m.id === message.id)) {
-      next = setOwnRecordEntry(next, sessionId, [...(getOwn(next, sessionId) ?? []), message]);
-    }
+    if (status !== 'running' || !message) continue;
+    const isBehind = getOwn(next.behindSessions, sessionId) === true;
+    const held = isBehind ? [] : getOwn(next.messagesBySession, sessionId) ?? [];
+    if (held.some((m) => m.id === message.id)) continue;
+    next = {
+      ...next,
+      messagesBySession: setOwnRecordEntry(next.messagesBySession, sessionId, [...held, message]),
+      ...(isBehind ? {
+        behindSessions: deleteOwnRecordEntry(next.behindSessions!, sessionId),
+        loadedSessions: deleteOwnRecordEntry(next.loadedSessions ?? {}, sessionId),
+      } : {}),
+    };
   }
   return next;
 }
@@ -1055,6 +1090,7 @@ export function applySessionEvent(
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
         ...(state.loadedSessions ? { loadedSessions: deleteOwnRecordEntry(state.loadedSessions, ev.sessionId) } : {}),
+        ...(state.behindSessions ? { behindSessions: deleteOwnRecordEntry(state.behindSessions, ev.sessionId) } : {}),
         ...withOlderCount(state, ev.sessionId, 0),
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,

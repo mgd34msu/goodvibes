@@ -148,4 +148,15 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       db.exec('DROP INDEX IF EXISTS idx_channel_dedup_seen_at');
     },
   },
+  {
+    version: 9,
+    name: 'mod_channels_profiles_v9_files_of_reviews',
+    checksumSource: 'ALTER TABLE mod_channel_delegated_reviews ADD COLUMN files_json TEXT',
+    up(db: Database): void {
+      // A new home gets the table with this column.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_delegated_reviews)').all();
+      if (columns.length === 0 || columns.some(({ name }) => name === 'files_json')) return;
+      db.exec('ALTER TABLE mod_channel_delegated_reviews ADD COLUMN files_json TEXT');
+    },
+  },
 ];

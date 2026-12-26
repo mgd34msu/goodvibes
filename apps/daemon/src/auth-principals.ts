@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import {
   autonomyLevelToPermissionMode,
@@ -154,9 +154,9 @@ export function validateWorkspaceInUse(rawPath: string): string {
   return folder;
 }
 
-/** For a folder that the user is adding or asks about. */
+/** For a folder that the user is adding or asks about. `~` is the user's home, as in a shell. */
 export function validateWorkspacePath(rawPath: string): string {
-  const resolved = resolve(rawPath.trim());
+  const resolved = resolve(rawPath.trim().replace(/^~(?=\/|$)/, () => homedir()));
   assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
   const real = resolvePathThroughSymlinks(resolved);
   for (const c of [resolved, real]) {

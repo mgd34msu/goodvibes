@@ -28,6 +28,13 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     expect(extractValue(payload, { kind: 'jsonpath', path: '$.deploy.status' })).toBe('failed');
     expect(extractValue(payload, { kind: 'jsonpath', path: '$.items[*].name' })).toEqual(['a', 'b']);
     expect(extractValue(payload, { kind: 'jq', expr: '.items | select(.ok == false) | length' })).toBe(1);
+    const numbers = JSON.stringify([1, 2, 3].map((n) => ({ n, text: `part (${n})`, said: `"${n}"` })));
+    for (const [condition, found] of [
+      ['.n >= 2', [2, 3]], ['.n <= 2', [1, 2]], ['.n > 2', [3]], ['.n < 2', [1]], ['.n != 2', [1, 3]],
+      ['.text == "part (2)"', [2]], [".text != 'part (2)' ", [1, 3]], ['.said == "\\"3\\""', [3]],
+    ] as const) {
+      expect(extractValue(numbers, { kind: 'jq', expr: `. | select(${condition})` })).toEqual(found.map((n) => expect.objectContaining({ n })));
+    }
     expect(extractValue('ERROR code=503 upstream timeout', { kind: 'regex', pattern: 'code=(\\d+)', group: 1 })).toBe('503');
   });
 

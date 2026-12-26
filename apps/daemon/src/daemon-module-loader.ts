@@ -756,7 +756,7 @@ export function populateOptInCatalog(deps: {
       // Also for a device that may only chat: it dictates, and reads this list
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
     },
-    onRecordingsReady: (recordings) => { live.recordings = recordings; },
+    onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });

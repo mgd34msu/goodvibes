@@ -5,7 +5,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
-import type { WsMeshPeerConfig } from './mesh-types.ts';
+import { OtherProgramError, type WsMeshPeerConfig } from './mesh-types.ts';
 
 const TICK_MS = 2_000;
 /** Every machine says something at least every 20 seconds. */
@@ -43,7 +43,8 @@ export interface MeshLinkPort {
   isListening(): boolean;
   listen(place: { readonly host: string; readonly port: number }): void;
   connectedPeerIds(): readonly string[];
-  connect(peer: WsMeshPeerConfig): Promise<void>;
+  /** When the user asked for it, it fails with an `OtherProgramError` if something answers there that is no GoodVibes. */
+  connect(peer: WsMeshPeerConfig, isAsked: boolean): Promise<void>;
   disconnect(peerId: string): void;
   /** Something the user sees has changed: a link, or whether this machine listens. */
   changed(): void;
@@ -68,6 +69,8 @@ export class MeshLinks {
   private readonly retries = new Map<string, { readonly at: number; readonly delay: number }>();
   /** The machines it is just trying, each with that attempt. */
   private readonly dialing = new Map<string, { readonly isByHand: boolean }>();
+  /** The machines that something else has all addresses of now, as the user has heard. They are left alone until there is reason to look again. */
+  private readonly gone = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickedAt = Date.now();
 
@@ -128,16 +131,13 @@ export class MeshLinks {
 
   /** Connects to a machine because the user asked for it, and keeps the link from then on. Without an address where it can be reached as far as is known. */
   async open({ peerId, url }: { readonly peerId: string; readonly url?: string | undefined }): Promise<void> {
-    if (url === undefined) {
-      this.reopen(peerId);
-      return;
-    }
+    if (url === undefined) return this.reopen(peerId);
     // The user's own attempt is not to be overtaken by one at another address.
     const attempt = { isByHand: true };
     this.dialing.set(peerId, attempt);
     const wasClosed = this.closed.delete(peerId);
     try {
-      await this.port.connect({ peerId, url });
+      await this.port.connect({ peerId, url }, true);
     } catch (err) {
       // That machine may have opened the link itself meanwhile.
       if (!this.port.connectedPeerIds().includes(peerId)) {
@@ -149,22 +149,41 @@ export class MeshLinks {
     }
     const { said } = this.peers.get(peerId) ?? {};
     this.peers.set(peerId, { url, typed: url, ...(said ? { said } : {}) });
+    this.gone.delete(peerId);
     this.writePeers();
   }
 
-  /** Links with that machine again, whichever of the two can reach the other. */
-  private reopen(peerId: string): void {
+  /**
+   * Links with that machine again, whichever of the two can reach the other. Settles when they are linked or it is known
+   * that one of its addresses does not answer, and fails when something else than GoodVibes answers at all of them.
+   */
+  private reopen(peerId: string): Promise<void> {
     this.closed.delete(peerId);
+    this.gone.delete(peerId);
     this.writePeers();
     this.retries.delete(peerId);
+    this.port.changed();
+    const isTried = this.isNeeded() && this.waitingFor(this.port.connectedPeerIds()).includes(peerId);
+    const settled = isTried ? new Promise<void>((resolve, reject) => {
+      void this.dial(peerId, resolve).then((others) => {
+        // It may have been disconnected or linked, or have said another address meanwhile.
+        if (others.length === 0 || !this.waitingFor(this.port.connectedPeerIds()).includes(peerId)) return resolve();
+        this.gone.add(peerId);
+        this.port.changed();
+        reject(new Error(
+          `Something else than GoodVibes answers at ${others.join(' and ')} now, so this machine doesn't try that any more. Enter the address the other machine has now, or connect them from there.`,
+        ));
+      });
+    }) : Promise.resolve();
     this.watch();
     this.tick();
-    this.port.changed();
+    return settled;
   }
 
   /** Connects to a machine in the background when one of the two was let into the group. It may not be there or not have joined yet. */
   keep(peerId: string, addresses: readonly string[]): void {
     this.closed.delete(peerId);
+    this.gone.delete(peerId);
     this.learn(peerId, addresses);
     this.watch();
   }
@@ -183,6 +202,7 @@ export class MeshLinks {
     const url = isCurrent ? peer.url : addresses[0] ?? peer?.url;
     if (url === undefined) return;
     this.peers.set(peerId, { ...peer, url, said: [...addresses] });
+    this.gone.delete(peerId);
     this.writePeers();
     this.retries.delete(peerId);
     if (this.dialing.get(peerId)?.isByHand === false) this.dialing.delete(peerId);
@@ -228,7 +248,7 @@ export class MeshLinks {
 
   /** The machines this one tries to reach. */
   waitingFor(connected: readonly string[]): readonly string[] {
-    return [...this.peers.keys()].filter((peerId) => !connected.includes(peerId) && !this.closed.has(peerId));
+    return [...this.peers.keys()].filter((peerId) => !connected.includes(peerId) && !this.closed.has(peerId) && !this.gone.has(peerId));
   }
 
   isSilent(peerId: string): boolean {
@@ -258,6 +278,7 @@ export class MeshLinks {
 
   connected(peerId: string): void {
     this.links.set(peerId, { since: Date.now(), heardAt: Date.now() });
+    this.gone.delete(peerId);
     // It was being connected when the user disconnected it.
     if (this.closed.has(peerId)) this.port.disconnect(peerId);
     this.watch();
@@ -291,6 +312,8 @@ export class MeshLinks {
     // This machine was asleep or frozen: nothing could be heard of the others, and there is no reason to wait longer.
     for (const link of this.links.values()) link.isUnheard = true;
     this.retries.clear();
+    // It may be in another network now.
+    this.gone.clear();
     this.lookingSince = now;
     this.tickedAt = now;
   }
@@ -332,26 +355,34 @@ export class MeshLinks {
     this.port.changed();
   }
 
-  private async dial(peerId: string): Promise<void> {
+  /** Gives the addresses back when something else than GoodVibes answers at all of them. Any other failure is told to `onAway`. */
+  private async dial(peerId: string, onAway?: () => void): Promise<readonly string[]> {
     if (this.port.isRevoked(peerId)) {
       this.drop(peerId);
-      return;
+      return [];
     }
     const attempt = { isByHand: false };
     this.dialing.set(peerId, attempt);
-    for (const url of addressesOf(this.peers.get(peerId)!)) {
-      const isAnswered = await this.port.connect({ peerId, url }).then(() => true, () => false);
+    const addresses = addressesOf(this.peers.get(peerId)!);
+    const others: string[] = [];
+    for (const url of addresses) {
+      const failure = await this.port.connect({ peerId, url }, onAway !== undefined).then(() => undefined, (err: unknown) => ({ err }));
       // The user may have connected or disconnected it meanwhile.
-      if (this.dialing.get(peerId) !== attempt) return;
+      if (this.dialing.get(peerId) !== attempt) return [];
       if (!this.peers.has(peerId)) break;
-      if (!this.port.connectedPeerIds().includes(peerId)) continue;
+      if (!this.port.connectedPeerIds().includes(peerId)) {
+        if (failure?.err instanceof OtherProgramError) others.push(new URL(url).host);
+        else onAway?.();
+        continue;
+      }
       // The link may also have come from the other side.
-      if (isAnswered) this.answered(peerId, url);
+      if (!failure) this.answered(peerId, url);
       this.dialing.delete(peerId);
-      return;
+      return [];
     }
     this.dialing.delete(peerId);
     if (this.peers.has(peerId)) this.postpone(peerId);
+    return others.length === addresses.length ? others : [];
   }
 
   private answered(peerId: string, url: string): void {

@@ -95,6 +95,7 @@ import {
 } from '../lib/step-up-rpc.ts';
 import {
   forgetComputer,
+  forgetWithOthers,
   TURN_FAILURES_STORAGE_KEY,
   performSignOutReset,
 } from './signout-reset.ts';
@@ -1350,6 +1351,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     if (!isOnScreen()) pool.removeEnvironment(envId);
   };
+
+  useEffect(() => forgetWithOthers((envId, serviceId) => poolRef.current?.listEnvironments()
+    .some((one) => one.connected && (one.environmentId === envId || (serviceId !== undefined && one.serviceId === serviceId))) === true), []);
 
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;

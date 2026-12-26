@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -1117,7 +1117,12 @@ const SSH_CLIENT_READONLY_FILES = [
   'secrets.key.dpapi',
   'mcp-tool-pins.json',
   'managed-policy.json',
+  'calibration.json',
+  'gate-calibration.json',
 ] as const;
+
+/** What the person wrote about models: connections, and how much a model takes. These may be links to another place. */
+const SSH_CLIENT_MODEL_FILES = ['providers.json', 'context-window-overrides.json'] as const;
 
 interface ReadOnlyBootstrapSnapshot {
   readonly settings: ReadonlyArray<{ readonly key: string; readonly value: unknown }>;
@@ -1237,6 +1242,10 @@ function copyReadOnlySshClientFiles(sourceDataDir: string, targetDataDir: string
       }
       // Best-effort copy for non-policy files
     }
+  }
+  for (const filename of SSH_CLIENT_MODEL_FILES) {
+    const src = join(sourceDataDir, filename);
+    if (existsSync(src)) writeFileSync(join(targetDataDir, filename), readFileSync(src), { mode: 0o600 });
   }
 }
 

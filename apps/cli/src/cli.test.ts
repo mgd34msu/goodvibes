@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
@@ -7,7 +7,6 @@ import {
   buildSlashCommandMap,
   CORE_SLASH_COMMANDS,
   createBuiltinSlashCommands,
-  expandAtFileMentions,
   filterPickerItems,
   fuzzyScore,
   generateServiceConfig,
@@ -202,13 +201,6 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(await runCli({ argv: ['setup', '--standalone', '--json'], cwd: dir, stdout: (s) => { setupOut += s; }, standaloneDaemonOptions: { dataDir: dir } })).toBe(0);
       expect(JSON.parse(setupOut).ok).toBe(true);
 
-      // @file expansion + traversal block
-      writeFileSync(join(dir, 'hello.txt'), 'hello world', 'utf8');
-      const exp = expandAtFileMentions('Check @hello.txt and @/etc/passwd', dir);
-      expect(exp.attachedFiles).toEqual(['hello.txt']);
-      expect(exp.expanded).toContain('<file path="hello.txt">');
-      expect(exp.warnings).toEqual(['Skipped @/etc/passwd: outside of the project']);
-
       // Persistent redacted history
       const map = buildSlashCommandMap(createBuiltinSlashCommands());
       const typed = new TypedHistory([], dir, map);
@@ -236,12 +228,6 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(parseCliArgs(['fleet', '--all']).showAll).toBe(true);
       expect(parseCliArgs(['run', 'hi', '--max-budget-usd=1.5abc']).parseError).toContain('Invalid --max-budget-usd');
       expect(parseCliArgs(['run', 'hi', '-c', ' =val']).parseError).toContain('Invalid --config');
-
-      // A link inside the project is followed in @file mentions
-      writeFileSync(join(dir, 'real.txt'), 'real content', 'utf8');
-      symlinkSync(join(dir, 'real.txt'), join(dir, 'link.txt'));
-      const symExp = expandAtFileMentions('Read @link.txt please', dir);
-      expect(symExp.expanded).toContain('<file path="link.txt">\nreal content\n</file>');
 
       // Non-streaming driver in text mode + transient -c permissions.mode=yolo cleanup
       const nonStreamingDriver: AgentDriver = {

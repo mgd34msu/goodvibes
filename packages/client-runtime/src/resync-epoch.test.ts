@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { applyShellSnapshot, createInitialClientState } from './state-reducer.ts';
+import {
+  applyEnvelope, applySessionDetail, applyShellSnapshot, createInitialClientState, renewOlderMessages, type ClientRuntimeState,
+} from './state-reducer.ts';
+import { applyFirstDetail } from './replies-here.ts';
 import { GoodVibesClient } from './client.ts';
-import type { ShellSnapshot } from '@goodvibes/contracts';
+import type { EventEnvelope, MessageRecord, ShellSnapshot } from '@goodvibes/contracts';
 
 function makeSnapshot(cursor: number): ShellSnapshot {
   return {
@@ -30,45 +33,40 @@ function makeSnapshot(cursor: number): ShellSnapshot {
   };
 }
 
-describe('resyncEpoch monotonic tracking across snapshot resyncs after a gap', () => {
-  test('applyShellSnapshot increments resyncEpoch only when clearDetailCaches is true', () => {
-    let state = createInitialClientState();
-    expect(state.resyncEpoch).toBe(0);
+const message = (id: string, content: string, more: Partial<MessageRecord> = {}): MessageRecord => ({
+  id, sessionId: 'sess-1', role: 'assistant', content, deliveryState: 'sent', createdAt: Number(id.slice(2)), updatedAt: Number(id.slice(2)), ...more,
+});
 
-    // Normal shell snapshot preserves resyncEpoch
-    state = applyShellSnapshot(state, makeSnapshot(10), false);
-    expect(state.resyncEpoch).toBe(0);
+describe('A gap in the events', () => {
+  test('leaves a chat on the screen until it is loaded again, and nothing from before the gap in it afterwards', () => {
+    const session = makeSnapshot(0).sessions[0]!;
+    const contents = (state: ClientRuntimeState) => state.messagesBySession['sess-1']?.map(({ content }) => content);
+    let state = applySessionDetail(applyShellSnapshot(createInitialClientState(), makeSnapshot(10)), {
+      session, cursor: 10, queued: [], checkpoints: [], olderMessages: 2,
+      messages: [message('m-3', 'three'), message('m-4', 'four'), message('m-5', 'fi', { turnId: 't', deliveryState: 'streaming' })],
+    });
+    const before = contents(state);
 
-    // Seed cached messages in state
-    state = {
-      ...state,
-      messagesBySession: {
-        'sess-1': [
-          {
-            id: 'm-1',
-            sessionId: 'sess-1',
-            role: 'user',
-            content: 'hello',
-            deliveryState: 'sent',
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        ],
-      },
-    };
-
-    // The snapshot after a gap clears cached messages and increments resyncEpoch so WebUI reloads session detail
     state = applyShellSnapshot(state, makeSnapshot(20), true);
-    expect(state.messagesBySession['sess-1']).toBeUndefined();
+    expect(contents(state)).toEqual(before);
+    expect(state.behindSessions?.['sess-1']).toBe(true);
     expect(state.resyncEpoch).toBe(1);
 
-    // Subsequent normal snapshot keeps epoch at 1
-    state = applyShellSnapshot(state, makeSnapshot(21), false);
-    expect(state.resyncEpoch).toBe(1);
+    // In the gap the reply came to its end, and the message after it was taken back. While it loads, one more comes in.
+    const next: EventEnvelope = { seq: 25, eventId: 'e', sessionId: 'sess-1', ts: 7, event: { type: 'message.upserted', message: message('m-7', 'seven') } };
+    state = applyEnvelope(state, next);
+    const { state: whole } = applyFirstDetail(state, {
+      session, cursor: 22, queued: [], checkpoints: [], olderMessages: 3, messages: [message('m-4', 'four'), message('m-5', 'five')],
+    }, [next]);
+    expect(contents(whole)).toEqual(['three', 'four', 'five', 'seven']);
+    expect(whole.behindSessions?.['sess-1']).toBeUndefined();
 
-    // Another gap increments epoch to 2
-    state = applyShellSnapshot(state, makeSnapshot(30), true);
-    expect(state.resyncEpoch).toBe(2);
+    // What stands before the loaded part is read once more too
+    const renewed = renewOlderMessages(whole, {
+      session, cursor: 25, queued: [], checkpoints: [], olderMessages: 1, messages: [message('m-2', 'two'), message('m-3', 'changed')],
+    }, 'm-4');
+    expect(contents(renewed)).toEqual(['two', 'changed', 'four', 'five', 'seven']);
+    expect(renewed.olderMessagesBySession?.['sess-1']).toBe(1);
   });
 
   test('GoodVibesClient increments resyncEpoch after the service has reported a gap', async () => {

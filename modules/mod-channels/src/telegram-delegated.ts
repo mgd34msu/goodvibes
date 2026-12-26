@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { firstChars } from '@goodvibes/contracts';
 import { randomUUID } from 'node:crypto';
 import { runStatements } from '@goodvibes/kernel';
+import type { ArrivedFile, Said } from './arrived-files.ts';
 
 /**
  * Durable Telegram update offset store + delegated third-party message review queue
@@ -25,11 +26,10 @@ export function senderLine(rawSender: string, maxChars: number): string {
 
 export type DelegatedReviewState = 'pending' | 'approved' | 'denied';
 
-export interface DelegatedReviewRecord {
+export interface DelegatedReviewRecord extends Said {
   readonly id: string;
   readonly channelId: string;
   readonly sender: string;
-  readonly content: string;
   readonly state: DelegatedReviewState;
   readonly createdAt: number;
   readonly resolvedAt?: number | undefined;
@@ -86,6 +86,28 @@ export class DurableChannelOffsetStore {
 const MAX_DELEGATED_REVIEW_ROWS = 1_000;
 const MAX_DELEGATED_SENDER_CHARS = 128;
 
+interface ReviewRow {
+  readonly id: string;
+  readonly channel_id: string;
+  readonly sender: string;
+  readonly content: string;
+  readonly files_json: string | null;
+  readonly state: string;
+  readonly created_at: number;
+  readonly resolved_at: number | null;
+}
+
+const recordOf = (row: ReviewRow): DelegatedReviewRecord => ({
+  id: row.id,
+  channelId: row.channel_id,
+  sender: row.sender,
+  content: row.content,
+  ...(row.files_json !== null ? { files: JSON.parse(row.files_json) as ArrivedFile[] } : {}),
+  state: row.state as DelegatedReviewState,
+  createdAt: row.created_at,
+  ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
+});
+
 export class DelegatedTelegramReviewQueue {
   constructor(private readonly db: Database) {
     runStatements(this.db, `
@@ -96,21 +118,22 @@ export class DelegatedTelegramReviewQueue {
         content TEXT NOT NULL,
         state TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        resolved_at INTEGER
+        resolved_at INTEGER,
+        files_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_delegated_reviews_state ON mod_channel_delegated_reviews(state, created_at DESC);
     `);
   }
 
-  enqueue({ channelId, content, ...input }: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
+  enqueue({ channelId, content, files, ...input }: Said & { readonly channelId: string; readonly sender: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
     const sender = senderLine(input.sender, MAX_DELEGATED_SENDER_CHARS);
     const createdAt = Date.now();
     this.db.query(
-      "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-    ).run(id, channelId, sender, content, createdAt);
+      "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, files_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+    ).run(id, channelId, sender, content, files ? JSON.stringify(files) : null, createdAt);
     this.pruneOverflow();
-    return { id, channelId, sender, content, state: 'pending', createdAt };
+    return { id, channelId, sender, content, ...(files ? { files } : {}), state: 'pending', createdAt };
   }
 
   private pruneOverflow(): void {
@@ -139,39 +162,15 @@ export class DelegatedTelegramReviewQueue {
 
   /** The newest first, of all channels or of one. */
   list(state?: DelegatedReviewState, channelId?: string, limit = 100, offset = 0): DelegatedReviewRecord[] {
-    const rows = this.db.query<
-      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-      [string | null, string | null, number, number]
-    >(
+    return this.db.query<ReviewRow, [string | null, string | null, number, number]>(
       `SELECT * FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)
        ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-    ).all(state ?? null, channelId ?? null, limit, offset);
-    return rows.map((r) => ({
-      id: r.id,
-      channelId: r.channel_id,
-      sender: r.sender,
-      content: r.content,
-      state: r.state as DelegatedReviewState,
-      createdAt: r.created_at,
-      ...(r.resolved_at !== null ? { resolvedAt: r.resolved_at } : {}),
-    }));
+    ).all(state ?? null, channelId ?? null, limit, offset).map(recordOf);
   }
 
   get(id: string): DelegatedReviewRecord | null {
-    const row = this.db.query<
-      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-      [string]
-    >('SELECT * FROM mod_channel_delegated_reviews WHERE id = ?').get(id);
-    if (!row) return null;
-    return {
-      id: row.id,
-      channelId: row.channel_id,
-      sender: row.sender,
-      content: row.content,
-      state: row.state as DelegatedReviewState,
-      createdAt: row.created_at,
-      ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
-    };
+    const row = this.db.query<ReviewRow, [string]>('SELECT * FROM mod_channel_delegated_reviews WHERE id = ?').get(id);
+    return row && recordOf(row);
   }
 
   resolve(id: string, decision: 'approved' | 'denied'): DelegatedReviewRecord {
@@ -182,18 +181,6 @@ export class DelegatedTelegramReviewQueue {
     if (res.changes === 0) {
       throw new Error('This message was already approved or rejected.');
     }
-    const row = this.db.query<
-      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-      [string]
-    >('SELECT * FROM mod_channel_delegated_reviews WHERE id = ?').get(id)!;
-    return {
-      id: row.id,
-      channelId: row.channel_id,
-      sender: row.sender,
-      content: row.content,
-      state: row.state as DelegatedReviewState,
-      createdAt: row.created_at,
-      ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
-    };
+    return this.get(id)!;
   }
 }

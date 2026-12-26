@@ -48,7 +48,7 @@ import type {
 } from '@goodvibes/mod-remote-access';
 import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { Recordings } from '@goodvibes/mod-voice';
+import type { VoiceService } from '@goodvibes/mod-voice';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import type { WorkflowEngine } from '@goodvibes/mod-workflows';
 import type {
@@ -441,8 +441,8 @@ export interface DaemonLiveServices {
   powerManager: PowerManager | null;
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
-  /** The dictations that are kept, while the voice module is on. */
-  recordings: Recordings | null;
+  /** Speech and the dictations that are kept; null when the voice module has not been on yet. */
+  voice: VoiceService | null;
   /** Which files of mails are open on which device, while the email module is on. */
   mailFiles: FileOpenings | null;
   /** On registered SSH hosts. */

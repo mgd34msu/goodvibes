@@ -348,7 +348,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
-    recordings: null,
+    voice: null,
     mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
@@ -1572,6 +1572,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let clearCoreToolSessionRef: (sessionId: string) => void = () => {};
 
     const channelBridge = createDaemonChannelBridge({
+      dataDir,
       sink,
       engine,
       channelReplies,
@@ -2237,8 +2238,10 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { withMentionedFiles } from './mentioned-files.ts';
 export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
+export { roomForTexts } from './texts-in-window.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,

@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import * as tls from 'node:tls';
 import type { ServerWebSocket } from 'bun';
-import { resolveSafeServiceDestination, type DnsLookupFn } from '@goodvibes/sandbox';
+import { NoAnswerError, pinnedHttpRequestAnyAddress, resolveSafeServiceDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   ALLOWED_MESH_HELLO_FRAME_KEYS,
   DEFAULT_PRE_AUTH_TIMEOUT_MS,
@@ -15,6 +15,7 @@ import {
   MAX_UNAUTHENTICATED_INBOUND_SOCKETS,
   MAX_WAIT_FOR_OPEN_MS,
   MAX_WIRE_FRAME_BYTES,
+  OtherProgramError,
   RESERVED_MESH_CONTROL_KINDS,
   type ClusterTransport,
   type InboundAuthDecision,
@@ -68,6 +69,21 @@ const MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN = 2;
 const CONNECTING_ENDED = 'This attempt to connect was ended by a newer one, or by disconnecting.';
 /** What a WebSocket reports when the connection broke off instead of being closed. */
 const CLOSED_WITHOUT_A_WORD = 1006;
+/** With this a GoodVibes closes a connection that is one too many. */
+const NO_ROOM = 1013;
+
+/** Whether something answers there, but no GoodVibes that listens for other machines. */
+async function isOtherProgram(address: URL, addresses: readonly string[], timeLeftMs: number): Promise<boolean> {
+  if (timeLeftMs <= 0) return false;
+  try {
+    const { status, body } = await pinnedHttpRequestAnyAddress(address, addresses, { signal: AbortSignal.timeout(timeLeftMs) });
+    await body?.cancel();
+    // A GoodVibes says that it has to be a WebSocket (426), or that it has no room (429, 503). A proxy before one that is off says 502 or 504.
+    return status < 500 && status !== 426 && status !== 429;
+  } catch (err) {
+    return err instanceof NoAnswerError && err.code === 'Malformed_HTTP_Response';
+  }
+}
 
 interface OutboundPeerSocketState {
   readonly ws: WsLikeSocket;
@@ -1660,7 +1676,12 @@ export class WsMeshTransport implements ClusterTransport {
 
   async connectPeer(
     peer: WsMeshPeerConfig,
-    options?: { readonly localNodeId?: string | undefined; readonly waitForOpenMs?: number | undefined },
+    options?: {
+      readonly localNodeId?: string | undefined;
+      readonly waitForOpenMs?: number | undefined;
+      /** When no GoodVibes answers, a second request finds out whether something else does. */
+      readonly saysWhatIsThere?: boolean | undefined;
+    },
   ): Promise<void> {
     if (this.closed) throw new Error('WsMeshTransport is closed');
     const peerId = validateMeshNodeId(peer.peerId, 'Cluster mesh peerId');
@@ -1683,6 +1704,11 @@ export class WsMeshTransport implements ClusterTransport {
       new Error(`No GoodVibes answered at ${parsedUrl.host}. Check the address, and whether that machine is on.`);
     const notTheOne = (): Error =>
       new Error(`What answered at ${parsedUrl.host} did not show that it is the machine you meant.`);
+    const notGoodVibes = (): Error =>
+      new OtherProgramError(`No GoodVibes listens for other machines at ${parsedUrl.host}, something else answers there. Check the address and the port.`);
+    /** A GoodVibes asks who is there at once, unless it has no room for another connection or is just ending. */
+    const whyNoProof = ({ preAuthChallenges, preAuthAuthorityNotices }: OutboundPeerSocketState, code?: unknown): Error =>
+      (preAuthChallenges + preAuthAuthorityNotices > 0 || code === NO_ROOM || code === CLOSED_WITHOUT_A_WORD ? notTheOne() : notGoodVibes());
     const startResetEpoch = this.resetEpoch;
     const myPeerEpoch = ++this.peerConnectSeq;
     this.peerConnectEpochs.set(peerId, myPeerEpoch);
@@ -1925,7 +1951,7 @@ export class WsMeshTransport implements ClusterTransport {
           state.pendingQueueBytes = 0;
           const wasActive = this.outboundSockets.get(peerId) === state;
           if (wasActive) this.outboundSockets.delete(peerId);
-          this.rejectOutboundWaiters(state, notTheOne());
+          this.rejectOutboundWaiters(state, whyNoProof(state, code));
           if (wasActive && wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
             this.notifyPeerDisconnected(peerId, code === undefined || code === CLOSED_WITHOUT_A_WORD);
           }
@@ -1993,6 +2019,10 @@ export class WsMeshTransport implements ClusterTransport {
       }
 
       if (!openWs || !openState || !openCleanup) {
+        if (options?.saysWhatIsThere && await isOtherProgram(new URL(httpLike), uniqueAddresses, deadlineMs - Date.now())) {
+          checkStillCurrent();
+          throw notGoodVibes();
+        }
         throw lastDialError ?? notAnswered();
       }
 
@@ -2025,7 +2055,7 @@ export class WsMeshTransport implements ClusterTransport {
           const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
-            const err = notTheOne();
+            const err = whyNoProof(state);
             cleanupFailedSocket(err);
             rejectAuth(err);
           }, remainingMs);

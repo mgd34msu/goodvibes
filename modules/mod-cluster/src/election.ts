@@ -527,6 +527,12 @@ export interface ElectionNodeOptions {
   readonly initialFencingTokens?: Readonly<Record<string, number>> | undefined;
   readonly onFencingTokenAdvance?: ((surfaceId: string, token: number) => void) | undefined;
   readonly resolvePeerVersion?: ((nodeId: string, reportedVersion: string) => string | null) | undefined;
+  /** Whether this machine may take the lead of that surface now, when no other one has it. */
+  readonly mayLead?: ((surfaceId: string) => boolean) | undefined;
+  /** Whether this machine may hand that surface on to that one only because it has less to do. */
+  readonly mayHandOn?: ((surfaceId: string, nodeId: string) => boolean) | undefined;
+  /** How much this machine counts as holding when it is settled who takes that surface; undefined for what it holds. */
+  readonly holdingsFor?: ((surfaceId: string) => number | undefined) | undefined;
 }
 
 export interface SurfaceElectionSnapshot {
@@ -549,6 +555,8 @@ export interface SurfaceElectionSnapshot {
 export class ElectionNode {
   private readonly timing: ElectionTiming;
   private readonly surfaces = new Map<string, SurfaceTracker>();
+  /** Those this machine leaves to the others from now on. */
+  private readonly givenUp = new Set<string>();
   private readonly holdingsLedger: ClusterHoldingsLedger;
   private heartbeatTimer: ClusterTimerHandle | null = null;
   private lastTickWallMs: number | null = null;
@@ -659,6 +667,21 @@ export class ElectionNode {
     }
     this.stopPromise = Promise.all(stops).then(() => undefined);
     return this.stopPromise;
+  }
+
+  /** Leaves a surface to the others for good, before this machine ends. */
+  giveUp(surfaceId: string): void {
+    const tracker = this.surfaces.get(surfaceId);
+    if (!tracker || !this.started || this.disposed) return;
+    this.givenUp.add(surfaceId);
+    if (tracker.state === 'holding') void this.enqueueResign(tracker, 'shutdown').catch(() => {});
+    else this.evaluateSurface(tracker, this.opts.clock.monotonicNow());
+  }
+
+  /** Says once more how this machine stands to a surface, without waiting for the next time it does. */
+  announceAgain(surfaceId: string): void {
+    const tracker = this.surfaces.get(surfaceId);
+    if (tracker && this.started && !this.disposed) this.announce(tracker);
   }
 
   private isHoldingLeaseActive(tracker: SurfaceTracker, nowMono = this.opts.clock.monotonicNow()): boolean {
@@ -992,6 +1015,10 @@ export class ElectionNode {
       this.holdingsLedger.noteReleased(tracker.surfaceId, this.opts.nodeId);
       this.holdingsLedger.noteCandidate(tracker.surfaceId, this.opts.nodeId, nowMono);
     }
+    this.announce(tracker);
+  }
+
+  private announce(tracker: SurfaceTracker): void {
     const announceFencingToken =
       tracker.state === 'holding' || tracker.state === 'resigning' ? tracker.fencingToken : 0;
     this.safeSend({
@@ -1015,7 +1042,7 @@ export class ElectionNode {
     const selfRank: ClusterSpreadRankable = {
       nodeId: this.opts.nodeId,
       version: this.opts.version,
-      holdings: localHoldings,
+      holdings: this.opts.holdingsFor?.(tracker.surfaceId) ?? localHoldings,
     };
 
     const livePeers = [...tracker.peers.values()];
@@ -1053,7 +1080,8 @@ export class ElectionNode {
       const sameVersionIdle = rebalanceEligiblePeers.find(
         (p) =>
           compareVersions(p.version, this.opts.version) === 0 &&
-          localHoldings - effectivePeerHoldings(p) >= this.timing.yieldRebalanceGap,
+          localHoldings - effectivePeerHoldings(p) >= this.timing.yieldRebalanceGap &&
+          this.opts.mayHandOn?.(tracker.surfaceId, p.nodeId) !== false,
       );
       if (sameVersionIdle && this.tryReserveYield(nowMono)) {
         void this.enqueueResign(tracker, 'rebalance').catch(() => {});
@@ -1127,7 +1155,7 @@ export class ElectionNode {
 
     // No active holder (or we have strictly newer version): evaluate spread rank among active contestants
     const candidates: ClusterSpreadRankable[] = [
-      selfRank,
+      ...(this.givenUp.has(tracker.surfaceId) ? [] : [selfRank]),
       ...contestingPeers.map((p) => ({
         nodeId: p.nodeId,
         version: p.version,
@@ -1135,9 +1163,9 @@ export class ElectionNode {
       })),
     ];
     candidates.sort((a, b) => compareSpreadRank(a, b, tracker.surfaceId));
-    const best = candidates[0]!;
+    const best = candidates[0];
 
-    if (best.nodeId !== this.opts.nodeId) {
+    if (best?.nodeId !== this.opts.nodeId) {
       if (tracker.starting) {
         void this.enqueueTransition(tracker, 'standby').catch(() => {});
       } else {
@@ -1172,7 +1200,8 @@ export class ElectionNode {
 
     if (
       tracker.contestStartedMono !== null &&
-      nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs
+      nowMono - tracker.contestStartedMono >= this.timing.contestWindowMs &&
+      this.opts.mayLead?.(tracker.surfaceId) !== false
     ) {
       tracker.contestStartedMono = null;
       void this.enqueueTransition(tracker, 'holding').catch(() => {});

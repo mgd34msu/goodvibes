@@ -76,6 +76,8 @@ test('a message that several machines get is answered by the leading one alone, 
       svc.group.roles.bind({ holdsRole: () => svc.group.nodeId === 'node-c', roleHolder: () => (gone.has('node-c') ? null : 'node-c') });
       messages.connect(svc);
     }
+    // As they do when they are linked, so that each knows that the others have this version.
+    for (const { svc } of machines) expect(svc.emitHeartbeatNow()).toBe(true);
     await until('every machine knows what the others have set up', () =>
       machines.every(({ sink }) => Object.keys(sink.getSetting<object>('cluster.messagePlaces', {})).length === 2));
 

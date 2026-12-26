@@ -220,6 +220,16 @@ export class InboundMessageDedup {
     return this.db.query<{ found: number }, [string]>('SELECT 1 AS found FROM mod_channel_dedup WHERE dedup_key = ?').get(key) !== null;
   }
 
+  /** It has been answered now, whenever it came. */
+  note(key: string): void {
+    this.db.query('INSERT OR REPLACE INTO mod_channel_dedup (dedup_key, seen_at) VALUES (?, ?)').run(key, Date.now());
+  }
+
+  /** Whether it was taken before that time, and not noted as answered since. */
+  isFromBefore(key: string, time: number): boolean {
+    return this.db.query<{ found: number }, [string, number]>('SELECT 1 AS found FROM mod_channel_dedup WHERE dedup_key = ? AND seen_at < ?').get(key, time) !== null;
+  }
+
   release(key: string): void {
     this.db.query('DELETE FROM mod_channel_dedup WHERE dedup_key = ?').run(key);
   }

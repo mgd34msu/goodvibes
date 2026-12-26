@@ -2081,6 +2081,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeDriverSessions,
       idleDriverSessions,
       channelReplies,
+      handOverChats: () => daemonCtxRef?.clusterBridges?.messages.handOver(),
       nativeDriver,
       claudeDriver,
       drivers,

@@ -50,7 +50,7 @@ import {
 } from './themes.ts';
 import type { GroupLink } from './row-group.ts';
 import { isLongText, textGroups } from './text-pieces.ts';
-import { TranscriptRows, type FoundRow, type LineList } from './transcript-rows.ts';
+import { TranscriptRows, type BlockStart, type FoundRow } from './transcript-rows.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, type DrawnRow, type TranscriptRow, type WrapCacheStats } from './wrap-cache.ts';
@@ -1014,6 +1014,8 @@ export interface CompositorRenderState {
   readonly header: CompositorHeaderState;
   readonly splash: SplashOptions;
   readonly transcriptLines: readonly TranscriptRow[];
+  /** Which message or note each of them belongs to. Asked for only while somebody has scrolled up. */
+  readonly transcriptBlocks?: (() => readonly BlockStart[]) | undefined;
   readonly composer: ComposerBuffer;
   /** Shown in the empty message box, where Tab takes it over. */
   readonly nextMessage?: string | undefined;
@@ -1058,7 +1060,7 @@ export interface CursorPosition {
 export interface ScreenFrame {
   readonly rows: string[];
   readonly grid: TerminalBuffer;
-  readonly historyLines: LineList;
+  readonly historyLines: TranscriptRows;
   readonly transcriptStartRow: number;
   readonly transcriptHeight: number;
   readonly scrollTop: number;
@@ -1812,7 +1814,7 @@ export function buildScreenFrame(
   const viewportHeight = Math.max(1, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
   const viewportCellLines: Line[] = [];
-  transcript.update(state.transcriptLines, cols);
+  transcript.update(state.transcriptLines, cols, state.transcriptBlocks);
   let clampedScroll = 0;
   let maxScroll = 0;
   let scrollTop = 0;
@@ -1852,7 +1854,7 @@ export function buildScreenFrame(
     }
 
     const scrolledSliceHeight = viewportHeight > 1 ? viewportHeight - 1 : viewportHeight;
-    clampedScroll = transcript.follow(scrollOffsetRaw);
+    clampedScroll = transcript.follow(scrollOffsetRaw, scrolledSliceHeight);
     if (found) {
       // Drawing what is around the row can move it.
       for (let before = -1; before !== transcript.length;) {
@@ -1863,7 +1865,8 @@ export function buildScreenFrame(
         );
       }
     } else {
-      clampedScroll = transcript.settle(clampedScroll, scrolledSliceHeight, keepsTop, state.onRowsMoved);
+      const staysThere = scrollOffsetRaw > 0 && transcript.keepsTop(scrollOffsetRaw);
+      clampedScroll = transcript.settle(clampedScroll, scrolledSliceHeight, keepsTop || staysThere, state.onRowsMoved);
     }
     const activeMatchLine = searchRow;
     maxScroll = transcript.length > viewportHeight ? transcript.length - scrolledSliceHeight : 0;
@@ -1874,7 +1877,8 @@ export function buildScreenFrame(
     const endIndex = transcript.length - clampedScroll;
     const startIndex = Math.max(0, endIndex - transcriptSliceHeight);
     scrollTop = startIndex;
-    transcript.noteTop(startIndex);
+    if (clampedScroll > 0) transcript.noteTop(startIndex, clampedScroll, state.transcriptBlocks);
+    else transcript.forgetTop();
     const slice = transcript.slice(startIndex, endIndex);
 
     // BOTTOM-ALIGN transcript content (pad blank rows at TOP, matching main:conversation-layout.ts!)
@@ -2348,6 +2352,7 @@ export class TuiCompositor {
       else if (this.scrollOffset > 0) this.scrollOffset += by;
       moved(row, by);
     });
+    this.transcript.noteOffset(this.scrollOffset);
   }
 
   /** The number that a row of the transcript has now, or -1. */
@@ -2422,7 +2427,10 @@ export class TuiCompositor {
 
   render(state: CompositorRenderState): ScreenFrame {
     const { cols, rows } = this.getSize();
-    if (state.transcriptLines.length === 0) this.clearTranscript();
+    if (state.transcriptLines.length === 0) {
+      this.transcript.forgetTop();
+      this.clearTranscript();
+    }
     // At the end, what is new shows by itself.
     const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick, this.transcript, this.keepsTop && this.scrollOffset > 0);
     state.transformGrid?.(frame.grid);

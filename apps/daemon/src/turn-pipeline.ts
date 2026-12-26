@@ -80,7 +80,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, shortenAgentText } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type {
@@ -1103,11 +1103,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
         }
         /** The answer the waiting agent gets. One whose machine was lost may still finish. */
-        const answerOf = (status: string, text: string): string => {
-          const content = shortenAgentText(text);
-          return status === 'timeout' || status === 'cancelled' ? content
-            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content;
-        };
+        const answerOf = (status: string, content: string): string => (
+          status === 'timeout' || status === 'cancelled' ? content
+            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content
+        );
         const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
           if (live.daemonStopped || sink.isClosed()) {
             return { content: '', status: 'cancelled' };
@@ -1124,7 +1123,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : last?.deliveryState === 'cancelled'
                   ? 'cancelled'
                   : 'completed';
-            return { content: shortenAgentText(lastReplyText(sink, req.childSessionId)), status };
+            return { content: lastReplyText(sink, req.childSessionId), status };
           } catch {
             return { content: '', status: 'cancelled' };
           }

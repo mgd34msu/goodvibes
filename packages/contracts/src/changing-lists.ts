@@ -6,6 +6,8 @@ import { z } from 'zod';
  */
 export const CHANGING_LISTS = [
   'workflows',
+  /** A run of a workflow began or ended, or one of its steps did. */
+  'workflowRuns',
   /** Also the commands for triggers. */
   'triggers',
   'watchers',

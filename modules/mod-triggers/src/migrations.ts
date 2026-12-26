@@ -80,7 +80,11 @@ const ONLY_PROJECT_SQL = `
   WHERE project_id IS NULL AND (SELECT COUNT(*) FROM projects) = 1
 `;
 
-export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+const WAITING_INDEX_SQL = `
+  CREATE INDEX IF NOT EXISTS idx_trigger_firings_waiting ON mod_trigger_firings(trigger_id, fired_at) WHERE status = 'waiting'
+`;
+
+export const MOD_TRIGGERS_MIGRATIONS:readonly SchemaMigrationSpec[] = [
   {
     version: 1,
     name: 'mod_triggers_v1_baseline',
@@ -101,6 +105,16 @@ export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_triggers)').all().map((c) => c.name));
       if (!cols.has('project_id')) db.exec('ALTER TABLE mod_triggers ADD COLUMN project_id TEXT');
       if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'").get()) db.exec(ONLY_PROJECT_SQL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_triggers_v3_waiting',
+    checksumSource: `ALTER TABLE mod_trigger_firings ADD COLUMN source_json TEXT;\n${WAITING_INDEX_SQL}`,
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_trigger_firings)').all().map((c) => c.name));
+      if (!cols.has('source_json')) db.exec('ALTER TABLE mod_trigger_firings ADD COLUMN source_json TEXT');
+      db.exec(WAITING_INDEX_SQL);
     },
   },
 ];

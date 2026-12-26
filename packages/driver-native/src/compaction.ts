@@ -1367,25 +1367,46 @@ export function extractCumulativeTrackedFiles(
   };
 }
 
-const MORE_FILES_RE = / and (\d+) more$/;
+const MORE_FILES_RE = /(?:^| and )(\d+) more$/;
+/** A name in quotes, or one that ends at the next comma. */
+const LISTED_FILE_RE = /\s*"(?:[^"\\]|\\.)*"(?=,|$)|[^,]+/g;
 
 /** Reads a line of the `## Tracked Files` section; answers how many more files it says there are. */
 function addListedFiles(files: Set<string>, line: string | undefined): number {
   const listed = line?.trim() ?? '';
-  for (const path of listed.replace(MORE_FILES_RE, '').split(',').map((part) => part.trim()).filter(Boolean)) files.add(path);
+  for (const part of listed.replace(MORE_FILES_RE, '').match(LISTED_FILE_RE) ?? []) {
+    const path = unquotedFile(part.trim());
+    if (path) files.add(path);
+  }
   return Number(MORE_FILES_RE.exec(listed)?.[1] ?? 0);
+}
+
+/** In quotes when it could not be told from the rest of the line otherwise. */
+const listedFile = (path: string): string => (/[,"\r\n]/.test(path) || MORE_FILES_RE.test(path) ? JSON.stringify(path) : path);
+
+function unquotedFile(listed: string): string {
+  if (!listed.startsWith('"')) return listed;
+  try {
+    return String(JSON.parse(listed));
+  } catch {
+    return listed;
+  }
 }
 
 /** The last of these files, as many as fit, and how many more there are. */
 function listFiles(paths: readonly string[], moreThanThese: number, maxChars: number): string {
-  let first = paths.length;
-  for (let used = 0; first > 0; first -= 1) {
-    used += paths[first - 1]!.length + 2;
-    if (used > maxChars && first < paths.length) break;
+  const shown: string[] = [];
+  let room = maxChars;
+  for (const path of paths.map(listedFile).reverse()) {
+    const chars = path.length + 2;
+    // One that never has room doesn't keep the others out
+    if (chars > maxChars) continue;
+    room -= chars;
+    if (room < 0) break;
+    shown.unshift(path);
   }
-  const shown = paths.slice(first).map((path) => clipHeadTail(path, maxChars)).join(', ');
-  const more = first + moreThanThese;
-  return more > 0 ? `${shown} and ${more} more` : shown;
+  const more = paths.length - shown.length + moreThanThese;
+  return [shown.join(', '), more > 0 ? `${more} more` : ''].filter(Boolean).join(' and ');
 }
 
 const COMPACTION_BRIDGE_RESERVE_TOKENS = 24;
@@ -1496,9 +1517,9 @@ function formatBoundedTrackedFilesSection(
   const { modified, read, moreModified, moreRead } = cumulative;
   const fileLines: string[] = [];
   // What was changed counts more than what was only read, which gets the room that is left.
-  const modifiedLine = modified.length > 0 ? `Modified: ${listFiles(modified, moreModified, maxTrackedFilesChars)}` : '';
+  const modifiedLine = modified.length + moreModified > 0 ? `Modified: ${listFiles(modified, moreModified, maxTrackedFilesChars)}` : '';
   if (modifiedLine) fileLines.push(modifiedLine);
-  if (read.length > 0) fileLines.push(`Read: ${listFiles(read, moreRead, Math.max(100, maxTrackedFilesChars - modifiedLine.length))}`);
+  if (read.length + moreRead > 0) fileLines.push(`Read: ${listFiles(read, moreRead, Math.max(100, maxTrackedFilesChars - modifiedLine.length))}`);
   return fileLines.length === 0 ? undefined : `## Tracked Files\n${fileLines.join('\n')}`;
 }
 

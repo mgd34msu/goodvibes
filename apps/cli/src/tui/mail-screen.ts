@@ -46,19 +46,20 @@ async function loadMails(tui: TuiSessionState, actions: TuiSessionActions, scree
     if (screen.folder !== folder) return;
     const selected = shownMails(screen)[screen.selectedIndex]?.id;
     screen.mails = messages;
+    screen.problem = undefined;
     screen.selectedIndex = Math.max(0, shownMails(screen).findIndex(({ id }) => id === selected));
     draw(actions, screen);
   } catch (err) {
-    if (screen.folder !== folder) return;
-    screen.mails ??= [];
-    say(tui, actions, screen, messageOf(err), true);
+    if (screen.folder !== folder || tui.closed) return;
+    screen.problem = messageOf(err);
+    draw(actions, screen);
   }
 }
 
 export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen: MailModal = {
     kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
-    folder: 'inbox', mails: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
+    folder: 'inbox', mails: undefined, problem: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
   };
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
@@ -66,7 +67,7 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
 }
 
 function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
-  Object.assign(screen, { folder, mails: undefined, selectedIndex: 0, notice: undefined });
+  Object.assign(screen, { folder, mails: undefined, problem: undefined, selectedIndex: 0, notice: undefined });
   draw(actions, screen);
   void loadMails(tui, actions, screen);
 }
@@ -93,17 +94,20 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
 }
 
 async function openMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
-  const loading: OpenedMail = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
-  screen.opened = loading;
+  screen.opened = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
   screen.notice = undefined;
   draw(actions, screen);
+  /** The mail as it stands open now: one of its files may be shown already. */
+  const stillLoading = (): OpenedMail | undefined =>
+    (screen.opened?.mail.id === listed.id && screen.opened.isLoading ? screen.opened : undefined);
   try {
     const mail = await tui.client.call<Mail>('email.read', { id: listed.id });
-    if (screen.opened !== loading) return;
-    screen.opened = { ...loading, mail, isLoading: false };
+    const open = stillLoading();
+    if (!open) return;
+    screen.opened = { ...open, mail, isLoading: false };
     draw(actions, screen);
   } catch (err) {
-    if (screen.opened !== loading) return;
+    if (!stillLoading()) return;
     screen.opened = undefined;
     say(tui, actions, screen, messageOf(err), true);
   }
@@ -116,12 +120,18 @@ async function withFile(
 ): Promise<void> {
   if (screen.filesOnTheWay.has(file.id)) return;
   screen.filesOnTheWay.add(file.id);
+  let fetching: MailModal['notice'];
   try {
     const said = await use(() => {
       say(tui, actions, screen, `Fetching ${file.filename}…`);
+      fetching = screen.notice;
       return readMailFile(tui.client, file.id);
     });
     if (said !== undefined) say(tui, actions, screen, said);
+    else if (fetching && screen.notice === fetching) {
+      screen.notice = undefined;
+      draw(actions, screen);
+    }
   } catch (err) {
     say(tui, actions, screen, messageOf(err), true);
   } finally {
@@ -137,20 +147,23 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
     return draw(actions, screen);
   }
   void withFile(tui, actions, screen, file, async (read) => {
-    const isClosed = (): boolean => tui.activeWorkspaceModal !== screen || screen.opened !== mail;
+    /** The mail as it stands open now: its text may have come since. Undefined when it was closed. */
+    const stillOpen = (): OpenedMail | undefined =>
+      (tui.activeWorkspaceModal === screen && screen.opened?.mail.id === mail.mail.id ? screen.opened : undefined);
     if (FOR_THE_DESKTOP.test(file.filename)) {
       const path = await placeToOpen(tui.dataDir, file, read);
-      if (isClosed()) return undefined;
+      if (!stillOpen()) return undefined;
       return tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)
         ? `Opened ${file.filename}`
         : `There is no desktop here to open ${file.filename}. Press s to save it.`;
     }
     const bytes = await read();
-    if (isClosed()) return undefined;
+    const open = stillOpen();
+    if (!open) return undefined;
     const text = fileText(bytes, file.contentType);
     if (text === undefined) return `${file.filename} holds no text that can be shown. Press s to save it.`;
     screen.opened = {
-      ...mail,
+      ...open,
       scroll: 0,
       shownFile: {
         name: file.filename,

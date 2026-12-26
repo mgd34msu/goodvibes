@@ -74,6 +74,12 @@ export interface ThinkingBlockRecord {
   readonly signature?: string | undefined;
   readonly redacted?: boolean | undefined;
   readonly data?: string | undefined;
+  /** How much of the text and how many of the calls of its answer came before it. */
+  readonly textBefore?: number | undefined;
+  readonly callsBefore?: number | undefined;
+  /** A fingerprint of all that stood before it, and which thinking it followed then; see bound-thinking.ts. */
+  readonly before?: string | undefined;
+  readonly previous?: string | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -88,6 +94,8 @@ export interface ConversationMessage {
   written?: string | undefined;
   isError?: boolean | undefined;
   thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
+  /** The provider refused the thinking from before this answer: it is not sent again. */
+  isEarlierThinkingRefused?: boolean | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string; thoughtSignature?: string | undefined }> | undefined;

@@ -813,6 +813,9 @@ export class NativeAgentDriver implements AgentDriver {
       if (m.role === 'system' && sessionOpts.systemPrompt && (m.id === 'sys_0' || m.content === sessionOpts.systemPrompt)) continue;
       history.push({ ...m, id: m.id ?? nextMessageId() });
     }
+    /** The provider refused the thinking the conversation has. The next answer says it from then on. */
+    let isThinkingRefused = false;
+    const onThinkingRefused = (): void => { isThinkingRefused = true; };
     const systemTokens = (): number =>
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
     /** What the instructions and the conversation can take beside the tools and an answer. */
@@ -915,7 +918,10 @@ export class NativeAgentDriver implements AgentDriver {
             fetchImpl,
             undefined,
             { maxRetries: 0, baseDelayMs: 50 },
-            { config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds },
+            {
+              config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
+              isWithoutThinking: isThinkingRefused, onThinkingRefused,
+            },
             this.getEffectiveSecretValues(),
           ));
           if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
@@ -981,7 +987,13 @@ export class NativeAgentDriver implements AgentDriver {
           }
         };
         const addAnswer = (answer: Omit<ConversationMessage, 'role' | 'turnMessageId'>): void => {
-          history.push({ ...answer, turnMessageId: turnAssistantMessageId, role: 'assistant' });
+          history.push({
+            ...answer,
+            turnMessageId: turnAssistantMessageId,
+            role: 'assistant',
+            ...(isThinkingRefused ? { isEarlierThinkingRefused: true } : {}),
+          });
+          isThinkingRefused = false;
           assistantCommitted = true;
           pendingRepairUserMessageId = undefined;
           unfinishedText = '';
@@ -1376,6 +1388,8 @@ export class NativeAgentDriver implements AgentDriver {
                     customProviderIds,
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
                     maxTokensOverride: longestAnswer,
+                    isWithoutThinking: isThinkingRefused,
+                    onThinkingRefused,
                   },
                   extraSecrets,
                 );

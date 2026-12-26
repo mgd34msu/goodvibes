@@ -345,6 +345,8 @@ export class ModelFiles {
     await this.decide(target, messages, signal);
     const sent = this.sentTo(target.model);
     const limits = this.limits.get(target.model);
+    const before = files.map((file) => ({ file, how: sent.get(file)! }));
+    let tookPictures = false;
     let refusal: ProviderHttpError | undefined;
     for (;;) {
       const request = await this.request(target, messages, signal);
@@ -361,12 +363,23 @@ export class ModelFiles {
         if (files.length > 0 && isTooLong(err)) {
           target.onTooLong?.(err);
           if (this.cutShorter(target, messages)) continue;
-        } else if (files.length > 0 && canBeAboutFiles(err) && await this.simplify(target, err, files, request, signal)) {
-          refusal ??= err;
-          continue;
+        } else if (files.length > 0 && canBeAboutFiles(err)) {
+          tookPictures ||= (await target.inputs()).pictures === true;
+          if (await this.simplify(target, err, files, request, signal)) {
+            refusal ??= err;
+            continue;
+          }
         }
-        // No form of the files made the provider take the request, so it said nothing about how much it takes.
+        // No form of the files made the provider take the request, so it said nothing about them or how much it takes:
+        // it can have refused it for a reason of its own, such as an empty account.
         this.limits.set(target.model, limits ?? {});
+        if (!isTooLong(err)) {
+          for (const { file, how } of before) {
+            sent.set(file, how);
+            setFileTokens(file, how.tokens);
+          }
+          if (tookPictures) target.onPictures?.(true);
+        }
         // The first answer says best why. What came earlier in the conversation is made shorter by the caller.
         throw canBeAboutFiles(err) && !isTooLong(err) ? refusal ?? err : err;
       }

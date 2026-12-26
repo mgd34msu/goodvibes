@@ -78,7 +78,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Work in several steps, one after another or at the same time, that goes on after a restart',
     capabilities: [
-      'workflows.define', 'workflows.list', 'workflows.run', 'workflows.start',
+      'workflows.define', 'workflows.delete', 'workflows.usedBy', 'workflows.list', 'workflows.run', 'workflows.start',
       'workflows.approveStep', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel',
       'workflows.executeStep',
     ],

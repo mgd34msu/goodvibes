@@ -796,11 +796,13 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'workflows.approveStep': ADMIN_FORBIDDEN,
   'workflows.cancel': SCOPED_WRITE_FORBIDDEN,
   'workflows.define': ADMIN_FORBIDDEN,
+  'workflows.delete': ADMIN_FORBIDDEN,
   'workflows.list': SCOPED_READ_FORBIDDEN,
   'workflows.run': SCOPED_EXEC_FORBIDDEN,
   'workflows.runDetail': SCOPED_READ_FORBIDDEN,
   'workflows.runs': SCOPED_READ_FORBIDDEN,
   'workflows.start': SCOPED_EXEC_FORBIDDEN,
+  'workflows.usedBy': SCOPED_READ_FORBIDDEN,
   'workspace.files': SCOPED_READ_FORBIDDEN,
   // This and the state of one folder tell which folders this computer has.
   'workspace.trust.list': ADMIN_FORBIDDEN,

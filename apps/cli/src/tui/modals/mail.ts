@@ -124,7 +124,10 @@ const LIST_HINTS: readonly KitHint[] = [['↑↓', 'move'], ['⏎', 'open'], ['t
 
 function openedHints(screen: MailScreen, opened: OpenedMail): readonly KitHint[] {
   const row = openedRows(screen, opened)[opened.rowIndex];
-  const forRow: readonly KitHint[] = !row ? [] : row.does === 'open' ? [['⏎', 'open file'], ['s', 'save file']] : [['⏎', 'choose']];
+  const forRow: readonly KitHint[] = !row ? []
+    : row.does !== 'open' ? [['⏎', 'choose']]
+    : row.file.link ? [['⏎', 'open file']]
+    : [['⏎', 'open file'], ['s', 'save file']];
   return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...forRow, ['esc', 'back']];
 }
 

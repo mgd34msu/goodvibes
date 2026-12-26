@@ -307,7 +307,7 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
     else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
     return;
   }
-  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open') {
+  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open' && !row.file.link) {
     const { file } = row;
     void withFile(tui, actions, screen, file, async (read) => {
       const path = await saveToDownloads(file.filename, await read());

@@ -147,6 +147,8 @@ export interface ProgramSetup {
   readonly installed: boolean;
   readonly version?: string | undefined;
   readonly newestVersion?: string | undefined;
+  /** The newest version is still being asked for. Whoever asks again gets it once it is known. */
+  readonly isLooking?: boolean | undefined;
   readonly isBehind: boolean;
   /** Something is installed, but conversations cannot use it, and why. */
   readonly problem?: string | undefined;
@@ -165,6 +167,7 @@ export function programVersionLine(setup: ProgramSetup): string {
   const version = setup.version ? `Version ${setup.version}` : 'Installed';
   const copy = setup.isOwnCopy ? ', a copy kept by GoodVibes' : '';
   if (setup.isBehind) return `${version}${copy}. ${setup.newestVersion} is out.`;
+  if (setup.isLooking) return `${version}${copy}. Looking for a newer one.`;
   return setup.newestVersion ? `${version}${copy}, the newest` : `${version}${copy}`;
 }
 

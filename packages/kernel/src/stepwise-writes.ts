@@ -41,15 +41,35 @@ export class StepwiseWrites {
   /** `writes` does one small piece each time it is asked. When it throws, the earlier steps stay written. */
   run(writes: Iterator<void>): Promise<void> {
     clearTimeout(this.ending);
+    this.ending = undefined;
     this.jobs += 1;
     const job = this.last.then(() => this.steps(writes));
     this.last = job.catch(() => {}).then(() => {
       this.jobs -= 1;
-      if (this.jobs > 0 || !this.log) return;
-      this.ending = setTimeout(() => { this.last = this.last.then(() => this.end()); }, LAST_JOB_MS);
-      unrefTimer(this.ending);
+      this.endLater();
     });
     return job;
+  }
+
+  /** One write that is large by itself. SQLite would empty its log at the end of it, and all would wait for the disk. */
+  runLarge(write: () => void): void {
+    if (this.log) this.db.exec('PRAGMA wal_autocheckpoint = 0;');
+    this.stepsInLog = STEPS_TO_CHECKPOINT;
+    try {
+      write();
+    } finally {
+      this.endLater();
+    }
+  }
+
+  /** While one large write follows the other, the log is emptied every so often all the same. */
+  private endLater(): void {
+    if (this.jobs > 0 || !this.log || this.ending) return;
+    this.ending = setTimeout(() => {
+      this.ending = undefined;
+      this.last = this.last.then(() => this.end());
+    }, LAST_JOB_MS);
+    unrefTimer(this.ending);
   }
 
   private async steps(writes: Iterator<void>): Promise<void> {
@@ -71,7 +91,8 @@ export class StepwiseWrites {
   private async end(): Promise<void> {
     if (this.isClosed()) return;
     if (this.stepsInLog > STEPS_LEFT_IN_LOG) await this.emptyLog();
-    if (!this.isClosed()) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
+    // What was written meanwhile has its own time.
+    if (!this.isClosed() && !this.ending) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
   }
 
   private async emptyLog(): Promise<void> {

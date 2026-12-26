@@ -405,6 +405,10 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         },
         async (method) => {
           if (method === 'settings.list') return { settings: {} };
+          if (method === 'decision.model.get') {
+            const usual = { address: 'https://decisions.example.com', model: 'decider' };
+            return { main: { address: '', model: '', format: 'decision' }, usual, hosted: usual.address, fallbacks: [], keys: [] };
+          }
           return {};
         },
       );
@@ -800,13 +804,15 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     expect(rowText.slice(yHit!.x, yHit!.x + yHit!.width)).toBe('[y] once');
   });
 
-  test('L9: compact Autonomy Slider (< 90 cols) surfaces System One fallback warning', () => {
+  test('L9: compact Autonomy Slider (< 90 cols) says that the decision model does not answer', () => {
     const layer = buildAutonomyModal({
       currentLevel: 'medium',
       selectedIndex: 2,
-      fallbackActive: true,
-      fallbackReason: 'The decision model does not answer, so this level acts like Max.',
-      decisionModelAvailable: false,
+      decisionModel: {
+        decisionModelAvailable: false,
+        fallbackActive: true,
+        fallbackReason: 'The decision model does not answer, so Medium and High act like Max.',
+      },
       cols: 80,
       rows: 24,
     });

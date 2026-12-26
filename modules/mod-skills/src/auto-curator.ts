@@ -57,7 +57,8 @@ export interface SkillAutoCuratorOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
   readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
-  readonly isNonOwnerCaller?: (() => boolean) | undefined;
+  /** Whoever asks is neither at the computer itself nor on a device or sign-in with full rights. */
+  readonly lacksFullRights?: (() => boolean) | undefined;
   readonly now?: (() => number) | undefined;
   /** A proposal came, or one was taken or turned down. */
   readonly onChanged?: (() => void) | undefined;
@@ -99,6 +100,7 @@ export interface SkillPromoterTarget {
 const MAX_LISTED_AT_ONCE = 1_000;
 const PROPOSAL_IS_GONE = 'This proposal is not there any more.';
 const PROPOSAL_IS_SETTLED = 'This proposal was already taken or turned down.';
+const NEEDS_FULL_RIGHTS = 'This device or sign-in does not have the full rights that proposals for skills need. See, take or turn them down on the computer GoodVibes runs on, or on a device that has them.';
 const MAX_PROPOSAL_NAME_CHARS = 96;
 const MAX_PROPOSAL_DESC_CHARS = 240;
 const MIN_CURATABLE_CONTENT_CHARS = 24;
@@ -319,9 +321,7 @@ export class SkillAutoCurator {
       readonly reason?: string | undefined;
     },
   ): { readonly proposal: SkillProposalRecord; readonly skill: { readonly id: string; readonly name: string; readonly reviewState: string; readonly enabled: boolean } } {
-    if (this.options?.isNonOwnerCaller?.()) {
-      throw new Error('Refused skills.promoteProposal: only the local owner may promote auto-curated skill proposals.');
-    }
+    if (this.options?.lacksFullRights?.()) throw new Error(NEEDS_FULL_RIGHTS);
     const wantApproved = Boolean(input.approveAndEnable);
     const now = this.nowFn();
     const safeReason = input.reason?.trim() || null;
@@ -408,9 +408,7 @@ export class SkillAutoCurator {
   }
 
   rejectProposal(input: { readonly proposalId: string; readonly reason?: string | undefined }): SkillProposalRecord {
-    if (this.options?.isNonOwnerCaller?.()) {
-      throw new Error('Refused skills.rejectProposal: only the local owner may reject auto-curated skill proposals.');
-    }
+    if (this.options?.lacksFullRights?.()) throw new Error(NEEDS_FULL_RIGHTS);
     const existing = this.openProposal(input.proposalId);
     const now = this.nowFn();
     const safeReason = input.reason?.trim() || null;
@@ -491,7 +489,7 @@ export function wireSkillAutoCurator(
   ctx.registerRpc({
     method: 'skills.proposals.list',
     riskClass: 'admin',
-    description: 'List auto-curated skill proposals awaiting explicit owner review',
+    description: 'List the proposals for skills that were written down from conversations. Needs full rights',
     inputSchema: z.object({
       status: z.enum(['proposed', 'promoted', 'rejected']).optional(),
       sessionId: z.string().min(1).optional(),
@@ -499,9 +497,7 @@ export function wireSkillAutoCurator(
       offset: z.number().int().min(0).optional(),
     }).optional(),
     handler: async (p) => {
-      if (deps.options?.isNonOwnerCaller?.()) {
-        throw new Error('Refused skills.proposals.list: owner access required.');
-      }
+      if (deps.options?.lacksFullRights?.()) throw new Error(NEEDS_FULL_RIGHTS);
       return { proposals: curator.listProposals(p), total: curator.countProposals(p) };
     },
   });
@@ -509,7 +505,7 @@ export function wireSkillAutoCurator(
   ctx.registerRpc({
     method: 'skills.promoteProposal',
     riskClass: 'admin',
-    description: 'Owner-only explicit promotion of an auto-curated skill proposal into the skill registry',
+    description: 'Take a proposal for a skill, which makes it a skill. Needs full rights',
     inputSchema: z.object({
       proposalId: z.string().min(1),
       name: z.string().trim().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
@@ -528,7 +524,7 @@ export function wireSkillAutoCurator(
   ctx.registerRpc({
     method: 'skills.rejectProposal',
     riskClass: 'admin',
-    description: 'Owner-only rejection of an auto-curated skill proposal',
+    description: 'Turn a proposal for a skill down. Needs full rights',
     inputSchema: z.object({
       proposalId: z.string().min(1),
       reason: z.string().optional(),

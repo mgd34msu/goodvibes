@@ -1,9 +1,10 @@
 /** Where the files of received mails go on this computer: into the Downloads folder, or to the desktop's own app for them. */
-import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
+import { dlopen, FFIType } from 'bun:ffi';
+import { unfinishedName } from '@goodvibes/sandbox';
 
 /** What a file system takes as one name, with some room for a number. */
 const MAX_NAME_BYTES = 240;
@@ -27,6 +28,19 @@ function downloadsFolder(): string {
   return join(home, 'Downloads');
 }
 
+/** Marks a file as one that came from outside, as mail programs do: macOS then asks before it runs a program. */
+function markAsFromOutside(path: string): void {
+  if (process.platform !== 'darwin') return;
+  const { symbols, close } = dlopen('/usr/lib/libSystem.B.dylib', {
+    setxattr: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u32, FFIType.i32], returns: FFIType.i32 },
+  });
+  const time = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0');
+  const value = Buffer.from(`0081;${time};GoodVibes;`);
+  const result = symbols.setxattr(Buffer.from(`${path}\0`), Buffer.from('com.apple.quarantine\0'), value, value.length, 0, 0);
+  close();
+  if (result !== 0) throw new Error('macOS did not mark the file as one from a mail, so it was not saved');
+}
+
 /** Save a file under a name that is still free, and return its path. */
 export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<string> {
   const folder = downloadsFolder();
@@ -35,10 +49,17 @@ export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<
     const path = join(folder, fileName(name, number));
     try {
       await writeFile(path, bytes, { flag: 'wx' });
-      return path;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw err;
     }
+    try {
+      markAsFromOutside(path);
+    } catch (err) {
+      await rm(path, { force: true });
+      throw err;
+    }
+    return path;
   }
 }
 
@@ -57,9 +78,10 @@ export async function placeToOpen(
   const bytes = await read();
   await mkdir(folder, { recursive: true, mode: 0o700 });
   // Under another name until it is whole
-  const arriving = join(folder, `${randomUUID()}.part`);
+  const arriving = join(folder, unfinishedName(fileName(file.filename)));
   try {
     await writeFile(arriving, bytes, { mode: 0o600, flag: 'wx' });
+    markAsFromOutside(arriving);
     if (!existsSync(path)) renameSync(arriving, path);
   } finally {
     await rm(arriving, { force: true });

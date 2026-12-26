@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
+import type { FailedModule } from './failed-modules.ts';
 import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
 import {
   DRIVER_IDS,
@@ -330,6 +331,12 @@ export const ProgramAccountSettingsSchema = z.object({
   running: z.number().int().nonnegative(),
 }) satisfies z.ZodType<ProgramAccountSettings>;
 
+export const FailedModuleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  reason: z.string(),
+}) satisfies z.ZodType<FailedModule>;
+
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -571,8 +578,6 @@ export const DriverStatusRecordSchema = z.object({
   signInUnknown: z.boolean().optional(),
   version: z.string().optional(),
   binaryPath: z.string().optional(),
-  e2eTestingPaused: z.boolean().optional(),
-  testingNote: z.string().optional(),
   models: z.array(z.string()),
   capabilities: z.object({
     streaming: z.boolean(),

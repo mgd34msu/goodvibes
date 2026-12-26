@@ -24,6 +24,7 @@ import {
   newIdempotencyKey,
   readUpdate,
   versionLine,
+  withNewestVersion,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -35,11 +36,13 @@ import {
   modelSettingKey,
   programVersionLine,
   readListPage,
+  typedSecret,
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
   type PermissionMode,
   type ProgramModels,
+  type ProgramSetup,
   type ReasoningEffort,
   type RiskClass,
   type SessionRecord,
@@ -62,6 +65,7 @@ import {
   createBoundedStdioLineReader,
   DEFAULT_MAX_STDIO_LINE_CHARS,
 } from './cli-mcp-commands.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
@@ -358,6 +362,8 @@ export async function handleDoctorCommand(input: {
     return 0;
   }
 
+  // Now, with the look at where it runs: the check of a large database takes a while.
+  const holder = discovery ? null : homeHolder(dataDir);
   const containmentCaps = detectContainmentCapabilities();
   const shouldCollectDbDiagnostics =
     parsed.output === 'json'
@@ -476,12 +482,11 @@ export async function handleDoctorCommand(input: {
     const acpPresetSummary = acpPresets
       .map((p) => `${p.id}=${p.installed ? 'installed' : 'missing'}`)
       .join(', ');
-    const holder = discovery ? null : homeHolder(dataDir);
     const lines = [
       `GoodVibes Doctor (${report.version})`,
       `  Runtime:   ${report.runtime} (${report.platform})`,
       `  State dir: ${sanitizeDisplayText(report.stateDir)}`,
-      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
+      `  Daemon:    ${report.daemonRunning ? `running at ${sanitizeDisplayText(report.daemonUrl ?? '')}` : `${{ starting: 'starting', copying: 'keeping a copy of your data before the update', running: 'running, but it does not answer', ending: 'ending', none: 'not running' }[holder?.service ?? 'none']}${holder?.service ? ` (process ${holder.pid})` : ''}`}`,
       `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
       `  ACP presets: ${acpPresetSummary}`,
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
@@ -634,9 +639,15 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'status' && sub !== 'list') {
       return emitUsageError(`Unknown drivers subcommand "${sub}". Usage: goodvibes drivers [status|list|models <program>|install <program>|update <program>]`, parsed.output, out, errOut);
     }
+    const newestKnown = async (): Promise<readonly ProgramSetup[]> => {
+      const read = await loadProgramSetups(call);
+      if (parsed.output !== 'json' && read.some(({ isLooking }) => isLooking)) errOut('Looking for newer versions…\n');
+      const known = await Promise.all(read.map((setup) => withNewestVersion(call, setup)));
+      return known.filter((setup) => setup !== undefined);
+    };
     const [res, setups] = await Promise.all([
-      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
-      loadProgramSetups(call).catch(() => []),
+      client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {}),
+      newestKnown().catch(() => []),
     ]);
     const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
     const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
@@ -644,7 +655,7 @@ export async function handleDaemonManagementCommand(input: {
     for (const d of res.drivers) {
       const setup = setups.find(({ driverId }) => driverId === d.id);
       const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
-      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+      out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ' [auth]' : ''}\n`);
     }
     if (acpPresets.length > 0) {
       out('\nACP Presets:\n');
@@ -741,9 +752,9 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown modules subcommand "${sub}". Usage: goodvibes modules [list|enable <moduleId>|disable <moduleId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
+    const res = await client.call<{ modules: ListedModule[] }>('modules.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-    for (const m of res.modules) out(`[${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id).padEnd(22)} ${sanitizeDisplayText(m.name)}\n`);
+    for (const m of res.modules) out(`${moduleMark(m)} ${sanitizeDisplayText(m.id).padEnd(22)} ${moduleText(m)}\n`);
     return 0;
   }
 
@@ -761,7 +772,7 @@ export async function handleDaemonManagementCommand(input: {
       const positionalVal = parsed.subArgs.slice(2).join(' ').trim();
       let val = '';
       if (parsed.readStdin) {
-        val = (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+        val = typedSecret(options.stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;

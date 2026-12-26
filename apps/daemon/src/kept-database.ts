@@ -1,8 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { onSchemaMigrated, runSchemaMigrations, type SchemaMigrated } from '@goodvibes/kernel';
-import { syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { onSchemaMigrated, runSchemaMigrations, runStatements, type SchemaMigrated } from '@goodvibes/kernel';
+import { freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
 import type { KnownDatabase } from './known-databases.ts';
 
@@ -40,6 +40,8 @@ export interface PutBack {
   readonly keptFile?: string | undefined;
   /** Why nothing was taken over; all of it is in the kept file then. */
   readonly problem?: string | undefined;
+  /** With a problem: the next version can still take it over from there. */
+  readonly isListed?: boolean | undefined;
 }
 
 interface Table {
@@ -136,9 +138,9 @@ const refersTo = (row: string, { pairs }: Reference, parentRow: string): string 
 const refers = (row: string, { pairs }: Reference): string => pairs.map(([from]) => `${column(row, from)} IS NOT NULL`).join(' AND ');
 
 /** Everything that is in one table of `newer` and not in `base` goes into the same table of `main`; the rest is listed. */
-function takeOverTable(db: Database, table: string, from: Table, to: Table | undefined, inBase: Table | undefined): void {
+function takeOverTable(db: Database, table: string, from: Table, to: Table | undefined, inBase: Table | undefined, isOnlyListed: boolean): void {
   const [main, newer, listed] = [`main.${name(table)}`, `newer.${name(table)}`, `newer.${LEFT}`];
-  const hasPlace = to !== undefined && to.key.every((c) => from.columns.has(c));
+  const hasPlace = !isOnlyListed && to !== undefined && to.key.every((c) => from.columns.has(c));
   const key = hasPlace ? to.key : from.key;
   const before = inBase && key.every((c) => inBase.columns.has(c)) ? inBase : undefined;
   const base = before ? `base.${name(table)}` : `(SELECT * FROM ${newer} WHERE 0)`;
@@ -151,7 +153,7 @@ function takeOverTable(db: Database, table: string, from: Table, to: Table | und
     const values = [...from.columns.keys()].filter((c) => !key.includes(c));
     change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('n', from)}, CASE WHEN ${isAdded} THEN '${to ? 'added' : 'new'}' ELSE 'changed' END,
       CASE WHEN ${isAdded} THEN '[]' ELSE ${those(values.map((c) => [c, isChanged(c)]))} END FROM ${joined} WHERE ${addedOrChanged(values)}`);
-    if (before && !to) {
+    if (before) {
       change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('b', from)}, 'gone', '[]' FROM ${base} AS b
         WHERE NOT EXISTS (SELECT 1 FROM ${newer} AS n WHERE ${same('n', 'b', key)})`);
     }
@@ -222,17 +224,21 @@ function keepCounting(db: Database, tables: ReadonlyMap<string, Table>): void {
   }
 }
 
-/** Takes over into the older database what was done in the newer one; says whether something is left there. */
-function takeOverChanges(olderPath: string, basePath: string, newerPath: string): boolean {
+/** Takes over into the older database what was done in the newer one, or only lists it; says whether something is left there. */
+function takeOverChanges(olderPath: string, basePath: string, newerPath: string, giveBack: KnownDatabase['giveBack'], isOnlyListed = false): boolean {
   const db = new Database(olderPath);
   try {
-    db.exec(`PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN IMMEDIATE;`);
-    db.exec(`DROP TABLE IF EXISTS newer.${LEFT};
+    runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN;
+      DROP TABLE IF EXISTS newer.${LEFT};
       CREATE TABLE newer.${LEFT} (table_name TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));`);
     const [main, base, newer] = [tablesOf(db, 'main'), tablesOf(db, 'base'), tablesOf(db, 'newer')];
-    for (const [table, from] of newer) takeOverTable(db, table, from, main.get(table), base.get(table));
-    removeOrphans(db, main, base, newer);
-    keepCounting(db, main);
+    const finish = isOnlyListed ? undefined : giveBack?.(db);
+    for (const [table, from] of newer) takeOverTable(db, table, from, main.get(table), base.get(table), isOnlyListed);
+    if (!isOnlyListed) {
+      finish?.();
+      removeOrphans(db, main, base, newer);
+      keepCounting(db, main);
+    }
     const isSomethingLeft = rowsOf(db, `SELECT 1 FROM newer.${LEFT} LIMIT 1`).length > 0;
     db.exec('COMMIT;');
     return isSomethingLeft;
@@ -260,25 +266,47 @@ function copyWithUpdates({ open }: KnownDatabase, backupPath: string, copyPath: 
   open(copyPath).close();
 }
 
-/** That copy, when a module has updated its part too. It goes when the backup goes. */
-const withUpdatesOfModules = (backupPath: string): string => `${backupPath}.updated`;
+/** The tables of the modules whose updates have run, as those left them. The file goes when the backup goes. */
+const updatedByModules = (backupPath: string): string => `${backupPath}.updated`;
+
+/** Puts tables of the attached database `from` in place of the ones that have the same name. */
+function putTables(db: Database, from: string, names?: readonly string[]): void {
+  for (const [table, { columns }] of tablesOf(db, from)) {
+    if (names && !names.includes(table)) continue;
+    const all = [...columns.keys()].map(name).join(', ');
+    const { sql } = rowsOf<{ sql: string }>(db, `SELECT sql FROM ${from}.sqlite_schema WHERE type = 'table' AND name = ${text(table)}`)[0]!;
+    db.exec(`DROP TABLE IF EXISTS main.${name(table)}`);
+    db.exec(sql);
+    db.exec(`INSERT INTO main.${name(table)} (${all}) SELECT ${all} FROM ${from}.${name(table)}`);
+  }
+}
 
 function toCompareWith(database: KnownDatabase, backupPath: string, copyPath: string): string {
-  const updated = withUpdatesOfModules(backupPath);
-  if (existsSync(updated)) return updated;
+  const updated = updatedByModules(backupPath);
   try {
-    if (compareStructure(database, backupPath) === 'same') return backupPath;
+    if (!existsSync(updated) && compareStructure(database, backupPath) === 'same') return backupPath;
     copyWithUpdates(database, backupPath, copyPath);
-    return copyPath;
-  } catch {
+  } catch (err) {
+    if (isDiskFull(err)) throw err;
     // They did not run on the one in place either, then.
     return backupPath;
   }
+  if (existsSync(updated)) {
+    const db = new Database(copyPath);
+    try {
+      runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(updated)} AS updated; BEGIN IMMEDIATE;`);
+      putTables(db, 'updated');
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+  }
+  return copyPath;
 }
 
 /** The database from before the update is not needed any more. */
 export function removeDatabaseBackup(backupPath: string): void {
-  remove(withUpdatesOfModules(backupPath));
+  remove(updatedByModules(backupPath));
   remove(backupPath);
 }
 
@@ -369,20 +397,48 @@ export function makeReadable(database: KnownDatabase, laterVersion: string): Put
   return done;
 }
 
+/** Two copies of the older database, and what comes into the first of them. */
+function missingRoom(dbPath: string, basePath: string): string {
+  const folder = dirname(dbPath);
+  const [size, older] = [statSync(dbPath).size, statSync(basePath).size];
+  return `there is not enough space on the disk: that needs ${sizeText(older + Math.max(older, size))} in ${folder}, and ${sizeText(freeSpaceIn(folder) ?? 0)} are free`;
+}
+
+/** Where nothing can be taken over now, a list of it takes little space, and the next version can do it then. */
+function listChanges(database: KnownDatabase, basePath: string, copyPath: string): boolean {
+  const list = (base: () => string): boolean => {
+    try {
+      takeOverChanges(basePath, base(), database.path, undefined, true);
+      return true;
+    } catch {
+      remove(copyPath);
+      return false;
+    }
+  };
+  return list(() => toCompareWith(database, basePath, copyPath)) || list(() => basePath);
+}
+
 /** Puts a copy of `basePath` in place of the database, with what the one in place has more than that. */
 function exchange(database: KnownDatabase, basePath: string, version: string): PutBack {
   const { path: dbPath } = database;
   const [older, copy] = [`${dbPath}${UNFINISHED}`, `${dbPath}${UNFINISHED_COPY}`];
   let problem: string | undefined;
+  let isListed = false;
   let isSomethingLeft = true;
   try {
     intoOneFile(dbPath);
     copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
-    isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath);
+    isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath, database.giveBack);
   } catch (err) {
-    problem = err instanceof Error ? err.message : String(err);
-    remove(older);
-    copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
+    for (const file of [older, copy]) remove(file);
+    problem = isDiskFull(err) ? missingRoom(dbPath, basePath) : err instanceof Error ? err.message : String(err);
+    isListed = listChanges(database, basePath, copy);
+    try {
+      // Takes no space, and nothing reads it by its other name from then on.
+      linkSync(basePath, older);
+    } catch {
+      copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
+    }
   }
   removeUnfinished(dbPath, older);
   flush(older);
@@ -408,7 +464,7 @@ function exchange(database: KnownDatabase, basePath: string, version: string): P
   syncDirectoryBestEffort(dirname(dbPath));
   renameSync(older, dbPath);
   syncDirectoryBestEffort(dirname(dbPath));
-  return { path: dbPath, isPutBack: true, keptFile, problem };
+  return { path: dbPath, isPutBack: true, keptFile, problem, isListed };
 }
 
 function filesThatBeginWith(path: string): string[] {
@@ -445,13 +501,79 @@ export function keptDatabaseSince(dbPath: string, version: string, since: number
 /** For the message that the version before is back. */
 export function whatIsKept(databases: readonly PutBack[], version: string): string {
   const failed = databases.filter(({ problem }) => problem !== undefined)
-    .map(({ path, keptFile, problem }) => `What ${basename(path)} got since the update could not be taken over (${problem}). All of it is in ${keptFile}.`);
+    .map(({ path, keptFile, problem, isListed }) => `What ${basename(path)} got since the update could not be taken over (${problem}). All of it is in ${keptFile}${isListed ? ', and the next version that works takes it over' : ''}.`);
   const files = databases.flatMap(({ keptFile, problem }) => (keptFile && problem === undefined ? [keptFile] : []));
   if (files.length === 0) return failed.join(' ') || 'What was done since the update is still there.';
   const kept = `${files.length === 1 ? files[0] : `${files.slice(0, -1).join(', ')} and ${files.at(-1)}`}, and the next version that works takes it over.`;
   return failed.length > 0
     ? `${failed.join(' ')} What ${version} has no place for is in ${kept}`
     : `What was done since the update is still there, except for what ${version} has no place for: that is in ${kept}`;
+}
+
+/** Laid out like the one at `path`, with the same list of updates and no other row. */
+function withoutRows(path: string): Database {
+  const db = new Database(':memory:');
+  db.exec(`ATTACH ${text(path)} AS whole`);
+  for (const { sql } of rowsOf<{ sql: string }>(db, 'SELECT sql FROM whole.sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid')) {
+    try {
+      db.exec(sql);
+    } catch {
+      // SQLite has made the tables behind a search index with it, and not every kind of index is there.
+    }
+  }
+  db.exec('INSERT INTO main.schema_migrations SELECT * FROM whole.schema_migrations');
+  db.exec('DETACH whole');
+  return db;
+}
+
+/** The same database, which adds each text it is given to `texts`. */
+const noting = (db: Database, texts: string[]): Database => new Proxy(db, {
+  get(target, key) {
+    const value: unknown = Reflect.get(target, key, target);
+    if (typeof value !== 'function') return value;
+    return (...args: unknown[]): unknown => {
+      if (typeof args[0] === 'string') texts.push(args[0]);
+      return Reflect.apply(value, target, args);
+    };
+  },
+});
+
+/** Which tables belong to which module, as seen in databases without data. */
+class ModuleTables {
+  private empty: Database | undefined;
+  private asBefore: Database | undefined;
+  private readonly known = new Map<string, readonly string[]>();
+
+  constructor(private readonly database: KnownDatabase, private readonly backupPath: string) {}
+
+  /** The ones that belong to no module. */
+  others(): readonly string[] {
+    this.empty ??= this.database.open(':memory:');
+    return [...tablesOf(this.empty, 'main').keys()];
+  }
+
+  of(migrated: SchemaMigrated): readonly string[] {
+    const { migrations, options, result: { namespace } } = migrated;
+    let tables = this.known.get(namespace);
+    if (!tables) {
+      const before = this.others();
+      // A module makes some of its tables itself, so its updates only name them.
+      const named = this.namedIn(migrated).filter((table) => !before.includes(table));
+      runSchemaMigrations(this.empty!, namespace, migrations, options);
+      tables = [...new Set([...named, ...this.others().filter((table) => !before.includes(table))])];
+      this.known.set(namespace, tables);
+    }
+    return tables;
+  }
+
+  /** The tables of before that the updates of a module since then name. */
+  private namedIn({ migrations, options, result: { namespace } }: SchemaMigrated): readonly string[] {
+    this.asBefore ??= withoutRows(this.backupPath);
+    const texts: string[] = [];
+    runSchemaMigrations(noting(this.asBefore, texts), namespace, migrations, options);
+    const words = new Set(texts.join('\n').match(/\w+/g));
+    return [...tablesOf(this.asBefore, 'main').keys()].filter((table) => words.has(table));
+  }
 }
 
 /** The databases of versions that were undone, and what is still only there. */
@@ -475,41 +597,46 @@ export class KeptDatabases {
    * `backupPath`: the database from before the update to this version, while that can be undone.
    */
   follow(db: Database, backupPath: string | undefined): void {
-    this.takeOver(db);
-    if (this.files.size === 0 && !backupPath) return;
-    onSchemaMigrated(db, (migrated) => {
-      if (backupPath) this.updateCopy(backupPath, migrated);
+    if (!backupPath) {
       this.takeOver(db);
+      if (this.files.size > 0) onSchemaMigrated(db, () => this.takeOver(db));
+      return;
+    }
+    // A table of a module stays as it is until its update has run and is written down.
+    const modules = new ModuleTables(this.database, backupPath);
+    const ready = new Set(this.files.size > 0 ? modules.others() : []);
+    this.takeOver(db, ready);
+    onSchemaMigrated(db, (migrated) => {
+      const { namespace, previousVersion, appliedVersions } = migrated.result;
+      const hasUpdated = previousVersion > 0 && appliedVersions.length > 0;
+      if (!hasUpdated && this.files.size === 0) return;
+      try {
+        const tables = modules.of(migrated);
+        if (hasUpdated && existsSync(backupPath)) this.writeDown(tables, updatedByModules(backupPath));
+        for (const table of tables) ready.add(table);
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The update of ${namespace} could not be written down: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      this.takeOver(db, ready);
     });
   }
 
   /** What the update of a module does to its data must not be taken for something that was done since. */
-  private updateCopy(backupPath: string, { migrations, options, result: { namespace, previousVersion, appliedVersions } }: SchemaMigrated): void {
-    if (previousVersion === 0 || appliedVersions.length === 0 || !existsSync(backupPath)) return;
-    const copy = withUpdatesOfModules(backupPath);
+  private writeDown(tables: readonly string[], path: string): void {
+    const db = new Database(path);
     try {
-      if (!existsSync(copy)) {
-        const unfinished = `${this.database.path}${UNFINISHED_COPY}`;
-        remove(unfinished);
-        copyWithUpdates(this.database, backupPath, unfinished);
-        flush(unfinished);
-        renameSync(unfinished, copy);
-      }
-      const db = new Database(copy);
-      try {
-        db.exec('PRAGMA foreign_keys = ON;');
-        runSchemaMigrations(db, namespace, migrations, options);
-      } finally {
-        db.close();
-      }
-    } catch (err) {
-      console.warn(`[goodvibes-daemon] The update of ${namespace} could not be written down: ${err instanceof Error ? err.message : String(err)}`);
+      runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(this.database.path)} AS live; BEGIN IMMEDIATE;`);
+      putTables(db, 'live', tables);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
     }
   }
 
-  takeOver(db: Database): void {
+  /** `ready`: the tables that count, if not all of them do. */
+  takeOver(db: Database, ready?: ReadonlySet<string>): void {
     if (this.files.size === 0 || db.inTransaction) return;
-    const here = tablesOf(db, 'main');
+    const here = new Map([...tablesOf(db, 'main')].filter(([table]) => ready?.has(table) !== false));
     for (const file of this.files) {
       try {
         if (this.takeOverFrom(db, file, here)) {
@@ -543,19 +670,14 @@ export class KeptDatabases {
       });
       if (tables.length > 0) {
         // Only what is safe on the disk may be taken off the list.
-        db.exec(`PRAGMA synchronous = FULL; DROP TABLE IF EXISTS temp.taken;
+        runStatements(db, `PRAGMA synchronous = FULL; DROP TABLE IF EXISTS temp.taken;
           CREATE TEMP TABLE taken (table_name TEXT NOT NULL, key TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));
           BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;`);
-        try {
-          for (const { table, to, from } of tables) takeOverRows(db, table, to, from, there);
-          removeRowsWithoutParent(db, tables, here, there);
-          db.exec('COMMIT;');
-        } catch (err) {
-          db.exec('ROLLBACK;');
-          throw err;
-        }
+        for (const { table, to, from } of tables) takeOverRows(db, table, to, from, there);
+        removeRowsWithoutParent(db, tables, here, there);
+        db.exec('COMMIT;');
         const entry = `FROM temp.taken AS x WHERE x.table_name = l.table_name AND x.key = l.key`;
-        db.exec(`BEGIN IMMEDIATE;
+        runStatements(db, `BEGIN IMMEDIATE;
           UPDATE kept.${LEFT} AS l SET kind = 'changed', columns = (SELECT x.columns ${entry}) WHERE EXISTS (SELECT 1 ${entry});
           DELETE FROM kept.${LEFT} AS l WHERE EXISTS (SELECT 1 ${entry} AND x.columns = '[]');
           COMMIT;`);
@@ -563,7 +685,7 @@ export class KeptDatabases {
       return rowsOf(db, `SELECT 1 FROM kept.${LEFT} LIMIT 1`).length === 0;
     } finally {
       if (db.inTransaction) db.exec('ROLLBACK;');
-      db.exec(`DROP TABLE IF EXISTS temp.taken; DETACH kept; PRAGMA synchronous = ${synchronous};`);
+      runStatements(db, `PRAGMA synchronous = ${synchronous}; DROP TABLE IF EXISTS temp.taken; DETACH kept;`);
     }
   }
 

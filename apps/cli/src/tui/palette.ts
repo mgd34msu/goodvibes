@@ -11,6 +11,9 @@ export interface PickerItem {
   readonly detail?: string | undefined;
 }
 
+/** Any few letters are somewhere in a longer text, in any order. */
+const MAX_SCATTERED_CHARS = 1_000;
+
 /** Case-insensitive subsequence/substring score for instant fuzzy filtering in TUI modals. */
 export function fuzzyScore(query: string, text: string): number {
   const q = query.trim().toLowerCase();
@@ -19,6 +22,7 @@ export function fuzzyScore(query: string, text: string): number {
   const idx = t.indexOf(q);
   if (idx === 0) return 100;
   if (idx > 0) return 75 - Math.min(idx, 30);
+  if (t.length > MAX_SCATTERED_CHARS) return 0;
   let qi = 0;
   for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
     if (t[ti] === q[qi]) qi += 1;
@@ -26,13 +30,26 @@ export function fuzzyScore(query: string, text: string): number {
   return qi === q.length ? 30 : 0;
 }
 
+/** Labels in small letters. Every key looks through all of them, and a prompt from before can be megabytes long. */
+const smallLabels = new WeakMap<PickerItem, string>();
+const smallLabelOf = (item: PickerItem): string => {
+  const known = smallLabels.get(item);
+  if (known !== undefined) return known;
+  const small = item.label.toLowerCase();
+  smallLabels.set(item, small);
+  return small;
+};
+
+/** What of a label can be on a row. */
+export const shownLabel = (item: PickerItem): string => sanitizeDisplayText(item.label.slice(0, 1_000));
+
 export function filterPickerItems(items: readonly PickerItem[], query: string): PickerItem[] {
   const q = query.trim();
   if (!q) return [...items];
   const qLower = q.toLowerCase();
   return items
     .map((item) => {
-      const labelScore = fuzzyScore(q, item.label);
+      const labelScore = fuzzyScore(q, smallLabelOf(item));
       const idScore = fuzzyScore(q, item.id);
       const catScore = item.category?.toLowerCase().includes(qLower) ? 55 : 0;
       const detailScore = item.detail?.toLowerCase().includes(qLower) ? 45 : 0;
@@ -84,8 +101,7 @@ export function renderInteractivePickerLines(input: {
       const catClamped = catPlain ? truncateDisplay(catPlain, Math.max(4, Math.floor(budgetAfterPrefix * 0.3))) : '';
       const catWidth = getDisplayWidth(catClamped);
       const budgetForLabelAndDet = Math.max(4, budgetAfterPrefix - catWidth);
-      const safeLabel = sanitizeDisplayText(item.label);
-      const labelPlain = truncateDisplay(safeLabel, budgetForLabelAndDet);
+      const labelPlain = truncateDisplay(shownLabel(item), budgetForLabelAndDet);
       const labelWidth = getDisplayWidth(labelPlain);
       const remainingForDet = budgetForLabelAndDet - labelWidth - 3;
       const safeDetail = item.detail ? sanitizeDisplayText(item.detail) : '';
@@ -131,7 +147,7 @@ export async function runInteractivePicker(options: {
     shown.forEach((item, idx) => {
       const cat = item.category ? `[${sanitizeDisplayText(item.category)}] ` : '';
       const det = item.detail ? ` - ${sanitizeDisplayText(item.detail)}` : '';
-      options.out(`  ${idx + 1}. ${cat}${sanitizeDisplayText(item.label)}${det}\n`);
+      options.out(`  ${idx + 1}. ${cat}${shownLabel(item)}${det}\n`);
     });
     if (options.items.length > shown.length) {
       options.out(`  (... showing ${shown.length} of ${options.items.length} items — type filter text to match any item)\n`);

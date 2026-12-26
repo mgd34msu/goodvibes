@@ -14,6 +14,7 @@ import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -126,15 +127,6 @@ function BeginningOfText({ client, messageId, sessionId, attachment }: {
   );
 }
 
-function saveAs(blob: Blob, name: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function ArtifactsPanel(props: {
   readonly open: boolean;
   readonly client?: GoodVibesClient | null | undefined;
@@ -199,8 +191,7 @@ export function ArtifactsPanel(props: {
     const safeName = art.title.replace(/^Attachment:\s*/i, '').replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
     // An attached file keeps the ending it came with.
     const name = safeName.endsWith(`.${ext}`) || (dataUriMatch && ext === 'txt' && /\.\w+$/.test(safeName)) ? safeName : `${safeName}.${ext}`;
-    saveAs(blob, name);
-    onNotify(`Downloaded ${name}`, 'success');
+    void saveFile(name, blob, onNotify, `Downloaded ${name}`);
   };
 
   /** A file that does not stand in its message comes in pieces. */
@@ -213,8 +204,8 @@ export function ArtifactsPanel(props: {
     show(0);
     try {
       const { getLargeFile } = await loadPart(() => import('../lib/large-files.ts'));
-      saveAs(await getLargeFile(client, { sessionId, messageId: art.messageId, fileId: attachment.id }, { onBytes: show, signal: stopper.signal }), attachment.name);
-      onNotify(`Downloaded ${attachment.name}`, 'success');
+      const content = await getLargeFile(client, { sessionId, messageId: art.messageId, fileId: attachment.id }, { onBytes: show, signal: stopper.signal });
+      await saveFile(attachment.name, content, onNotify, `Downloaded ${attachment.name}`);
     } catch (err) {
       if (!stopper.signal.aborted) throw err;
     } finally {

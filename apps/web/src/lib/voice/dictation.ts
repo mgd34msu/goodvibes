@@ -1,0 +1,354 @@
+/**
+ * Dictations. One lasts until it is stopped, and what was said gets into its message even when something else has ended
+ * it. Loaded with the first one.
+ */
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { RECORDINGS_CHANGED, WRITING_STOPPED, type KeptRecording } from '@goodvibes/contracts/recordings';
+import { discardDesktopDictation, endDesktopSpeech, transcribeDesktopSpeech } from '../desktop-actions.ts';
+import { isDesktopShell } from '../desktop-bridge.ts';
+import { errMsg } from '../rpc-helpers.ts';
+import { isStepUpCancelledError } from '../step-up-rpc.ts';
+import { VoiceStreamClient } from '../voice-stream-client.ts';
+import { microphoneProblem } from './microphone-problem.ts';
+import { SentRecording, callUntilAnswered, recordInto } from './recording.ts';
+
+export interface DictationTask {
+  readonly client: GoodVibesClient | null;
+  /** What the person speaks, such as "de-DE". */
+  readonly language: string;
+  /** The person has stopped it, or its page is left. */
+  readonly stop: AbortSignal;
+  /** The microphone is open. */
+  readonly onStart: () => void;
+  /** It is closed. */
+  readonly onEnd: () => void;
+  /** What was understood. It comes at the end, or phrase by phrase. */
+  readonly onText: (text: string) => void;
+  readonly onNotice: (notice: string, tone: 'info' | 'success' | 'error') => void;
+  /** The service keeps a recording of this name, and this page looks after it. */
+  readonly onKept: (recordingId: string) => void;
+  /** Its text did not get here. From now on the recording is one of those that wait for somebody. */
+  readonly onLeft: (recordingId: string) => void;
+}
+
+/** False when nothing could be recorded this way, so that the next one takes over. */
+type Way = (task: BegunDictation) => Promise<boolean>;
+
+interface BegunDictation extends DictationTask {
+  /** Called whenever the microphone is on for sure. */
+  readonly onRecording: () => void;
+}
+
+const WRITTEN_DOWN = 'What you said is in your message now';
+const NOTHING_HEARD = 'No speech was heard';
+
+const isStopped = ({ stop }: DictationTask): boolean => stop.aborted;
+
+function sayWhy({ onNotice }: DictationTask, why: string | undefined): void {
+  if (why !== undefined) onNotice(`The dictation has ended: ${why.replace(/\.$/, '')}. What was said until then is not lost.`, 'error');
+}
+
+function sayError({ onNotice }: DictationTask, err: unknown): void {
+  const text = errMsg(err);
+  // Whoever closes a question or stops the writing down knows it
+  if (!isStepUpCancelledError(err) && text !== WRITING_STOPPED) onNotice(text, 'error');
+}
+
+/** The desktop app records, and writes down itself. */
+const withDesktop: Way = async (task) => {
+  if (!isDesktopShell()) return false;
+  task.onStart();
+  task.onRecording();
+  const end = (): void => { void endDesktopSpeech().catch((err: unknown) => task.onNotice(errMsg(err), 'error')); };
+  task.stop.addEventListener('abort', end, { once: true });
+  const result = await transcribeDesktopSpeech(task.language);
+  task.stop.removeEventListener('abort', end);
+  if (!result?.available && !isStopped(task)) return false;
+  task.onEnd();
+  if (!isStopped(task)) sayWhy(task, result?.endedBecause);
+  if (result?.text) {
+    task.onText(result.text);
+    task.onNotice(WRITTEN_DOWN, 'success');
+    if (result.kept) await discardDesktopDictation(result.kept).catch(() => {});
+  } else if (result?.available && !result.reason) {
+    task.onNotice(NOTHING_HEARD, 'info');
+  } else {
+    sayError(task, new Error(result?.reason ?? 'The microphone could not be recorded'));
+  }
+  return true;
+};
+
+/** Waits until the person stops it, or it has ended without that: the service tells that, and is asked now and then. Being asked, it knows that this page is still there. */
+function untilCaptureEnds(client: GoodVibesClient, captureId: string, stop: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const ask = (): void => {
+      void client.call<{ readonly active?: boolean }>('voice.capture.status', { captureId }).then(({ active }) => { if (active === false) end(); }, () => {});
+    };
+    const leave = (): void => { void client.call('voice.recordings.stop', { recordingId: captureId }).catch(() => {}); };
+    const timer = setInterval(ask, 10_000);
+    const dropEvents = client.subscribeEvents(({ event }) => {
+      const { type, recordings } = event as { readonly type: string; readonly recordings?: readonly KeptRecording[] };
+      if (type === RECORDINGS_CHANGED && !recordings?.some(({ id, state }) => id === captureId && state === 'recording')) end();
+    });
+    let { connection } = client.getState();
+    const dropState = client.subscribeState((state) => {
+      if (state.connection === 'connected' && connection !== 'connected') ask();
+      connection = state.connection;
+    });
+    function end(): void {
+      clearInterval(timer);
+      dropEvents();
+      dropState();
+      stop.removeEventListener('abort', end);
+      window.removeEventListener('pagehide', leave);
+      resolve();
+    }
+    window.addEventListener('pagehide', leave);
+    if (stop.aborted) end();
+    else stop.addEventListener('abort', end);
+  });
+}
+
+/** The service records with the microphone of its own computer, when this browser runs on it. */
+const withService: Way = async (task) => {
+  const { client, language, stop } = task;
+  if (!client?.isDaemonHere() || client.getState().connection !== 'connected') return false;
+  const voice = new VoiceStreamClient(client);
+  const started = await voice.startCapture({ enableNoiseSuppression: true, language }).catch(() => undefined);
+  if (started?.mode !== 'daemon') return isStopped(task);
+  if (isStopped(task)) {
+    void voice.cancelCapture();
+    return true;
+  }
+  task.onKept(started.captureId);
+  task.onStart();
+  task.onRecording();
+  await untilCaptureEnds(client, started.captureId, stop);
+  task.onEnd();
+  try {
+    const { text, capture } = await voice.stopCaptureAndTranscribe({
+      language,
+      onStopped: ({ endedBecause, diagnosis }) => { if (!isStopped(task) && !diagnosis) sayWhy(task, endedBecause); },
+    });
+    if (text) {
+      task.onText(text);
+      task.onNotice(WRITTEN_DOWN, 'success');
+    } else if (capture?.diagnosis?.summary) {
+      task.onNotice(capture.diagnosis.summary, 'error');
+    } else {
+      task.onNotice(NOTHING_HEARD, 'info');
+    }
+    if (capture?.recordingId) void callUntilAnswered(client, 'voice.recordings.discard', { recordingId: capture.recordingId }).catch(() => {});
+  } catch (err) {
+    task.onLeft(started.captureId);
+    sayError(task, err);
+  }
+  return true;
+};
+
+interface RecognitionEvent {
+  readonly results: ArrayLike<ArrayLike<{ readonly transcript: string }> & { readonly isFinal: boolean }>;
+}
+
+type RecognitionConstructor = new () => {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onstart: (() => void) | null;
+  onresult: ((event: RecognitionEvent) => void) | null;
+  onerror: ((event: { readonly error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+};
+
+/** Browsers end a recognition after some minutes. This one is ended before, right after a phrase. */
+const FRESH_MS = 4 * 60_000;
+/** One that ends so often without having heard anything for a second has no service behind it. */
+const EMPTY_STARTS = 5;
+
+/** The browser recognises speech itself. Each phrase comes as soon as it is complete. */
+const withRecognition: Way = async (task) => {
+  const found: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
+  if (typeof found !== 'function') return false;
+  const isAndroid = /Android/.test(navigator.userAgent);
+  // On Android a recognition ends at each pause, and what is said until the next one has begun is lost
+  if (isAndroid && await canWriteDown(task.client)) return isStopped(task);
+  if (isStopped(task)) return true;
+  return await new Promise<boolean>((resolve) => {
+    let emptyStarts = 0;
+    let isOver = false;
+    let recognition: InstanceType<RecognitionConstructor> | undefined;
+    /** Heard, and not a complete phrase yet. */
+    let unfinished = '';
+
+    const say = (text: string): void => { if (text.trim()) task.onText(text.trim()); };
+    const finish = (isDone: boolean): void => {
+      if (isOver) return;
+      isOver = true;
+      say(unfinished);
+      if (recognition) Object.assign(recognition, { onstart: null, onresult: null, onerror: null, onend: null });
+      if (isDone) task.onEnd();
+      resolve(isDone);
+    };
+    const stop = (): void => {
+      task.onEnd();
+      // What was said last still comes
+      try { recognition?.stop(); } catch { finish(true); }
+    };
+    const begin = (): void => {
+      const one = new (found as RecognitionConstructor)();
+      const begunAt = Date.now();
+      let taken = 0;
+      let hasEnded = false;
+      one.lang = task.language;
+      one.continuous = !isAndroid;
+      one.interimResults = !isAndroid;
+      one.onstart = task.onRecording;
+      one.onresult = ({ results }) => {
+        emptyStarts = 0;
+        unfinished = '';
+        for (let i = taken; i < results.length; i += 1) {
+          const result = results[i];
+          const text = result?.[0]?.transcript ?? '';
+          if (result?.isFinal && i === taken) {
+            taken += 1;
+            say(text);
+          } else {
+            unfinished += text;
+          }
+        }
+        if (!hasEnded && taken === results.length && Date.now() - begunAt > FRESH_MS) {
+          hasEnded = true;
+          one.stop();
+        }
+      };
+      one.onerror = ({ error }) => {
+        if (error === 'no-speech' || (isStopped(task) && error === 'aborted')) return;
+        if (error === 'aborted') {
+          sayWhy(task, 'The browser needs its speech recognition for something else');
+          finish(true);
+        } else {
+          // Not every browser that offers speech recognition has a service behind it. When it is the microphone that is
+          // missing, the recorder says so.
+          finish(isStopped(task));
+        }
+      };
+      one.onend = () => {
+        if (recognition !== one) return;
+        if (isStopped(task)) {
+          finish(true);
+          return;
+        }
+        say(unfinished);
+        unfinished = '';
+        if (Date.now() - begunAt < 1_000) emptyStarts += 1;
+        if (emptyStarts >= EMPTY_STARTS) finish(false);
+        else again();
+      };
+      recognition = one;
+      one.start();
+    };
+    const again = (): void => {
+      try {
+        begin();
+      } catch (err) {
+        task.onNotice(errMsg(err), 'error');
+        finish(true);
+      }
+    };
+    task.onStart();
+    task.stop.addEventListener('abort', stop, { once: true });
+    again();
+  });
+};
+
+async function canWriteDown(client: GoodVibesClient | null): Promise<boolean> {
+  try {
+    const answer = await client?.call<{ readonly providers: readonly { readonly supportsStt: boolean; readonly available: boolean }[] }>('voice.providers', {});
+    return answer?.providers.some(({ supportsStt, available }) => supportsStt && available) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** This browser records, and the service writes it down. Also for a command after the wake phrase, which ends with a silence. */
+export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, task: DictationTask, untilQuiet = false): Promise<void> {
+  let problem: string | undefined;
+  const stopper = new AbortController();
+  const stop = (): void => stopper.abort();
+  const sent = new SentRecording(client, task.language, (err) => {
+    problem = errMsg(err);
+    stop();
+  });
+  task.onKept(sent.id);
+  try {
+    if (isStopped(task)) stop();
+    else task.stop.addEventListener('abort', stop, { once: true });
+    const why = await recordInto(sent, stream, stopper.signal, untilQuiet);
+    task.onEnd();
+    const reason = problem ?? why;
+    if (!isStopped(task)) sayWhy(task, reason);
+    const text = await sent.text(isStopped(task) || (untilQuiet && reason === undefined));
+    if (text) {
+      task.onText(text);
+      task.onNotice(WRITTEN_DOWN, 'success');
+    } else if (reason === undefined) {
+      task.onNotice(NOTHING_HEARD, 'info');
+    }
+    sent.drop();
+  } catch (err) {
+    task.onEnd();
+    task.onLeft(sent.id);
+    sayError(task, err);
+  }
+}
+
+const withRecorder: Way = async (task) => {
+  const { client } = task;
+  if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
+    task.onEnd();
+    task.onNotice('This browser can\'t record what you say', 'error');
+    return true;
+  }
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    task.onEnd();
+    task.onNotice(microphoneProblem(err), 'error');
+    return true;
+  }
+  if (isStopped(task)) {
+    for (const track of stream.getTracks()) track.stop();
+    return true;
+  }
+  task.onStart();
+  task.onRecording();
+  await dictateFrom(stream, client, task);
+  return true;
+};
+
+/** Without https a browser has no microphone for this page. */
+const withoutMicrophone: Way = async (task) => {
+  if (window.isSecureContext !== false) return false;
+  task.onEnd();
+  task.onNotice('This browser gives GoodVibes the microphone only when you open it over https', 'error');
+  return true;
+};
+
+export async function dictate(asked: DictationTask): Promise<void> {
+  let isTold = false;
+  const task: BegunDictation = {
+    ...asked,
+    onRecording: () => {
+      if (!isTold) asked.onNotice('Recording. Click the microphone again when you are done.', 'info');
+      isTold = true;
+    },
+  };
+  for (const way of [withDesktop, withService, withoutMicrophone, withRecognition, withRecorder]) {
+    if (await way(task)) break;
+    if (isStopped(task)) break;
+  }
+  task.onEnd();
+}

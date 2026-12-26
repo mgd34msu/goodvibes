@@ -5,7 +5,7 @@
  */
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
-import { copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { freemem } from 'node:os';
 import { join } from 'node:path';
 import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
@@ -245,22 +245,25 @@ function textBlock(name: string, text: string): string {
 interface FileText {
   readonly text: string;
   readonly isWhole: boolean;
-  /** How many lines the whole text has. */
-  readonly lines: number;
+  /** It ends in the middle of its first line. */
+  readonly isLineCut: boolean;
+  /** How many lines the whole text has, if it was read to its end. */
+  readonly lines?: number | undefined;
 }
 
 function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
   const end = text.lastIndexOf('\n', maxChars);
-  return { text: end > 0 ? text.slice(0, end) : text.slice(0, maxChars).replace(/[\ud800-\udbff]$/, ''), isWhole: false, lines };
+  const isLineCut = end <= 0;
+  return { text: isLineCut ? text.slice(0, maxChars).replace(/[\ud800-\udbff]$/, '') : text.slice(0, end), isWhole: false, isLineCut, lines };
 }
 
 async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord, maxChars: number): Promise<FileText | undefined> {
   const text = file.dataBase64 === undefined ? undefined : attachedText(file.dataBase64);
-  if (text !== undefined) return { text, isWhole: true, lines: text.split('\n').length };
+  if (text !== undefined) return { text, isWhole: true, isLineCut: false, lines: text.split('\n').length };
   const path = await keptFile(dataDir, sessionId, file);
   const place = path && (await officeTextFile(path) ?? (file.storedAs === undefined ? undefined : path));
-  const part = place && await readTextPart(place, { maxChars });
-  return part ? { text: part.lines.join('\n'), isWhole: part.last === part.total && !part.isLineCut, lines: part.total } : undefined;
+  const part = place && await readTextPart(await realpath(place), { maxChars });
+  return part ? { text: part.lines.join('\n'), isWhole: part.last === part.total && !part.isLineCut, isLineCut: part.isLineCut, lines: part.total } : undefined;
 }
 
 /** What each gets of `room`: the small ones all they want, the others the same. */
@@ -312,10 +315,10 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
     const block = textBlock(file.name, given.text);
     if (given.isWhole) return block;
     const last = given.text.split('\n').length;
-    const isPartOfLine = last === 1 && given.text.length > 0;
-    const shown = isPartOfLine ? `the first ${given.text.length} characters of line 1 of ${given.lines}` : `lines 1-${last} of ${given.lines}`;
-    const more = last < given.lines ? ` \`read\` gives more of it: path "${pathForAgent(file)}", startLine ${last + 1}.` : '';
-    return `${block}\n\n${await without(file, `These are only ${shown}.${more}`)}`;
+    const of = given.lines === undefined ? '' : ` of ${given.lines}`;
+    const shown = given.isLineCut ? `the first ${given.text.length} characters of line 1${of}` : `lines 1-${last}${of}`;
+    const next = given.isLineCut ? `startLine 1, startColumn ${given.text.length + 1}` : `startLine ${last + 1}`;
+    return `${block}\n\n${await without(file, `These are only ${shown}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.`)}`;
   }));
 
   const media = await Promise.all(attachments.filter((file) => !isToRead(file)).map(async (file) => {
@@ -344,7 +347,7 @@ export async function readAttachment(sink: EventSink, dataDir: string, sessionId
     if (text !== undefined) return { bytes: Buffer.from(file.dataBase64, 'base64'), text };
   }
   const path = await neededFile(dataDir, sessionId, file);
-  return { file: await officeTextFile(path) ?? path, forCommands: await workingCopy(dataDir, sessionId, path) };
+  return { file: await realpath(await officeTextFile(path) ?? path), forCommands: await workingCopy(dataDir, sessionId, path) };
 }
 
 export interface ShownPicture {

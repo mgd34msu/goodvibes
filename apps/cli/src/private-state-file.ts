@@ -7,14 +7,12 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readSync,
+  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-
-const DEFAULT_MAX_PRIVATE_FILE_BYTES = 4 * 1024 * 1024;
 
 /**
  * Ensure `dirPath` exists as a private (`0700`) real directory, refusing symlinks or
@@ -53,15 +51,13 @@ export function assertNotSymlinkOrDir(filePath: string, label?: string): void {
 
 /**
  * Read a local private regular file without following symlinks or blocking on FIFOs/devices.
- * Returns `null` if the file does not exist, is a symlink/non-regular file, or exceeds `maxBytes`.
+ * Returns `null` if the file does not exist or is a symlink/non-regular file. It has no limit of size: whoever writes these files
+ * reads them first, and one that was not read would be written anew without what is in it.
  */
-export function readRegularPrivateFile(
-  filePath: string,
-  maxBytes: number = DEFAULT_MAX_PRIVATE_FILE_BYTES,
-): string | null {
+export function readRegularPrivateFile(filePath: string): string | null {
   try {
     const lst = lstatSync(filePath);
-    if (lst.isSymbolicLink() || !lst.isFile() || lst.size > maxBytes) {
+    if (lst.isSymbolicLink() || !lst.isFile()) {
       return null;
     }
   } catch {
@@ -77,23 +73,10 @@ export function readRegularPrivateFile(
   }
 
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) {
+    if (!fstatSync(fd).isFile()) {
       return null;
     }
-    const chunks: Buffer[] = [];
-    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
-    let total = 0;
-    while (true) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      total += n;
-      if (total > maxBytes) {
-        return null;
-      }
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-    return Buffer.concat(chunks).toString('utf8');
+    return readFileSync(fd, 'utf8');
   } catch {
     return null;
   } finally {

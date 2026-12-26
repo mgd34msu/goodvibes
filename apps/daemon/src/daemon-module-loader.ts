@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
   PermissionModeSchema,
+  RECORDINGS_CHANGED,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
@@ -80,6 +81,7 @@ import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { folderInWorktree } from './project-places.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
@@ -209,8 +211,14 @@ export function createContractWorktreeTools(deps: {
         ownership: 'contract',
         requireOsContainment: requireGitOsContainment,
       });
-      // A project's folder that is not in the last commit yet is missing in the worktree.
-      if (projectFolder) mkdirSync(join(wt.path, projectFolder), { recursive: true });
+      try {
+        if (projectFolder) folderInWorktree(wt.path, projectFolder);
+      } catch (err) {
+        await removeManagedWorktree(input.projectPath, wt.path, {
+          deleteBranch: true, branchName: wt.branch, force: true, requireOsContainment: requireGitOsContainment,
+        }).catch(() => {});
+        throw err;
+      }
       return {
         worktreePath: wt.path,
         projectFolder,
@@ -742,6 +750,11 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
     onHookRun: daemonCtx.runningHooks.watch,
+    onRecordings: (recordings) => {
+      // Also for a device that may only chat: it dictates, and reads this list
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
+    },
+    onRecordingsReady: (recordings) => { live.recordings = recordings; },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

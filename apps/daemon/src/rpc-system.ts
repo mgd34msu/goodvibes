@@ -34,7 +34,7 @@ import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -60,6 +60,8 @@ import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, valida
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
+import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
@@ -92,8 +94,16 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
 ] as const;
+
+/** Written by the service alone. */
+const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
+  LOCAL_EMBEDDINGS_KEY_BINDING_SETTING,
+  LOCAL_EMBEDDINGS_REPLICATED_SETTING,
+  DECISION_KEYS_SETTING,
+  PROJECT_PLACES_SETTING,
+]);
 
 /** An empty cursor asks for the first page, like none. */
 const OutboxPageInputSchema = z.object({
@@ -306,6 +316,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(id !== undefined ? { id } : {}),
         ...(defaultBranch !== undefined ? { defaultBranch } : {}),
       });
+      // Starting to work in a folder is not adding it again.
+      if (!p.orProjectAbove) daemon.projectPlaces.take(path);
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
@@ -396,6 +408,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const resolvedPath = validateWorkspacePath(p.path);
       const record = sink.setWorkspaceTrust(resolvedPath, p.trusted);
       if (p.trusted) {
+        if (daemon.projectPlaces.has(resolvedPath)) daemon.projectPlaces.take(resolvedPath);
         const promotedSkills = live.skillsRegistry?.approveWorkspaceRoot(record.path) ?? 0;
         if (live.skillsRegistry) {
           try {
@@ -646,20 +659,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
     // An organisation's limit below Max keeps these levels from running things unasked.
-    const effectiveLevel: AutonomyLevel = !withoutModel
-      ? configuredLevel
-      : policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
+    const levelWithoutModel = policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
     return {
       configuredLevel,
-      effectiveLevel,
+      effectiveLevel: withoutModel ? levelWithoutModel : configuredLevel,
       decisionModelAvailable,
       /** Only while a model that is set does not answer: having none set needs no warning. */
       fallbackActive: withoutModel && failing,
-      ...(withoutModel
-        ? {
-            fallbackReason: `${why}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
-          }
-        : {}),
+      /** Given at every level: where the level is chosen it says what Medium and High would do. */
+      ...(decisionModelAvailable
+        ? {}
+        : { fallbackReason: `${why}, so Medium and High act like ${levelWithoutModel === 'max' ? 'Max' : 'Low'}.` }),
     };
   };
 
@@ -801,7 +811,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             deviceId: p.deviceId,
             command: p.command,
             ok: false,
-            error: 'Phone command timed out waiting for device result',
+            error: NO_PHONE_ANSWER,
             completedAt: timedOutAt,
           });
         }, timeoutMs);
@@ -931,7 +941,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
     }
     if (stored && stored.status !== 'pending') {
-      throw new Error(`Phone command "${p.commandId}" is already ${stored.status} and cannot be overwritten`);
+      throw new Error(lateAnswerLine(stored.status));
     }
     const ownerDeviceId = caller?.kind === 'device'
       ? caller.deviceId
@@ -1036,7 +1046,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be deleted directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
+      if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(`${p.key} is daemon-managed and cannot be deleted directly`);
       }
       if (p.key === 'modules.enabled') {
@@ -1044,7 +1054,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const hadSetting = sink.hasSetting('modules.enabled');
         try {
           for (const modId of optInMap.keys()) {
-            if (!registry.has(modId)) continue;
+            if (!registry.has(modId)) {
+              failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1183,7 +1196,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         try {
           for (const [modId, entry] of optInMap.entries()) {
             const wantEnabled = desiredSet.has(modId);
-            if (wantEnabled === registry.has(modId)) continue;
+            if (wantEnabled === registry.has(modId)) {
+              if (!wantEnabled) failedBootModules.delete(modId);
+              continue;
+            }
             await withKeyedLock(moduleLifecycleLocks, modId, async () => {
               if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
                 throw new Error('Daemon is shutting down');
@@ -1207,7 +1223,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           loopErr = err;
         }
         if (!live.daemonStopped && !sink.isClosed()) {
-          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId));
+          // One that did not start before and still doesn't was not switched off by that.
+          const effectiveEnabled = [...optInMap.keys()].filter((modId) => registry.has(modId) || (desiredSet.has(modId) && failedBootModules.has(modId)));
           sink.setSetting('modules.enabled', effectiveEnabled);
           notifySettingChanged('modules.enabled', effectiveEnabled);
           syncClusterSetting('modules.enabled', effectiveEnabled);
@@ -1363,7 +1380,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error(`${p.key} must be a string or null`);
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key);
+          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key, ONLY_TO_SAVE);
         }
       }
       if (p.key === 'decision.model') {
@@ -1373,12 +1390,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       if (p.key === 'decision.fallbacks') {
         if (!Array.isArray(p.value)) throw new Error('decision.fallbacks must be an array');
-        for (const entry of p.value) {
+        const addresses = p.value.map((entry: unknown): string => {
           if (!entry || typeof entry !== 'object' || typeof (entry as Record<string, unknown>)['baseUrl'] !== 'string') {
             throw new Error('Each decision.fallbacks entry must include a string baseUrl');
           }
-          await assertSafeServiceBaseUrlResolved(((entry as Record<string, unknown>)['baseUrl'] as string).trim(), 'decision.fallbacks[].baseUrl');
-        }
+          return ((entry as Record<string, unknown>)['baseUrl'] as string).trim();
+        });
+        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
         throw new Error('session.overrides.* must be updated via session.setOverrides');
@@ -1386,7 +1404,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key.startsWith(SESSION_CEILING_SETTING_PREFIX)) {
         throw new Error('session.ceiling.* is daemon-managed and cannot be modified directly');
       }
-      if (p.key === LOCAL_EMBEDDINGS_KEY_BINDING_SETTING || p.key === LOCAL_EMBEDDINGS_REPLICATED_SETTING || p.key === DECISION_KEYS_SETTING) {
+      if (SERVICE_SETTINGS.has(p.key)) {
         throw new Error(`${p.key} is daemon-managed and cannot be modified directly`);
       }
       if (p.key === 'embeddings.allowInsecureHttpApiKey' && typeof p.value !== 'boolean') {
@@ -1397,7 +1415,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('embeddings.apiKeyOrigin must be a string or null');
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          const safeOriginUrl = await assertSafeServiceBaseUrlResolved(p.value.trim(), 'embeddings.apiKeyOrigin');
+          const safeOriginUrl = await assertSafeServiceBaseUrlResolved(p.value.trim(), 'embeddings.apiKeyOrigin', ONLY_TO_SAVE);
           valueToStore = new URL(safeOriginUrl).origin;
         }
       }
@@ -1480,7 +1498,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('update.releasesUrl must be a string or null');
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafePublicHttpsUrlResolved(p.value.trim());
+          await assertSafePublicHttpsUrlResolved(p.value.trim(), ONLY_TO_SAVE.dnsLookupFn, ONLY_TO_SAVE);
         }
       }
       if (

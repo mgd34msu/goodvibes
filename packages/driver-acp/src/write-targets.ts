@@ -4,7 +4,7 @@
  */
 import { isAbsolute, resolve } from 'node:path';
 import { isPathWithinAnyBindRoot } from '@goodvibes/driver-core';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertLeadsWhereAdded, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { asRecord } from './protocol.ts';
 
 export interface WriteTargets {
@@ -71,7 +71,11 @@ export function writesOnlyInside(
   if (!isComplete || paths.size === 0 || paths.size > MOST_PATHS) return false;
   const { cwd, writable, readOnly } = folders;
   try {
-    const open = [cwd, ...writable].map((folder) => resolvePathThroughSymlinks(resolve(cwd, folder)));
+    const open = [cwd, ...writable].map((folder) => {
+      const real = resolvePathThroughSymlinks(resolve(cwd, folder));
+      assertLeadsWhereAdded(resolve(cwd, folder), real, true);
+      return real;
+    });
     for (const path of paths) {
       // Joined as text: `..` behind a link leaves the folder the link leads to, and `resolve` would drop both.
       const file = resolvePathThroughSymlinks(isAbsolute(path) ? path : `${cwd}/${path}`);

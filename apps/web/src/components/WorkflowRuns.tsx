@@ -1,11 +1,11 @@
 /** All runs of the workflows, the newest first, with what a run waits for and the answers it needs. */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { WORKFLOW_NODE_PREFIX, type FleetNodeRecord } from '@goodvibes/contracts';
-import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { countOf, useListReading } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { usePagedList } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 interface PendingApproval {
   readonly stepId: string;
@@ -37,23 +37,16 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
 }) {
   const [choices, setChoices] = useState<Readonly<Record<string, string>>>({});
   const [isBusy, setIsBusy] = useState(false);
-  const { run, tellError } = useClientCalls(client, onNotify, () => {
+  const { run } = useClientCalls(client, onNotify, () => {
     setChoices({});
     setIsBusy(false);
   });
-  const runs = usePagedList<WorkflowRun & { readonly id: string }>(client, async (c, { limit, offset }) => {
-    const page = await c.call<{ runs: readonly WorkflowRun[]; total?: number }>('workflows.runs', { limit, offset, withOutput: false });
+  const changes = fleet.filter(({ id }) => id.startsWith(WORKFLOW_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
+  const { list: runs, reading, load } = useListReading<WorkflowRun & { readonly id: string }>(client, isConnected, `${started} ${changes}`, async (call, { limit, offset }) => {
+    const page = await call('workflows.runs', { limit, offset, withOutput: false }) as { runs: readonly WorkflowRun[]; total?: number };
     // A service up to 4.4.0 gives no total and always the newest
     return { items: offset > 0 && page.total === undefined ? [] : page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
-    // That the workflows are turned off is said by the list of them
-  }, (err) => { if (!isRpcNotFound(err)) tellError(err); });
-  const changes = fleet.filter(({ id }) => id.startsWith(WORKFLOW_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
-  const load = async (): Promise<void> => {
-    await runs.reload().catch((err: unknown) => { if (!isRpcNotFound(err)) tellError(err); });
-  };
-  useEffect(() => {
-    if (isConnected) void load();
-  }, [client, isConnected, changes, started]);
+  });
 
   const act = async (method: string, params: Readonly<Record<string, unknown>>, said: string): Promise<void> => {
     if (isBusy) return;
@@ -67,7 +60,9 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
 
   return (
     <>
-    <strong>Runs ({runs.total})</strong>
+    <strong>Runs{countOf(runs.total)}</strong>
+    {/* That the workflows are turned off is said by the list of them */}
+    {!reading?.isOff && <ReadingLine reading={reading} what="The runs" onLoad={() => void load()} />}
     <div className="gv-long-list">
       {runs.items.map((r) => {
         const workflow = workflows.find(({ id }) => id === r.workflowId);
@@ -102,11 +97,11 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
               return (
                 <div key={asked.stepId} className="gv-banner-warn" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div>
-                    <strong>Approval required: {asked.stepName}</strong> (<code>{asked.stepId}</code>)
+                    <strong>{asked.stepName}</strong> waits for you
                   </div>
                   <div className="gv-muted">{asked.prompt}</div>
                   {asked.choices && asked.choices.length > 0 && (
-                    <select aria-label={`Approval choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
+                    <select aria-label={`Your choice for ${asked.stepName}`} className="gv-select" value={choice} onChange={(e) => setChoices((before) => ({ ...before, [key]: e.target.value }))}>
                       {asked.choices.map((each) => <option key={each} value={each}>{each}</option>)}
                     </select>
                   )}

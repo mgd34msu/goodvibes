@@ -10,6 +10,7 @@ import {
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
 import { useRowKeys } from '../lib/row-keys.ts';
+import { SecretInput } from './SecretInput.tsx';
 
 const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
 const SAVED = 'Saved. Type a new one to replace it.';
@@ -76,17 +77,17 @@ export function McpVariableFields(props: {
                 onChange={(e) => change(at, { name: e.target.value })}
               />
             )}
-            <input
+            <SecretInput
               {...AS_TYPED}
               className="gv-input"
               style={{ flex: '1 1 140px', minWidth: 0 }}
-              type={draft.isSecret ? 'password' : 'text'}
+              isShown={!draft.isSecret}
               autoComplete={draft.isSecret ? 'new-password' : 'off'}
               aria-label={`Value of ${called}`}
               placeholder={draft.isRemoved ? 'Removed when you save' : draft.saved && draft.saved.value === undefined ? SAVED : 'Value'}
               disabled={draft.isRemoved === true}
               value={draft.isRemoved ? '' : draft.value}
-              onChange={(e) => change(at, { value: e.target.value })}
+              onText={(value) => change(at, { value })}
             />
             <label className="gv-check-label">
               <input

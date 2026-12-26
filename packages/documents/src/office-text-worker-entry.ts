@@ -1,5 +1,6 @@
 /** Reads one Office file in a thread of its own, which can be ended when the file takes too long. */
 import { readFile } from 'node:fs/promises';
+import { inBackground } from '@goodvibes/sandbox/in-thread';
 import { officeText } from './office-text.ts';
 import type { OfficeKind } from './office.ts';
 
@@ -22,8 +23,8 @@ self.onmessage = ({ data }) => {
     self.postMessage({ error: err instanceof Error ? err.message : String(err), isRejected });
   };
   const { file } = data;
-  void (typeof file === 'string' ? readFile(file) : Promise.resolve(file)).then(
-    (bytes) => officeText(data.kind, bytes).then((text) => self.postMessage({ text }), fail(true)),
+  void (typeof file === 'string' ? inBackground(() => readFile(file)) : Promise.resolve(file)).then(
+    (bytes) => officeText(data.kind, bytes, inBackground).then((text) => self.postMessage({ text }), fail(true)),
     fail(false),
   );
 };

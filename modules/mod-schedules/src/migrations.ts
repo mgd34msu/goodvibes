@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_SCHEDULES_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_SCHEDULES_V1_DDL = `
   ${MOD_SCHEDULES_DDL}
@@ -46,7 +46,7 @@ export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_schedules_v1_baseline',
     checksumSource: `${MOD_SCHEDULES_V1_DDL}\n-- additive-v1:${SCHEDULE_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
     up(db: Database): void {
-      db.exec(MOD_SCHEDULES_V1_DDL);
+      runStatements(db, MOD_SCHEDULES_V1_DDL);
       const existingCols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_schedules)').all().map((c) => c.name),
       );

@@ -154,8 +154,8 @@ describe('ssh live policy and context', () => {
         // 1. Initially allowed before mid-session rules are added
         const okBefore = (await sshClient.invokeTool('exec', { command: 'echo live-token-1' })) as { stdout: string };
         expect(okBefore.stdout.trim()).toBe('live-token-1');
-        const readBefore = (await sshClient.invokeTool('read', { path: 'sample.txt' })) as { content: string };
-        expect(readBefore.content).toBe('hello-r7\n');
+        const readBefore = (await sshClient.invokeTool('read', { path: 'sample.txt' })) as { lines: string[] };
+        expect(readBefore.lines).toEqual(['hello-r7', '']);
 
         // 2. Mid-session `permissions.neverRun.add` immediately blocks subsequent matching exec calls
         await client.call('permissions.neverRun.add', { pattern: 'forbidden-r7' });

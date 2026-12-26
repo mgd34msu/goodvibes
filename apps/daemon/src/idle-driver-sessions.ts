@@ -227,7 +227,8 @@ export class IdleDriverSessions {
 
   /**
    * Stops a program of the session, one that is still starting included. The same program is not
-   * started for the session before `ended` says it is gone, so two never hold one conversation.
+   * started for the session before `ended` says it is gone, so two never go on with one conversation. One
+   * that only stays to say what a reply has cost does not count.
    */
   end(sessionId: string, program: DriverSession | Promise<DriverSession>, driverId: DriverId, acpAgentId?: string): Promise<void> {
     const key = sessionKey(sessionId, driverId, acpAgentId);

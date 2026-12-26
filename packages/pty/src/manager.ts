@@ -9,6 +9,7 @@ import {
   buildSanitizedEnv,
   type ContainmentResourceLimits,
   type SandboxBackend,
+  startIn,
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
@@ -18,7 +19,6 @@ import {
   isRootProcessStillSame,
   isSameProcessAlive,
   type PosixPsRunner,
-  readIsolatedPosixSessionIdForPid,
   readLinuxProcStat,
   signalProcessSubtree,
   signalTrackedProcesses,
@@ -146,8 +146,6 @@ interface ActivePty {
   drainPromise?: Promise<unknown> | undefined;
   /** Linux `/proc/<rootPid>/stat` starttime captured at spawn to prevent PID-reuse signaling. */
   rootStartTime?: string | undefined;
-  /** POSIX session token captured at spawn on macOS/BSD (`ps -o sess=`) for session orphan reaping. */
-  leaderSessionId?: string | undefined;
   /** True only when `proc.pid` is verified to own its own process group (`setsid` / `pgrp === pid`). */
   isProcessGroupLeader: boolean;
   /** Session orphans snapshotted as soon as `proc.exited` fires (before pipe drain completes). */
@@ -178,7 +176,6 @@ const MAX_ACTIVE_PTY_PER_PRINCIPAL = 4;
 const MAX_ACTIVE_PTY_PER_SESSION = 4;
 const MAX_EXITED_PTY_SNAPSHOTS = 32;
 const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
-export const MAX_PTY_WRITE_BYTES = 64 * 1024;
 const DRAIN_AFTER_EXIT_TIMEOUT_MS = 2_000;
 const KILL_GRACE_MS = 1_500;
 const KILL_HARD_WAIT_MS = 3_000;
@@ -625,6 +622,7 @@ export class PtyManager {
     // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
     const wrapped = wrapContainedCommand(command, {
       cwd,
+      isCheckedCwd: true,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
@@ -668,7 +666,7 @@ export class PtyManager {
       const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
-          return Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+          return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
         } catch (err) {
           wrapped.release?.();
           throw err;
@@ -676,9 +674,6 @@ export class PtyManager {
       };
       const proc = startPipe();
       const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
-      const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
-        ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
-        : undefined;
       const isProcessGroupLeader =
         typeof proc.pid === 'number'
         && proc.pid > 1
@@ -705,7 +700,6 @@ export class PtyManager {
         totalChars: 0,
         cancelReaders,
         ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
-        ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
         isProcessGroupLeader,
         exited: false,
         killed: false,
@@ -792,9 +786,6 @@ export class PtyManager {
         } else {
           isNativePty = true;
           const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
-          const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
-            ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
-            : undefined;
           entry = {
             info: {
               ptyId,
@@ -814,7 +805,6 @@ export class PtyManager {
             buffer: '',
             totalChars: 0,
             ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
-            ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
             isProcessGroupLeader: true,
             exited: false,
             killed: false,
@@ -862,7 +852,7 @@ export class PtyManager {
         && typeof rootPid === 'number'
         && rootPid > 1
       ) {
-        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId);
+        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime);
         if (earlyOrphans.length > 0) {
           entry.exitOrphans = earlyOrphans;
         }
@@ -907,7 +897,7 @@ export class PtyManager {
             && typeof rootPid === 'number'
             && rootPid > 1
           ) {
-            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
               if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
             }
           }
@@ -937,7 +927,7 @@ export class PtyManager {
                 && typeof rootPid === 'number'
                 && rootPid > 1
               ) {
-                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
                   if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
                 }
               }
@@ -989,10 +979,6 @@ export class PtyManager {
     this.assertPtyAccess(entry.info, caller, 'write');
     if (!entry.info.running || entry.exited || entry.killed) {
       throw new Error(`PTY session not active: ${ptyId}`);
-    }
-    const byteLen = Buffer.byteLength(data, 'utf8');
-    if (byteLen > MAX_PTY_WRITE_BYTES) {
-      throw new Error(`PTY write payload exceeds maximum size (${byteLen} > ${MAX_PTY_WRITE_BYTES} bytes)`);
     }
     if (entry.terminal) {
       try {
@@ -1111,18 +1097,12 @@ export class PtyManager {
         }
       }
       if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
-        if (entry.leaderSessionId === undefined) {
-          const liveLeaderSess = readIsolatedPosixSessionIdForPid(rootPid, runPosixPsSync);
-          if (liveLeaderSess !== undefined) {
-            entry.leaderSessionId = liveLeaderSess;
-          }
-        }
         for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
           trackedMap.set(item.pid, item);
         }
       }
       if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -1155,7 +1135,7 @@ export class PtyManager {
         }
       }
       if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -1195,7 +1175,7 @@ export class PtyManager {
           && typeof rootPid === 'number'
           && rootPid > 1
         ) {
-          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)
+          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)
             .filter((p) => isSameProcessAlive(p));
           if (stragglers.length > 0) {
             signalTrackedProcesses(stragglers, 'SIGKILL');

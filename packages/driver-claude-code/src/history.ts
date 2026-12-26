@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import type { StoredConversation, StoredConversations } from '@goodvibes/driver-core';
-import { rest } from '@goodvibes/sandbox';
+import { endThread, rest, startThread } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
 
@@ -14,8 +14,6 @@ export interface ClaudeStoredMessage {
   readonly content: unknown;
 }
 
-const READ_TIMEOUT_MS = 30_000;
-const WHOLE_READ_TIMEOUT_MS = 2 * 60_000;
 const BUNDLED_WORKER = '/$bunfs/root/packages/driver-claude-code/src/history-worker-entry.js';
 
 function workerFile(): string | URL {
@@ -42,47 +40,42 @@ function askWorker<K extends keyof HistoryQuestions>(
   kind: K,
   request: HistoryQuestions[K]['ask'],
   env: Readonly<Record<string, string>>,
-  timeoutMs: number,
   onPart?: (messages: StoredConversation['messages']) => void,
 ): Promise<HistoryQuestions[K]['answer']> {
-  const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
+  const worker = startThread(workerFile(), { env: { ...env } });
   return new Promise<HistoryQuestions[K]['answer']>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Claude Code\'s stored conversations could not be read in time')), timeoutMs);
-    const done = (act: () => void): void => {
-      clearTimeout(timer);
-      act();
-    };
+    const fail = (why = ''): void => reject(new Error(why || 'Claude Code\'s stored conversations could not be read'));
     worker.onmessage = ({ data }: MessageEvent<HistoryAnswer>) => {
       if ('part' in data) {
         onPart?.(data.part);
         void rest().then(() => worker.postMessage('next'));
-        return;
+      } else if ('error' in data) {
+        fail(data.error);
+      } else {
+        resolve(data.answer as HistoryQuestions[K]['answer']);
       }
-      done(() => {
-        if ('error' in data) reject(new Error(data.error));
-        else resolve(data.answer as HistoryQuestions[K]['answer']);
-      });
     };
-    worker.onerror = (event) => done(() => reject(new Error(event.message || 'Claude Code\'s stored conversations could not be read')));
+    worker.onerror = (event) => fail(event.message);
+    worker.addEventListener('close', () => fail());
     worker.postMessage({ kind, ...request });
-  }).finally(() => worker.terminate());
+  }).finally(() => { void endThread(worker); });
 }
 
 export async function readClaudeHistory(
   request: HistoryQuestions['messages']['ask'],
   env: Readonly<Record<string, string>>,
 ): Promise<readonly ClaudeStoredMessage[]> {
-  const messages = await askWorker('messages', request, env, READ_TIMEOUT_MS);
+  const messages = await askWorker('messages', request, env);
   return messages.flatMap((entry) => storedMessage(entry) ?? []);
 }
 
 /** The conversations below the folder `env` names. Claude Code itself is not started for them. */
 export function claudeStoredConversations(env: Readonly<Record<string, string>>): StoredConversations {
   return {
-    list: ({ cwd, cursor, limit }) => askWorker('list', { cwd, offset: Number(cursor ?? 0) || 0, limit }, env, READ_TIMEOUT_MS),
+    list: ({ cwd, cursor, limit }) => askWorker('list', { cwd, offset: Number(cursor ?? 0) || 0, limit }, env),
     read: async ({ id, cwd }) => {
       const messages: StoredConversation['messages'][number][] = [];
-      const about = await askWorker('conversation', { sessionId: id, cwd }, env, WHOLE_READ_TIMEOUT_MS, (part) => { messages.push(...part); });
+      const about = await askWorker('conversation', { sessionId: id, cwd }, env, (part) => { messages.push(...part); });
       return { ...about, messages };
     },
     close: async () => {},
@@ -148,19 +141,18 @@ export function claudeResumePoint(messages: readonly ClaudeStoredMessage[], head
 
 const NEW_LINE = 10;
 const FIRST_READ_BYTES = 64 * 1024;
-/** How far back a stored conversation is searched. A picture in it can be many megabytes. */
-const SEARCHED_BYTES = 32 * 1024 * 1024;
+/** A picture in a stored conversation can be many megabytes. */
+const MOST_READ_BYTES = 8 * 1024 * 1024;
 
-/** The complete lines at the end of a file, the last one first. */
+/** The complete lines of a file, the last one first. */
 async function* linesFromEnd(file: FileHandle): AsyncGenerator<string> {
   const { size } = await file.stat();
-  const oldest = Math.max(0, size - SEARCHED_BYTES);
   /** What is read of a line whose beginning is further up. */
   let piece: Buffer = Buffer.alloc(0);
   // Claude Code may just be writing what stands behind the last line break.
   let isComplete = false;
-  for (let start = size, step = FIRST_READ_BYTES; start > oldest; step *= 2) {
-    const length = Math.min(step, start - oldest);
+  for (let start = size, step = FIRST_READ_BYTES; start > 0; step = Math.min(step * 2, MOST_READ_BYTES)) {
+    const length = Math.min(step, start);
     start -= length;
     const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, start);
     piece = Buffer.concat([buffer.subarray(0, bytesRead), piece]);
@@ -170,7 +162,7 @@ async function* linesFromEnd(file: FileHandle): AsyncGenerator<string> {
       piece = piece.subarray(0, cut);
     }
   }
-  if (isComplete && oldest === 0) yield piece.toString('utf8');
+  if (isComplete) yield piece.toString('utf8');
 }
 
 /** Entries that are not part of what was said: a helper's work, Claude Code's own notes and its summaries. */

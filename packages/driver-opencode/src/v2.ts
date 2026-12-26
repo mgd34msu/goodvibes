@@ -81,7 +81,6 @@ type Fields = Readonly<Record<string, unknown>>;
 
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
-const MAX_REPLY_CHARS = 4 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
 /** What GoodVibes tells OpenCode about the session, beside the instructions OpenCode has of its own. */
@@ -1331,7 +1330,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private addText(turn: Turn, text: string): void {
     if (!text) return;
-    turn.content += text.slice(0, MAX_REPLY_CHARS - turn.content.length);
+    turn.content += text;
     isolated(() => { turn.callbacks.onDelta(text); });
   }
 

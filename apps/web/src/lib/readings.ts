@@ -3,8 +3,8 @@
  * the person does brings up that question; a reading that starts by itself says that it waits for a press.
  */
 import { useEffect, useRef, useState } from 'react';
-import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { errMsg, isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
+import { whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
 import {
   askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
 } from './step-up-rpc.ts';
@@ -30,11 +30,14 @@ export const READ: Reading = { isShown: true };
 /** Whether it is known, so that "there is none" is true. */
 export const isRead = (reading: Reading | undefined): boolean => reading?.isShown === true && reading.problem === undefined;
 
+/** How many there are, for a heading. Nothing for none, which may only mean that they are not read yet. */
+export const countOf = (total: number, more = ''): string => (total > 0 ? ` (${total}${more})` : '');
+
 /** After a reading that failed. `isChanged` says that something has changed for sure since the one before. */
 export function readingAfter(before: Reading | undefined, err: unknown, isChanged: boolean): Reading {
   const isShown = before?.isShown === true;
   if (isStepUpCancelledError(err)) return { isShown, waits: 'closed' };
-  if (!isStepUpRequiredError(err)) return { isShown, problem: errMsg(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
+  if (!isStepUpRequiredError(err)) return { isShown, problem: whyNotLoaded(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
   if (!isShown) return before?.waits ? before : { isShown, waits: 'unread' };
   return { isShown, waits: isChanged || before?.waits === 'changed' ? 'changed' : 'unsure' };
 }
@@ -141,18 +144,45 @@ export function useReadings(client: GoodVibesClient | null): {
   };
 }
 
-/** A list that is read when the screen comes up, and again whenever `changes` counts up or the connection is back. */
-export function useListReading<T extends { readonly id: string }>(
+/** Reads when a screen comes up or shows something else, and again whenever `changes` is another one or the connection is back. */
+export function useReadingByItself(
   client: GoodVibesClient | null,
   isConnected: boolean,
-  changes: number | undefined,
+  changes: number | string | undefined,
+  load: (why: WhyRead) => void,
+  shown = '',
+): void {
+  const before = useRef({ client, changes, shown });
+  useEffect(() => {
+    const isSame = before.current.client === client && before.current.shown === shown;
+    const isChanged = isSame && before.current.changes !== changes;
+    before.current = { client, changes, shown };
+    if (isConnected) load({ isChanged });
+  }, [client, isConnected, changes, shown]);
+}
+
+export interface ListReading<T, A = undefined> {
+  readonly list: PagedList<T, A>;
+  readonly reading: Reading | undefined;
+  /**
+   * Reads the list again, and says whether that worked. With `start` it is another list that is wanted, such as another
+   * folder, and that begins at once.
+   */
+  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<boolean>;
+}
+
+/** A list that is read when the screen comes up, and again whenever `changes` is another one or the connection is back. */
+export function useListReading<T extends { readonly id: string }, A = undefined>(
+  client: GoodVibesClient | null,
+  isConnected: boolean,
+  changes: number | string | undefined,
   readPage: (
     call: ProgramRpcCall,
     page: { readonly query: string; readonly limit: number; readonly offset: number },
-  ) => Promise<{ readonly items: readonly T[]; readonly total: number }>,
+  ) => Promise<{ readonly items: readonly T[]; readonly total: number; readonly about?: A | undefined }>,
   /** The person opened this very list with a press, so the first reading may ask for the passkey. */
   isOpenedByPress = false,
-): { readonly list: PagedList<T>; readonly reading: Reading | undefined; readonly load: (why?: WhyRead) => void } {
+): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
   const now = useRef({
     client,
@@ -168,7 +198,7 @@ export function useListReading<T extends { readonly id: string }>(
     byItself: undefined as Promise<unknown> | undefined,
   }).current;
 
-  const list = usePagedList<T>(
+  const list = usePagedList<T, A>(
     client,
     async (from, page) => {
       const answer = await readPage(now.mayAsk ? (method, params, options) => from.call(method, params, options) : quietly(from), page);
@@ -182,31 +212,34 @@ export function useListReading<T extends { readonly id: string }>(
     }),
   );
 
-  const read = async ({ isByPerson = false, isChanged = false }: WhyRead): Promise<void> => {
-    if (now.isAsked) {
+  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<boolean> => {
+    if (now.isAsked && !start) {
       now.isDue ||= isChanged;
-      return;
+      return false;
     }
     now.turn += 1;
     const { turn, byItself } = now;
     now.isAsked = isByPerson;
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
-    if (isByPerson) await byItself?.catch(() => {});
-    if (turn !== now.turn) return;
+    if (isByPerson && !start) await byItself?.catch(() => {});
+    if (turn !== now.turn) return false;
     now.mayAsk = isByPerson;
-    const reload = list.reload();
+    const reload = (start ?? list.reload)();
     if (!isByPerson) now.byItself = reload;
+    let hasWorked = true;
     try {
       await reload;
     } catch (err) {
+      hasWorked = false;
       if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
     }
-    if (!isByPerson || turn !== now.turn) return;
+    if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;
     now.mayAsk = false;
-    if (!now.isDue) return;
+    if (!now.isDue) return hasWorked;
     now.isDue = false;
     void read({});
+    return hasWorked;
   };
 
   useEffect(() => {
@@ -229,5 +262,5 @@ export function useListReading<T extends { readonly id: string }>(
     void read({ isByPerson, isChanged });
   }, [client, isConnected, changes]);
 
-  return { list, reading, load: (why = { isByPerson: true }) => void read(why) };
+  return { list, reading, load: (why = { isByPerson: true }, start?) => read(why, start) };
 }

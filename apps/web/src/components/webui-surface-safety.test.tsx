@@ -511,7 +511,8 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
 
     // L2 tab-switch secret clearing
     expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
-    expect(personalSrc).toContain("if (tab !== 'home') {\n      setHaToken('');");
+    // The typed access token goes with the page that holds it.
+    expect(personalSrc).toContain("{tab === 'home' && (\n            <HomePage");
     expect(settingsSrc).toContain("if (section !== 'providers')");
     expect(readWebFile('components/DecisionModel.tsx')).toContain('if (!isShown) setTyped(withoutKeys);');
   });

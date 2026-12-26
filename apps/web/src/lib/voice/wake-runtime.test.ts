@@ -1,13 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { Quiet } from './recording.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WakeWordController,
-  detectWakeBackend,
   matchWakePhrase,
   normalizeWakeText,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type LocalWakeDetectorAdapter,
   type SpeechRecognitionLike,
   type WakeRuntimeState,
   type WebLocksLike,
@@ -87,15 +86,6 @@ describe('wake-word phrase matcher & audio MIME negotiation', () => {
     // Bare 'goodvibes' is no longer in DEFAULT_WAKE_PHRASES to prevent conversational false triggers
     expect(matchWakePhrase('I like goodvibes a lot', DEFAULT_WAKE_PHRASES).matched).toBe(false);
   });
-
-  test('detectWakeBackend prefers local-wasm over browser SpeechRecognition', () => {
-    const adapter: LocalWakeDetectorAdapter = {
-      async start() {},
-      stop() {},
-    };
-    expect(detectWakeBackend(adapter)).toBe('local-wasm');
-    expect(detectWakeBackend(null)).toBe('none');
-  });
 });
 
 describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and backoff cap', () => {
@@ -166,7 +156,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
 
     // Error state must NOT be overwritten by 'off'
     expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
-    expect(states[1]?.detail).toContain('Microphone permission denied');
+    expect(states[1]?.detail).toContain('microphone');
     expect(lockReleased).toBe(true);
   });
 
@@ -189,7 +179,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
       isSecureContext: true,
       locks: fakeLocks,
       speechRecognitionCtor: FakeSpeechRecognition,
-      transcribeAudio: async () => 'hello',
+      takeCommand: async () => {},
       getUserMedia: async () => {
         throw new Error('Hardware mic disconnected');
       },
@@ -236,42 +226,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     rec.onend?.();
 
     expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
-    expect(states[1]?.detail).toContain('repeated restarts');
-  });
-
-  test('supports local on-device detector adapter without cloud SpeechRecognition', async () => {
-    const states: WakeRuntimeState[] = [];
-    const transcripts: string[] = [];
-    const holder: { trigger: ((rem?: string) => void) | null } = { trigger: null };
-    let stopped = false;
-
-    const localDetector: LocalWakeDetectorAdapter = {
-      async start(onDetected) {
-        holder.trigger = onDetected;
-      },
-      stop() {
-        stopped = true;
-      },
-    };
-
-    const ctrl = new WakeWordController({
-      phrases: DEFAULT_WAKE_PHRASES,
-      isSecureContext: true,
-      locks: null,
-      speechRecognitionCtor: null,
-      localDetector,
-      onStateChange: (state) => states.push(state),
-      onTranscript: (t) => transcripts.push(t),
-    });
-
-    await ctrl.start();
-    expect(states).toEqual(['armed']);
-    holder.trigger?.('deploy staging');
-    expect(transcripts).toEqual(['deploy staging']);
-
-    ctrl.stop();
-    expect(stopped).toBe(true);
-    expect(states[states.length - 1]).toBe('off');
+    expect(states[1]?.detail).toContain('keeps stopping');
   });
 
   test('handles navigator.locks.request() rejection cleanly and transitions to error state', async () => {
@@ -443,111 +398,20 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     }
   });
 
-  test('captureVoiceCommand calls AudioContext.resume() and does not cut off at 1.35s while AudioContext is suspended', async () => {
-    FakeSpeechRecognition.instances = [];
-    const origSetInterval = globalThis.setInterval;
-    const origClearInterval = globalThis.clearInterval;
-    const origAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext;
-    const origMediaRecorder = (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
-
-    const vadHolder: { cb: (() => void) | null } = { cb: null };
-    let resumeCalls = 0;
-    let recorderStopped = false;
-    let fakeCtxState: AudioContextState = 'suspended';
-
-    (globalThis as unknown as { setInterval: typeof setInterval }).setInterval = ((fn: () => void) => {
-      vadHolder.cb = fn;
-      return 1 as unknown as ReturnType<typeof setInterval>;
-    }) as unknown as typeof setInterval;
-    (globalThis as unknown as { clearInterval: typeof clearInterval }).clearInterval = (() => {
-      vadHolder.cb = null;
-    }) as typeof clearInterval;
-
-    (globalThis as { AudioContext?: unknown }).AudioContext = class SuspendedAudioContext {
-      get state(): AudioContextState {
-        return fakeCtxState;
-      }
-      resume(): Promise<void> {
-        resumeCalls += 1;
-        return Promise.resolve();
-      }
-      createMediaStreamSource() {
-        return { connect: () => {} };
-      }
-      createAnalyser() {
-        return {
-          fftSize: 512,
-          getByteTimeDomainData(buf: Uint8Array) {
-            // Flatline 128 samples (rms = 0) while suspended
-            buf.fill(128);
-          },
-        };
-      }
-      close(): Promise<void> {
-        return Promise.resolve();
-      }
+  test('a spoken command ends with a silence, and never while somebody speaks or the browser hears nothing', () => {
+    /** How many pieces of 250 ms are taken before it is over, of as many as there are. */
+    const pieces = (levels: readonly (number | undefined)[]): number => {
+      const quiet = new Quiet();
+      const end = levels.findIndex((level) => quiet.isOver(level, 250));
+      return end < 0 ? levels.length : end + 1;
     };
-
-    (globalThis as { MediaRecorder?: unknown }).MediaRecorder = class FakeMediaRecorder {
-      public state: RecordingState = 'inactive';
-      public mimeType = 'audio/webm';
-      public ondataavailable: ((e: { data: Blob }) => void) | null = null;
-      public onerror: (() => void) | null = null;
-      public onstop: (() => void) | null = null;
-      start(): void {
-        this.state = 'recording';
-      }
-      stop(): void {
-        this.state = 'inactive';
-        recorderStopped = true;
-      }
-    };
-
-    try {
-      const ctrl = new WakeWordController({
-        phrases: DEFAULT_WAKE_PHRASES,
-        isSecureContext: true,
-        locks: null,
-        speechRecognitionCtor: FakeSpeechRecognition,
-        transcribeAudio: async () => 'hello',
-        getUserMedia: async () => ({ getTracks: () => [{ stop: () => {} }] }) as unknown as MediaStream,
-        onStateChange: () => {},
-        onTranscript: () => {},
-      });
-
-      await ctrl.start();
-      const rec = FakeSpeechRecognition.instances[0]!;
-      rec.onresult?.({
-        resultIndex: 0,
-        results: { length: 1, 0: { isFinal: true, 0: { transcript: 'hey goodvibes' } } },
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(resumeCalls).toBeGreaterThanOrEqual(1);
-      expect(vadHolder.cb).not.toBeNull();
-
-      // Advance 20 ticks (3000ms > 1350ms): suspended AudioContext MUST NOT trigger premature silence cutoff!
-      for (let i = 0; i < 20; i += 1) {
-        vadHolder.cb?.();
-      }
-      expect(recorderStopped).toBe(false);
-
-      // Once AudioContext transitions to 'running', 9 ticks (1350ms) of genuine silence stops cleanly
-      fakeCtxState = 'running';
-      for (let i = 0; i < 9; i += 1) {
-        vadHolder.cb?.();
-      }
-      expect(recorderStopped).toBe(true);
-
-      ctrl.stop();
-    } finally {
-      (globalThis as unknown as { setInterval: typeof setInterval }).setInterval = origSetInterval;
-      (globalThis as unknown as { clearInterval: typeof clearInterval }).clearInterval = origClearInterval;
-      if (origAudioContext === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
-      else (globalThis as { AudioContext?: unknown }).AudioContext = origAudioContext;
-      if (origMediaRecorder === undefined) delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
-      else (globalThis as { MediaRecorder?: unknown }).MediaRecorder = origMediaRecorder;
-    }
+    const minutes = Array.from({ length: 1_200 });
+    // Five minutes with a pause of a second after each two
+    expect(pieces(minutes.map((_, i) => (i % 12 < 8 ? 0.1 + 0.05 * (i % 3) : 0.002)))).toBe(1_200);
+    expect(pieces(minutes.map(() => undefined))).toBe(1_200);
+    expect(pieces([...Array.from({ length: 20 }, (_, i) => 0.1 + 0.05 * (i % 3)), ...minutes.map(() => 0.002)])).toBe(26);
+    // Beside a loud fan
+    expect(pieces([...Array.from({ length: 20 }, (_, i) => 0.2 + 0.1 * (i % 3)), ...minutes.map(() => 0.03)])).toBe(26);
+    expect(pieces(minutes.map((_, i) => 0.1 + 0.01 * (i % 2)))).toBeLessThan(20);
   });
 });

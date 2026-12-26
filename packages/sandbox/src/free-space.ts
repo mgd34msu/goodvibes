@@ -13,6 +13,10 @@ export function freeSpaceIn(folder: string): number | undefined {
   }
 }
 
+/** Whether something failed because the disk, or the user's share of it, is full. SQLite says it in its own way. */
+export const isDiskFull = (err: unknown): boolean =>
+  /ENOSPC|EDQUOT|SQLITE_FULL|database or disk is full/.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`);
+
 /** Whether a folder, as `/tmp` often does, takes up memory instead of a disk. */
 export function liesInMemory(folder: string): boolean {
   try {

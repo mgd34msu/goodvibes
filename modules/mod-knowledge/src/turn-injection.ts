@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { runStatements } from '@goodvibes/kernel';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
 import { shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
@@ -151,7 +152,7 @@ export class TurnInjectionHistory {
   constructor(db?: Database | null) {
     this.db = db ?? null;
     if (this.db) {
-      this.db.exec(`
+      runStatements(this.db, `
         CREATE TABLE IF NOT EXISTS mod_turn_injections (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           session_id TEXT NOT NULL,

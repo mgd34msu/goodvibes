@@ -9,6 +9,8 @@ import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
   foundText,
+  fromService,
+  NOT_REACHED,
   relayBase64UrlDecode,
   type GoodVibesClient,
   type ParsedRelayPairingPayload,
@@ -32,6 +34,7 @@ import {
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { useServiceStart } from '../lib/service-start.ts';
 import { isSharePage } from '../lib/share-page.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
 import {
@@ -484,6 +487,7 @@ export function StepUpVerificationModal(props: {
         <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
           {prompt.reason ?? 'This relayed action requires hardware passkey confirmation (WebAuthn STEP_UP_REQUIRED).'}
         </p>
+        {prompt.machine && <p style={{ margin: '0 0 10px', fontSize: 13 }}>For the machine <strong>{prompt.machine}</strong></p>}
         <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 10, fontSize: 11 }}>
           <span className="gv-pill"><code>{prompt.method}</code></span>
           <span className="gv-pill"><code>{prompt.path}</code></span>
@@ -535,7 +539,7 @@ export function ConnectionGate(props: {
   readonly crossOriginWarning?: boolean | undefined;
   readonly blockedExternalNotice?: { readonly wsUrl: string; readonly token?: string | undefined; readonly reason: string } | undefined;
   readonly stepUpPrompt?: StepUpChallengePrompt | null | undefined;
-  readonly client?: StepUpRpcClient | null | undefined;
+  readonly client?: StepUpRpcClient & Partial<Pick<GoodVibesClient, 'resume'>> | null | undefined;
   readonly onStepUpVerified?: ((assertion: string, prompt?: StepUpChallengePrompt) => void | Promise<void>) | undefined;
   readonly onDismissStepUp?: (() => void) | undefined;
   readonly onDismissPair?: (() => void) | undefined;
@@ -759,6 +763,12 @@ export function ConnectionGate(props: {
     if (res.ok) await reconnectDiscoveredLocal(res.wsUrl ?? res.url);
   }, [reconnectDiscoveredLocal, refreshBootDiagnostics]);
 
+  const route = props.client?.getActiveRoute?.();
+  const isOwnService = !route || (route.kind !== 'relay' && URL.canParse(route.url) && new URL(route.url).host === globalThis.location?.host);
+  const doing = useServiceStart(!isDesktop && isOwnService && props.connection !== 'connected', () => {
+    void props.client?.resume?.().catch(() => {});
+  });
+
   if (props.connection === 'connected' && !props.blockedExternalNotice && !effectiveStepUpPrompt && !hasPendingPair) return null;
 
   const connectDirect = (): void => {
@@ -803,7 +813,7 @@ export function ConnectionGate(props: {
     const normalizedWsUrl = validated.wsUrl;
     setConnectBusy(true);
     try {
-      const resp = await fetch(`${redeemBaseUrl}/api/pair/redeem`, {
+      const resp = await fromService(fetch(`${redeemBaseUrl}/api/pair/redeem`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -811,7 +821,7 @@ export function ConnectionGate(props: {
           deviceName: deviceName.trim() || 'GoodVibes Client',
           principalId: `client-${Date.now().toString(36)}`,
         }),
-      });
+      }));
       const data = (await resp.json()) as {
         ok?: boolean;
         bearerToken?: string;
@@ -849,7 +859,7 @@ export function ConnectionGate(props: {
   const isPairingRefused = isAuthError && props.client?.getActiveRoute?.()?.kind === 'relay';
   const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
-  const waiting = isDesktop && props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? bootDiagnostics?.waiting : undefined;
+  const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
   const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'
@@ -953,6 +963,8 @@ export function ConnectionGate(props: {
                 ? 'This share link is not valid any more'
               : isAuthError
                 ? 'Disconnected from local daemon'
+              : props.lastError === NOT_REACHED
+                ? NOT_REACHED
                 : `Daemon: ${props.connection}`}
           </strong>
           {props.connection === 'connected' && hasPendingPair
@@ -965,7 +977,7 @@ export function ConnectionGate(props: {
               ? <> — open a new one, or connect another way</>
             : isAuthError
               ? <> — reconnect locally or sign in with a pairing code</>
-              : props.lastError
+              : props.lastError && props.lastError !== NOT_REACHED
                 ? ` — ${props.lastError}`
                 : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}

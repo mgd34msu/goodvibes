@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   constants,
-  cpSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -21,13 +20,14 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
-import { removeTreeSync } from './fs-safety.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
+import { freeNameBeside, moveToFreeName } from './move-entry.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
+import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
 import { WorktreeCheck } from './worktree-check.ts';
 
 /**
@@ -118,16 +118,15 @@ function isMountPoint(path: string): boolean {
   return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
 }
 
-/** The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it. */
-function modeIfWritable(folder: string): number | null {
+/**
+ * The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it, unless a command
+ * may change that: in the project, it can.
+ */
+function modeIfUsable(folder: string, isInProject: boolean): number | null {
   const st = lstatOrNull(folder);
   if (!st) return null;
-  accessSync(folder, constants.W_OK | constants.X_OK);
+  if (!isInProject || st.uid !== process.getuid?.()) accessSync(folder, constants.W_OK | constants.X_OK);
   return st.mode & 0o7777;
-}
-
-function errorCode(err: unknown): string | undefined {
-  return err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
 }
 
 function linkTargetOrNull(path: string): string | null {
@@ -157,46 +156,24 @@ function withRealFolder<T>(path: string, use: (at: string) => T): T {
   });
 }
 
-function freeNameBeside(folder: string, name: string): string {
-  for (let n = 1; ; n += 1) {
-    const candidate = `${name}.from-command${n > 1 ? `-${n}` : ''}`;
-    if (!lstatOrNull(join(folder, candidate))) return candidate;
-  }
-}
-
-/** Moves one entry to a name that was free a moment ago. Never replaces a file that came up there meanwhile. */
-function moveToFreeName(from: string, folder: string, name: string, st: Stats): void {
-  const target = join(folder, name);
-  if (st.isSymbolicLink()) {
-    symlinkSync(readlinkSync(from), target);
-    unlinkSync(from);
-    return;
-  }
-  if (!st.isDirectory() && !st.isFile()) {
-    // A socket or pipe is of no use once its command has ended.
-    unlinkSync(from);
-    return;
-  }
+/** A file takes the place of another one in two steps. After a crash between the two, it still has the name that it had for that. */
+function removeSecondNames({ path, target }: StandInFolder): void {
+  const names = namesIn(path);
+  if (names.length === 0) return;
   try {
-    if (st.isDirectory()) {
-      renameSync(from, target);
-      return;
-    }
-    try {
-      linkSync(from, target);
-      unlinkSync(from);
-    } catch (err) {
-      const code = errorCode(err);
-      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EMLINK') throw err;
-      renameSync(from, target);
-    }
-  } catch (err) {
-    if (errorCode(err) !== 'EXDEV') throw err;
-    // Another disk: the original goes only once the copy stands complete under its name.
-    const part = join(folder, freeNameBeside(folder, `.${name}`));
-    cpSync(from, part, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-    renameSync(part, target);
-    removeTreeSync(from);
+    withRealFolder(target, (real) => {
+      for (const name of names) {
+        for (const at of [path, real]) {
+          const second = join(at, `.${name}.from-command`);
+          const st = lstatOrNull(second);
+          if (!st?.isFile()) continue;
+          const files = [join(path, name), join(real, name)].map(lstatOrNull);
+          if (files.some((file) => file?.isFile() && fileId(file) === fileId(st))) unlinkSync(second);
+        }
+      }
+    });
+  } catch {
+    // The folder can't be reached. Whoever carries the files over says so.
   }
 }
 
@@ -218,6 +195,7 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
       return;
     }
     if (there.isDirectory()) {
+      openForOwner(source, OWNER);
       withFolder(source, (sourceAt) => withFolder(target, (targetAt) => {
         const inner = { at: sourceAt, name: join(from.name, name) };
         for (const child of readdirSync(sourceAt)) settle(inner, { at: targetAt, name: join(to.name, name) }, child, notes);
@@ -240,16 +218,18 @@ function settle(from: OpenFolder, to: OpenFolder, name: string, notes: string[])
   notes.push(`${join(to.name, name)} already existed, so the new one was saved as ${join(to.name, free)}.`);
 }
 
-/** The entry at a protected path below `folder`, if there is one and no link leads to it. */
-function protectedEntry(folder: string, rel: string): string | null {
-  let at = folder;
-  for (const part of rel.split('/').slice(0, -1)) {
-    at = join(at, part);
-    if (lstatOrNull(at)?.isDirectory() !== true) return null;
-  }
-  const path = join(folder, rel);
-  return lstatOrNull(path) ? path : null;
+/** Deletes what the command has made at a protected path below `folder`, unless a link leads to it. Whether there was something. */
+function removeProtected(folder: string, rel: string): boolean {
+  const [name = '', ...inside] = rel.split('/');
+  const at = join(folder, name);
+  const st = lstatSync(at, { throwIfNoEntry: false });
+  if (!st) return false;
+  if (inside.length > 0) return st.isDirectory() && whileOpen(at, () => removeProtected(at, inside.join('/')));
+  removeAllSync(at);
+  return true;
 }
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 const firstPart = (rel: string): string => rel.split('/')[0] ?? rel;
 
@@ -291,6 +271,10 @@ export class StandInFolders {
   /** When each folder last changed before the command started. Only known where the helper makes the mounts. */
   private readonly changedAt = new Map<string, number>();
   private readonly written = new Map<string, string>();
+  /** The permissions of the real folders when the command started. */
+  private readonly modes = new Map<string, number>();
+  /** Those of the folders above these ones, which a command can reach where nothing is mounted. */
+  private rights = new FolderRights();
   private gitSettings: GitSettingsCopy[] = [];
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
@@ -320,6 +304,7 @@ export class StandInFolders {
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const made = new StandInFolders(dir, key);
+      made.rights.note(dir);
       for (const place of places) made.addFolder(place);
       return made;
     } catch {
@@ -336,9 +321,9 @@ export class StandInFolders {
   private addFolder({ target, seenAt, isInProject }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
-      const mode = modeIfWritable(target);
+      const mode = modeIfUsable(target, isInProject);
       mkdirSync(path);
-      if (mode !== null) chmodSync(path, mode);
+      this.setMode(path, mode);
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
@@ -349,15 +334,22 @@ export class StandInFolders {
     }
   }
 
+  /** Gives a folder the permissions of the real one. Its owner keeps his until the command starts. */
+  private setMode(path: string, mode: number | null): void {
+    if (mode === null) return;
+    this.modes.set(path, mode);
+    if ((lstatSync(path).mode & 0o7777) !== (mode | OWNER)) chmodSync(path, mode | OWNER);
+  }
+
   private canBeUsedAgain(): boolean {
     try {
       for (const { path, target } of this.folders) {
-        const mode = modeIfWritable(target);
-        const st = lstatSync(path);
-        if (!st.isDirectory()) return false;
-        if (mode !== null && mode !== (st.mode & 0o7777)) chmodSync(path, mode);
+        if (!lstatSync(path).isDirectory()) return false;
+        this.setMode(path, modeIfUsable(target, this.inProject.has(path)));
         this.readAt.set(path, lastChange(target));
       }
+      this.rights = new FolderRights();
+      this.rights.note(this.dir);
       return true;
     } catch {
       return false;
@@ -465,7 +457,9 @@ export class StandInFolders {
     this.folders.forEach((folder, i) => {
       this.prepare(folder, wanted.get(this.seenAt.get(folder.path) ?? folder.target)?.points ?? new Map(), before[i]?.links ?? {});
     });
+    for (const [path, mode] of this.modes) if ((mode & OWNER) !== OWNER) chmodSync(path, mode);
     running.add(this);
+    this.worktrees?.begin();
     this.isLeftToHelper = isLeftToHelper;
     if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) {
       this.timer = setInterval(() => this.look(), LOOK_EVERY_MS);
@@ -669,16 +663,23 @@ export class StandInFolders {
     clearInterval(this.timer);
     this.timer = undefined;
     this.isLeftToHelper = false;
-    rmSync(join(this.dir, USER_NAME), { force: true });
+    const given = this.openAgain();
+    removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
-    const git = [...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings, ...(this.worktrees ? [this.worktrees] : [])];
-    const notes: string[] = git.flatMap((each) => each.finish());
+    // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
+    const git = [...(this.worktrees ? [this.worktrees] : []), ...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings];
+    const notes: string[] = git.flatMap((each) => {
+      try {
+        return each.finish();
+      } catch (err) {
+        return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
+      }
+    });
     this.gitReports = undefined;
-    if (this.worktrees) rmSync(join(this.dir, WORKTREES_NAME), { force: true });
-    this.written.delete(WORKTREES_NAME);
-    this.worktrees = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
+    if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
+    this.worktrees = undefined;
     for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
       if (!lstatOrNull(folder.path)) {
@@ -686,16 +687,15 @@ export class StandInFolders {
         continue;
       }
       this.removePart(folder);
-      removeTreeSync(join(folder.path, HELPER_NAME));
-      const kept = new Set(folder.covered);
+      removeIfPossible(join(folder.path, HELPER_NAME));
+      const kept = new Set([...folder.covered, HELPER_NAME]);
       for (const rel of folder.hidden) {
-        const entry = protectedEntry(folder.path, rel);
-        if (!entry) continue;
         try {
-          removeTreeSync(entry);
-          notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
-        } catch {
-          kept.add(firstPart(rel));
+          if (removeProtected(folder.path, rel)) notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
+        } catch (err) {
+          const name = firstPart(rel);
+          kept.add(name);
+          notes.push(`${join(folder.target, name)} was not saved: ${join(folder.target, rel)} is protected, and what was made there could not be deleted (${messageOf(err)}). It is kept in ${join(folder.path, name)}.`);
         }
       }
       if (this.key === null) this.clearMountPoints(folder);
@@ -711,12 +711,12 @@ export class StandInFolders {
               try {
                 settle({ at: folder.path, name: folder.path }, { at: real, name: folder.target }, name, notes);
               } catch (err) {
-                notes.push(`${join(folder.target, name)} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${join(folder.path, name)}.`);
+                notes.push(`${join(folder.target, name)} could not be written (${messageOf(err)}). It is kept in ${join(folder.path, name)}.`);
               }
             }
           });
         } catch (err) {
-          notes.push(`${folder.target} could not be written to (${err instanceof Error ? err.message : String(err)}). The new files are kept in ${folder.path}.`);
+          notes.push(`${folder.target} could not be written to (${messageOf(err)}). The new files are kept in ${folder.path}.`);
         }
       }
       this.removeDeadLinks(folder);
@@ -730,6 +730,13 @@ export class StandInFolders {
         Object.hasOwn(links, name) ? [] : [[name, lstatSync(join(folder.path, name)).isDirectory()] as const]
       ))));
     }
+    for (const [folder, mode] of given) {
+      try {
+        withRealFolder(folder, (real) => chmodSync(real, mode));
+      } catch (err) {
+        notes.push(`The permissions of ${folder} could not be changed (${messageOf(err)}).`);
+      }
+    }
     this.carried.clear();
     this.lastLook.clear();
     this.changedAt.clear();
@@ -742,6 +749,45 @@ export class StandInFolders {
       this.remove();
     }
     return notes;
+  }
+
+  /**
+   * Opens the folders again that the command has closed to itself. For a folder of the project, that is what the command
+   * wanted: returns the permissions it has given those.
+   */
+  private openAgain(): ReadonlyMap<string, number> {
+    const given = new Map<string, number>();
+    try {
+      this.rights.use(this.dir, () => readdirSync(this.dir));
+      for (const { path, target } of this.folders) {
+        const mode = openForOwner(path, OWNER) ?? (lstatSync(path, { throwIfNoEntry: false })?.mode ?? 0) & 0o7777;
+        const before = this.modes.get(path);
+        if (!this.inProject.has(path) || before === undefined || mode === before) continue;
+        given.set(target, mode);
+        // What is new has to get in, also when the folder was closed before.
+        if ((before & OWNER) !== OWNER) withRealFolder(target, (real) => chmodSync(real, mode | OWNER));
+      }
+    } catch {
+      // What can't be carried over because of that says so.
+    }
+    return given;
+  }
+
+  /** Whether everything about the worktrees is right again. If not, that is tried again, at the latest at the next start. */
+  private endWatch(check: WorktreeCheck): boolean {
+    const file = join(this.dir, WORKTREES_NAME);
+    this.written.delete(WORKTREES_NAME);
+    if (check.isRight()) return removeIfPossible(file);
+    try {
+      writeFileSync(file, check.toText(), { mode: 0o600 });
+    } catch {
+      // The one from the start of the command still says how everything was.
+    }
+    check.whenRight = () => {
+      removeIfPossible(file);
+      this.remove();
+    };
+    return false;
   }
 
   /** Takes away links to folders the command has made and moved or deleted again, if it was stopped at that moment. */
@@ -773,8 +819,9 @@ export class StandInFolders {
 
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
   private remove(): void {
-    for (const settings of this.gitSettings) settings.remove();
-    removeTreeSync(join(this.dir, GIT_COMMAND_FOLDER));
+    const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
+    for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
+    removeIfPossible(join(this.dir, GIT_COMMAND_FOLDER));
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {
@@ -826,7 +873,7 @@ export class StandInFolders {
         if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.endsWith(`-${GATES}`)) {
-          removeTreeSync(dir);
+          removeIfPossible(dir);
           continue;
         }
         if (isInUse(dir)) {
@@ -834,28 +881,38 @@ export class StandInFolders {
           checkedForAbandoned.delete(root);
           continue;
         }
-        for (const note of [
-          ...new GitReports(dir, GitSettingsCopy.leftIn(dir)).finish(),
-          ...GitFolderCopy.carryOverAbandoned(dir),
-          ...GitSettingsCopy.finishAbandoned(dir),
-          ...WorktreeCheck.finishAbandoned(join(dir, WORKTREES_NAME)),
-        ]) console.warn(`[goodvibes:sandbox] ${note}`);
-        let folders: StandInFolder[] = [];
         try {
-          folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
-        } catch {
-          // No list: the command never started, so the folders are empty.
-          for (const name of namesIn(dir)) {
-            try {
-              rmdirSync(join(dir, name));
-            } catch {
-              // Not empty: leave it.
-            }
-          }
+          for (const note of StandInFolders.finishAbandonedIn(dir)) console.warn(`[goodvibes:sandbox] ${note}`);
+        } catch (err) {
+          // No reason for the next command not to start.
+          console.warn(`[goodvibes:sandbox] What an earlier command has left in ${dir} could not all be saved (${messageOf(err)}).`);
         }
-        for (const note of new StandInFolders(dir, null, folders).finish()) console.warn(`[goodvibes:sandbox] ${note}`);
       }
     }
+  }
+
+  private static finishAbandonedIn(dir: string): readonly string[] {
+    let folders: StandInFolder[] = [];
+    try {
+      folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
+    } catch {
+      // No list: the command never started, so the folders are empty.
+      for (const name of namesIn(dir)) {
+        try {
+          rmdirSync(join(dir, name));
+        } catch {
+          // Not empty: leave it.
+        }
+      }
+    }
+    for (const folder of folders) removeSecondNames(folder);
+    const left = new StandInFolders(dir, null, folders);
+    left.worktrees = WorktreeCheck.abandoned(join(dir, WORKTREES_NAME));
+    if (!left.worktrees) removeIfPossible(join(dir, WORKTREES_NAME));
+    left.gitSettings = [...GitSettingsCopy.leftIn(dir)];
+    left.gitFolders = [...GitFolderCopy.leftIn(left.gitSettings)];
+    left.gitReports = new GitReports(dir, left.gitSettings);
+    return left.finish();
   }
 }
 

@@ -17,7 +17,6 @@ import {
   type ProjectRecord,
   type QueuedMessageRecord,
   type SessionDetailSnapshot,
-  type SessionEvent,
   type SessionRecord,
   type SessionWorkspaceRoot,
   type TurnUsage,
@@ -35,6 +34,8 @@ import {
   type SessionPart,
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
+import { UNINDEXED_ROWS } from './search-index.ts';
+import { storedEvent } from './stored-events.ts';
 import {
   readArchivedThroughSeqFromDb,
   readCurrentSeqFromDb,
@@ -217,27 +218,16 @@ function executeSearch(
            LIMIT ?`,
           [ftsQuery, clamped],
         );
-        if (msgRows.length < clamped) {
-          const streamingRows = queryAllFinalize<RawSearchMsgRow>(
+        const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+        const unindexed = msgRows.length < clamped ? queryAllFinalize<{ row: number }>(db, UNINDEXED_ROWS) : [];
+        for (const { row } of unindexed) {
+          if (msgRows.length >= clamped) break;
+          const message = queryGetFinalize<RawSearchMsgRow>(
             db,
-            `SELECT m.*, s.title AS session_title
-             FROM messages m
-             JOIN sessions s ON s.id = m.session_id
-             WHERE m.delivery_state = 'streaming'
-             ORDER BY m.created_at DESC`,
+            'SELECT m.*, s.title AS session_title FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.rowid = ?',
+            [row],
           );
-          if (streamingRows.length > 0) {
-            const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
-            const seenIds = new Set(msgRows.map((r) => r.id));
-            for (const row of streamingRows) {
-              if (msgRows.length >= clamped) break;
-              if (seenIds.has(row.id)) continue;
-              if (holdsEveryTerm(foldSearchText(row.content), tokens)) {
-                msgRows.push(row);
-                seenIds.add(row.id);
-              }
-            }
-          }
+          if (message && holdsEveryTerm(foldSearchText(message.content), tokens)) msgRows.push(message);
         }
       } catch (err) {
         if (isFts5StructuralCorruptionError(err)) {
@@ -309,7 +299,7 @@ function executeReadEventsSince(
       eventId: r.event_id,
       ts: r.ts,
       ...(r.session_id ? { sessionId: r.session_id } : {}),
-      event: JSON.parse(r.payload_json) as SessionEvent,
+      event: storedEvent(db, r.payload_json),
     }));
     return { gap: false, events };
   });
@@ -506,7 +496,8 @@ if (isWorkerRuntime) {
       activePath = null;
     }
     const db = new Database(dbPath, { readonly: true });
-    db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA query_only = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
     activeDb = db;
     activePath = dbPath;
     return db;

@@ -61,7 +61,7 @@ test.describe('WebUI navigation, keyboard guards, and modal polish', () => {
         { nav: 'Work', heading: 'Work & Autonomy' },
         { nav: 'Places', heading: 'Places, Automation & Infrastructure' },
         { nav: 'Library', heading: 'Library' },
-        { nav: 'Personal', heading: 'Personal Operations' },
+        { nav: 'Personal', heading: 'Personal' },
         { nav: 'Chat' },
       ];
 

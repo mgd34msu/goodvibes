@@ -1,5 +1,6 @@
 import {
   AUTONOMY_LEVELS,
+  pastedSecret,
   unrefTimer,
   type ApprovalScope,
   type EventEnvelope,
@@ -17,6 +18,7 @@ import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
+import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
@@ -48,7 +50,7 @@ import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
-import { changeMcpField, mcpFormFields } from './mcp-form.ts';
+import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
@@ -886,6 +888,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     tui.kbSelCursor = null;
     // Many terminals send a line break as CR, which the cleaning would drop.
     const singleLinePaste = stripAllAnsi(ev.text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' '));
+    const secretPaste = (): string => stripAllAnsi(pastedSecret(ev.text));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
       if (wm.kind === 'changes') {
@@ -902,7 +905,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         actions.renderNow();
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
-          wm.form = changeMcpField(wm.form, mcpFormFields(wm.form)[wm.formField], (typed) => typed + singleLinePaste);
+          const field = mcpFormFields(wm.form)[wm.formField];
+          const pasted = typeof field === 'number' && isMcpSecret(wm.form, field) ? secretPaste() : singleLinePaste;
+          wm.form = changeMcpField(wm.form, field, (typed) => typed + pasted);
           actions.renderNow();
         } else if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
@@ -927,7 +932,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         }
         actions.renderNow();
       } else if (wm.kind === 'program-accounts') {
-        pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
+        pasteIntoProgramAccounts(tui, actions, wm, wm.editor?.isHidden ? secretPaste() : singleLinePaste);
       } else if (wm.kind === 'connection') {
         pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'channel') {
@@ -1655,6 +1660,7 @@ export function handleDaemonEvent(
       tui.deps.onAutonomyLevelChanged?.(undefined);
     }
     actions.refreshAutonomyFallback();
+    refreshDecisionModel(tui, actions);
     actions.renderNow();
     return;
   }

@@ -12,7 +12,7 @@ export interface MediaTasks {
   readonly pdfPages: { readonly given: { readonly bytes: Uint8Array }; readonly result: readonly PdfPage[] };
   readonly pdfPictures: { readonly given: PagePictures & { readonly bytes: Uint8Array }; readonly result: ReadonlyMap<number, Picture> };
   readonly pdfCut: { readonly given: { readonly bytes: Uint8Array; readonly first: number; readonly last: number }; readonly result: Uint8Array };
-  readonly pdfSizes: { readonly given: { readonly path: string }; readonly result: ReadonlyArray<readonly [number, number]> };
+  readonly pdfSizes: { readonly given: { readonly path: string } | { readonly bytes: Uint8Array }; readonly result: ReadonlyArray<readonly [number, number]> };
   readonly pdfPart: { readonly given: PdfPagePart & { readonly path: string }; readonly result: Picture };
   readonly pdfWords: { readonly given: { readonly path: string; readonly first: number; readonly last: number }; readonly result: ReadonlyArray<readonly PdfWords[]> };
 }
@@ -35,7 +35,7 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
     case 'pdfPages': return pagesOfPdf(request.given.bytes);
     case 'pdfPictures': return picturesOfPdf(request.given.bytes, request.given);
     case 'pdfCut': return partOfPdf(request.given.bytes, request.given.first, request.given.last);
-    case 'pdfSizes': return pageSizesOfPdf(await fileAt(request.given.path));
+    case 'pdfSizes': return pageSizesOfPdf('bytes' in request.given ? request.given.bytes : await fileAt(request.given.path));
     case 'pdfPart': return pictureOfPart(await fileAt(request.given.path), request.given);
     case 'pdfWords': return wordsOfPdf(await fileAt(request.given.path), request.given.first, request.given.last);
   }
@@ -45,10 +45,16 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
 console.log = () => {};
 console.error = () => {};
 
+/** The thread ends by itself once it listens no longer and nothing is being done for it. */
+function finish(answer: MediaAnswer): void {
+  self.postMessage(answer);
+  self.onmessage = null;
+}
+
 self.onmessage = ({ data }) => {
   if ('file' in data) return takePart(data);
   void done(data).then(
-    (result) => self.postMessage({ result }),
-    (err: unknown) => self.postMessage({ error: err instanceof Error ? err.message : String(err) }),
+    (result) => finish({ result }),
+    (err: unknown) => finish({ error: err instanceof Error ? err.message : String(err) }),
   );
 };

@@ -1,7 +1,22 @@
 /** The decision model in the settings: where it is, its key, and what is asked when it does not answer. */
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowUp, Plus, PlugZap, Trash2 } from 'lucide-react';
-import { loadDecisionModel, saveDecisionModel, testDecisionModel, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import {
+  anotherAddress,
+  decisionDraft,
+  decisionFallbacks,
+  decisionTargetInput,
+  loadDecisionModel,
+  NEW_FALLBACK,
+  saveDecisionModel,
+  testDecisionModel,
+  whyNotLoaded,
+  type DecisionChange,
+  type DecisionDraft,
+  type GoodVibesClient,
+  type ProgramRpcCall,
+  type TypedDecisionModel,
+} from '@goodvibes/client-runtime';
 import type { ConnectionTest } from '@goodvibes/contracts/connections';
 import {
   DECISION_FORMAT_HELP,
@@ -10,7 +25,6 @@ import {
   decisionKeyOf,
   noDecisionKeyLine,
   type DecisionModelSettings,
-  type DecisionTarget,
   type DecisionTargetInput,
 } from '@goodvibes/contracts/decision-model';
 import { useRowKeys } from '../lib/row-keys.ts';
@@ -18,32 +32,9 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
 
-interface Draft extends DecisionTarget {
-  readonly key: string;
-  readonly isKeyRemoved: boolean;
-}
+const NOTHING_TYPED: TypedDecisionModel = {};
 
-type Change = Partial<Draft>;
-
-/** What was typed and not saved yet. What is missing is as the service has it. */
-interface Typed {
-  readonly main?: Change | undefined;
-  readonly lowStakes?: Change | undefined;
-  readonly fallbacks?: readonly Draft[] | undefined;
-}
-
-const NOTHING_TYPED: Typed = {};
-
-const draftOf = (target: DecisionTarget, change?: Change): Draft => ({ ...target, key: '', isKeyRemoved: false, ...change });
-
-const inputOf = ({ address, model, format, key, isKeyRemoved }: Draft): DecisionTargetInput => ({
-  address: address.trim(),
-  model: model.trim(),
-  format,
-  ...(isKeyRemoved ? { key: null } : key.trim() ? { key: key.trim() } : {}),
-});
-
-function withoutKeys(typed: Typed): Typed {
+function withoutKeys(typed: TypedDecisionModel): TypedDecisionModel {
   const { main, lowStakes, fallbacks } = typed;
   if (![main, lowStakes, ...(fallbacks ?? [])].some((change) => change?.key)) return typed;
   return {
@@ -56,9 +47,9 @@ function withoutKeys(typed: Typed): Typed {
 export interface DecisionModelForm {
   readonly settings: DecisionModelSettings | undefined;
   readonly problem: string | undefined;
-  readonly typed: Typed;
+  readonly typed: TypedDecisionModel;
   readonly isSaving: boolean;
-  readonly type: (next: Typed) => void;
+  readonly type: (next: TypedDecisionModel) => void;
   readonly save: () => Promise<void>;
   /** Asks one as it is typed. Nothing: it was not asked. */
   readonly test: (target: DecisionTargetInput) => Promise<ConnectionTest | undefined>;
@@ -105,7 +96,7 @@ export function useDecisionModel(input: {
         setSettings(now);
         setProblem(undefined);
       }, (err: unknown) => {
-        if (at === last) setProblem(errMsg(err));
+        if (at === last) setProblem(whyNotLoaded(err));
       });
     };
     read();
@@ -120,15 +111,9 @@ export function useDecisionModel(input: {
 
   const save = async (): Promise<void> => {
     if (!settings) return;
-    const { main, lowStakes } = typed;
-    const fallbacks = typed.fallbacks?.filter(({ address, model, key }) => address.trim() || model.trim() || key.trim());
     setSaving(true);
     try {
-      const now = await saveDecisionModel(callWithStepUp, {
-        ...(main ? { main: inputOf(draftOf(settings.main, main)) } : {}),
-        ...(lowStakes && settings.lowStakes ? { lowStakes: inputOf(draftOf(settings.lowStakes, lowStakes)) } : {}),
-        ...(fallbacks ? { fallbacks: fallbacks.map(inputOf) } : {}),
-      });
+      const now = await saveDecisionModel(callWithStepUp, settings, typed);
       if (shownClient.current !== client) return;
       setSettings(now);
       setTyped((later) => (later === typed ? NOTHING_TYPED : later));
@@ -152,8 +137,8 @@ export function useDecisionModel(input: {
 }
 
 interface TargetFieldProps {
-  readonly draft: Draft;
-  readonly onChange: (change: Change) => void;
+  readonly draft: DecisionDraft;
+  readonly onChange: (change: DecisionChange) => void;
 }
 
 function AddressField({ draft, placeholder, help, onChange }: TargetFieldProps & { readonly placeholder: string; readonly help?: string | undefined }) {
@@ -166,8 +151,7 @@ function AddressField({ draft, placeholder, help, onChange }: TargetFieldProps &
         inputMode="url"
         placeholder={placeholder}
         value={draft.address}
-        // With another address, what was said about the key of the one before no longer counts.
-        onChange={(event) => onChange({ address: event.target.value, isKeyRemoved: false, keyName: undefined })}
+        onChange={(event) => onChange(anotherAddress(event.target.value))}
       />
     </Field>
   );
@@ -205,8 +189,8 @@ function FormatField({ draft, onChange }: TargetFieldProps) {
   );
 }
 
-function TestButton({ draft, name, test }: { readonly draft: Draft; readonly name: string; readonly test: DecisionModelForm['test'] }) {
-  const target = inputOf(draft);
+function TestButton({ draft, name, test }: { readonly draft: DecisionDraft; readonly name: string; readonly test: DecisionModelForm['test'] }) {
+  const target = decisionTargetInput(draft);
   const asTyped = JSON.stringify(target);
   /** What came of it counts for what was typed then. */
   const [last, setLast] = useState<{ readonly asTyped: string; readonly found?: ConnectionTest | undefined }>();
@@ -256,13 +240,13 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
     );
   }
   const { usual } = settings;
-  const main = draftOf(settings.main, typed.main);
-  const lowStakes = settings.lowStakes && draftOf(settings.lowStakes, typed.lowStakes);
-  const fallbacks = typed.fallbacks ?? settings.fallbacks.map((fallback) => draftOf(fallback));
+  const main = decisionDraft(settings.main, typed.main);
+  const lowStakes = settings.lowStakes && decisionDraft(settings.lowStakes, typed.lowStakes);
+  const fallbacks = decisionFallbacks(settings, typed);
   const isTyped = typed.main !== undefined || typed.lowStakes !== undefined || typed.fallbacks !== undefined;
-  const changeMain = (change: Change): void => type({ main: { ...typed.main, ...change } });
-  const changeLowStakes = (change: Change): void => type({ lowStakes: { ...typed.lowStakes, ...change } });
-  const changeFallback = (at: number, change: Change): void => {
+  const changeMain = (change: DecisionChange): void => type({ main: { ...typed.main, ...change } });
+  const changeLowStakes = (change: DecisionChange): void => type({ lowStakes: { ...typed.lowStakes, ...change } });
+  const changeFallback = (at: number, change: DecisionChange): void => {
     type({ fallbacks: fallbacks.map((one, index) => (index === at ? { ...one, ...change } : one)) });
   };
   const move = (at: number, by: 1 | -1): void => {
@@ -340,7 +324,7 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
         </fieldset>
       ))}
       <div className="gv-row-between">
-        <button type="button" className="gv-btn" onClick={() => type({ fallbacks: [...fallbacks, draftOf({ address: '', model: '', format: 'decision' })] })}>
+        <button type="button" className="gv-btn" onClick={() => type({ fallbacks: [...fallbacks, decisionDraft(NEW_FALLBACK)] })}>
           <Plus size={12} /> Add a fallback
         </button>
         <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || !isTyped}>{isSaving ? 'Saving…' : 'Save'}</button>

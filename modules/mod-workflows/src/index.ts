@@ -2729,7 +2729,6 @@ export function createWorkflowsModule(
           access: 'admin',
           peerAllowed: false,
           sessionScoped: 'forbidden',
-          stepUp: 'never',
         },
         description: 'Execute a single delegated workflow step on a cluster worker node',
         inputSchema: z.object({

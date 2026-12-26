@@ -36,6 +36,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toBranchName,
   toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -63,6 +64,7 @@ import {
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
 runPluginsSlashCommand,
   summarizePluginsReloadResponse,
@@ -81,7 +83,7 @@ import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-import { listChangedFiles } from './tui/git-changes.ts';
+import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
@@ -176,6 +178,9 @@ export type WorkspaceModalKind =
   | 'panels'
   | 'hosts'
   | 'mail'
+  | 'calendar'
+  | 'dates'
+  | 'home'
   | 'purchases'
   | 'usage'
   | 'help'
@@ -1029,10 +1034,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('drivers');
           return;
         }
-        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
           const authTag = d.authenticated ? ' [auth]' : '';
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}\n`);
         }
         const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
         const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
@@ -1376,9 +1381,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd, newFiles: true });
-        const safeDiff = stripAllAnsi(res.diff);
-        ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
+        ctx.write(await readChangesAsText((method, params) => ctx.client.call(method, params), ctx.cwd));
       },
     }),
     defineCommand({
@@ -1451,7 +1454,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'create' && args[1]) {
-          const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
+          const safe = toBranchName(args[1]);
           await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
@@ -1503,8 +1506,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('modules');
           return;
         }
-        const res = await ctx.client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
-        const lines = res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`);
+        const res = await ctx.client.call<{ modules: ListedModule[] }>('modules.list', {});
+        const lines = res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
       },
     }),
@@ -1678,7 +1681,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'knowledge',
       category: 'modules',
-      summary: 'Search, save, or delete knowledge graph nodes',
+      summary: 'Search, save or delete what GoodVibes knows',
       usage: '/knowledge [search <q>|save <title> :: <body>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['search', 'save', 'delete'] : []),
       async run(args, ctx) {
@@ -1689,12 +1692,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
           const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
-          ctx.write(`Saved knowledge node ${sanitizeDisplayText(n.id)}.\n`);
+          ctx.write(`Saved the entry ${sanitizeDisplayText(n.id)}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
-          ctx.write(`Deleted knowledge node ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`Deleted the entry ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const query = args[0] === 'search' ? args.slice(1).join(' ').trim() : args.join(' ').trim();
@@ -1703,7 +1706,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
-        if (nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
+        if (nodes.length === 0) { ctx.write('No entries found.\n'); return; }
         for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
       },
     }),
@@ -1870,7 +1873,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'workflows',
       category: 'modules',
-      summary: 'List or run multi-step DAG workflows',
+      summary: 'List or run workflows of several steps',
       usage: '/workflows [list|run <id> [--wait]|runs]',
       complete: (a) => (a.length <= 1 ? ['list', 'run', 'runs'] : a[0] === 'run' && a.length === 3 ? ['--wait'] : []),
       async run(args, ctx) {
@@ -2533,17 +2536,9 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    const pathsToStage = Array.from(
-      new Set(
-        files
-          .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
-          // After `git mv` Git no longer knows the old name and would refuse it.
-          .flatMap((f) => (f.oldPath && f.worktreeStatus === 'R' ? [f.oldPath, f.path] : [f.path])),
-      ),
-    );
-    if (pathsToStage.length > 0) {
+    if (files.some((f) => f.worktreeStatus !== ' ')) {
       ctx.write(`[wq] Staging changes in ${sanitizeDisplayText(ctx.cwd)}...\n`);
-      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: pathsToStage });
+      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
     }
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);

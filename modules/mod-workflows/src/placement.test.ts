@@ -193,7 +193,7 @@ describe('Workflow DAG Step Placement & Failover Persistence', () => {
       });
       expect(strictRun.status).toBe('failed');
       expect(localInvoked).toBe(false);
-      expect(strictRun.results[0]!.error).toMatch(/disconnected/i);
+      expect(strictRun.results[0]!.error).toBe('power loss');
     } finally {
       db.close();
     }

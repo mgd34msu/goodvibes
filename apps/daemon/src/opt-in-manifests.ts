@@ -133,7 +133,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
     capabilities: [
       'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.thread.get',
-      'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.attachments.list',
+      'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone', 'email.attachments.list',
       'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
     ],
@@ -159,7 +159,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Local microphone push-to-talk with SpeexDSP WASM noise suppression, streaming spoken turns, and OpenAI / ElevenLabs / Deepgram / Google / Azure / Whisper / Piper providers',
     capabilities: [
-      'voice.providers', 'voice.synthesize', 'voice.transcribe', 'voice.capture.backends',
+      'voice.providers', 'voice.synthesize', 'voice.transcribe',
+      'voice.recordings.list', 'voice.recordings.add', 'voice.recordings.stop', 'voice.recordings.discard', 'voice.capture.backends',
       'voice.capture.noiseSuppressionSupport', 'voice.capture.diagnoseFailure', 'voice.capture.start',
       'voice.capture.stop', 'voice.capture.cancel', 'voice.capture.status', 'voice.spoken.stripMarkdown', 'voice.spoken.start',
       'voice.spoken.push', 'voice.spoken.interrupt', 'voice.spoken.finish', 'voice.spoken.status',
@@ -187,7 +188,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Inspect smart-home entity states and call Home Assistant services',
-    capabilities: ['ha.configure', 'ha.states', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
+    capabilities: ['ha.configure', 'ha.states', 'ha.rooms', 'ha.getState', 'ha.listServices', 'ha.callService', 'ha.fireEvent'],
   },
   'mod-bookmarks': {
     id: 'mod-bookmarks',

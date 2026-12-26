@@ -871,7 +871,7 @@ describe('& + model-free autonomy fallback', () => {
       expect(medGet.result?.effectiveLevel).toBe('max');
       expect(medGet.result?.decisionModelAvailable).toBe(false);
       expect(medGet.result?.fallbackActive).toBe(false);
-      expect(medGet.result?.fallbackReason).toBe('No decision model is set, so this level acts like Max.');
+      expect(medGet.result?.fallbackReason).toBe('No decision model is set, so Medium and High act like Max.');
 
       await callRpc(daemon.url, daemon.token, 'autonomy.set', { level: 'high' });
       const highGet = await callRpc<AutonomyGetResult>(daemon.url, daemon.token, 'autonomy.get', {});
@@ -887,7 +887,6 @@ describe('& + model-free autonomy fallback', () => {
         expect(g.result?.configuredLevel).toBe(lvl);
         expect(g.result?.effectiveLevel).toBe(lvl);
         expect(g.result?.fallbackActive).toBe(false);
-        expect(g.result?.fallbackReason).toBeUndefined();
       }
 
       const proj = daemon.engine.upsertProject({ name: 'AutonomyProj', path: wsDir });

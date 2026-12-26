@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -85,7 +85,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
   }
 }
 
@@ -169,22 +169,27 @@ function mapRpcMcpServerEntry(
   };
 }
 
-export async function callAutoEnableRpc<T>(
+export function callAutoEnableRpc<T>(
   tui: TuiSessionState,
   moduleId: string,
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  return withModule(tui, moduleId, () => tui.client.call<T>(method, params));
+}
+
+/** Asks a module, and turns it on first when it is off. */
+export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
     throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
   }
   try {
-    return await tui.client.call<T>(method, params);
+    return await ask();
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
       await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return tui.client.call<T>(method, params);
+      return ask();
     }
     throw err;
   }
@@ -318,7 +323,7 @@ export interface ResourceInspectorList {
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
   const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
-    problem = err instanceof Error ? err.message : String(err);
+    problem = whyNotLoaded(err);
     return value;
   });
   return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };
@@ -428,8 +433,8 @@ async function readResourceInspector(
     case 'hooks': {
       const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
-        title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered.',
+        title: 'Hooks',
+        emptyMessage: 'There are no hooks yet.',
         primaryHint: 'when it ends and more',
         deleteHint: 'remove',
         items: rules.map((h) => ({
@@ -459,16 +464,16 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
-        title: 'DAG Workflows',
-        emptyMessage: 'No workflows defined yet.',
-        primaryHint: 'run workflow',
+        title: 'Workflows',
+        emptyMessage: 'There are no workflows yet.',
+        primaryHint: 'run',
         items: list.map((w) => ({
           id: w.id,
           label: w.name,
           desc: w.id,
           right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Workflow ID: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to execute this workflow now.'],
+          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now.'],
         })),
       };
     }
@@ -518,8 +523,8 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
       const list = Array.isArray(res?.templates) ? res.templates : [];
       return {
-        title: 'Prompt Templates',
-        emptyMessage: 'No prompt templates saved.',
+        title: 'Templates',
+        emptyMessage: 'There are no templates yet.',
         deleteHint: 'delete',
         items: list.map((t) => {
           const vars = Array.isArray(t.variables) ? t.variables : [];

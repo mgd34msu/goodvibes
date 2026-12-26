@@ -136,16 +136,20 @@ import { loadCustomProviders } from './connection-file.ts';
 export {
   connectionKeyName,
   connectionKeyPart,
+  nameStoredKey,
   readConnectionFile,
   removeConnection,
   writeConnection,
+  type ConnectionChange,
   type ConnectionEntry,
+  type UncheckedAddress,
 } from './connection-file.ts';
 export {
   askConnection,
   checkConnection,
   keyProblem,
   readConnectionModels,
+  uncheckedAddress,
   type CheckedConnection,
   type ConnectionNet,
   type ListedModel,
@@ -195,8 +199,6 @@ export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
   exchangeCopilotToken,
   listProvidersWithStatus,
-  pollDeviceCodeOAuth,
-  startDeviceCodeOAuth,
 } from './provider-discovery.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {
@@ -217,8 +219,6 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
-  /** What the user is to know of files the model did not get, or not whole. */
-  readonly onNote?: ((note: string) => void) | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -634,6 +634,13 @@ export class NativeAgentDriver implements AgentDriver {
     return held?.status === 'rate_limited' ? { why: 'waiting', until: held.until } : undefined;
   }
 
+  /** The models of a connection that are in the model picker, without its id, and when they were last read. */
+  connectionModels(id: string): { readonly models: readonly string[]; readonly readAt: number } | undefined {
+    const spec = this.loadCustomProviders().find((p) => p.id === id);
+    const saved = spec && this.modelCatalog.connectionList(id, connectionMark(spec));
+    return saved && { models: saved.models.map((model) => model.slice(id.length + 1)), readAt: saved.fetchedAt };
+  }
+
   /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
   connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
     this.providerHealth.clearProvider(id);
@@ -643,7 +650,7 @@ export class NativeAgentDriver implements AgentDriver {
       this.modelCatalog.forgetList(id);
       return;
     }
-    this.modelCatalog.keepList(id, listed.map((model) => `${id}/${model.id}`), connectionMark(spec));
+    this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));
     this.contextWindows.recordProviderReportedWindows(listed.flatMap(({ id: model, window }) =>
       (window === undefined ? [] : [[`${id}/${model}`, window] as const])));
   }

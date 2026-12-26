@@ -1,9 +1,13 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
-import type { MailAccounts } from '@goodvibes/client-runtime';
+import {
+  connectMailbox, EMPTY_MAIL_ACCOUNT, MAIL_PROVIDERS, mailAccountAgain, mailAccountProblem, type MailAccount, type MailAccountDraft, type MailAccounts,
+} from '@goodvibes/client-runtime';
+import { countOf, type Reading } from '../lib/readings.ts';
 import type { Notify, RunCall } from '../lib/use-client-calls.ts';
-
-export type MailAccount = MailAccounts['accounts'][number];
+import { ConnectedRow, toSecretOf } from './ConnectedRow.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
+import { TokenFields } from './TokenFields.tsx';
 
 export interface MailExpectation {
   readonly id: string;
@@ -16,13 +20,7 @@ export interface MailExpectation {
   readonly createdAt: number;
 }
 
-type MailProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
-
-const PROVIDER_NAMES: Readonly<Record<MailProvider, string>> = {
-  'imap-smtp': 'IMAP / SMTP',
-  'gmail-oauth': 'Gmail (OAuth)',
-  'msgraph-oauth': 'Microsoft Graph (OAuth)',
-};
+const PROVIDERS = Object.entries(MAIL_PROVIDERS) as ReadonlyArray<[MailAccount['provider'], string]>;
 
 interface SetupProps {
   readonly run: RunCall;
@@ -31,61 +29,74 @@ interface SetupProps {
   readonly onNotify: Notify;
 }
 
-function EmailAccounts({ accounts, run, onChanged, onNotify }: SetupProps & { readonly accounts: readonly MailAccount[] }) {
-  const [label, setLabel] = useState('');
-  const [provider, setProvider] = useState<MailProvider>('imap-smtp');
-  const [address, setAddress] = useState('');
-  const [imapHost, setImapHost] = useState('');
-  const [smtpHost, setSmtpHost] = useState('');
-  const [secret, setSecret] = useState('');
-  const isImap = provider === 'imap-smtp';
-  const connect = (): Promise<boolean> => run(
-    (c) => c.call('email.accounts.register', {
-      label: label.trim(),
-      provider,
-      emailAddress: address.trim(),
-      ...(imapHost.trim() ? { imapHost: imapHost.trim() } : {}),
-      ...(smtpHost.trim() ? { smtpHost: smtpHost.trim() } : {}),
-      ...(secret.trim()
-        ? { credentials: isImap ? { username: address.trim(), password: secret.trim() } : { accessToken: secret.trim() } }
-        : {}),
-    }),
-    async () => {
-      setLabel(''); setAddress(''); setImapHost(''); setSmtpHost(''); setSecret('');
-      await onChanged();
-      onNotify('Registered email account', 'success');
-    },
+function EmailAccounts({ accounts: { accounts, configuredSender }, run, onChanged, onNotify }: SetupProps & { readonly accounts: MailAccounts }) {
+  const [draft, setDraft] = useState(EMPTY_MAIL_ACCOUNT);
+  const formRef = useRef<HTMLDivElement>(null);
+  const problem = mailAccountProblem(draft);
+  const field = (part: Exclude<keyof MailAccountDraft, 'provider' | 'tokens'>, name: string, hint = name) => (
+    <input
+      className="gv-input"
+      {...(part === 'password' ? { type: 'password', autoComplete: 'new-password' } : {})}
+      placeholder={hint}
+      aria-label={name}
+      value={draft[part]}
+      onChange={(e) => setDraft({ ...draft, [part]: e.target.value })}
+    />
   );
+  const connect = (): Promise<boolean> => run((c) => connectMailbox(c, draft), async () => {
+    setDraft(EMPTY_MAIL_ACCOUNT);
+    await onChanged();
+    onNotify(`Connected ${draft.label.trim()}`, 'success');
+  });
   return (
     <>
-      <div className="gv-section-label">Connected Email Accounts ({accounts.length})</div>
-      <input className="gv-input" placeholder="Account label (Personal Mail)" value={label} onChange={(e) => setLabel(e.target.value)} />
-      <select className="gv-input" value={provider} onChange={(e) => setProvider(e.target.value as MailProvider)}>
-        {Object.entries(PROVIDER_NAMES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-      </select>
-      <input className="gv-input" placeholder="Email address" value={address} onChange={(e) => setAddress(e.target.value)} />
-      {isImap && (
-        <div className="gv-row">
-          <input className="gv-input" placeholder="IMAP host" value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
-          <input className="gv-input" placeholder="SMTP host" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
-        </div>
+      <div className="gv-section-label">Connected Email Accounts{countOf(accounts.length + (configuredSender ? 1 : 0))}</div>
+      <div ref={formRef} style={{ display: 'contents' }}>
+        {field('label', 'Name of the account', 'Name, such as Work')}
+        <select
+          className="gv-input"
+          aria-label="Kind of mailbox"
+          value={draft.provider}
+          onChange={(e) => setDraft({ ...draft, provider: PROVIDERS.find(([id]) => id === e.target.value)?.[0] ?? draft.provider })}
+        >
+          {PROVIDERS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        {field('address', 'Email address')}
+        {draft.provider === 'imap-smtp' ? (
+          <>
+            {field('imapHost', 'IMAP server', 'IMAP server, such as imap.example.com')}
+            {field('smtpHost', 'SMTP server', 'SMTP server, to send mails')}
+            {field('password', 'Password', 'Password, or the app password')}
+          </>
+        ) : <TokenFields provider={draft.provider} tokens={draft.tokens} onChange={(tokens) => setDraft({ ...draft, tokens })} />}
+      </div>
+      {problem && draft.label.trim() && <div className="gv-muted" style={{ fontSize: 12 }} role="status">{problem}.</div>}
+      <button type="button" className="gv-btn" disabled={problem !== undefined} onClick={() => void connect()}>Connect Email Account</button>
+      {configuredSender && (
+        <ConnectedRow
+          name={configuredSender.address ?? 'Mailbox'}
+          detail="set up in the settings"
+          state={configuredSender.problem}
+          isProblem
+        />
       )}
-      <input
-        className="gv-input"
-        type="password"
-        placeholder={isImap ? 'App password (optional)' : 'OAuth access token (optional)'}
-        value={secret}
-        onChange={(e) => setSecret(e.target.value)}
-      />
-      <button type="button" className="gv-btn" disabled={!label.trim() || !address.trim()} onClick={() => void connect()}>
-        Connect Email Account
-      </button>
       {accounts.map((acc) => (
-        <div key={acc.id} className="gv-row-between" style={{ fontSize: 12 }}>
-          <span>{acc.label} ({acc.provider}) · {acc.emailAddress}</span>
+        <ConnectedRow key={acc.id} name={acc.label} detail={`${acc.provider === 'imap-smtp' ? 'IMAP' : MAIL_PROVIDERS[acc.provider]} · ${acc.emailAddress}`} state={acc.problem} isProblem>
+          <button
+            type="button"
+            className="gv-btn"
+            aria-label={`Sign in again to ${acc.label}`}
+            onClick={() => {
+              setDraft(mailAccountAgain(acc));
+              toSecretOf(formRef.current);
+            }}
+          >
+            Sign In Again
+          </button>
           <button
             type="button"
             className="gv-icon-btn"
+            title="Remove"
             aria-label={`Remove email account ${acc.label}`}
             onClick={() => void run(
               (c) => c.call('email.accounts.remove', { id: acc.id }),
@@ -97,7 +108,7 @@ function EmailAccounts({ accounts, run, onChanged, onNotify }: SetupProps & { re
           >
             <Trash2 size={12} />
           </button>
-        </div>
+        </ConnectedRow>
       ))}
     </>
   );
@@ -120,64 +131,76 @@ function ReplyExpectations({ expectations, run, onChanged, onNotify }: SetupProp
       async () => {
         setLabel(''); setFromPattern(''); setSubjectPattern('');
         await onChanged();
-        onNotify('Added email reply expectation', 'success');
+        onNotify('GoodVibes waits for this mail now', 'success');
       },
     );
   };
   return (
     <>
-      <div className="gv-section-label" data-testid="email-expectations-panel">Reply Expectations ({expectations.length})</div>
+      <div className="gv-section-label" data-testid="email-expectations-panel">Mail You Wait For</div>
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        When it arrives, it says so here, and your devices with notifications switched on are told.
+      </div>
       <input
         className="gv-input"
-        aria-label="Email expectation label"
-        placeholder="Expectation label (e.g. Acme Order Receipt)"
+        aria-label="Name of the mail you wait for"
+        placeholder="Name, such as Receipt for the lamp"
         value={label}
         onChange={(e) => setLabel(e.target.value)}
       />
-      <div className="gv-row">
+      <div className="gv-row-wrap">
         <input
           className="gv-input"
-          aria-label="Email expectation from pattern"
-          placeholder="From pattern (e.g. acme.com)"
+          style={{ flex: '1 1 250px', minWidth: 0 }}
+          aria-label="Its sender"
+          placeholder="Sender: an address, or example.com"
           value={fromPattern}
           onChange={(e) => setFromPattern(e.target.value)}
         />
         <input
           className="gv-input"
-          aria-label="Email expectation subject pattern"
-          placeholder="Subject pattern (e.g. confirmation)"
+          style={{ flex: '1 1 160px', minWidth: 0 }}
+          aria-label="Words in its subject"
+          placeholder="Words in the subject"
           value={subjectPattern}
           onChange={(e) => setSubjectPattern(e.target.value)}
         />
       </div>
-      <div className="gv-row">
-        <input
-          className="gv-input"
-          type="number"
-          min={1}
-          style={{ width: 110 }}
-          aria-label="Email expectation TTL hours"
-          placeholder="TTL hours"
-          value={ttlHours}
-          onChange={(e) => setTtlHours(e.target.value)}
-        />
+      <div className="gv-row-wrap">
+        <label className="gv-row" style={{ fontSize: 12 }}>
+          Wait at most
+          <input
+            className="gv-input"
+            type="number"
+            min={1}
+            style={{ width: 80 }}
+            aria-label="Hours to wait for it"
+            value={ttlHours}
+            onChange={(e) => setTtlHours(e.target.value)}
+          />
+          hours
+        </label>
         <button
           type="button"
           className="gv-btn"
           disabled={!label.trim() || (!fromPattern.trim() && !subjectPattern.trim())}
           onClick={() => void add()}
         >
-          Add Expectation
+          Wait for It
         </button>
       </div>
       {expectations.map((exp) => (
         <div key={exp.id} className="gv-row-between" style={{ fontSize: 12 }}>
-          <span>
+          <span style={{ overflowWrap: 'anywhere' }}>
             <strong>{exp.label}</strong>
-            {exp.fromPattern ? <span className="gv-muted"> · from: {exp.fromPattern}</span> : null}
-            {exp.subjectPattern ? <span className="gv-muted"> · subject: {exp.subjectPattern}</span> : null}
+            <span className="gv-muted">
+              {exp.fromPattern && ` · from ${exp.fromPattern}`}
+              {exp.subjectPattern && ` · subject with "${exp.subjectPattern}"`}
+            </span>
           </span>
-          <span className="gv-pill">{exp.matchedEmailId ? 'matched' : 'watching'}</span>
+          {exp.matchedEmailId
+            ? <span className="gv-pill gv-pill-ok">arrived{exp.matchedAt ? ` ${new Date(exp.matchedAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}` : ''}</span>
+            : <span className="gv-pill">waiting until {new Date(exp.expiresAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>}
         </div>
       ))}
     </>
@@ -185,12 +208,14 @@ function ReplyExpectations({ expectations, run, onChanged, onNotify }: SetupProp
 }
 
 /** The accounts mail comes from, and the replies the user waits for. */
-export function MailSetup({ accounts, expectations, ...setup }: SetupProps & {
-  readonly accounts: readonly MailAccount[];
+export function MailSetup({ accounts, expectations, reading, ...setup }: SetupProps & {
+  readonly accounts: MailAccounts;
   readonly expectations: readonly MailExpectation[];
+  readonly reading: Reading | undefined;
 }) {
   return (
     <div className="gv-card">
+      <ReadingLine reading={reading} what="The email accounts" onLoad={() => void setup.onChanged()} />
       <EmailAccounts {...setup} accounts={accounts} />
       <ReplyExpectations {...setup} expectations={expectations} />
     </div>

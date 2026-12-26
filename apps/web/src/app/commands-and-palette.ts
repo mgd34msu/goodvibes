@@ -192,7 +192,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     { id: 'set-harnesses', label: 'Settings: Harnesses & Routing', group: 'Modals', shortcut: 'Ctrl+,', run: () => ctx.openSettingsTab('harnesses') },
     { id: 'set-providers', label: 'Settings: Providers & API Keys', group: 'Modals', run: () => ctx.openSettingsTab('providers') },
     { id: 'set-permissions', label: 'Settings: Permissions, Jev & Fallbacks', group: 'Modals', run: () => ctx.openSettingsTab('permissions') },
-    { id: 'set-voice', label: 'Settings: Voice (TTS / STT)', group: 'Modals', run: () => ctx.openSettingsTab('voice') },
+    { id: 'set-voice', label: 'Settings: Voice', group: 'Modals', run: () => ctx.openSettingsTab('voice') },
     { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => ctx.openSettingsTab('remote') },
     { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => ctx.openSettingsTab('modules') },
     { id: 'set-plugins', label: 'Settings: Plugins, Bundles & Trust', group: 'Modals', run: () => ctx.openSettingsTab('plugins') },

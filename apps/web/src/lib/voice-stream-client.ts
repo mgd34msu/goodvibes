@@ -2,7 +2,11 @@ import type { GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 
 export interface VoiceRpcCaller {
-  call<T = unknown>(method: string, params?: unknown, options?: Pick<GoodVibesRpcCallOptions, 'signal' | 'isShown'>): Promise<T>;
+  call<T = unknown>(
+    method: string,
+    params?: unknown,
+    options?: Pick<GoodVibesRpcCallOptions, 'signal' | 'isShown' | 'isRepeatable'>,
+  ): Promise<T>;
 }
 
 export type VoiceCaptureBackend = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
@@ -12,6 +16,7 @@ export interface VoiceCaptureStartOptions {
   readonly device?: string | undefined;
   readonly enableNoiseSuppression?: boolean | undefined;
   readonly maxDurationMs?: number | undefined;
+  readonly language?: string | undefined;
 }
 
 export interface VoiceCaptureSpec {
@@ -43,7 +48,12 @@ export interface VoiceCaptureStopResult {
   readonly rms: number;
   readonly isSilent: boolean;
   readonly noiseSuppressed: boolean;
-  readonly wavBase64: string;
+  /** The service keeps the sound under this name. */
+  readonly recordingId?: string | undefined;
+  /** The sound itself, of a service up to 4.4.0. */
+  readonly wavBase64?: string | undefined;
+  /** Why it ended before anybody stopped it. */
+  readonly endedBecause?: string | undefined;
   readonly stderr?: string | undefined;
   readonly diagnosis?: VoiceCaptureDiagnosis | undefined;
 }
@@ -118,10 +128,8 @@ function isCaptureUnavailableError(err: unknown): boolean {
   if (isRpcNotFound(err)) return true;
   const msg = errMsg(err).toLowerCase();
   return (
-    msg.includes('not found on path')
-    || msg.includes('backend_missing')
-    || msg.includes('no audio capture')
-    || msg.includes('no recorder backend')
+    msg.includes('no program that can record')
+    || msg.includes('could not be started')
     || msg.includes('no microphone')
     || msg.includes('enoent')
     || msg.includes('disabled')
@@ -230,6 +238,7 @@ export class VoiceStreamClient {
       if (options?.backend) payload['backend'] = options.backend;
       if (options?.device) payload['device'] = options.device;
       if (options?.maxDurationMs !== undefined) payload['maxDurationMs'] = options.maxDurationMs;
+      if (options?.language) payload['language'] = options.language;
 
       const res = await this.client.call<{
         captureId: string;
@@ -269,7 +278,7 @@ export class VoiceStreamClient {
     this.activeCaptureId = null;
     this.activeCaptureSpec = null;
     try {
-      const res = await this.client.call<VoiceCaptureStopResult>('voice.capture.stop', { captureId });
+      const res = await this.client.call<VoiceCaptureStopResult>('voice.capture.stop', { captureId, keep: true }, { isRepeatable: true });
       if (!res.diagnosis && res.stderr) {
         const diag = await this.client
           .call<VoiceCaptureDiagnosis>('voice.capture.diagnoseFailure', { stderr: res.stderr })
@@ -289,13 +298,19 @@ export class VoiceStreamClient {
   async stopCaptureAndTranscribe(options?: {
     readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
     readonly language?: string | undefined;
+    /** The microphone is closed, and its sound becomes text now. */
+    readonly onStopped?: ((capture: VoiceCaptureStopResult) => void) | undefined;
   }): Promise<{ readonly text: string; readonly capture: VoiceCaptureStopResult | null }> {
     if (this.disposed) {
       return { text: '', capture: null };
     }
     const expectedGen = this.captureGeneration + 1;
     const capture = await this.stopCapture();
-    if (!capture || capture.isSilent || !capture.wavBase64 || this.disposed) {
+    if (capture) options?.onStopped?.(capture);
+    const sound = capture?.recordingId
+      ? { recordingId: capture.recordingId }
+      : capture?.wavBase64 ? { audioBase64: capture.wavBase64, mimeType: 'audio/wav' } : undefined;
+    if (!sound || (capture?.isSilent && !capture.recordingId) || this.disposed) {
       return { text: '', capture };
     }
     const ownsCaptureState = (): boolean =>
@@ -305,11 +320,10 @@ export class VoiceStreamClient {
     }
     try {
       const res = await this.client.call<{ text?: string }>('voice.transcribe', {
-        audioBase64: capture.wavBase64,
-        mimeType: 'audio/wav',
+        ...sound,
         ...(options?.provider ? { provider: options.provider } : {}),
         ...(options?.language ? { language: options.language } : {}),
-      });
+      }, { isRepeatable: true, isShown: true });
       return { text: (res.text ?? '').trim(), capture };
     } finally {
       if (ownsCaptureState()) {

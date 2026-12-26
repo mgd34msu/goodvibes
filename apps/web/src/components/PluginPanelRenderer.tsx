@@ -1,5 +1,5 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
@@ -474,7 +474,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
         if (isRelayTransport) {
           const tunnel = client.getRelayTunnel?.();
           if (!tunnel || !tunnel.isConnected) {
-            throw new Error('E2EE relay tunnel is not connected for plugin panel HTML.');
+            throw new NotReachedError();
           }
           const resp = await tunnel.request({
             method: 'GET',
@@ -492,11 +492,11 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           return;
         }
         const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
-        const resp = await fetch(targetUrl, {
+        const resp = await fromService(fetch(targetUrl, {
           method: 'GET',
           headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
           ...(abort ? { signal: abort.signal } : {}),
-        });
+        }), abort?.signal);
         if (!hostGuard.isCurrent(req)) return;
         if (!resp.ok) {
           throw new Error(`Plugin panel HTML returned HTTP ${resp.status}`);

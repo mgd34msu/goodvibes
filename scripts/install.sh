@@ -107,6 +107,11 @@ EOF
     cp "${FROM_DIR}/SHA256SUMS.txt" "${WORK_DIR}/SHA256SUMS.txt"
   else
     fetch SHA256SUMS.txt
+    # Said before all of it is loaded. A server that doesn't tell the sizes leaves it to the check below.
+    ARCHIVE_SIZE="$(size_on_server "$ASSET")"
+    if [ -n "$ARCHIVE_SIZE" ]; then
+      expect_room "$(((ARCHIVE_SIZE + $(unpacked_on_server "$ASSET" "$ARCHIVE_SIZE")) / 1024 + 1))"
+    fi
     fetch "$ASSET"
   fi
 
@@ -143,17 +148,7 @@ EOF
     exit 1
   fi
 
-  NEEDED_KB="$(gzip -l "$ARCHIVE" | awk 'NR == 2 { printf "%d", $2 / 1024 + 1 }')"
-  FREE_KB="$(free_kb)"
-  # The first start of a new version makes a copy of the database.
-  DB="${GOODVIBES_HOME:-$HOME/.goodvibes/v4}/goodvibes.db"
-  if [ -f "$DB" ] && [ "$(disk_of "$DB")" = "$(disk_of "$WORK_DIR")" ]; then
-    NEEDED_KB=$((NEEDED_KB + $(du -k "$DB" | awk '{ print $1 }')))
-  fi
-  if [ "$FREE_KB" -lt "$NEEDED_KB" ]; then
-    echo "Not enough space on the disk: GoodVibes needs $((NEEDED_KB / 1024)) MB more in ${INSTALL_DIR}, and $((FREE_KB / 1024)) MB are free. Nothing was changed." >&2
-    exit 1
-  fi
+  expect_room "$(gzip -l "$ARCHIVE" | awk 'NR == 2 { printf "%d", $2 / 1024 + 1 }')"
 
   STAGE_DIR="${WORK_DIR}/stage"
   mkdir "$STAGE_DIR"
@@ -308,8 +303,45 @@ fetch() {
   return "$fetched"
 }
 
+# The size of a file of the release in bytes, or nothing when the server doesn't say it.
+size_on_server() {
+  curl --proto '=https' --proto-redir '=https' -fsSLI "${BASE_URL}/$1" 2>/dev/null | tr -d '\r' |
+    awk '/^HTTP\// { size = "" } tolower($1) == "content-length:" && $2 ~ /^[0-9]+$/ { size = $2 } END { if (size > 4) print size }'
+}
+
+# What is in an archive of the release takes this many bytes, as its last four bytes say it. 0 when the server doesn't
+# give them by themselves.
+unpacked_on_server() {
+  if [ "$(curl --proto '=https' --proto-redir '=https' -fsSL -r "$(($2 - 4))-$(($2 - 1))" --max-filesize 4 -w '%{http_code}' \
+    -o "${WORK_DIR}/end" "${BASE_URL}/$1" 2>/dev/null)" != 206 ]; then
+    echo 0
+    return
+  fi
+  # The four bytes leave out whole times 4 GiB, and a release never becomes much bigger by being packed.
+  od -An -tu1 "${WORK_DIR}/end" | awk -v size="$2" 'NF == 4 {
+    bytes = $1 + 256 * $2 + 65536 * $3 + 16777216 * $4
+    while (bytes < size * 0.9) bytes += 4294967296
+    printf "%.0f", bytes
+    found = 1
+  } END { if (!found) print 0 }'
+}
+
 free_kb() {
   df -Pk "$WORK_DIR" | awk 'NR == 2 { print $4 }'
+}
+
+# Ends here when there isn't as much room as this many KB, and as much as the first start needs.
+expect_room() {
+  needed_kb="$1"
+  # The first start of a new version makes a copy of the database.
+  db="${GOODVIBES_HOME:-$HOME/.goodvibes/v4}/goodvibes.db"
+  if [ -f "$db" ] && [ "$(disk_of "$db")" = "$(disk_of "$WORK_DIR")" ] && ! can_clone "$db"; then
+    needed_kb=$((needed_kb + $(find "$db" "${db}-wal" -exec du -k {} + 2>/dev/null | awk '{ sum += $1 } END { print sum + 0 }')))
+  fi
+  if [ "$(free_kb)" -lt "$needed_kb" ]; then
+    echo "Not enough space on the disk: GoodVibes needs $((needed_kb / 1024)) MB more in ${INSTALL_DIR}, and $(($(free_kb) / 1024)) MB are free. Nothing was changed." >&2
+    exit 1
+  fi
 }
 
 # Puts back what was kept of the version before the one that is there.
@@ -338,6 +370,19 @@ version_in() {
 
 disk_of() {
   df -Pk "$1" | awk 'NR == 2 { print $1 }'
+}
+
+# Whether the disk keeps a second copy of this file without taking more room, as btrfs, xfs and APFS can.
+can_clone() {
+  if [ "$OS" = darwin ]; then
+    # There `cp -c` doesn't say when it had to copy everything.
+    mount | grep -F "$(disk_of "$1") on " | grep -q '(apfs'
+  elif cp --reflink=always "$1" "${WORK_DIR}/clone" 2>/dev/null; then
+    rm "${WORK_DIR}/clone"
+  else
+    rm -f "${WORK_DIR}/clone"
+    return 1
+  fi
 }
 
 main "$@"

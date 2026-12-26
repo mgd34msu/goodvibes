@@ -2,7 +2,7 @@
  * A screen of the terminal app that is made of pages: each has a few sentences and rows to choose from,
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
-import type { ProgramRpcCall } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure } from './modals/notice.ts';
@@ -337,6 +337,29 @@ export interface PagesModal {
   click(hitId: string): void;
   /** Esc: out of what is typed in, then a page back. */
   escape(): void;
+  /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
+  onChanges(kind?: 'mail' | 'calendar' | 'dates'): void;
+}
+
+const CHANGES = [['mail', 'mailChanges'], ['calendar', 'calendarChanges'], ['dates', 'occasionChanges']] as const;
+
+/** Tells the pages that are open what has changed in the service. After it was away that may be anything. */
+export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRuntimeState, before: ClientRuntimeState): void {
+  const open = tui.activeWorkspaceModal;
+  if (open?.kind !== 'pages') return;
+  if (wasAway) open.onChanges();
+  else for (const [kind, changes] of CHANGES) if (now[changes] !== before[changes]) open.onChanges(kind);
+}
+
+/** Something that is filled in on a page. */
+export interface Field {
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly help?: string | undefined;
+  /** What stands there while it is empty. */
+  readonly whenEmpty?: string | undefined;
+  readonly isSecret?: boolean | undefined;
 }
 
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
@@ -356,6 +379,56 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   /** Whether something is filled in on a page that is lost when it is left. */
   protected isFilledIn(_page: Page): boolean {
     return false;
+  }
+
+  onChanges(_kind?: 'mail' | 'calendar' | 'dates'): void {}
+
+  /** The row for something that is filled in. */
+  field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {
+    return {
+      id,
+      label,
+      detail: value === '' ? whenEmpty : isSecret ? 'filled in' : value,
+      run: () => this.edit({
+        label,
+        help,
+        isHidden: isSecret,
+        before: value,
+        save: (_, text) => {
+          this.screen.editor = undefined;
+          save(text.trim());
+          this.renderNow();
+        },
+      }),
+    };
+  }
+
+  /** Changes what the pages show; on each the same row stays selected. */
+  protected keepingRows(change: () => void): void {
+    const { screen } = this;
+    const { path } = screen;
+    if (path.at(-1)) path.at(-1)!.selectedIndex = screen.selectedIndex;
+    const selected = path.map(({ page, selectedIndex }) => this.view(page).rows[selectedIndex]?.id);
+    change();
+    path.forEach((shown, i) => {
+      const at = this.view(shown.page).rows.findIndex(({ id }) => id === selected[i]);
+      if (at >= 0) shown.selectedIndex = at;
+    });
+    screen.selectedIndex = path.at(-1)?.selectedIndex ?? 0;
+    if (!this.isOver()) this.renderNow();
+  }
+
+  private isBusy = false;
+
+  /** Does something that takes a while, once at a time, and says what came of it. */
+  protected work(doing: string, work: () => Promise<string>): void {
+    if (this.isBusy) return;
+    this.isBusy = true;
+    this.say(`${doing}…`);
+    void work().then(doneNotice, failure).then((said) => {
+      this.isBusy = false;
+      this.say(said);
+    });
   }
 
   /** Esc was pressed once on a page with something filled in. */

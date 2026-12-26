@@ -1,8 +1,8 @@
 /** `fs/read_text_file`: a file an agent has GoodVibes read instead of opening it itself. */
-import type { Stats } from 'node:fs';
-import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
+import { lstat, realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { isGoodVibesDatabaseFile, isPathAtOrInside } from '@goodvibes/sandbox';
+import { isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, whyNotThere } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
@@ -48,6 +48,10 @@ export async function readClientFile(
     leadsTo(resolve(cwd, asked)),
     ...roots.map((root) => realpath(root).catch(() => undefined)),
   ]);
+  for (const [i, folder] of folders.entries()) {
+    const why = folder === undefined ? undefined : whyNotThere(roots[i]!, folder, true);
+    if (why) throw new AcpRequestError(why.message, FAILED);
+  }
   if (!found || !folders.some((folder) => folder !== undefined && isPathAtOrInside(found.place, folder))) {
     return refuse('is outside the folders of this session');
   }
@@ -55,13 +59,17 @@ export async function readClientFile(
   if (isGoodVibesDatabaseFile(found.place)) return refuse('is not a text file');
 
   // What was looked at is what is read: the place itself, not the path that led there.
-  let info: Stats;
   let bytes: Buffer;
   try {
-    info = await stat(found.place);
-    if (!info.isFile()) return refuse('is not a file');
-    if (info.size > MAX_MEBIBYTES * 1024 * 1024) return refuse(`is larger than ${MAX_MEBIBYTES} MB`);
-    bytes = await readFile(found.place);
+    const fd = openInPlace(found.place);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile()) return refuse('is not a file');
+      if (info.size > MAX_MEBIBYTES * 1024 * 1024) return refuse(`is larger than ${MAX_MEBIBYTES} MB`);
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
   } catch (err) {
     if (err instanceof AcpRequestError) throw err;
     return refuse('could not be read', FAILED);

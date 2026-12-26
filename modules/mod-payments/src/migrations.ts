@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_PAYMENTS_VAULT_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_payment_profiles (
@@ -69,7 +69,7 @@ export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_payments_vault_v1_baseline',
     checksumSource: `${MOD_PAYMENTS_VAULT_V1_DDL}\n-- additive-v1:currency,amount_minor,fx_rate_to_usd`,
     up(db: Database): void {
-      db.exec(MOD_PAYMENTS_VAULT_V1_DDL);
+      runStatements(db, MOD_PAYMENTS_VAULT_V1_DDL);
       const cols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_ledger)').all().map((c) => c.name),
       );
@@ -89,7 +89,7 @@ export const MOD_PAYMENTS_VAULT_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_payments_vault_v2_unconfirmed_purchases',
     checksumSource: `${MOD_PAYMENTS_VAULT_V2_DDL}\n${COUNT_SUBMITTED_ORDERS_SQL}`,
     up(db: Database): void {
-      db.exec(MOD_PAYMENTS_VAULT_V2_DDL);
+      runStatements(db, MOD_PAYMENTS_VAULT_V2_DDL);
       const hasWindows = db.query<{ found: number }, []>(
         "SELECT COUNT(*) AS found FROM sqlite_master WHERE type = 'table' AND name IN ('mod_payment_windows', 'mod_payment_checkout_journal')",
       ).get()?.found === 2;
@@ -205,7 +205,7 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     name: 'mod_payments_checkout_v1_baseline',
     checksumSource: `${MOD_PAYMENTS_CHECKOUT_V1_DDL}\n-- additive-v1:mod_payment_windows,mod_payment_verifications`,
     up(db: Database): void {
-      db.exec(MOD_PAYMENTS_CHECKOUT_V1_DDL);
+      runStatements(db, MOD_PAYMENTS_CHECKOUT_V1_DDL);
       const cols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_payment_windows)').all().map((c) => c.name),
       );
@@ -231,7 +231,7 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     name: 'mod_payments_checkout_v2_waiting_for_an_answer',
     checksumSource: MOD_PAYMENTS_CHECKOUT_V2_DDL,
     up(db: Database): void {
-      db.exec(MOD_PAYMENTS_CHECKOUT_V2_DDL);
+      runStatements(db, MOD_PAYMENTS_CHECKOUT_V2_DDL);
     },
   },
   {

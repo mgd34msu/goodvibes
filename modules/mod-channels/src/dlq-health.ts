@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CHANNELS_DLQ_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_channel_dlq (
@@ -24,7 +24,7 @@ const MOD_CHANNELS_DLQ_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_channels_dlq_v1_baseline',
     checksumSource: `${MOD_CHANNELS_DLQ_V1_DDL}\n-- additive-v1:original_target_hash`,
     up(db: Database): void {
-      db.exec(MOD_CHANNELS_DLQ_V1_DDL);
+      runStatements(db, MOD_CHANNELS_DLQ_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_channel_dlq)').all().map((c) => c.name));
       if (!cols.has('original_target_hash')) {
         db.exec('ALTER TABLE mod_channel_dlq ADD COLUMN original_target_hash TEXT');

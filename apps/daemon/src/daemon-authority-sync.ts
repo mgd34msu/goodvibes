@@ -350,6 +350,7 @@ export function createDaemonAuthoritySync(deps: {
               if (!enabledSet.has(modId)) {
                 enabledSet.add(modId);
                 sink.setSetting('modules.enabled', [...enabledSet]);
+                notifySettingChanged('modules.enabled', [...enabledSet]);
               }
             }
             if (modId === 'mod-remote-access' && !live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
@@ -372,6 +373,7 @@ export function createDaemonAuthoritySync(deps: {
             const enabledSet = new Set(getEnabledModules());
             if (enabledSet.delete(modId)) {
               sink.setSetting('modules.enabled', [...enabledSet]);
+              notifySettingChanged('modules.enabled', [...enabledSet]);
             }
           }
           if (modId === 'mod-remote-access' && !live.daemonStopped && !daemonShutdownAbort.signal.aborted && !sink.isClosed()) {
@@ -600,6 +602,8 @@ export function createDaemonAuthoritySync(deps: {
               const shouldBeEnabled = desiredSet.has(modId);
               if (shouldBeEnabled !== registry.has(modId)) {
                 moduleToggleTargets.set(modId, shouldBeEnabled);
+              } else if (!shouldBeEnabled) {
+                failedBootModules.delete(modId);
               }
             }
             // Persist ONLY currently active modules here; modules needing async enable/disable are

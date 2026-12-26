@@ -1,3 +1,4 @@
+import { microphoneProblem } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
@@ -6,7 +7,6 @@ import {
   isWakeEnabledInStorage,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type WakeBackendKind,
   type WakeRuntimeState,
 } from './wake-settings.ts';
 
@@ -18,7 +18,6 @@ export {
   isWakeEnabledInStorage,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type WakeBackendKind,
   type WakeRuntimeState,
 };
 
@@ -147,15 +146,6 @@ export interface SpeechRecognitionLike {
 
 export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-/**
- * Optional local on-device wake detector adapter (e.g. ONNX/WASM keyword spotter).
- * When provided, ambient audio stays strictly local without streaming to cloud SpeechRecognition.
- */
-export interface LocalWakeDetectorAdapter {
-  start(onDetected: (remainder?: string) => void, onError: (message: string) => void): Promise<void>;
-  stop(): void;
-}
-
 export interface WebLocksLike {
   request(
     name: string,
@@ -172,12 +162,6 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 function getAudioContextCtor(): typeof AudioContext | null {
   const rawCtor: unknown = Reflect.get(globalThis, 'AudioContext');
   return typeof rawCtor === 'function' ? (rawCtor as typeof AudioContext) : null;
-}
-
-export function detectWakeBackend(localDetector?: LocalWakeDetectorAdapter | null): WakeBackendKind {
-  if (localDetector) return 'local-wasm';
-  if (getSpeechRecognitionCtor()) return 'speech-recognition';
-  return 'none';
 }
 
 function playWakeChime(): void {
@@ -208,8 +192,10 @@ export interface WakeControllerOptions {
   readonly language?: string | undefined;
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
   readonly onTranscript: (text: string) => void;
-  readonly transcribeAudio?: (audioBase64: string, mimeType: string) => Promise<string>;
-  readonly localDetector?: LocalWakeDetectorAdapter | undefined;
+  /** Records a command until nothing more is said, says when that is, and puts it where it belongs. Done when all of that is. */
+  readonly takeCommand?: ((stream: MediaStream, onRecorded: () => void) => Promise<void>) | undefined;
+  /** Ends a command that is being recorded. */
+  readonly stopCommand?: (() => void) | undefined;
   readonly speechRecognitionCtor?: SpeechRecognitionCtor | null | undefined;
   readonly locks?: WebLocksLike | null | undefined;
   readonly getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined;
@@ -243,35 +229,21 @@ function getProviderLockMap(locks: WebLocksLike): Map<string, PendingWakeLockEnt
 }
 
 /**
- * Coordinates single-tab wake-word detection using `navigator.locks`,
- * optional local WASM/ONNX detector or Web Speech API fallback,
- * exponential restart backoff + tab-visibility gating, Web Audio chime + RMS VAD capture, and `voice.transcribe`.
+ * Coordinates single-tab wake-word detection using `navigator.locks` and the Web Speech API,
+ * exponential restart backoff + tab-visibility gating, and a Web Audio chime before a spoken command is taken.
  */
 export class WakeWordController {
   private running = false;
   private runGen = 0;
   private capturing = false;
   private recognition: SpeechRecognitionLike | null = null;
-  private activeLocalDetector: LocalWakeDetectorAdapter | null = null;
   private lockRelease: (() => void) | null = null;
   private activeLockEntry: PendingWakeLockEntry | null = null;
-  private activeStream: MediaStream | null = null;
-  private activeRecorder: MediaRecorder | null = null;
-  private activeAudioCtx: AudioContext | null = null;
-  private vadTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private visibilityListener: (() => void) | null = null;
   private consecutiveRestarts = 0;
 
   constructor(private readonly options: WakeControllerOptions) {}
-
-  getBackendKind(): WakeBackendKind {
-    if (this.options.localDetector) return 'local-wasm';
-    const ctor = this.options.speechRecognitionCtor !== undefined
-      ? this.options.speechRecognitionCtor
-      : getSpeechRecognitionCtor();
-    return ctor ? 'speech-recognition' : 'none';
-  }
 
   async start(): Promise<void> {
     if (this.running) return;
@@ -279,20 +251,16 @@ export class WakeWordController {
       ? this.options.isSecureContext
       : (typeof window === 'undefined' || Boolean(window.isSecureContext));
     if (!secure) {
-      this.options.onStateChange('unsupported', 'Wake word requires HTTPS or localhost');
+      this.options.onStateChange('unsupported', 'This browser listens for the wake word only when you open GoodVibes over https');
       return;
     }
 
-    const localDetector = this.options.localDetector ?? null;
     const Ctor = this.options.speechRecognitionCtor !== undefined
       ? this.options.speechRecognitionCtor
       : getSpeechRecognitionCtor();
 
-    if (!localDetector && !Ctor) {
-      this.options.onStateChange(
-        'unsupported',
-        'No local wake classifier or browser SpeechRecognition API available in this runtime.',
-      );
+    if (!Ctor) {
+      this.options.onStateChange('unsupported', 'This browser can\'t listen for the wake word');
       return;
     }
 
@@ -307,15 +275,6 @@ export class WakeWordController {
         : (rawNavigatorLocks && typeof rawNavigatorLocks === 'object'
             ? (rawNavigatorLocks as WebLocksLike)
             : undefined);
-
-    const startDetector = async (): Promise<void> => {
-      if (!this.running || this.runGen !== gen) return;
-      if (localDetector) {
-        await this.beginLocalDetector(localDetector, gen);
-      } else if (Ctor) {
-        this.beginRecognition(Ctor, gen);
-      }
-    };
 
     if (locks?.request) {
       const lockMap = getProviderLockMap(locks);
@@ -334,20 +293,11 @@ export class WakeWordController {
           if (!lock) {
             if (this.runGen === gen) {
               this.running = false;
-              this.options.onStateChange('blocked-other-tab', 'Wake word active in another tab');
+              this.options.onStateChange('blocked-other-tab', 'GoodVibes already listens for the wake word in another tab');
             }
             return;
           }
-          await startDetector();
-          if (!this.running || this.runGen !== gen) {
-            // Torn down while detector was initializing; release lock cleanly without dangling detector
-            this.detachRecognition();
-            if (this.activeLocalDetector) {
-              try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-              this.activeLocalDetector = null;
-            }
-            return;
-          }
+          this.beginRecognition(Ctor, gen);
           await new Promise<void>((resolve) => {
             if (!this.running || this.runGen !== gen) {
               resolve();
@@ -358,7 +308,7 @@ export class WakeWordController {
         })
         .catch((err: unknown) => {
           if (this.running && this.runGen === gen) {
-            this.failFatally(err instanceof Error ? err.message : 'Wake lock failed');
+            this.failFatally(err instanceof Error ? err.message : String(err));
           }
         })
         .finally(() => {
@@ -376,38 +326,7 @@ export class WakeWordController {
         lockMap.set(WAKE_LOCK_NAME, entry);
       }
     } else {
-      await startDetector();
-    }
-  }
-
-  private async beginLocalDetector(detector: LocalWakeDetectorAdapter, gen: number): Promise<void> {
-    if (!this.running || this.capturing || this.runGen !== gen) return;
-    this.activeLocalDetector = detector;
-    this.options.onStateChange('armed', 'Local on-device wake detector active');
-    try {
-      await detector.start(
-        (remainder) => {
-          if (!this.running || this.capturing || this.runGen !== gen) return;
-          if (remainder && remainder.trim()) {
-            playWakeChime();
-            this.options.onTranscript(remainder.trim());
-          } else {
-            void this.captureVoiceCommand(null, detector, gen);
-          }
-        },
-        (msg) => {
-          if (!this.running || this.runGen !== gen) return;
-          this.failFatally(msg || 'Local wake detector error');
-        },
-      );
-      if (!this.running || this.runGen !== gen) {
-        try { detector.stop(); } catch { /* ignore */ }
-        if (this.activeLocalDetector === detector) this.activeLocalDetector = null;
-      }
-    } catch (err) {
-      if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : 'Local wake detector failed to start');
-      }
+      this.beginRecognition(Ctor, gen);
     }
   }
 
@@ -474,7 +393,7 @@ export class WakeWordController {
               return;
             }
             if (res?.isFinal && !match.remainder) {
-              void this.captureVoiceCommand(Ctor, null, gen);
+              void this.captureVoiceCommand(Ctor, gen);
               return;
             }
           }
@@ -485,18 +404,18 @@ export class WakeWordController {
         if (!this.running || this.runGen !== gen) return;
         sessionError = ev.error ?? 'unknown';
         if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          this.failFatally('Microphone permission denied');
+          this.failFatally('The browser doesn\'t let GoodVibes use the microphone');
           return;
         }
         if (ev.error === 'audio-capture') {
-          this.failFatally('No microphone available for wake word');
+          this.failFatally('No microphone was found');
           return;
         }
         // Transient errors are accounted for once in `onend` (never double-counted here).
       };
 
       rec.onend = () => {
-        if (!this.running || this.capturing || this.activeRecorder || this.runGen !== gen) return;
+        if (!this.running || this.capturing || this.runGen !== gen) return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
           this.beginRecognition(Ctor, gen);
           return;
@@ -515,7 +434,7 @@ export class WakeWordController {
           const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
           this.consecutiveRestarts += 1;
           if (this.consecutiveRestarts > maxRestarts) {
-            this.failFatally('Wake recognition stopped after repeated restarts');
+            this.failFatally('The speech recognition of this browser keeps stopping, so GoodVibes no longer listens for the wake word');
             return;
           }
           delayMs = Math.min(
@@ -526,7 +445,7 @@ export class WakeWordController {
         if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
-          if (this.running && !this.capturing && !this.activeRecorder && this.runGen === gen) {
+          if (this.running && !this.capturing && this.runGen === gen) {
             this.beginRecognition(Ctor, gen);
           }
         }, delayMs);
@@ -535,197 +454,57 @@ export class WakeWordController {
       rec.start();
     } catch (err) {
       if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : 'Wake start failed');
+        this.failFatally(err instanceof Error ? err.message : String(err));
       }
     }
   }
 
-  private async captureVoiceCommand(
-    Ctor: SpeechRecognitionCtor | null,
-    localDetector: LocalWakeDetectorAdapter | null,
-    gen: number,
-  ): Promise<void> {
-    if (!this.running || this.capturing || this.runGen !== gen || !this.options.transcribeAudio) return;
+  private async captureVoiceCommand(Ctor: SpeechRecognitionCtor, gen: number): Promise<void> {
+    const { takeCommand } = this.options;
+    if (!this.running || this.capturing || this.runGen !== gen || !takeCommand) return;
     this.capturing = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
     this.detachRecognition();
-    if (this.activeLocalDetector) {
-      try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-    }
     playWakeChime();
-    this.options.onStateChange('capturing', 'Listening for command…');
+    this.options.onStateChange('capturing');
 
     const resumeListening = (): void => {
       if (this.runGen !== gen) return;
       this.capturing = false;
-      if (!this.running) return;
-      if (localDetector) {
-        void this.beginLocalDetector(localDetector, gen);
-      } else if (Ctor) {
-        this.beginRecognition(Ctor, gen);
-      }
+      if (this.running) this.beginRecognition(Ctor, gen);
     };
 
     try {
       const getUserMedia =
         this.options.getUserMedia ??
         ((c: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(c));
-      const stream = await getUserMedia({ audio: true });
+      const stream = await getUserMedia({ audio: true }).catch((err: unknown) => {
+        throw new Error(microphoneProblem(err), { cause: err });
+      });
       if (!this.running || this.runGen !== gen) {
         if (this.runGen === gen) this.capturing = false;
         for (const t of stream.getTracks()) t.stop();
         return;
       }
-      this.activeStream = stream;
-      const chunks: BlobPart[] = [];
-      const negotiatedMime = selectSupportedAudioMimeType();
-      const recorder = negotiatedMime
-        ? new MediaRecorder(stream, { mimeType: negotiatedMime })
-        : new MediaRecorder(stream);
-      this.activeRecorder = recorder;
-
-      // Web Audio AnalyserNode VAD: stop after ~1.3s of silence (or 8s max)
-      let silenceMs = 0;
-      let elapsedMs = 0;
-      const AudioCtx = getAudioContextCtor();
-      if (AudioCtx) {
-        const ctx = new AudioCtx();
-        this.activeAudioCtx = ctx;
-        if (typeof ctx.resume === 'function' && ctx.state !== 'running') {
-          void ctx.resume().catch(() => {});
-        }
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 512;
-        source.connect(analyser);
-        const samples = new Uint8Array(analyser.fftSize);
-        this.vadTimer = setInterval(() => {
-          elapsedMs += 150;
-          const ctxRunning = ctx.state === undefined || ctx.state === 'running';
-          if (!ctxRunning) {
-            // Do not treat suspended AudioContext flatline samples (128 -> rms 0) as silence.
-            silenceMs = 0;
-            if (typeof ctx.resume === 'function') {
-              void ctx.resume().catch(() => {});
-            }
-            if (elapsedMs >= 8000 && recorder.state !== 'inactive') {
-              recorder.stop();
-            }
-            return;
-          }
-          analyser.getByteTimeDomainData(samples);
-          let sumSq = 0;
-          for (let i = 0; i < samples.length; i += 1) {
-            const norm = ((samples[i] ?? 128) - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / samples.length);
-          if (rms < 0.015) silenceMs += 150;
-          else silenceMs = 0;
-          if ((elapsedMs > 1200 && silenceMs >= 1300) || elapsedMs >= 8000) {
-            if (recorder.state !== 'inactive') recorder.stop();
-          }
-        }, 150);
-      } else {
-        this.vadTimer = setInterval(() => {
-          elapsedMs += 200;
-          if (elapsedMs >= 5000 && recorder.state !== 'inactive') recorder.stop();
-        }, 200);
-      }
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onerror = () => {
-        if (this.runGen !== gen) return;
-        this.cleanupCapture();
-        if (this.running) {
-          this.options.onStateChange('error', 'Audio capture error');
-          resumeListening();
-        } else {
-          this.capturing = false;
-        }
-      };
-
-      recorder.onstop = () => {
-        if (this.runGen !== gen) return;
-        const effectiveMime = negotiatedMime || recorder.mimeType || 'audio/webm';
-        this.cleanupCapture();
-        if (!this.running) {
-          this.capturing = false;
-          return;
-        }
-        const blob = new Blob(chunks, { type: effectiveMime });
-        this.options.onStateChange('transcribing', 'Transcribing…');
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          if (!this.running || this.runGen !== gen) {
-            if (this.runGen === gen) this.capturing = false;
-            return;
-          }
-          const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-          const base64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : '';
-          if (base64 && this.options.transcribeAudio) {
-            void this.options
-              .transcribeAudio(base64, effectiveMime)
-              .then((text) => {
-                if (this.running && this.runGen === gen && text.trim()) this.options.onTranscript(text.trim());
-              })
-              .catch(() => {})
-              .finally(() => {
-                resumeListening();
-              });
-          } else {
-            resumeListening();
-          }
-        };
-        reader.readAsDataURL(blob);
-      };
-
-      recorder.start();
+      await takeCommand(stream, () => {
+        if (this.running && this.runGen === gen) this.options.onStateChange('transcribing');
+      });
+      resumeListening();
     } catch (err) {
       if (this.runGen !== gen) return;
       this.capturing = false;
-      this.cleanupCapture();
       // Always release the Web Lock on fatal capture errors so wake-word is never permanently wedged across tabs
-      const msg = err instanceof Error ? err.message : 'Capture failed';
-      if (this.running) {
-        this.failFatally(msg);
-      }
-    }
-  }
-
-  private cleanupCapture(): void {
-    if (this.vadTimer) {
-      clearInterval(this.vadTimer);
-      this.vadTimer = null;
-    }
-    if (this.activeRecorder) {
-      this.activeRecorder.ondataavailable = null;
-      this.activeRecorder.onstop = null;
-      this.activeRecorder.onerror = null;
-      try { if (this.activeRecorder.state !== 'inactive') this.activeRecorder.stop(); } catch { /* ignore */ }
-      this.activeRecorder = null;
-    }
-    if (this.activeStream) {
-      for (const t of this.activeStream.getTracks()) {
-        try { t.stop(); } catch { /* ignore */ }
-      }
-      this.activeStream = null;
-    }
-    if (this.activeAudioCtx) {
-      void this.activeAudioCtx.close().catch(() => {});
-      this.activeAudioCtx = null;
+      if (this.running) this.failFatally(err instanceof Error ? err.message : String(err));
     }
   }
 
   private teardown(emitOff: boolean): void {
     this.runGen += 1;
     this.running = false;
+    if (this.capturing) this.options.stopCommand?.();
     this.capturing = false;
     this.consecutiveRestarts = 0;
     if (this.restartTimer) {
@@ -733,12 +512,7 @@ export class WakeWordController {
       this.restartTimer = null;
     }
     this.clearVisibilityListener();
-    this.cleanupCapture();
     this.detachRecognition();
-    if (this.activeLocalDetector) {
-      try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-      this.activeLocalDetector = null;
-    }
     if (this.activeLockEntry) {
       this.activeLockEntry.releasing = true;
     }

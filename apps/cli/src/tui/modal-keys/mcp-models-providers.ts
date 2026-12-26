@@ -1,3 +1,4 @@
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 import { deletedKeyNote, isMcpServerConnected, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
@@ -920,10 +921,10 @@ export function handleProvidersModalKey(
           actions.renderNow();
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
           wm.refreshing = false;
-          wm.statusNotice = failedNotice('Refresh unavailable — using cached catalog');
+          wm.statusNotice = failure(whyNotLoaded(err), 'The models could not be refreshed');
           actions.renderNow();
         }
       });
@@ -1008,11 +1009,6 @@ export function handleDriversModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     const picked = wm.drivers[wm.selectedIndex];
     if (!picked) return;
-    if (picked.e2eTestingPaused) {
-      wm.statusNotice = failedNotice(`${picked.displayName} driver is currently paused.`);
-      actions.renderNow();
-      return;
-    }
     if (tui.deps.sshActive && picked.id !== 'native') {
       wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
       actions.renderNow();
@@ -1064,12 +1060,11 @@ export function handlePermissionsModalKey(
       wm.neverRunDraft = '';
       if (pattern) {
         const hostGen = tui.hostGen;
-        void tui.client.call('permissions.neverRun.add', { pattern })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const nr = await tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: wm.neverRun }));
+        void tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', { pattern })
+          .then(({ patterns }) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-              wm.neverRun = nr.patterns ?? [];
+              wm.neverRun = patterns;
+              wm.problems['never-run'] = undefined;
               wm.statusNotice = doneNotice(`Added hard-deny pattern "${pattern}"`);
               actions.renderNow();
             }
@@ -1141,6 +1136,7 @@ export function handlePermissionsModalKey(
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
           if (tui.activeSessionId === targetSessionId) {
             wm.exposures = [];
+            wm.problems.exposure = undefined;
             if (wm.tab === reqTab) wm.selectedIndex = 0;
           }
           wm.statusNotice = res.cleared ? doneNotice('Cleared untrusted external-content exposure.') : 'No active exposure to clear.';

@@ -3,9 +3,9 @@ import { z } from 'zod';
 import {
   CONNECTION_FORMAT_NAMES,
   CONNECTION_FORMATS,
-  connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  connectionStateLine,
   keyLeftLine,
   MAX_CONNECTION_MODELS,
   MAX_CONNECTION_NAME_CHARS,
@@ -48,13 +48,13 @@ export function registerConnectionRpcs(ctx: ModuleContext, connections: Connecti
     riskClass: 'admin',
     description: 'Read the list of models of an address and recognise its format',
     inputSchema: QuestionSchema,
-    handler: (p) => service().check(p),
+    handler: (p, call) => service().check(p, call?.signal),
   });
 
   ctx.registerRpc({
     method: 'providers.connections.save',
     riskClass: 'admin',
-    description: 'Add or change a proxy or model server',
+    description: 'Add or change a proxy or model server. It is stored at once; the list says what its server answers',
     inputSchema: QuestionSchema.extend({ name: NameSchema, models: ModelsSchema.optional() }),
     handler: (p) => service().save(p),
   });
@@ -64,7 +64,7 @@ export function registerConnectionRpcs(ctx: ModuleContext, connections: Connecti
     riskClass: 'admin',
     description: 'Find out whether a proxy or model server answers',
     inputSchema: z.object({ id: IdSchema }),
-    handler: (p) => service().test(p.id),
+    handler: (p, call) => service().test(p.id, call?.signal),
   });
 
   ctx.registerRpc({
@@ -89,7 +89,8 @@ function describe(connection: Connection): string {
     ...(models.length > 0 ? [`models typed in: ${models.join(', ')}`] : []),
     ...(problem ? [`can't be used: ${problem}`] : []),
   ];
-  return parts.join('; ');
+  const state = connectionStateLine(connection);
+  return `${parts.join('; ')}${state ? `. ${state.text}` : ''}`;
 }
 
 const ChangeSchema = z.object({
@@ -143,10 +144,10 @@ export function connectionTools(connections: Connections): readonly CoreToolDefi
         if (!to) return failed('A new connection needs an "address".');
         // A new address may speak another format.
         const format = rest.format ?? (address === undefined || address === before?.address ? before?.format : undefined);
-        const { connection, check } = await connections.save({ ...rest, id, address: to, name: name ?? before?.name ?? connectionNameOf(to), format });
+        const connection = await connections.save({ ...rest, id, address: to, name: name ?? before?.name ?? connectionNameOf(to), format });
         const said = [
           describe(connection),
-          connectionCheckLine(check, connection.models),
+          connection.check === 'running' ? 'It is saved. GoodVibes is asking its server for the models; connections_list says what came of it.' : '',
           (rest.key === undefined && keyLeftLine(before, connection)) || '',
         ];
         return { ok: true, output: said.filter(Boolean).join('\n'), summary: id ? 'Changed' : 'Added' };

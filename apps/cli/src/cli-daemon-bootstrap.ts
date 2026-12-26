@@ -13,8 +13,10 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
+  completeSearchPath,
   isDaemonSupervised,
   isStartCheck,
+  KEEPS_COPY,
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
@@ -254,6 +256,7 @@ const isStarting = (pid: number | undefined): string => `GoodVibes is starting${
 export function whyWaiting({ pid, service }: HomeOwnerClaim): string {
   const which = pid > 0 ? ` (process ${pid})` : '';
   if (service === 'starting') return isStarting(pid);
+  if (service === 'copying') return KEEPS_COPY;
   if (service === 'ending') return `GoodVibes${which} is ending. Waiting until it has stored everything…`;
   if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
   return `Another GoodVibes program${which} is at work on the data. Waiting until it is done…`;
@@ -795,6 +798,7 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
+  completeSearchPath();
   const explicitWebDist = standaloneDaemonOptions?.webDistDir;
   const resolvedWebDistDir = explicitWebDist !== undefined
     ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)
@@ -1204,7 +1208,6 @@ function enforceSshNativeOnlyDrivers(daemon: RunningDaemon): void {
           authenticated: false,
           models: [],
           capabilities: drv.capabilities,
-          testingNote: 'Disabled under --ssh remote-only isolation (native driver only)',
         };
       },
       async startSession() {
@@ -1393,7 +1396,8 @@ async function untilStartedAnswers(
       await pause(lookMs);
       if (hasEnded && !started.wantsRestart?.()) return undefined;
       if (hasEnded) started = await start();
-      tell(isStarting(started.pid));
+      const holder = homeHolder(dataDir);
+      tell(holder?.service ? whyWaiting(holder) : isStarting(started.pid));
     }
   } catch {
     // The one who asked for it starts it in this process then, and gets the reason there.

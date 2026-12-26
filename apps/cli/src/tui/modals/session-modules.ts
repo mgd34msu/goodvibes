@@ -1,5 +1,6 @@
 import { SECRET_WANTED, secretPromptIn } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';
@@ -19,11 +20,14 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 0. Two-Column Command Palette (`Ctrl+K` / `/menu`) — port of `main:command-palette.ts`
 // ---------------------------------------------------------------------------
+
+/** More than a row can show. A prompt from before is listed too, and can be megabytes long. */
+const MAX_LABEL_CHARS = 1_000;
 
 export function buildCommandPaletteModal(input: {
   readonly title: string;
@@ -50,11 +54,12 @@ export function buildCommandPaletteModal(input: {
       rows.push({ header: cat });
       lastCat = cat;
     }
-    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(item.label);
-    const cleanLabel = slashMatch ? item.label.slice(0, slashMatch.index).trim() : item.label;
+    const label = item.label.slice(0, MAX_LABEL_CHARS);
+    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
+    const cleanLabel = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
     const rightText = slashMatch
       ? `/${slashMatch[1]}`
-      : item.label.startsWith('/')
+      : label.startsWith('/')
         ? undefined
         : item.id.startsWith('cmd:')
           ? `/${item.id.slice(4)}`
@@ -91,11 +96,10 @@ export function buildCommandPaletteModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
 
-    const slashMatch = focused ? /\(\/([a-z0-9-]+)\)$/.exec(focused.label) : null;
-    const cleanTitle = focused ? (slashMatch ? focused.label.slice(0, slashMatch.index).trim() : focused.label) : '';
-    const cmdChip = focused
-      ? (slashMatch ? `/${slashMatch[1]}` : focused.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : focused.label.startsWith('/') ? focused.label : '')
-      : '';
+    const label = focused?.label.slice(0, MAX_LABEL_CHARS) ?? '';
+    const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
+    const cleanTitle = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
+    const cmdChip = slashMatch ? `/${slashMatch[1]}` : focused?.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : label.startsWith('/') ? label : '';
     const detailLines: InsetLine[] = focused
       ? [
           { text: cleanTitle, style: { fg: tokens.text, bold: true } },
@@ -251,6 +255,8 @@ export interface ModuleModalEntry {
   readonly category: string;
   readonly description: string;
   readonly enabled: boolean;
+  /** Why it did not start, although it is on. */
+  readonly bootError?: string | undefined;
 }
 
 export function filterModuleModalEntries(
@@ -295,6 +301,8 @@ export function buildModulesModal(input: {
   readonly query: string;
   readonly selectedIndex: number;
   readonly statusNotice?: string | undefined;
+  /** The list could not be loaded, and the notice says why. */
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -308,7 +316,7 @@ export function buildModulesModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Opt-In Modules',
-    sub: `${enabledCount}/${input.modules.length} enabled`,
+    ...(input.isNotLoaded ? {} : { sub: `${enabledCount}/${input.modules.length} enabled` }),
     hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'toggle live'], ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
@@ -321,7 +329,7 @@ export function buildModulesModal(input: {
   const searching = input.query.trim().length > 0;
   const rows: KitRow[] = [];
   if (filtered.length === 0) {
-    rows.push({ label: 'No matching modules.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No matching modules.', muted: true });
   } else {
     let lastCat: string | undefined;
     filtered.forEach((m, idx) => {
@@ -330,13 +338,14 @@ export function buildModulesModal(input: {
         rows.push({ header: cat });
         lastCat = cat;
       }
+      const color = m.bootError !== undefined ? tokens.error : m.enabled ? tokens.success : tokens.textFaint;
       rows.push({
         mark: m.enabled ? '●' : '○',
-        markFg: m.enabled ? tokens.success : tokens.textFaint,
+        markFg: color,
         label: m.id,
-        desc: searching ? `${m.name} · ${cat}` : m.name,
+        desc: m.bootError !== undefined ? `Does not start: ${m.bootError}` : searching ? `${m.name} · ${cat}` : m.name,
         right: m.enabled ? '● on' : '○ off',
-        rightFg: m.enabled ? tokens.success : tokens.textFaint,
+        rightFg: color,
         selected: idx === clamped,
         hitId: `module:${idx}`,
       });
@@ -357,7 +366,9 @@ export function buildModulesModal(input: {
             { text: focused.name, style: { fg: tokens.text, bold: true } },
             { text: `${focused.id} · ${focused.category}`, style: { fg: tokens.brand } },
             { text: '' },
-            { text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } },
+            ...(focused.bootError !== undefined
+              ? [{ text: `Does not start: ${focused.bootError}`, style: { fg: tokens.error } }, { text: START_AGAIN }]
+              : [{ text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } }]),
             { text: '' },
             { text: focused.description, style: { fg: tokens.textMuted } },
           ]

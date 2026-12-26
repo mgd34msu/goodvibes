@@ -41,6 +41,7 @@ import {
   scheduleReconnectAfterFailure,
 } from './client-transport.ts';
 import { LateFiles } from './late-files.ts';
+import { NotReachedError } from './not-reached.ts';
 import {
   loadRelayTunnel,
   relayDialer,
@@ -974,7 +975,7 @@ export class GoodVibesClient {
   private sendFrame(frame: WsClientFrame): void {
     const ws = this.transport.ws;
     if (!ws || ws.readyState !== WS_READY_STATE_OPEN) {
-      throw new Error('GoodVibes client is not connected');
+      throw new NotReachedError();
     }
     for (const part of encodeOutboundWsFrames(JSON.stringify(frame))) {
       ws.send(part);
@@ -1119,7 +1120,7 @@ export class GoodVibesClient {
       const base = this.resolveCurrentHttpBaseUrl();
       const sendOverRelay: SendRequest = async (path, init) => {
         if (!tunnel || !tunnel.isConnected) {
-          throw new Error('GoodVibes relay tunnel is not connected');
+          throw new NotReachedError();
         }
         const sentAt = Date.now();
         const wasSilent = sentAt - (tunnel.lastReceivedAt ?? 0) > RECENTLY_HEARD_MS;

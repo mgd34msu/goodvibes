@@ -1,51 +1,26 @@
 /** The calendar by months: the month that is shown, or the events of a year from it on, with the answers to invitations. */
 import { useEffect, useRef, useState } from 'react';
-import { Trash2 } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { eventDaysInMonth, eventWhen } from '../lib/calendar-dates.ts';
-import { loadCalendarEvents } from '../lib/calendar-load.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { Pencil, Trash2 } from 'lucide-react';
+import {
+  answeringAddress, answerInvitation, answerOf, deleteEvent, EVENT_ANSWERS, eventDaysInMonth, eventRepeats, eventWhen, exportIcs, invitedLines,
+  loadCalendarEvents, repeatProblem, type CalendarEvent, type EventAnswer, type EventDraft, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
+import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { saveFile } from '../lib/save-file.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
+import { EventForm } from './EventForm.tsx';
+import { WARNING } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-
-interface CalendarEvent {
-  readonly id: string;
-  readonly title: string;
-  readonly startIso: string;
-  readonly endIso: string;
-  readonly allDay?: boolean | undefined;
-  readonly cancelled?: boolean | undefined;
-  readonly rrule?: string | undefined;
-  readonly rdates?: readonly string[] | undefined;
-  readonly recurrenceId?: string | undefined;
-  readonly seriesUid?: string | undefined;
-  readonly location?: string | undefined;
-  readonly notes?: string | undefined;
-  readonly accountId?: string | undefined;
-  readonly attendees?: ReadonlyArray<{
-    readonly email: string;
-    readonly name?: string | undefined;
-    readonly status: 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
-  }> | undefined;
-}
-
-/** The answer to one question to the calendar, which `asked` tells from the others. */
-interface Loaded {
-  readonly from: GoodVibesClient;
-  readonly asked: string;
-  readonly events?: readonly CalendarEvent[];
-  readonly problem?: string;
-}
+import { ReadingLine } from './ReadingLine.tsx';
 
 const NOTES_CHARS = 300;
 const NO_EVENTS: readonly CalendarEvent[] = [];
-const ANSWERS = [['ACCEPTED', 'Accept'], ['TENTATIVE', 'Tentative'], ['DECLINED', 'Decline']] as const;
 
+const isInvitation = ({ attendees = [] }: CalendarEvent): boolean => attendees.length > 0;
 const monthName = (date: Date): string => date.toLocaleString(undefined, { month: 'long', year: 'numeric' });
-const repeats = ({ rrule, rdates, recurrenceId, seriesUid }: CalendarEvent): boolean => Boolean(rrule || rdates?.length || recurrenceId || seriesUid);
 
 function MonthGrid({ first, events }: { readonly first: Date; readonly events: readonly CalendarEvent[] }) {
   const now = new Date();
@@ -69,25 +44,37 @@ function MonthGrid({ first, events }: { readonly first: Date; readonly events: r
   );
 }
 
-export function CalendarEvents({ client, isConnected, changes, accounts, ownerEmail, onNotify }: {
+export function CalendarEvents({ client, isConnected, changes, news, accounts, ownerEmail, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
-  /** Another number whenever something about the calendar changed on this page. */
+  /** Another number whenever the person changed something about the calendar on this page. */
   readonly changes: number;
+  /** Another number whenever something about the calendar changed, wherever that was. */
+  readonly news: number | undefined;
   readonly accounts: ReadonlyArray<{ readonly id: string; readonly emailOrUser: string }>;
   readonly ownerEmail: string;
   readonly onNotify: Notify;
 }) {
   const [view, setView] = useState<'agenda' | 'month'>('month');
   const [monthOffset, setMonthOffset] = useState(0);
-  const [loaded, setLoaded] = useState<Loaded>();
+  /** The events of each stretch of time that was looked at, so that it is there at once when it is shown again. */
+  const [seen, setSeen] = useState<Readonly<Record<string, readonly CalendarEvent[]>>>({});
   const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
-  const [rsvpEmail, setRsvpEmail] = useState('');
+  /** The address to answer invitations with, when it is not to be found by itself. */
+  const [typedAddress, setTypedAddress] = useState('');
   const [toDelete, setToDelete] = useState<CalendarEvent>();
-  const loadRef = useRef(0);
+  /** The event that is being changed, as it was when that began. */
+  const [changing, setChanging] = useState<CalendarEvent>();
+  const typedChange = useRef<EventDraft>(undefined);
+  const change = (ev?: CalendarEvent): void => {
+    typedChange.current = undefined;
+    setChanging(ev);
+  };
   const { run } = useClientCalls(client, onNotify, () => {
-    setRsvpEmail('');
+    setSeen({});
+    setTypedAddress('');
     setToDelete(undefined);
+    change();
   });
 
   const today = new Date();
@@ -96,107 +83,137 @@ export function CalendarEvents({ client, isConnected, changes, accounts, ownerEm
   const fromIso = first.toISOString();
   const toIso = new Date(after.getTime() - 1).toISOString();
   const asked = `${fromIso} ${toIso}`;
-  const load = async (): Promise<void> => {
-    if (!client) return;
-    loadRef.current += 1;
-    const thisLoad = loadRef.current;
-    const answer = await loadCalendarEvents<CalendarEvent>(client, fromIso, toIso)
-      .then((events) => ({ events }), (err: unknown) => ({ problem: errMsg(err) }));
-    if (loadRef.current === thisLoad) setLoaded({ from: client, asked, ...answer });
-  };
+  const { readings: { [asked]: reading }, load: loadPart } = useReadings(client);
+  const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => loadPart(asked, async (from, isNewest) => {
+    const events = await loadCalendarEvents(from, fromIso, toIso);
+    if (!isNewest()) return false;
+    setSeen((before) => ({ ...before, [asked]: events }));
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, news, (why) => void load(why), asked);
+  const changesRead = useRef(changes);
   useEffect(() => {
+    if (changesRead.current === changes) return;
+    changesRead.current = changes;
     if (isConnected) void load();
-    return () => { loadRef.current += 1; };
-  }, [client, isConnected, changes, asked]);
+  }, [isConnected, changes]);
   useEffect(() => { setDrawn(LIST_PAGE_ROWS); }, [client, asked]);
 
-  const shown = loaded?.from === client && loaded.asked === asked ? loaded : undefined;
-  const events = shown?.events ?? NO_EVENTS;
+  const events = seen[asked] ?? NO_EVENTS;
+  const rows = events.slice(0, drawn);
   const stretch = view === 'month' ? monthName(first) : `${monthName(first)} to ${monthName(new Date(after.getTime() - 1))}`;
 
-  const answer = (ev: CalendarEvent, email: string, status: string, label: string): void => {
-    void run((c) => c.call('calendar.rsvp', { eventId: ev.id, attendeeEmail: email, status }), async () => {
+  const answer = (ev: CalendarEvent, address: string, status: EventAnswer, label: string): void => {
+    void run((c) => answerInvitation(c, ev, address, status), async () => {
       await load();
-      onNotify(`RSVP ${label.toLowerCase()} for ${ev.title}`, 'success');
+      onNotify(`Answered "${label}" to ${ev.title}`, 'success');
     });
   };
   const remove = (ev: CalendarEvent, scope?: 'date' | 'series'): void => {
     setToDelete(undefined);
-    void run((c) => c.call<{ deleted?: boolean }>('calendar.delete', { id: ev.id, ...(scope ? { scope } : {}) }), async ({ deleted }) => {
+    void run((c) => deleteEvent(c, ev, scope), async (wasThere) => {
       await load();
-      if (deleted === false) onNotify(`"${ev.title}" was already gone`, 'info');
+      if (!wasThere) onNotify(`"${ev.title}" was already gone`, 'info');
     });
   };
   const exportAll = (): void => {
-    void run((c) => c.call<{ ics: string }>('calendar.exportIcs', { fromIso: '0001-01-01T00:00:00Z', toIso: '9999-12-31T23:59:59Z' }), ({ ics }) => {
-      const url = URL.createObjectURL(new Blob([ics], { type: 'text/calendar' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'goodvibes-calendar.ics';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify('Exported all events of the calendar', 'success');
-    });
+    void run(exportIcs, (ics) => saveFile(
+      'goodvibes-calendar.ics',
+      new Blob([ics], { type: 'text/calendar' }),
+      onNotify,
+      'Exported all events of the calendar',
+    ));
   };
+
+  const changeForm = changing && (
+    <EventForm
+      key={changing.id}
+      client={client}
+      event={changing}
+      unsaved={typedChange}
+      onNotify={onNotify}
+      onSaved={() => {
+        change();
+        void load();
+      }}
+      onCancel={() => change()}
+    />
+  );
 
   return (
     <div className="gv-card">
       <div className="gv-row-between">
-        <strong aria-live="polite">{stretch}{shown?.events ? ` (${events.length} event${events.length === 1 ? '' : 's'})` : ''}</strong>
+        <strong aria-live="polite">{stretch}{reading?.isShown ? ` (${events.length} event${events.length === 1 ? '' : 's'})` : ''}</strong>
         <div className="gv-row-wrap">
           <button type="button" className="gv-btn" aria-label="Month before" onClick={() => setMonthOffset((o) => o - 1)}>←</button>
           <button type="button" className="gv-btn" onClick={() => setMonthOffset(0)}>Today</button>
           <button type="button" className="gv-btn" aria-label="Month after" onClick={() => setMonthOffset((o) => o + 1)}>→</button>
           <button type="button" className={`gv-btn ${view === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setView('month')}>Month</button>
           <button type="button" className={`gv-btn ${view === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setView('agenda')}>Agenda</button>
-          <button type="button" className="gv-btn" onClick={exportAll}>Export ICS</button>
+          <button type="button" className="gv-btn" onClick={exportAll}>Export as .ics File</button>
         </div>
       </div>
       {view === 'month' && <MonthGrid first={first} events={events} />}
-      <input
-        className="gv-input"
-        aria-label="RSVP attendee email"
-        placeholder="RSVP attendee email (uses linked account or attendee email if blank)"
-        value={rsvpEmail}
-        onChange={(e) => setRsvpEmail(e.target.value)}
-      />
-      {shown?.problem !== undefined && <div className="gv-banner-warn" role="alert">The events could not be loaded: {shown.problem}</div>}
-      {(!shown || (shown.events && events.length === 0)) && <div className="gv-muted" style={{ fontSize: 12 }}>{shown ? 'No events in this time.' : 'Loading…'}</div>}
-      {events.slice(0, drawn).map((ev) => {
-        const email = rsvpEmail.trim()
-          || accounts.find((a) => a.id === ev.accountId)?.emailOrUser.trim()
-          || accounts[0]?.emailOrUser.trim()
-          || ownerEmail.trim()
-          || ev.attendees?.[0]?.email.trim()
-          || '';
-        const answered = ev.attendees?.find((a) => a.email.toLowerCase() === email.toLowerCase())?.status;
+      {events.some(isInvitation) && (
+        <input
+          className="gv-input"
+          aria-label="Answer invitations as"
+          placeholder={`Answer invitations as ${answeringAddress(events.find(isInvitation)!, accounts, ownerEmail)}`}
+          value={typedAddress}
+          onChange={(e) => setTypedAddress(e.target.value)}
+        />
+      )}
+      <ReadingLine reading={reading} what="The events" onLoad={() => void load()} />
+      {isRead(reading) && events.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No events in this time.</div>}
+      {/* Another month is shown, or somebody else has moved or deleted it: what is typed stays */}
+      {changing && !rows.some(({ id }) => id === changing.id) && (
+        <div className="gv-card">
+          <strong>Changing {changing.title}</strong>
+          {changeForm}
+        </div>
+      )}
+      {rows.map((ev) => {
+        const address = typedAddress.trim() || answeringAddress(ev, accounts, ownerEmail);
+        const answered = answerOf(ev, address);
         return (
           <div key={ev.id} className="gv-card">
             <div className="gv-row-between">
-              <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              <div style={{ flex: '1 1 160px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 <strong style={ev.cancelled ? { textDecoration: 'line-through' } : undefined}>{ev.title}</strong>
                 {ev.cancelled && <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>Cancelled</span>}
                 <div className="gv-muted" style={{ fontSize: 12 }}>{eventWhen(ev)}</div>
                 {ev.location && <div style={{ fontSize: 12 }}>{ev.location}</div>}
-                {ev.attendees && ev.attendees.length > 0 && (
-                  <div className="gv-muted" style={{ fontSize: 11 }}>
-                    Attendees: {ev.attendees.map((a) => `${a.email} (${a.status})`).join(', ')}
-                  </div>
+                {changing?.id !== ev.id && repeatProblem(ev) && (
+                  <div style={WARNING}>{ev.keptIn ? repeatProblem(ev) : 'Its other dates are unknown.'}</div>
                 )}
+                {ev.keptIn && <div className="gv-muted" style={{ fontSize: 11 }}>Kept in {ev.keptIn}, where it can be changed.</div>}
+                {invitedLines(ev).map((line, at) => <div key={at} className="gv-muted" style={{ fontSize: 11 }}>{line}</div>)}
               </div>
               <div className="gv-row-wrap" style={{ gap: 4, alignItems: 'center' }}>
-                {ANSWERS.map(([status, label]) => (
+                {isInvitation(ev) && EVENT_ANSWERS.map(([status, label]) => (
                   <button
                     key={status}
                     type="button"
                     className={`gv-btn ${answered === status ? 'gv-btn-accent' : ''}`}
-                    aria-label={`RSVP ${label} for ${ev.title}`}
-                    disabled={!email}
-                    onClick={() => answer(ev, email, status, label)}
+                    aria-label={`${label}: ${ev.title}`}
+                    aria-pressed={answered === status}
+                    onClick={() => answer(ev, address, status, label)}
                   >
                     {label}
                   </button>
                 ))}
+                {!ev.keptIn && (
+                  <button
+                    type="button"
+                    className="gv-icon-btn"
+                    title="Change event"
+                    aria-label={`Change ${ev.title}`}
+                    aria-expanded={changing?.id === ev.id}
+                    onClick={() => change(changing?.id === ev.id ? undefined : ev)}
+                  >
+                    <Pencil size={13} />
+                  </button>
+                )}
                 <button type="button" className="gv-icon-btn" title="Delete event" aria-label={`Delete ${ev.title}`} onClick={() => setToDelete(ev)}>
                   <Trash2 size={13} />
                 </button>
@@ -207,23 +224,24 @@ export function CalendarEvents({ client, isConnected, changes, accounts, ownerEm
                 <LongText text={ev.notes.trim()} chars={NOTES_CHARS} />
               </div>
             )}
+            {changing?.id === ev.id && changeForm}
           </div>
         );
       })}
       <ListEnd shown={drawn} hasMore={drawn < events.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
       <ConfirmDialog
         open={toDelete !== undefined}
-        title={toDelete && repeats(toDelete) ? 'Delete Repeating Event?' : 'Delete Calendar Event?'}
+        title={toDelete && eventRepeats(toDelete) ? 'Delete Repeating Event?' : 'Delete Calendar Event?'}
         message={!toDelete
           ? ''
-          : repeats(toDelete)
+          : eventRepeats(toDelete)
             ? `"${toDelete.title}" repeats. Delete only ${eventWhen(toDelete)}, or the whole series with all its dates?`
             : `Delete calendar event "${toDelete.title}"?`}
-        alternative={toDelete && repeats(toDelete) ? { label: 'Delete This Date', onChoose: () => remove(toDelete, 'date') } : undefined}
-        confirmLabel={toDelete && repeats(toDelete) ? 'Delete Whole Series' : 'Delete Event'}
+        alternative={toDelete && eventRepeats(toDelete) ? { label: 'Delete This Date', onChoose: () => remove(toDelete, 'date') } : undefined}
+        confirmLabel={toDelete && eventRepeats(toDelete) ? 'Delete Whole Series' : 'Delete Event'}
         danger
         onCancel={() => setToDelete(undefined)}
-        onConfirm={() => { if (toDelete) remove(toDelete, repeats(toDelete) ? 'series' : undefined); }}
+        onConfirm={() => { if (toDelete) remove(toDelete, eventRepeats(toDelete) ? 'series' : undefined); }}
       />
     </div>
   );

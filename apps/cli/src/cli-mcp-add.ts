@@ -1,6 +1,6 @@
 /** `goodvibes mcp add` and `goodvibes mcp change`: an MCP server with its key or its variables. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { mcpServerAfterCallsLine, mcpServerSignInLine, toolCountText, type McpServerSignIn } from '@goodvibes/contracts';
+import { mcpServerAfterCallsLine, mcpServerSignInLine, toolCountText, typedSecret, type McpServerSignIn } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { accessHints, tellMcpServerStarts } from './mcp-server-lines.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
@@ -96,9 +96,9 @@ async function readSecrets(missing: readonly Secret[], input: Parameters<typeof 
   const { parsed, out, stdin, stdinText, isTty } = input;
   if (parsed.readStdin) {
     if (missing.length === 0) return { problem: '--stdin gives the value for --key or --secret NAME; name one of them without a value.' };
-    const text = (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
-    const lines = missing.length === 1 ? [text] : text.split(/\r?\n/);
-    for (const [at, secret] of missing.entries()) secret.value = lines[at]?.trim();
+    const text = typedSecret(stdinText ?? await new Response(Bun.stdin.stream()).text());
+    const values = missing.length === 1 ? [text] : text.split(/\r?\n/).map(typedSecret);
+    for (const [at, secret] of missing.entries()) secret.value = values[at];
   } else if (missing.length > 0 && isTty && parsed.output === 'text') {
     for (const secret of missing) {
       const typed = await readHiddenSecretFromTty(secret.label, out, stdin);

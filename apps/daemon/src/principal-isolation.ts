@@ -614,7 +614,10 @@ export function authorizePrincipalRpc(
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
   if (policy.access === 'admin') {
-    return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', `Paired device "${principal.deviceId}" lacks "admin" scope required for "${method}"`);
+    return denyRpcAuth(
+      'FORBIDDEN_ADMIN_REQUIRED',
+      `This device was paired without full rights: it lacks "admin" scope required for "${method}". Do it on the computer GoodVibes runs on, or pair the device again and allow admin actions.`,
+    );
   }
   const requiredScopes = policy.requiredScopes ?? [];
   if (requiredScopes.length === 0) {
@@ -650,8 +653,8 @@ export function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): ReturnType<EventSink['getShellSnapshot']> {
-  const { secretPrompts, ...rest } = snap;
-  let out: typeof snap = secretPrompts && isOwnerPrincipal(principal) ? snap : rest;
+  const { secretPrompts: _secretPrompts, failedModules, ...rest } = snap;
+  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules } : {}) };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 
@@ -849,6 +852,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'settings.updated':
     case 'settings.program_servers':
     case 'settings.program_accounts':
+    case 'settings.failed_modules':
       return null;
     case 'fleet.upserted': {
       const node = sanitizedEvent.node;

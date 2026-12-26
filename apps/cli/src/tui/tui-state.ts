@@ -114,6 +114,7 @@ import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
 import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
+import type { DecisionModelState } from './modals/settings.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -146,8 +147,6 @@ import {
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 
 export const MAX_TRANSCRIPT_LINES = 10_000;
-export const ESCAPE_DISAMBIGUATION_MS = 25;
-export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
 
 export type { WorkspaceModalKind } from '../commands.ts';
 
@@ -167,6 +166,8 @@ export type ActiveWorkspaceModal =
       readonly kind: 'compaction';
       readonly sessionId?: string | undefined;
       entries: readonly CompactionHistoryEntry[];
+      /** Why the list could not be loaded. The other screens have the same. */
+      problem?: string | undefined;
       selectedIndex: number;
     }
   | {
@@ -233,6 +234,7 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'providers';
       providers: ProviderModalEntry[];
+      problem?: string | undefined;
       query: string;
       filter: ProviderFilterTab;
       selectedIndex: number;
@@ -251,6 +253,7 @@ export type ActiveWorkspaceModal =
       readonly kind: 'drivers';
       readonly sessionId?: string | undefined;
       drivers: DriverModalEntry[];
+      problem?: string | undefined;
       selectedIndex: number;
       statusNotice?: string | undefined;
     }
@@ -272,6 +275,7 @@ export type ActiveWorkspaceModal =
       rules: PermissionRuleEntry[];
       neverRun: NeverRunEntry[];
       exposures: ExposureEntry[];
+      problems: Partial<Record<PermissionsTab, string | undefined>>;
       selectedIndex: number;
       addingNeverRun: boolean;
       neverRunDraft: string;
@@ -318,7 +322,6 @@ export type ActiveWorkspaceModal =
       statusNotice?: string | undefined;
       pendingYoloConfirm?: boolean | undefined;
       providers?: ReadonlyArray<{ readonly id: string; readonly configured: boolean }> | undefined;
-      decisionModelAvailable?: boolean | undefined;
       mcpServerCount?: number | undefined;
       modulesEnabled?: number | undefined;
       modulesTotal?: number | undefined;
@@ -327,9 +330,6 @@ export type ActiveWorkspaceModal =
       readonly kind: 'autonomy';
       selectedIndex: number;
       confirmingYolo: boolean;
-      decisionModelAvailable?: boolean | undefined;
-      fallbackActive?: boolean | undefined;
-      fallbackReason?: string | undefined;
     }
   | {
       readonly kind: 'theme';
@@ -349,6 +349,7 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'modules';
       modules: ModuleModalEntry[];
+      problem?: string | undefined;
       query: string;
       selectedIndex: number;
       statusNotice?: string | undefined;
@@ -695,7 +696,8 @@ export interface TuiSessionState {
   chatSearch: FoundInMessages | undefined;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
-  autonomyFallbackActive: boolean;
+  /** As the service last said it; empty until then. */
+  decisionModel: DecisionModelState;
   gitDirty: boolean;
   lastSlashQuery: string;
   turnStartedAt: number | null;
@@ -1020,7 +1022,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     chatSearch: undefined,
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
-    autonomyFallbackActive: false,
+    decisionModel: {},
     gitDirty: false,
     lastSlashQuery: '',
     turnStartedAt: null,
@@ -1241,7 +1243,7 @@ const messageOf = (line: string): string => (/^\s*\/steer\s/i.test(line) ? line.
 export function keepDraft(s: TuiSessionState, sessionId: string, draft: ComposerDraft, scroll = s.foldStore.loadView(sessionId).scroll): void {
   s.drafts.set(sessionId, draft);
   const text = draftText(draft);
-  const hasSecret = redactCommandLineForHistory(text, s.slashMap) !== text;
+  const hasSecret = redactCommandLineForHistory(text, s.slashMap) !== text.trim();
   try {
     s.foldStore.saveView(sessionId, {
       scroll,

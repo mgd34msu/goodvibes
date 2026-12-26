@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { costsFromRunningTotals, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { costsFromRunningTotals, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_OBSERVE_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_usage_ledger (
@@ -70,7 +70,7 @@ export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_observe_v1_baseline',
     checksumSource: MOD_OBSERVE_V1_DDL,
     up(db: Database): void {
-      db.exec(MOD_OBSERVE_V1_DDL);
+      runStatements(db, MOD_OBSERVE_V1_DDL);
     },
   },
   {

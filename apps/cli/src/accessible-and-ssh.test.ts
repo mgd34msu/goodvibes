@@ -424,8 +424,8 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
 
       await client.start();
       try {
-        const readRes = (await client.invokeTool('read', { path: 'hello.txt' })) as { content: string };
-        expect(readRes.content).toBe('remote-ok\n');
+        const readRes = (await client.invokeTool('read', { path: 'hello.txt' })) as { lines: string[] };
+        expect(readRes.lines).toEqual(['remote-ok', '']);
 
         // Local policy refusal MUST block before sending any frame to the remote shim
         allowNext = false;

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   DriverIdSchema,
   MAX_RPC_BODY_BYTES,
+  MAX_RPC_CALL_BYTES,
   permissionModeToAutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -23,6 +24,7 @@ import type {
   JobLeaseRecord,
   MemoryReplicationBridge,
   ReplicableMemoryStorePort,
+  SessionReplicaSnapshot,
   SessionReplicationManager,
 } from '@goodvibes/mod-cluster';
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
@@ -42,6 +44,7 @@ import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, textsWithin } from './cluster-started-from.ts';
 import { postToWorker } from './cluster-worker-http.ts';
+import { machineName } from './mesh-asker.ts';
 import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
   DaemonContext,
@@ -126,14 +129,17 @@ interface PendingJobClaimChunkTransfer {
   readonly senderId: string;
   readonly totalChunks: number;
   readonly sha256: string;
-  readonly createdAt: number;
+  /** When the last piece of it arrived. */
+  heardAt: number;
   readonly chunks: Map<number, Buffer>;
   bytesReceived: number;
 }
 
 const MAX_CLAIM_CHUNK_BYTES = 12 * 1024;
+/** Of one that comes as a whole, as from a machine with 4.4.0. */
 const MAX_CLAIM_REASSEMBLED_BYTES = 4 * 1024 * 1024;
-const CLAIM_CHUNK_TTL_MS = 30_000;
+/** Longer than a link may be silent before it is closed, and with it what was on its way. */
+const CLAIM_CHUNK_TTL_MS = 60_000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
@@ -314,7 +320,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const now = getDaemon().clockNow();
     for (const [k, tx] of pendingClaimChunks.entries()) {
-      if (now - tx.createdAt > CLAIM_CHUNK_TTL_MS) pendingClaimChunks.delete(k);
+      if (now - tx.heardAt > CLAIM_CHUNK_TTL_MS) pendingClaimChunks.delete(k);
     }
     const decoded = Buffer.from(dataBase64, 'base64');
     if (decoded.byteLength === 0 || decoded.byteLength > MAX_CLAIM_CHUNK_BYTES) return null;
@@ -327,7 +333,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         senderId,
         totalChunks,
         sha256,
-        createdAt: now,
+        heardAt: now,
         chunks: new Map<number, Buffer>(),
         bytesReceived: 0,
       };
@@ -336,6 +342,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       pendingClaimChunks.delete(key);
       return null;
     }
+    tx.heardAt = now;
     if (!tx.chunks.has(index)) {
       if (tx.bytesReceived + decoded.byteLength > MAX_CLAIM_REASSEMBLED_BYTES) {
         pendingClaimChunks.delete(key);
@@ -374,6 +381,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return;
     const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, { nowFn: daemon.clockNow });
+    leases.labelOf = (nodeId) => machineName(svc, nodeId);
     const link = { svc, leases };
     jobs ??= {
       here: new JobsHere(daemon, clusterRt, link),
@@ -413,6 +421,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }));
     detachFns.push(leases.attachToGroup(svc.group));
     detachFns.push(leases.onControl((frame) => here.control(frame)));
+    const takeClaim = (senderId: string, claim: unknown): void => {
+      if (isValidJobClaimFrame(claim) && claim.ownerNodeId === senderId) void here.begin(claim);
+    };
     const toldAt = new Map<string, number>();
     detachFns.push(svc.group.onPeerDisconnected((peerId) => {
       toldAt.delete(peerId);
@@ -432,20 +443,29 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         } catch {
           // ignore if sender is not registered as a worker node
         }
-        if (Date.now() - (toldAt.get(env.senderId) ?? 0) > TELL_AGAIN_MS) {
+        // What it missed goes there when it has said in which way it takes it, which is the first it does.
+        if (leases.takesParts(env.senderId) !== undefined && Date.now() - (toldAt.get(env.senderId) ?? 0) > TELL_AGAIN_MS) {
           toldAt.set(env.senderId, Date.now());
           here.reached(env.senderId);
           elsewhere.reached(env.senderId);
         }
       }
-      const claim = env.kind === 'job.claim' ? env.payload
-        : env.kind === 'mesh.frame.chunk' ? ingestJobClaimChunk(env.senderId, env.payload) : undefined;
-      if (isValidJobClaimFrame(claim) && claim.ownerNodeId === env.senderId) void here.begin(claim);
+      takeClaim(env.senderId, env.kind === 'job.claim' ? env.payload
+        : env.kind === 'mesh.frame.chunk' ? ingestJobClaimChunk(env.senderId, env.payload) : undefined);
     }));
-    detachFns.push(sessionReplication.attachToGroup(svc.group, (snap) => {
+    const takeReadTexts = (snap: SessionReplicaSnapshot): void => {
       here.takeReadTexts(snap.ownerNodeId, snap.sessionId, snap.taintLedger);
       sessionReplication?.forget(snap.sessionId);
-    }));
+    };
+    detachFns.push(sessionReplication.attachToGroup(svc.group, takeReadTexts));
+    leases.onLongFrame = (senderId, frame) => {
+      if (frame.kind !== 'session.delta') {
+        takeClaim(senderId, frame);
+        return;
+      }
+      const { accepted, snapshot } = sessionReplication?.ingestSessionDelta(senderId, frame) ?? {};
+      if (accepted && snapshot) takeReadTexts(snapshot);
+    };
 
     elsewhere.restore();
     rebindMemoryBridge();
@@ -587,16 +607,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const namedId = targetNodeId || placement?.nodeId?.trim();
     if (namedId && !awakeNode(svc, namedId)) {
       if (fallbackLocal) return null;
-      throw new Error(`Target cluster worker node "${namedId}" is offline, draining, or not awake`);
+      throw new Error(`${machineName(svc, namedId)} is turned off or asleep, or takes no more work.`);
     }
     if (namedId && !canReach(namedId)) {
       if (fallbackLocal) return null;
-      throw new Error(`Cannot delegate to cluster worker "${namedId}": worker is not connected on the cluster mesh`);
+      throw new Error(`${machineName(svc, namedId)} is not connected.`);
     }
     const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement?.requiredCapabilities);
     if (nodeIds.length === 0) {
       if (fallbackLocal) return null;
-      throw new Error('No online awake cluster worker satisfies requiredCapabilities for delegate.spawn');
+      throw new Error('None of the other machines that can be reached has what this agent needs.');
     }
 
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
@@ -607,7 +627,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
   /** Sends the texts an agent or a step goes on from after it, so that it begins without waiting for them. `id` names it there. */
   const sendReadTexts = (lease: JobLeaseRecord, id: string, mode: PermissionMode, taintLedger: ReturnType<typeof stepReadTexts>): void => {
-    if (!sessionReplication || !clusterService || (taintLedger.sources.length === 0 && !taintLedger.incomplete)) return;
+    if (!sessionReplication || !clusterService || !jobLeaseManager || (taintLedger.sources.length === 0 && !taintLedger.incomplete)) return;
     const daemon = getDaemon();
     sessionReplication.upsertOwnedSession({
       sessionId: id,
@@ -619,7 +639,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       lastEventSeq: daemon.sink.getCurrentSeq(),
     });
     try {
-      sessionReplication.publishDelta(clusterService.group, id, lease.workerNodeId);
+      const isAnyLength = jobLeaseManager.takesParts(lease.workerNodeId) === true;
+      jobLeaseManager.sendAbout(clusterService.group, lease, sessionReplication.exportDeltaFrame(id, isAnyLength), lease.workerNodeId);
     } catch {
       // It has begun there already.
     }
@@ -758,7 +779,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       issuedAt: daemon.clockNow(),
     };
     try {
-      clusterRt.sendMeshExecutionFrame(clusterService.group, claimFrame, nodeId);
+      jobLeaseManager.sendClaim(clusterService.group, claimFrame);
     } catch (err) {
       jobsElsewhere.couldNotBegin(agent, err instanceof Error ? err.message : String(err));
       throw err;
@@ -847,7 +868,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const { svc, leases, elsewhere, lease, token } = input;
     const node = svc.coordinator.listNodes().find((n) => n.id === lease.workerNodeId);
     if (!node || !isClusterNodeAwake(node)) {
-      throw input.unreached(`Claimed cluster worker node "${lease.workerNodeId}" is offline or unavailable`);
+      throw input.unreached(`${elsewhere.labelOf(lease.workerNodeId)} is turned off or asleep.`);
     }
     const signal = input.signal ?? AbortSignal.timeout(20_000);
     const renewal = setInterval(() => {
@@ -916,7 +937,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       };
       const clusterRt = daemon.live.optInRuntimes.cluster;
       if (!clusterService || !jobLeaseManager || !jobsElsewhere || !clusterRt) {
-        throw unreached('mod-cluster is unavailable');
+        throw unreached('The link between the machines is turned off.');
       }
       const svc = clusterService;
       const leases = jobLeaseManager;
@@ -924,7 +945,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const token = workerTokenOf(clusterRt, nodeId);
       // Without the id its project has there it could not be reached when it was chosen.
       if (!projectId || (!token && !svc.isPeerReachableOnMesh(nodeId))) {
-        throw unreached(`${elsewhere.labelOf(nodeId)} is not connected`);
+        throw unreached(`${elsewhere.labelOf(nodeId)} is not connected.`);
       }
       const params = {
         runId,
@@ -959,29 +980,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       });
       const from = stepStartedFrom(daemon, context);
       if (token) {
-        const room = MAX_RPC_BODY_BYTES - ROOM_BESIDE_TEXTS - Buffer.byteLength(JSON.stringify([params, from]), 'utf8');
+        const beside = ROOM_BESIDE_TEXTS + Buffer.byteLength(JSON.stringify([params, from]), 'utf8');
+        // What does not fit into one request goes in parts anyway.
+        const room = (beside > MAX_RPC_BODY_BYTES ? MAX_RPC_CALL_BYTES : MAX_RPC_BODY_BYTES) - beside;
         const startedFrom = { ...from, texts: textsWithin(stepReadTexts(daemon, context), room) };
         return runStepOverHttp({ svc, leases, elsewhere, lease, token, params: { ...params, startedFrom }, signal, context, unreached });
       }
 
       const outcome = elsewhere.awaitStep(lease, signal, context, mayStopSteps);
       try {
-        clusterRt.sendMeshExecutionFrame(
-          svc.group,
-          {
-            kind: 'job.claim',
-            jobId: lease.jobId,
-            sessionId: lease.sessionId,
-            ownerNodeId: lease.ownerNodeId,
-            workerNodeId: nodeId,
-            fencingEpoch: lease.fencingEpoch,
-            leaseTtlMs: lease.leaseTtlMs,
-            method: 'workflows.executeStep',
-            params: { ...params, startedFrom: from },
-            issuedAt: daemon.clockNow(),
-          },
-          nodeId,
-        );
+        leases.sendClaim(svc.group, {
+          kind: 'job.claim',
+          jobId: lease.jobId,
+          sessionId: lease.sessionId,
+          ownerNodeId: lease.ownerNodeId,
+          workerNodeId: nodeId,
+          fencingEpoch: lease.fencingEpoch,
+          leaseTtlMs: lease.leaseTtlMs,
+          method: 'workflows.executeStep',
+          params: { ...params, startedFrom: from },
+          issuedAt: daemon.clockNow(),
+        });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         endLease(leases, lease, { ok: false, error: message });

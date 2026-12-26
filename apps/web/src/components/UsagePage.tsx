@@ -1,6 +1,7 @@
 /** What every program used over time, on all machines this browser is connected to. */
 import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { CircleDollarSign, Eye, EyeOff, RefreshCw, SlidersHorizontal, TriangleAlert } from 'lucide-react';
+import { deviceTimeZone } from '@goodvibes/client-runtime';
 import {
   countUsageModel, isSameUsageRequest, joinUsage, UsageHistories, usageAmount, usageCostRemark, usageCount, usageGaps, usageKinds,
   usageMachineLine, usageMeasureName, usageModelName, usageProgramWords, usageShare, usageSlotName, usageSourceWords, usageSpeeds, usageText, usageTotals,
@@ -8,7 +9,6 @@ import {
   type JoinedUsage, type UsageMachine, type UsageMachineState, type UsageMeasure, type UsageView,
 } from '@goodvibes/client-runtime/usage-history';
 import { usagePeriod, USAGE_PERIODS, USAGE_PERIOD_NAMES, type UsageFigures, type UsagePeriod } from '@goodvibes/contracts/usage';
-import { deviceTimeZone } from '../lib/calendar-dates.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { programColour, ProgramSwatch, UsageChart } from './UsageChart.tsx';
 import { Breakdown, Facts, UsageModelDialog, UsagePriceDialog } from './UsageDialogs.tsx';

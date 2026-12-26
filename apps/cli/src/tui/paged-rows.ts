@@ -1,4 +1,5 @@
 /** A list that the service hands out page by page, with a search that looks through all of it. */
+import { whyNotLoaded } from '@goodvibes/client-runtime';
 
 /** Rows that are read at a time, so a list of thousands opens as fast as a short one. */
 const PAGE_ROWS = 100;
@@ -130,7 +131,7 @@ export class PagedRows<T extends { readonly id: string }, A = undefined> impleme
         this.show(items, total, about, at, at + ahead);
         this.shownQuery = query;
       } catch (err) {
-        this.problem = err instanceof Error ? err.message : String(err);
+        this.problem = whyNotLoaded(err);
       }
       if (!this.onChange()) return;
     } while (this.isAskedAgain);
@@ -166,7 +167,7 @@ export class PagedRows<T extends { readonly id: string }, A = undefined> impleme
       }
       isWatched = this.onChange();
     } catch (err) {
-      this.problem = err instanceof Error ? err.message : String(err);
+      this.problem = whyNotLoaded(err);
       this.onChange();
     } finally {
       this.isReadingMore = false;

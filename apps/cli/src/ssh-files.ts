@@ -75,16 +75,26 @@ def behind_links(path):
       at = "/"
   return {"real": at, "isDead": False} if has_links else None
 
+def look_behind(path):
+  # Where the path leads, and in "folders" what it and each folder above it stand for: a rule can be for one of them.
+  if not isinstance(path, str) or "\x00" in path:
+    return None
+  behind = behind_links(path)
+  if behind and is_prot_gv(behind["real"]):
+    raise PermissionError("Refused symlink escape into .goodvibes/")
+  names = [name for name in path.split("/") if name not in ("", ".")]
+  if behind and not path.startswith("/") and ".." not in names:
+    leads = [(folder, behind_links(folder)) for folder in ("/".join(names[:n + 1]) for n in range(len(names)))]
+    behind["folders"] = {folder: there["real"] for folder, there in leads if there}
+  return behind
+
 def place_of(params):
   # The file or folder of a tool. For a path with a link in it the computer of the session decides whether the tool goes
   # there, and then asks with the real path and the one it was called with.
   path = params["path"]
   called_as = params.get("calledAs")
-  name = called_as or path
-  if params.get("asksBehindLinks") and isinstance(name, str) and "\x00" not in name:
-    behind = behind_links(name)
-    if behind and is_prot_gv(behind["real"]):
-      raise PermissionError("Refused symlink escape into .goodvibes/")
+  if params.get("asksBehindLinks"):
+    behind = look_behind(called_as or path)
     if (behind and behind["real"]) != (os.path.normpath(os.path.join(ROOT, path)) if called_as else None):
       raise Behind(behind)
   full = check_gv_path(path)
@@ -336,12 +346,37 @@ interface FileParams extends Record<string, unknown> {
   readonly path: string;
 }
 
+/** Where a path leads that goes through a link on the other computer. */
+export interface PlaceThere {
+  /** In the words of the user: from the workspace on where it is in there. */
+  readonly place: string;
+  /** The same for the path itself and for each folder above it that stands for another one. */
+  readonly placesThere: ReadonlyMap<string, string>;
+  /** Why the tools don't go there. */
+  readonly why: string | undefined;
+}
+
+/** What the program there says of a path it hasn't done anything with. */
+interface LookedBehind {
+  readonly behind: BehindLinks & { readonly folders?: Readonly<Record<string, string>> | undefined } | null;
+  readonly root: string;
+}
+
+/** `undefined`: the path leads to its own place, or to none at all. */
+export function placeThere(path: string, answer: unknown): PlaceThere | undefined {
+  const { behind, root } = answer as LookedBehind;
+  if (!behind || behind.isDead) return undefined;
+  const place = shownPlace(behind.real, root);
+  const folders = Object.entries(behind.folders ?? {}).map(([folder, real]) => [folder, shownPlace(real, root)] as const);
+  return { place, placesThere: new Map([...folders, [path.trim(), place]]), why: whyNotBehindLinks(path, behind, [root]) };
+}
+
 /** What the service has judged about a call whose path goes through a link on the other computer. */
 export interface JudgedCall {
   /** Where the path led the last time, when the call was judged for that place too. */
   readonly place: string | undefined;
   /** The path leads to this place now, or to none but its own. Has the call judged for it, and throws when it may not go on. */
-  readonly found: (place: string | undefined) => Promise<void>;
+  readonly found: (place: PlaceThere | undefined) => Promise<void>;
 }
 
 /**
@@ -355,12 +390,13 @@ export async function throughLinks<Params extends FileParams>(ask: (params: File
   for (let tries = 0; tries < MOST_TRIES; tries += 1) {
     const wanted = place === undefined ? params : { ...params, path: realPathOf(path, place), calledAs: path };
     const answer = await ask({ ...wanted, asksBehindLinks: true });
-    const { behind, root } = answer as { readonly behind?: BehindLinks | null | undefined; readonly root: string };
-    if (behind === undefined) return { answer, params: wanted };
-    const why = behind && whyNotBehindLinks(path, behind, [root]);
-    if (why) throw new Error(why);
-    place = behind ? shownPlace(behind.real, root) : undefined;
-    await judged.found(place);
+    const { behind, root } = answer as Partial<LookedBehind>;
+    if (behind === undefined || root === undefined) return { answer, params: wanted };
+    if (behind?.isDead) throw new Error(whyNotBehindLinks(path, behind, [root]));
+    const there = placeThere(path, answer);
+    if (there?.why !== undefined) throw new Error(there.why);
+    await judged.found(there);
+    place = there?.place;
   }
   throw new Error(`"${path}" leads somewhere else each time it is looked at.`);
 }

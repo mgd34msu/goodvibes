@@ -124,6 +124,7 @@ export {
 
 export {
   HOST_ROUTE_TIERS,
+  type HostField,
   type HostModalEntry,
   type HostFormModalState,
   filterHostModalEntries,

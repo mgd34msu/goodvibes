@@ -11,8 +11,8 @@ import {
   waitingWork,
   type GoodVibesClient,
   type MailOnServer,
-  type RouteKind,
 } from '@goodvibes/client-runtime';
+import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
@@ -42,7 +42,6 @@ import type {
   CliHostsListResult,
   CliHostSummary,
   CliHostSwitchResult,
-  SavedHostProfile,
 } from '../cli-hosts.ts';
 import { redactCommandLineForHistory } from '../commands.ts';
 import type {
@@ -88,6 +87,7 @@ import type {
   CompactionHistoryEntry,
   DriverModalEntry,
   ExposureEntry,
+  HostField,
   HostModalEntry,
   McpWorkspaceServerEntry,
   ModelCatalogEntry,
@@ -395,14 +395,12 @@ export type ActiveWorkspaceModal =
       confirmRemoveId?: string | undefined;
       statusNotice?: string | undefined;
       powerSummary?: string | undefined;
-      formField: 0 | 1 | 2 | 3 | 4;
-      form: {
-        label: string;
-        url: string;
-        relayUrl: string;
-        routeTier: RouteKind;
-        isDefault: boolean;
-      };
+      formField: HostField;
+      form: TypedHost;
+      /** The user wanted to go on with the host in the form, and does as soon as this computer is paired with it. */
+      isWanted?: boolean | undefined;
+      /** Runs while the form is being saved, which leaving it ends. */
+      saving?: AbortController | undefined;
     }
   | (MailScreen & {
       readonly kind: 'mail';
@@ -483,6 +481,22 @@ export interface FullScreenTuiController {
   readonly exit: () => void;
 }
 
+/** What a window can do that has just opened, before somebody uses it. */
+export interface OpenedWindow {
+  /** Something was typed, sent, opened or chosen in it, or it is closed. */
+  readonly isUsed: () => boolean;
+  readonly say: (text: string) => void;
+  /** Sends the message from the command line that is still in the input as it was. */
+  readonly sendPrompt: () => void;
+  /** Shows another host, with this chat there. */
+  readonly enter: (
+    host: CliHostSwitchResult,
+    chat: { readonly id: string; readonly modeOverride: PermissionMode | undefined; readonly autonomyLevel: AutonomyLevel | undefined },
+  ) => void;
+  /** Where a person chooses another host in it. */
+  readonly howToChoose: string;
+}
+
 export interface PluginSlashCommandEntry {
   readonly name: string;
   readonly summary: string;
@@ -549,6 +563,8 @@ export interface FullScreenTuiDeps {
   /** Replaces the desktop as what opens a file; false when nothing could. */
   readonly openFile?: ((path: string) => boolean) | undefined;
   readonly initialPrompt?: string | undefined;
+  /** Told what the window can do as long as nobody uses it. `initialPrompt` waits in the input then until it is sent from there. */
+  readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
   /** What was typed while the program started. */
   readonly typedAhead?: string | undefined;
   /** Said once in the open chat; it isn't kept with the session. */
@@ -559,8 +575,6 @@ export interface FullScreenTuiDeps {
   readonly getActiveHostSummary?: (() => CliHostSummary | undefined) | undefined;
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
-  readonly saveHostProfile?: ((profile: SavedHostProfile) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
-  readonly removeHostProfile?: ((id: string) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
   /** Every machine whose usage can be shown; without it only the one the terminal works on. */
   readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
@@ -712,6 +726,8 @@ export interface TuiSessionState {
   gitDirty: boolean;
   lastSlashQuery: string;
   turnStartedAt: number | null;
+  /** Something was typed, sent, opened or chosen since the window opened. */
+  isUsed: boolean;
   closed: boolean;
   spinnerInterval: ReturnType<typeof setInterval> | null;
   subscriptionPollTimer: ReturnType<typeof setInterval> | null;
@@ -1042,6 +1058,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     gitDirty: false,
     lastSlashQuery: '',
     turnStartedAt: null,
+    isUsed: false,
     closed: false,
     spinnerInterval: null,
     subscriptionPollTimer: null,

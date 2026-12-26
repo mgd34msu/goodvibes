@@ -20,7 +20,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
-import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, validateAllowPathPrefix } from './remembered-rules.ts';
+import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, placeOfPath, validateAllowPathPrefix } from './remembered-rules.ts';
 
 export interface KeptAnswer {
   /** What it covers, in the words of the card. */
@@ -128,7 +128,10 @@ function filesOf(req: PolicyRequest): { readonly given: ReadonlySet<string>; rea
   const folder = extracted.workingDirs[0]
     ? normalizeCandidatePath(extracted.workingDirs[0], req.workspaceRoot, home) ?? req.workspaceRoot
     : req.workspaceRoot;
-  const full = new Set([...given].map((path) => normalizeCandidatePath(path, folder, home) ?? path));
+  const full = new Set([...given].map((path) => {
+    const place = placeOfPath(req, path);
+    return normalizeCandidatePath(place, folder, home) ?? place;
+  }));
   return { given, full: [...full].sort() };
 }
 

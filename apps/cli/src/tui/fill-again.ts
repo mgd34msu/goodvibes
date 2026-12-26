@@ -7,7 +7,7 @@ const STAYS: Partial<Record<ActiveWorkspaceModal['kind'], readonly string[]>> = 
   autonomy: [],
   compaction: [],
   drivers: [],
-  hosts: ['query', 'selectedIndex', 'mode', 'form', 'formField'],
+  hosts: ['query', 'selectedIndex', 'mode', 'form', 'formField', 'isWanted'],
   model: ['query', 'selectedProvider', 'categoryFilter', 'availableOnly', 'groupBy'],
   modules: ['query'],
   panels: [],
@@ -23,6 +23,7 @@ export function mustFillAgain(screen: ActiveWorkspaceModal, isUnfilled: boolean)
   if (!(screen.kind in STAYS)) return false;
   if (screen.kind === 'providers' && (screen.mode === 'oauth-pending' || screen.mode === 'sign-in')) return false;
   if (screen.kind === 'setup' && Object.values(screen.fieldsByTopic).some((fields) => fields.some(({ dirty }) => dirty))) return false;
+  if (screen.kind === 'hosts' && screen.saving) return false;
   // The hosts show the connection itself
   return isUnfilled || screen.kind === 'hosts' || Object.values(screen).some((text) => typeof text === 'string' && loadsByItself(text));
 }

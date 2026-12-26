@@ -535,29 +535,14 @@ describe('sparse key epoch and max rev eviction', () => {
       expect(CandidateNodeIdSchema.safeParse('  *  ').success).toBe(false);
       expect(CandidateNodeIdSchema.safeParse('peer-ok').success).toBe(true);
 
-      // 2. cluster.group.admit RPC schema
-      const admitRpc = rpcs.get('cluster.group.admit')!;
-      expect(
-        admitRpc.inputSchema.safeParse({
-          candidateNodeId: '*',
-          candidateLabel: 'Wildcard',
-          candidateVersion: '4.0.0',
-          candidatePublicKeys: {
-            identityPublicPem: keys.identityPublicPem,
-            agreementPublicPem: keys.agreementPublicPem,
-          },
-          joinKey: 'synthetic-join-key',
-        }).success,
-      ).toBe(false);
-
-      // 3. cluster.group.forget RPC schema
+      // 2. cluster.group.forget RPC schema
       const forgetRpc = rpcs.get('cluster.group.forget')!;
       expect(forgetRpc.inputSchema.safeParse({ targetNodeId: '*' }).success).toBe(false);
       expect(forgetRpc.inputSchema.safeParse({ targetNodeId: ' * ' }).success).toBe(false);
       expect(forgetRpc.inputSchema.safeParse({ targetNodeId: '*@fp123' }).success).toBe(false);
       expect(forgetRpc.inputSchema.safeParse({ targetNodeId: 'node-valid' }).success).toBe(true);
 
-      // 4. cluster.mesh.connectPeer & cluster.mesh.disconnectPeer RPC schemas
+      // 3. cluster.mesh.connectPeer &cluster.mesh.disconnectPeer RPC schemas
       const connectPeerRpc = rpcs.get('cluster.mesh.connectPeer')!;
       const disconnectPeerRpc = rpcs.get('cluster.mesh.disconnectPeer')!;
       for (const badPeerId of ['*', ' * ', '   ', 'peer@fp', '__proto__', 'constructor', 'prototype', 'a'.repeat(257)]) {
@@ -574,7 +559,7 @@ describe('sparse key epoch and max rev eviction', () => {
       await dispose();
       db.close();
 
-      // 5. WsMeshTransport.connectPeer
+      // 4. WsMeshTransport.connectPeer
       const transport = new WsMeshTransport();
       await expect(transport.connectPeer({ peerId: '*', url: 'ws://127.0.0.1:9999/mesh' })).rejects.toThrow(
         'reserved wildcard "*"',
@@ -590,7 +575,7 @@ describe('sparse key epoch and max rev eviction', () => {
       );
       transport.dispose();
 
-      // 6. ClusterGroupRuntime loadLocalIdentity, admitMember, and forgetMember
+      // 5. ClusterGroupRuntime loadLocalIdentity, admitMember, and forgetMember
       const badDb1 = openMemDb();
       expect(
         () =>

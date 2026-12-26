@@ -224,8 +224,16 @@ export async function executeToolCallRound(
     }
   };
 
+  // Another computer or a model may have to be asked for one, so all are prepared at the same time.
+  const preparations = toolCalls.map(async (call) => {
+    const tool = call.malformedArgs ? undefined : tools.get(call.name, sessionId);
+    if (!tool || tool.exposure === 'codemode') return { args: call.args, repairs: [], warnings: [], unknownParamHints: [] };
+    return tools.prepareArguments(call.name, call.args, { judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort, signal });
+  });
+  for (const preparation of preparations) preparation.catch(() => { /* said at its call */ });
+
   try {
-    for (const call of toolCalls) {
+    for (const [index, call] of toolCalls.entries()) {
       if (signal.aborted) break;
       if (call.malformedArgs) {
         const errMsg = `Invalid JSON arguments for ${call.name}: tool arguments could not be parsed as a JSON object`;
@@ -257,14 +265,9 @@ export async function executeToolCallRound(
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
       }
-      const resolvedJudgment = typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort;
       let repaired: Awaited<ReturnType<ToolRegistry['prepareArguments']>> | undefined;
       try {
-        const prepRace = await raceWithAbort(
-          Promise.resolve().then(() =>
-            tools.prepareArguments(call.name, call.args, { judgmentPort: resolvedJudgment }),
-          ),
-        );
+        const prepRace = await raceWithAbort(preparations[index]!);
         if (prepRace.aborted || signal.aborted) break;
         repaired = prepRace.value;
       } catch (prepErr) {
@@ -387,7 +390,7 @@ export async function executeToolCallRound(
                 readonly additionalContext?: string | undefined;
                 readonly isolateNetwork?: boolean | undefined;
               }
-              const judge = async (input: unknown, { label, command, targetPaths }: ReturnType<CoreToolDefinition['describeActivity']>): Promise<ApprovalOutcome> => {
+              const judge = async (input: unknown, { label, command, targetPaths, placesThere }: ReturnType<CoreToolDefinition['describeActivity']>): Promise<ApprovalOutcome> => {
                 const approvalReq = {
                   callId: item.callId,
                   toolName: tool.name,
@@ -395,6 +398,7 @@ export async function executeToolCallRound(
                   summary: label,
                   command,
                   targetPaths,
+                  placesThere,
                   rawInput: (input && typeof input === 'object' && !Array.isArray(input))
                     ? (input as Record<string, unknown>)
                     : undefined,

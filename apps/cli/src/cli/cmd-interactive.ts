@@ -22,6 +22,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
+  formatRouteTierBadge,
   type createSwitchableGoodVibesClient,
 } from '../cli-hosts.ts';
 import {
@@ -30,6 +31,7 @@ import {
   executeWriteQuit,
   type SlashCommandContext,
 } from '../commands.ts';
+import type { OpenHost } from '../host-connection.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import { loadCliHistory } from '../prompt-history.ts';
@@ -45,12 +47,14 @@ import {
   inStartFolder,
   isOnThisComputer,
   placeOfSession,
+  placeOnHost,
   projectToStartIn,
   type StartedIn,
 } from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
+import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
@@ -62,6 +66,8 @@ import {
   type InteractiveMutableState,
 } from './cmd-interactive-repl.ts';
 import { tryInvokePluginSlashCommand, type CliRunOptions } from './cmd-mcp.ts';
+import { opensFullScreen } from './cmd-run.ts';
+import { leaveHost, type WindowBeforeHost } from './default-host.ts';
 
 export interface RunInteractiveCliSessionInput {
   readonly options: CliRunOptions;
@@ -74,12 +80,18 @@ export interface RunInteractiveCliSessionInput {
   readonly activeClient: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
   readonly lifecycle: DaemonSessionLifecycleState;
+  /** The saved host that `snapshot`, `project` and `session` are of; without it they are of this computer. */
+  readonly startOn?: OpenHost | undefined;
   readonly project: StartedIn;
   readonly session: SessionRecord;
+  /** The chat was made for this start. */
+  readonly isNewChat: boolean;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
   readonly startNote?: string | undefined;
   readonly typedAhead?: TypedAhead | undefined;
+  /** Moves the window to the default host when that answers in time. */
+  readonly followDefaultHost?: ((window: WindowBeforeHost) => Promise<void>) | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -132,9 +144,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const folderOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSession(activeClient, sessionId, cwd));
   const folderHereOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSessionHere(activeClient, sessionId, cwd));
 
-  if (parsed.resumeSessionId || parsed.continueLast) {
-    await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
-  }
   const hostController = new CliMultiHostController({
     client: switchableClient.getCurrent(),
     initialWsUrl: wsUrl,
@@ -145,8 +154,29 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchableClient.swap(nextClient);
     },
   });
+  if (input.startOn) hostController.moveTo(input.startOn).previous.dispose();
+  if (parsed.resumeSessionId || parsed.continueLast) {
+    await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
+  }
   const usageMachines = new TerminalUsageMachines(hostController);
   lifecycle.isStillOnBootstrapHost = () => hostController.isOnInitialHost();
+  /** The window has moved to the default host, and what was made and set here for it goes. */
+  let leaving: { readonly client: GoodVibesClient; readonly isOver: Promise<void> } | undefined;
+  const followDefaultHost = input.followDefaultHost && ((window: OpenedWindow): void => {
+    void input.followDefaultHost!({
+      isUsed: () => window.isUsed() || !hostController.isOnInitialHost(),
+      say: window.say,
+      sendPrompt: window.sendPrompt,
+      howToChoose: window.howToChoose,
+      goOnThere: ({ opened, project: startedIn, session: chat, activeModeOverride, activeAutonomyLevel }) => {
+        const { previous, ...host } = hostController.moveTo(opened);
+        state.startedIn = startedIn;
+        window.enter(host, { id: chat.id, modeOverride: activeModeOverride, autonomyLevel: activeAutonomyLevel });
+        window.sendPrompt();
+        leaving = { client: previous, isOver: leaveHost({ lifecycle, client: previous, session, isNewChat: input.isNewChat }) };
+      },
+    });
+  });
   const switchInteractiveHost = async (
     target: string,
     onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
@@ -156,11 +186,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     }
     const switched = await hostController.switchHost(target);
     let switchedSessionId: string | undefined;
-    const peerSessions = switched.snapshot?.sessions ?? activeClient.getState().sessions;
+    const { sessions: peerSessions, projects } = switched.snapshot ?? activeClient.getState();
     const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
     let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
     if (!stillExists) {
-      const peerProj = await projectToStartIn(activeClient, cwd).catch(() => null);
+      const { folder } = await placeOnHost(activeClient, { sessions: peerSessions, projects }, cwd);
+      const peerProj = await projectToStartIn(activeClient, folder).catch(() => null);
       if (peerProj?.id) {
         state.startedIn = peerProj;
       }
@@ -253,7 +284,20 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     );
     try {
       await sshClient.start();
-      installSshToolOverrides(embeddedDaemon.tools, sshClient);
+      const { tools, policy, dataDir } = embeddedDaemon;
+      // At the lowest level no model is asked, and what isn't simply allowed there is what a user or a model may be asked about.
+      installSshToolOverrides(tools, sshClient, async (toolName, path) => (await policy.evaluate({
+        sessionId: state.activeSessionId,
+        workspaceRoot: cwd,
+        toolName,
+        riskClass: 'read',
+        summary: `Reading ${path}`,
+        targetPaths: [path],
+        rawInput: { path },
+        turnInputParty: { party: 'owner' },
+        goodvibesHomes: [dataDir],
+        mode: 'ask',
+      })).action === 'ask');
     } catch (err) {
       await sshClient.close().catch(() => {});
       sshClient = undefined;
@@ -525,16 +569,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     });
   };
 
-  const isDumbTerm = process.env['TERM'] === 'dumb';
-  const isInteractiveTty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  if (isInteractiveTty) getReadyForClosedTerminal();
+  if (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) getReadyForClosedTerminal();
 
-  const useFullScreenCompositor = isInteractiveTty
-    && !parsed.noAltScreen
-    && !isDumbTerm
-    && !options.stdout;
-
-  if (useFullScreenCompositor) {
+  if (opensFullScreen({ options, parsed })) {
     const initialPluginRes = parsed.sshTarget
       ? null
       : await activeClient
@@ -665,6 +702,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         : {}),
       startNote: input.startNote,
       typedAhead: input.typedAhead?.handOver(),
+      onOpen: followDefaultHost,
       onSessionChanged: (id) => {
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
@@ -685,8 +723,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           state.activeSessionId = nextSid;
         }
       }),
-      saveHostProfile: (profile) => hostController.saveHostProfile(profile),
-      removeHostProfile: (id) => hostController.removeHostProfile(id),
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
     if (noteAfterExit) out(noteAfterExit);
@@ -703,7 +739,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       session,
       prevSession,
       liveToolCount,
-      isDumbTerm,
+      isDumbTerm: process.env['TERM'] === 'dumb',
       state,
       hostController,
       switchInteractiveHost,
@@ -715,10 +751,15 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       persistedHistory,
       out,
       errOut,
-      startNote: input.startNote,
+      startNote: [
+        ...(input.startOn ? [`On ${sanitizeDisplayText(input.startOn.host.label)} (${formatRouteTierBadge(input.startOn.host.routeTier)})`] : []),
+        ...(input.startNote ? [input.startNote] : []),
+      ].join('\n'),
       typedAhead: input.typedAhead?.handOver(),
+      onOpen: followDefaultHost,
     });
   } finally {
+    if (leaving) await answerSoon(leaving.client, leaving.isOver);
     usageMachines.disconnect();
     hostController.dispose();
     if (sshClient) {

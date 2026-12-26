@@ -1252,7 +1252,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         invokeTool: async (toolName, args, ctx) => {
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
-          const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
+          const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort, signal: ctx.signal });
           const parsed = readToolInput(tool.inputSchema, repaired.args);
           const { additionalWorkspaceRoots } = ctx;
           const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot, additionalWorkspaceRoots });
@@ -1291,6 +1291,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             summary: desc.label,
             ...(desc.command !== undefined ? { command: desc.command } : {}),
             ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+            placesThere: desc.placesThere,
             rawInput: rawInputObj,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
@@ -1330,7 +1331,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...baseCtx,
               judged: {
                 targetPaths: desc.targetPaths ?? [],
-                again: ({ label, targetPaths }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, targetPaths }),
+                again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found }),
               },
               ...(requireOsContainment ? { requireOsContainment: true } : {}),
               ...(allowSubToolNetworkOnce ? { isolateNetwork: false } : mustIsolateNetwork ? { isolateNetwork: true } : {}),
@@ -2330,6 +2331,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               workspaceRoot: cwd,
               command: effectiveCommand,
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
+              placesThere: req.placesThere,
               rawInput: effectiveRawInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
@@ -3042,7 +3044,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
     const rawArgs = step.toolInput ?? {};
-    const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort });
+    const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort, signal: combinedSignal });
     const parsed = readToolInput(tool.inputSchema, repaired.args);
     const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
@@ -3101,6 +3103,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       summary: desc.label,
       ...(desc.command !== undefined ? { command: desc.command } : {}),
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+      placesThere: desc.placesThere,
       rawInput: parsedInputObj,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),
@@ -3144,7 +3147,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
         judged: {
           targetPaths: desc.targetPaths ?? [],
-          again: ({ label, targetPaths }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, targetPaths }),
+          again: ({ label, ...found }) => engine.gateToolAction({ ...asked, rawInput: called.input, summary: label, ...found }),
         },
         exposure,
         taintLedger: policy.taintLedger,

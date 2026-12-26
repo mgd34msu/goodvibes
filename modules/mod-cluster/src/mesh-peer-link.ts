@@ -1254,15 +1254,20 @@ export class WsMeshTransport implements ClusterTransport {
     }
   }
 
-  /** Start a real loopback/LAN WebSocket mesh server (`port: 0` selects an ephemeral OS port). */
-  listen(options?: WsMeshListenOptions): WsMeshListeningInfo {
+  /**
+   * Listens for the other machines; port 0 takes any free one. When it already listens elsewhere it moves:
+   * `tellMoved` runs before those that are connected at the old place are let go.
+   */
+  listen(options?: WsMeshListenOptions, tellMoved?: (info: WsMeshListeningInfo) => void): WsMeshListeningInfo {
     if (this.closed) throw new Error('WsMeshTransport is closed');
-    if (this.server && this.listeningInfo) return this.listeningInfo;
-    const host = options?.host?.trim() || '127.0.0.1';
-    const port = options?.port ?? 0;
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) {
-      throw new Error(`Invalid cluster mesh listen port: ${String(port)}`);
+    const before = this.listeningInfo;
+    const wantedPort = options?.port ?? 0;
+    if (typeof wantedPort !== 'number' || !Number.isInteger(wantedPort) || wantedPort < 0 || wantedPort > 65535) {
+      throw new Error(`Invalid cluster mesh listen port: ${String(wantedPort)}`);
     }
+    const host = options?.host?.trim() || before?.host || '127.0.0.1';
+    const port = wantedPort || before?.port || 0;
+    if (before && before.host === host && before.port === port) return before;
     const validatedLocalNodeId =
       options?.localNodeId !== undefined
         ? validateMeshNodeId(options.localNodeId, 'Cluster mesh localNodeId')
@@ -1270,6 +1275,10 @@ export class WsMeshTransport implements ClusterTransport {
     if (validatedLocalNodeId !== null) {
       this.localNodeId = validatedLocalNodeId;
     }
+    // The same port can't be taken on another address as long as it is held on this one.
+    if (before?.port === port) this.stopListening();
+    const former = this.server;
+    const formerSockets = [...this.inboundSockets];
 
     const self = this;
     const server = Bun.serve<InboundPeerSocketData>({
@@ -1483,7 +1492,7 @@ export class WsMeshTransport implements ClusterTransport {
                 }
                 if (!decision.deferClose) {
                   ws.data.authFailures += 1;
-                  if (ws.data.authFailures >= MAX_AUTH_FAILURES_PER_CONN) {
+                  if (decision.closeNow || ws.data.authFailures >= MAX_AUTH_FAILURES_PER_CONN) {
                     self.inboundSockets.delete(ws.data.connId);
                     try {
                       ws.close(1008, 'Authentication failed');
@@ -1563,7 +1572,25 @@ export class WsMeshTransport implements ClusterTransport {
       url: `ws://${urlHost}:${boundPort}/mesh`,
     };
     this.ensurePreAuthPruneTimer();
+    if (former) {
+      tellMoved?.(this.listeningInfo);
+      this.endListener(former, formerSockets);
+    }
     return this.listeningInfo;
+  }
+
+  /** The machines that connected to this one lose their link; those this one connected to keep it. */
+  stopListening(): void {
+    const { server } = this;
+    if (!server) return;
+    this.server = null;
+    this.listeningInfo = null;
+    this.endListener(server, [...this.inboundSockets]);
+  }
+
+  private endListener(server: Pick<ReturnType<typeof Bun.serve>, 'stop'>, sockets: ReadonlyArray<readonly [string, ServerWebSocket<InboundPeerSocketData>]>): void {
+    for (const [connId, ws] of sockets) this.evictInboundSocket(connId, ws, 1001, 'No longer listening here');
+    void server.stop();
   }
 
   getListeningInfo(): WsMeshListeningInfo | null {

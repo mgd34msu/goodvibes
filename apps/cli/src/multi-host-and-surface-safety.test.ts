@@ -297,7 +297,7 @@ describe('Multi-Host Switching & Cluster Provenance (H8, H9)', () => {
       expect(peerB.seenTokens.some((t) => t === `Bearer ${tokenA}`)).toBe(false);
 
       // 2. Failed switch to unauthorized bad-peer keeps peer-beta intact & connected!
-      await expect(controller.switchHost(badPeer.wsUrl)).rejects.toThrow(/Failed to switch to host/);
+      await expect(controller.switchHost(badPeer.wsUrl)).rejects.toThrow('It needs a pairing code from there');
       expect(switchable.client.getAuthToken()).toBe(tokenB);
       expect(switchable.client.getActiveRoute()?.url).toBe(peerB.wsUrl);
       // And bad-peer NEVER received tokenA or tokenB!

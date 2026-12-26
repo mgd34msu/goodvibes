@@ -175,6 +175,7 @@ export interface RunningDaemon {
   readonly managedPolicy: ManagedPolicy | null;
   readonly allowThirdPartyPlugins: boolean;
   readonly sink: EventSink;
+  readonly policy: PolicyGate;
   readonly engine: SessionEngine;
   readonly registry: ModuleRegistry;
   readonly drivers: DriverRegistry;

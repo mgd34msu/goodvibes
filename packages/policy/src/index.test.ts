@@ -235,6 +235,18 @@ describe('@goodvibes/policy', () => {
       rmSync(join(workspaceRoot, 'notes.txt'));
       symlinkSync('main.ts', join(workspaceRoot, 'notes.txt'));
       expect(await answers()).toEqual(['ask', 'ask', 'ask']);
+
+      // Only the other computer can say where a link there leads.
+      const there = (name: string, real: string) => ({ ...writing(name), targetPaths: [name, real], placesThere: new Map([['docs', 'site'], [name, real]]) });
+      const { covers: coversThere, ...ruleThere } = keptAnswerFor(there('docs/a.md', 'site/a.md'), { fixedRule: false, deletes: [] });
+      expect(coversThere).toBe('site/a.md');
+      gate.remember({ ...ruleThere, covers: coversThere, scope: 'workspace', workspaceRoot, toolName: 'write', action: 'allow' });
+      const answersThere = async (): Promise<string[]> => Promise.all(
+        [there('docs/a.md', 'site/a.md'), writing('site/a.md'), there('docs/b.md', 'site/b.md'), there('docs/a.md', 'main.ts')].map(async (req) => (await gate.evaluate(req)).action),
+      );
+      expect(await answersThere()).toEqual(['allow', 'allow', 'ask', 'ask']);
+      gate.remember({ scope: 'workspace', workspaceRoot, toolName: 'write', pathPrefix: 'docs', action: 'allow' });
+      expect(await answersThere()).toEqual(['allow', 'allow', 'allow', 'ask']);
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

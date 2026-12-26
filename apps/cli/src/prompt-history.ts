@@ -178,7 +178,10 @@ function save(dataDir: string, typed: readonly TypedPrompt[], isLastTry: boolean
   ensurePrivateStateDir(dataDir, LABEL);
   assertNotSymlinkOrDir(list, LABEL);
   return inTurn(dataDir, isLastTry, () => {
-    const prompts = [...typed, ...promptsIn(dataDir).map((prompt) => typeof prompt === 'string' ? { text: prompt } : prompt)];
+    const prompts: (TypedPrompt | LongPrompt)[] = [
+      ...typed,
+      ...promptsIn(dataDir).map((prompt) => typeof prompt === 'string' ? { text: prompt } : prompt),
+    ];
     const written: LongPrompt[] = [];
     try {
       const stored = prompts.slice(0, MAX_HISTORY_ENTRIES).map((prompt) => {

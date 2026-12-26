@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ShellSnapshot } from '@goodvibes/contracts';
 
 type Client = Pick<GoodVibesClient, 'getState' | 'getActiveRoute'>;
 
@@ -14,6 +15,24 @@ export interface StartedIn {
 /** The project for work that is started in this folder: the one it is in already, or a new one. */
 export function projectToStartIn(client: Pick<GoodVibesClient, 'call'>, folder: string): Promise<StartedIn> {
   return client.call<StartedIn>('project.upsert', { name: basename(folder) || 'workspace', path: folder, orProjectAbove: true });
+}
+
+/**
+ * Where work starts on another computer: in the same folder when it is there too (`isSame`), or else in the one that
+ * was worked in last.
+ */
+export async function placeOnHost(
+  client: Pick<GoodVibesClient, 'call'>,
+  { projects, sessions }: Pick<ShellSnapshot, 'projects' | 'sessions'>,
+  folder: string,
+): Promise<{ readonly folder: string; readonly isSame: boolean }> {
+  const there = await client
+    .call<{ path?: string; exists?: boolean; home?: string }>('workspace.trust.status', { path: folder, orProjectAbove: true })
+    .catch(() => undefined);
+  // GoodVibes before 4.5.0 only says which project the folder is in.
+  if (there?.exists ?? projects.some(({ path }) => path === there?.path)) return { folder, isSame: true };
+  const last = projects.find(({ id }) => id === sessions[0]?.projectId) ?? projects[0];
+  return { folder: last?.path ?? there?.home ?? folder, isSame: false };
 }
 
 /** What a new session in it is made with. */

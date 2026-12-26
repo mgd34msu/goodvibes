@@ -117,13 +117,15 @@ const NEW_CALLS: Readonly<Record<string, number>> = {
 };
 
 const numbersOf = (calls: Calls): string =>
-  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW }).map(([name, number]) => `${name}=${number}`).join(',');
+  Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW, directory: constants.O_DIRECTORY }).map(([name, number]) => `${name}=${number}`).join(',');
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
+/** Opens a path only to refer to it. */
+const O_PATH = 0o10000000;
 
 /**
  * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags.
@@ -141,7 +143,8 @@ function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags
   }
   for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
-    if (number !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 0, 1, openFlags], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+    if (number === undefined) continue;
+    steps.push([IF_EQUAL, 0, 5, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 2, 0, O_PATH], [IF_SET, 0, 1, openFlags], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   steps.push([RETURN, 0, 0, ALLOW]);
   const code = Buffer.alloc(steps.length * 8);
@@ -159,7 +162,8 @@ export function callsForLandlock(): { readonly numbers: string; readonly filter:
   const calls = CALLS[process.arch];
   if (!calls) return null;
   const more = ['link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'bind', 'connect'];
-  return { numbers: numbersOf(calls), filter: filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...more], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR) };
+  const opened = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
+  return { numbers: numbersOf(calls), filter: filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...more], opened) };
 }
 
 export interface MountHelper {

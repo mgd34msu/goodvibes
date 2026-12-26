@@ -1,10 +1,11 @@
 /**
  * Connections: the proxies and model servers a person added. The entries are those of `providers.json`,
- * their keys are in the encrypted store.
+ * their keys are in the encrypted store, each for the server it was given for.
  */
 import {
   connectionCheckLine,
   connectionNameProblem,
+  isAtServerOf,
   type Connection,
   type ConnectionCheck,
   type ConnectionInput,
@@ -33,6 +34,9 @@ export type ConnectionQuestion = Omit<ConnectionInput, 'name' | 'models'>;
 const GONE = 'This connection is no longer there.';
 
 export class Connections {
+  /** Where the server of a connection sent on to when it was last asked: its key goes there too. */
+  private readonly movedTo = new Map<string, string>();
+
   constructor(
     private readonly path: string,
     private readonly secrets: EncryptedSecretsStore,
@@ -46,7 +50,7 @@ export class Connections {
     return { connections: await Promise.all(entries.map((entry) => this.shown(entry))), problem };
   }
 
-  /** Reads the list of models of an address. Without a key it takes the one the connection has. */
+  /** Reads the list of models of an address. Without a key it takes the one the connection has for it. */
   async check(question: ConnectionQuestion): Promise<ConnectionCheck> {
     return namesOnly(await this.read(question));
   }
@@ -63,18 +67,26 @@ export class Connections {
       && (input.format === undefined || input.format === before.format);
     const { address, format } = isUnknown ? before : checked;
     const key = input.key?.trim();
+    const isElsewhere = before?.spec !== undefined && !this.isAtItsServer(before, address);
     const id = writeConnection(
       this.path,
-      { id: input.id, name, address, format, models: input.models, withoutKey: input.key === null },
+      // A key that the file names belongs to the address too.
+      { id: input.id, name, address, format, models: input.models, withoutKey: input.key === null || isElsewhere },
       this.isTaken,
     );
     try {
-      if (key) this.secrets.set(`provider.connection.${connectionKeyPart(id)}`, key, 'daemon-needed');
-      else if (input.key === null) this.secrets.delete(connectionKeyName(id));
+      // What is left of a connection that was taken out of the file by hand goes when its id is given again.
+      if (input.key === null || !before) this.deleteKeys(id);
+      const stays = !key && before?.spec && !isElsewhere && !this.secrets.has(connectionKeyName(id, address))
+        ? this.secrets.get(connectionKeyName(id, before.address))
+        : undefined;
+      const value = key || stays;
+      if (value) this.secrets.set(`provider.connection.${connectionKeyPart(id, address)}`, value, 'daemon-needed');
     } catch (error) {
       if (!before) removeConnection(this.path, id);
       throw error;
     }
+    this.movedTo.delete(id);
     const entry = this.entry(id);
     this.native.connectionChanged(id, [...checked.models, ...entry.models.map((model) => ({ id: model }))]);
     return { connection: await this.shown(entry), check: { ...namesOnly(checked), address, format } };
@@ -99,17 +111,43 @@ export class Connections {
   }
 
   remove(id: string): void {
-    const removed = removeConnection(this.path, id);
-    if (!removed) throw new Error(GONE);
-    if (!removed.spec) return;
-    this.secrets.delete(connectionKeyName(id));
-    this.native.connectionChanged(id);
+    const { spec } = this.entry(id);
+    // While the store is locked nothing goes, so that no key stays behind.
+    if (spec) this.deleteKeys(id);
+    if (!removeConnection(this.path, id)) throw new Error(GONE);
+    if (spec) this.native.connectionChanged(id);
   }
 
   private async read({ id, address, format, key }: ConnectionQuestion): Promise<CheckedConnection> {
-    const used = key?.trim() ? await this.native.typedKey(key.trim())
-      : key === undefined && id !== undefined ? await this.native.connectionKey(id) : undefined;
-    return checkConnection({ address, format, key: used }, this.native.connectionNet());
+    const typed = key?.trim() ? await this.native.typedKey(key.trim()) : undefined;
+    const own = key === undefined && id !== undefined ? this.entry(id) : undefined;
+    let asked: string | undefined;
+    const checked = await checkConnection({
+      address,
+      format,
+      key: own ? (at) => {
+        asked = at;
+        return this.keyFor(own, at);
+      } : typed,
+    }, this.native.connectionNet());
+    if (own && asked !== undefined && this.isAtItsServer(own, asked) && !isAtServerOf(checked.address, asked)) this.movedTo.set(own.id, checked.address);
+    return checked;
+  }
+
+  /** The key that was given for an address: the one that is used now, or one from when the connection had that address. */
+  private async keyFor(entry: ConnectionEntry, address: string): Promise<string | undefined> {
+    if (this.isAtItsServer(entry, address)) return this.native.connectionKey(entry.id);
+    const stored = entry.spec && this.secrets.get(connectionKeyName(entry.id, address));
+    return stored ? this.native.typedKey(stored) : undefined;
+  }
+
+  private isAtItsServer({ id, address: own }: ConnectionEntry, address: string): boolean {
+    return isAtServerOf(address, own) || isAtServerOf(address, this.movedTo.get(id));
+  }
+
+  private deleteKeys(id: string): void {
+    const names = connectionKeyName(id);
+    for (const { key } of this.secrets.list()) if (key.startsWith(names)) this.secrets.delete(key);
   }
 
   private entry(id: string): ConnectionEntry {
@@ -123,8 +161,8 @@ export class Connections {
     return { id, name, address, format, key: await this.keyOf(entry), keyName, hold: this.native.keyHold(id), models, problem };
   }
 
-  private async keyOf({ id, keyName, spec }: ConnectionEntry): Promise<ConnectionKey> {
-    if (spec && this.secrets.has(connectionKeyName(id))) return 'stored';
+  private async keyOf({ id, address, keyName, spec }: ConnectionEntry): Promise<ConnectionKey> {
+    if (spec && this.secrets.has(connectionKeyName(id, address))) return 'stored';
     if (keyName === undefined) return 'none';
     return !spec || await this.native.connectionKey(id) ? 'variable' : 'missing';
   }

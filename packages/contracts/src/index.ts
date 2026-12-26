@@ -43,6 +43,7 @@ export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';
+export * from './server-address.ts';
 export * from './program-conversations.ts';
 export * from './updates.ts';
 export * from './purchases.ts';

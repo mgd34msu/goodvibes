@@ -277,7 +277,8 @@ export async function readConnectionModels(connection: ConnectionAddress, net: C
 export interface ConnectionQuestion {
   readonly address: string;
   readonly format?: ConnectionFormat | undefined;
-  readonly key?: string | undefined;
+  /** The key, or what finds the one for an address that is written out in full. */
+  readonly key?: string | ((address: string) => Promise<string | undefined>) | undefined;
 }
 
 /** Reads the list of an address as it was typed. Throws when it isn't an address at all. */
@@ -285,9 +286,10 @@ export async function checkConnection({ address, format, key }: ConnectionQuesti
   const { candidates: [written = '', secure], hint } = tidyAddress(address);
   const problem = addressProblem(written);
   if (problem) throw new Error(problem);
-  const first = await checkBase(written, { format, hint, key }, net);
+  const choiceAt = async (at: string): Promise<FormatChoice> => ({ format, hint, key: typeof key === 'function' ? await key(at) : key });
+  const first = await checkBase(written, await choiceAt(written), net);
   if (!first.isWrongScheme || !secure) return first.found;
-  const second = await checkBase(secure, { format, hint, key }, net);
+  const second = await checkBase(secure, await choiceAt(secure), net);
   return second.isWrongScheme ? first.found : second.found;
 }
 

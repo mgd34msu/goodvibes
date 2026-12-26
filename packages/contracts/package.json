@@ -48,6 +48,10 @@
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
     },
+    "./server-address": {
+      "types": "./src/server-address.ts",
+      "default": "./src/server-address.ts"
+    },
     "./speech-language": {
       "types": "./src/speech-language.ts",
       "default": "./src/speech-language.ts"

@@ -1218,7 +1218,7 @@ export function registerProviderRpcs(
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
       await pluginHost.whenLoaded(['register.provider']);
-      const pluginProv =pluginHost.listProviders().find(
+      const pluginProv = pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
       if (pluginProv) {

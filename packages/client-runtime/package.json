@@ -12,6 +12,7 @@
     "./mail-files": "./src/mail-files.ts",
     "./other-service": "./src/other-service.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
+    "./turn-failure": "./src/turn-failure.ts",
     "./usage-history": "./src/usage-history.ts"
   },
   "dependencies": {

@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/contracts';
 import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
-import { setSessionModel } from '../program-models.ts';
+import { programOf, setSessionModel } from '../program-models.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
@@ -46,8 +46,9 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
 } from './modals.ts';
-import type { FullTable } from './cell-grid.ts';
+import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
+import { shownContextUse } from './context-use.ts';
 import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
@@ -176,6 +177,39 @@ async function showSession(tui: TuiSessionState, actions: TuiSessionActions, ses
   actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
 }
 
+/** Do what a row under the failed reply says. */
+function takeWay(tui: TuiSessionState, actions: TuiSessionActions, { way, replyId }: OfferedWay): void {
+  tui.workTreeFocus.leaveFocus();
+  tui.onePress.spend();
+  if (way === 'retry') {
+    // The rows go at once, so that nothing is tried twice.
+    tui.retriedReply = replyId;
+    void actions.executeSlashLine('/retry').catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('The message could not be sent again', err));
+    }).finally(() => {
+      if (tui.retriedReply === replyId) tui.retriedReply = undefined;
+      if (!tui.closed) actions.renderNow();
+    });
+    return;
+  }
+  const open = (...what: Parameters<typeof actions.openWorkspaceModal>): void => {
+    void actions.openWorkspaceModal(...what).catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
+    });
+  };
+  const session = getActiveSession(tui);
+  const program = programOf(session);
+  const programName = program?.acpAgentId ?? program?.driverId;
+  const model = session.model ?? shownContextUse(tui)?.model;
+  const provider = model?.includes('/') ? model.split('/', 1)[0] : undefined;
+  if (way === 'model') open('model');
+  else if (way === 'permissions') open('permissions');
+  else if (way === 'sign-in' && program) open('providers', { initialQuery: programName, initialTab: 'subscriptions', signInTo: program });
+  else if (way === 'sign-in') open('providers', { initialQuery: provider, autoConfigure: true });
+  else if (program) open('program-accounts', { initialQuery: programName });
+  else open('providers', { initialQuery: provider, opensConnection: true });
+}
+
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
 function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action: WorkTreeKeyAction): boolean {
   const named = (blk: PaintedWorkTreeBlock): string =>
@@ -202,6 +236,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
+  } else if (action.takeWay) {
+    takeWay(tui, actions, action.takeWay);
   } else if (action.openProcessId) {
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
   } else if (action.openServer) {
@@ -243,6 +279,9 @@ function clickTreeRow(tui: TuiSessionState, actions: TuiSessionActions, historyR
   } else if (block.table && shown?.[col]?.underline) {
     // The link itself opens at the first click, as links do.
     runTreeAction(tui, actions, { handled: true, openTable: block.table });
+  } else if (block.offers) {
+    const { from, to } = textColumns(shown ?? []);
+    if (col >= from && col < to) runTreeAction(tui, actions, { handled: true, takeWay: block.offers });
   } else if (block.code || (block.moreRow !== undefined && treeRowAt(tui, historyRow) === block.moreRow)) {
     // These rows say what they do, so the first click does it.
     runTreeAction(tui, actions, tui.workTreeFocus.toggleRest(block));
@@ -1675,7 +1714,7 @@ export function handleDaemonEvent(
       tui.resolvingApprovalIds.clear();
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
-      actions.resyncActiveSession('This chat went back to an earlier message');
+      actions.resyncActiveSession(tui.retriedReply ? undefined : 'This chat went back to an earlier message');
       actions.syncSpinner();
       actions.renderNow();
     }

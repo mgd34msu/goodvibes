@@ -1626,21 +1626,28 @@ function encodeQrMatrix(payload: string): boolean[][] {
   return modules;
 }
 
-/** Generate a standards-compliant ISO/IEC 18004 QR code (SVG + ASCII) for a `#pair=` handoff URL. */
+/** A code to scan, for a pairing link or a relay code: as a picture, and in characters for a terminal, with two rows of it in each line. */
 export function generatePairingQr(payload: string): { readonly url: string; readonly svg: string; readonly ascii: string } {
   const grid = encodeQrMatrix(payload);
   const size = grid.length;
   const quiet = 4;
+  /** The empty edge in a terminal, where there is less room. */
+  const edge = 2;
+  const isDark = (r: number, c: number): boolean => grid[r]?.[c] === true;
   const rects: string[] = [];
-  const asciiLines: string[] = [];
   for (let r = 0; r < size; r += 1) {
-    let rowStr = '';
     for (let c = 0; c < size; c += 1) {
-      const on = grid[r]![c]!;
-      rowStr += on ? '██' : '  ';
-      if (on) rects.push(`<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1" fill="#111"/>`);
+      if (isDark(r, c)) rects.push(`<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1" fill="#111"/>`);
     }
-    asciiLines.push(rowStr);
+  }
+  const asciiLines: string[] = [];
+  for (let r = -edge; r < size + edge; r += 2) {
+    let line = '';
+    for (let c = -edge; c < size + edge; c += 1) {
+      const isLowerDark = isDark(r + 1, c);
+      line += isDark(r, c) ? (isLowerDark ? '█' : '▀') : isLowerDark ? '▄' : ' ';
+    }
+    asciiLines.push(line);
   }
   const total = size + quiet * 2;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="200" height="200"><rect width="100%" height="100%" fill="#fff"/>${rects.join('')}</svg>`;
@@ -2160,7 +2167,7 @@ export function createRemoteAccessModule(
           } else {
             const suppliedRpId = p.rpId?.trim();
             if (!suppliedRpId) {
-              throw new Error('rpId is required when daemon WebAuthn policy is not configured');
+              throw new RefusedError('NO_ADDRESS', 'GoodVibes has no address of its own yet, so a passkey has to be made with the address it is opened at.');
             }
             effectiveRpId = suppliedRpId;
           }

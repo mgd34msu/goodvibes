@@ -1299,7 +1299,7 @@ describe('driver-native', () => {
       'hello',
       { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
       new AbortController().signal,
-    )).rejects.toThrow(/OpenAI credentials not configured/);
+    )).rejects.toThrow('There is no API key for OpenAI yet');
     expect(seenUrlsNoFb).toEqual([]);
     await noFbSess.stop();
     noFbDriver.dispose();

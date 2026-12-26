@@ -16,6 +16,13 @@ export function errorTextIn(value: unknown, depth = 0): string | undefined {
   return undefined;
 }
 
+/** Nothing was entered yet for the provider of a model that is to answer. */
+export const noKeyYet = (who: string, model: string, isSignIn: boolean): string =>
+  `There is no ${isSignIn ? 'sign-in' : 'API key'} for ${who} yet, so ${model} can't answer. ${isSignIn ? 'Sign in' : 'Enter it'} under Settings → Providers.`;
+
+/** Whether a text is that sentence, for where only the text of an error arrives. */
+export const saysNoKeyYet = (text: string): boolean => /^There is no (?:sign-in|API key) for .{1,300} yet, so /.test(text);
+
 /** Some services answer 401 when the money is used up. */
 const NOT_THE_KEY = /quota|credit|limit|billing|balance|payment/i;
 

@@ -17,6 +17,7 @@ import {
   type ProgramRpcCall,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
+import { HostNotPairedError, hostToPair } from '@goodvibes/client-runtime/hosts';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -59,8 +60,10 @@ import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
   formatCliHostList,
+  loadSavedHostProfiles,
   type CliHostsListResult,
   type CliHostSwitchResult,
+  type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
@@ -79,6 +82,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { saveHostHere } from './saved-hosts.ts';
 import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
@@ -2347,7 +2351,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
 
         if (ctx.switchHost) {
-          const switched = await ctx.switchHost(target);
+          const switched = await switchOrPair(ctx, ctx.switchHost, target);
+          if (!switched) return;
           const sessionSuffix = switched.switchedSessionId
             ? ` · session=${sanitizeDisplayText(switched.switchedSessionId)}`
             : '';
@@ -2482,6 +2487,27 @@ export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange
   }
   const scopeLabel = summarizeWriteQuitScopes(changes);
   return scopeLabel ? `Update ${scopeLabel}` : `Update ${changes.length} files`;
+}
+
+/** Goes to another host. For one that needs a pairing code the line mode asks here; the full screen has a form for it. */
+async function switchOrPair(
+  { dataDir, lines }: SlashCommandContext,
+  switchHost: (target: string) => Promise<CliHostSwitchResult>,
+  target: string,
+): Promise<CliHostSwitchResult | undefined> {
+  try {
+    return await switchHost(target);
+  } catch (err) {
+    if (!(err instanceof HostNotPairedError)) throw err;
+    if (!lines) throw new Error(`${err.message} Choose it under Hosts in the menu (Ctrl+K) to enter the code.`, { cause: err });
+    lines.write(`${err.message} "goodvibes pair" there shows one. Ctrl+C cancels.\n`);
+    let host: SavedHostProfile | undefined;
+    await lines.untilStopped(async (stopped) => {
+      const pairingCode = await lines.ask('Pairing code', { signal: stopped });
+      if (pairingCode?.trim()) host = await saveHostHere(dataDir, { ...hostToPair(loadSavedHostProfiles(dataDir), err), pairingCode }, stopped);
+    });
+    return host && await switchHost(host.id);
+  }
 }
 
 type WriteQuitContext = Pick<SlashCommandContext, 'client' | 'cwd' | 'dataDir' | 'write' | 'exit' | 'sshActive' | 'openWorkspaceModal' | 'lines' | 'untilClosed'>;

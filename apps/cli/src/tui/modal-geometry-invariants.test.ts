@@ -865,6 +865,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
               relayUrl: 'wss://relay.example/ws',
               routeTier: 'relay',
               isDefault: true,
+              pairingCode: '',
               focusedField: 1,
             },
             cols,

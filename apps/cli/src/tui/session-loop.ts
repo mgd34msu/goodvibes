@@ -88,6 +88,7 @@ import {
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { refreshChanges } from './modal-keys/changes-inspectors.ts';
+import { enterSwitchedHost } from './modal-keys/hosts.ts';
 import { keepMcpModalUpToDate, readMcpServers, reconcileProviderSelection } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
@@ -2503,7 +2504,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:modules', label: 'Toggle Opt-In Modules (/modules)', category: 'Modal', detail: 'Enable or disable live modules' },
       { id: '__modal:plugins', label: 'Plugins Manager (/plugins)', category: 'Modal', detail: 'Inspect, reload, unload, and trust sandboxed plugins' },
       { id: '__modal:panels', label: 'Plugin Panels (/panels)', category: 'Modal', detail: 'Render interactive declarative plugin UI panels' },
-      { id: '__modal:hosts', label: 'Hosts & Remote Daemons (/hosts)', category: 'Modal', detail: 'Switch, add, or manage local, LAN, Tailscale, and relay daemon hosts' },
+      { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Modal', detail: 'Go on with GoodVibes on another computer, add one, or choose where it opens' },
       { id: '__modal:fleet', label: 'Toggle Fleet & Autonomy Cockpit', category: 'Modal', detail: 'Active subagents, harnesses, approvals' },
       { id: '__modal:setup', label: 'Onboarding Wizard (/setup)', category: 'Modal', detail: 'Configure providers, harness, autonomy, and theme' },
       { id: '__modal:shortcuts', label: 'Keyboard Shortcuts (/help)', category: 'Help', detail: 'View navigation, Work Tree, and Emacs Kill Ring keys' },
@@ -2921,8 +2922,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return true;
   };
 
+  /** Said once the chat is there, also when it was asked for once more meanwhile. */
+  let resyncNotice: string | undefined;
   const resyncActiveSession = (notice?: string): void => {
     if (tui.closed) return;
+    resyncNotice = notice ?? resyncNotice;
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const targetSid = tui.activeSessionId;
@@ -2944,7 +2948,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.pendingApprovalScopeConfirm = null;
         hydrateSessionTranscript(tui);
         syncSpinner();
-        if (notice) setTransientStatus(notice);
+        const said = resyncNotice;
+        resyncNotice = undefined;
+        if (said) setTransientStatus(said);
         else renderNow();
       })
       .catch(() => {
@@ -3274,8 +3280,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       exit: () => tui.finishLoop?.(),
     });
 
-    if (deps.initialPrompt?.trim()) {
-      const promptText = deps.initialPrompt.trim();
+    const prompt = deps.initialPrompt?.trim();
+    const sendInitialPrompt = (promptText: string): void => {
+      tui.isUsed = true;
       const line = newLine();
       const { sessionId } = line;
       const { errOut } = hooksFor(line);
@@ -3309,8 +3316,40 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           });
         })
         .catch(onFailed);
+    };
+    // What was typed after it has to go where it goes.
+    let isPromptWaiting = Boolean(prompt && deps.onOpen && !deps.typedAhead);
+    if (prompt && isPromptWaiting) {
+      tui.composer.setValue(prompt);
+      renderNow();
+    } else if (prompt) {
+      sendInitialPrompt(prompt);
     }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
+    deps.onOpen?.({
+      isUsed: () => tui.isUsed || tui.closed,
+      say: (text) => {
+        if (tui.closed) return;
+        appendTextToTranscript(tui, text);
+        renderNow();
+      },
+      sendPrompt: () => {
+        if (!prompt || !isPromptWaiting || tui.isUsed || tui.closed) return;
+        isPromptWaiting = false;
+        tui.composer.clear();
+        sendInitialPrompt(prompt);
+      },
+      enter: (host, chat) => {
+        // The message goes along, and isn't kept as a draft of the chat that is left.
+        if (isPromptWaiting) tui.composer.clear();
+        screenHooks.resetHostState();
+        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: chat.id });
+        if (chat.modeOverride) screenHooks.setModeOverride(chat.modeOverride);
+        if (chat.autonomyLevel) screenHooks.setAutonomyLevel(chat.autonomyLevel, chat.modeOverride);
+        void screenHooks.refreshTools();
+      },
+      howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
+    });
   }).finally(async () => {
     tui.closed = true;
     tui.onePress.stopWaiting();

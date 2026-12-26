@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -378,7 +378,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'workspace.trust.status',
     riskClass: 'read',
-    description: 'Check one-time workspace folder trust status (trusted, untrusted, or unknown)',
+    description: 'Check one-time workspace folder trust status (trusted, untrusted, or unknown), and whether there is such a folder on this computer',
     inputSchema: z.object({
       path: z.string().min(1),
       /** Work starts in this folder: it is about the project there already is for it, or for a folder above it. */
@@ -392,6 +392,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         path: resolvedPath,
         status,
         trusted: status === 'trusted',
+        exists: existsSync(folder),
+        home: homedir(),
       };
     },
   });

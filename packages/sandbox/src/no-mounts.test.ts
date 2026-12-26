@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { detectLandlockBackend, detectSeatbeltPath, removeSessionFolder, runContained, sessionFolder } from './index.ts';
@@ -101,6 +101,10 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
   expect(tried.stdout).toBe('');
   expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
+
+  // By a second name, a tool of GoodVibes would write into them.
+  await run('project', 'for file in ~/.zshrc ~/.ssh/id; do ln $file ~/second; ln $file second; done');
+  expect(['.zshrc', '.ssh/id'].map((path) => statSync(join(home, path)).nlink)).toEqual([1, 1]);
 });
 
 test('on macOS, a protected file that is not there yet can neither be made under a name that the disk takes for the same, nor come with the folder around it', async () => {

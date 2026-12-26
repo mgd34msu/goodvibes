@@ -1,5 +1,5 @@
 /** The agent's tool that shows which source files there are, with what is declared in each. */
-import { closeSync } from 'node:fs';
+import { closeSync, fstatSync } from 'node:fs';
 import { shortTitle } from '@goodvibes/contracts';
 import { placesClosedToCommands, TO_READ } from '@goodvibes/sandbox';
 import { z } from 'zod';
@@ -11,7 +11,7 @@ import type { CoreToolDefinition, ToolExecutionContext, ToolRunOutput } from './
 import { paceProgress } from './mcp/progress.ts';
 import { resolveWorkspaceRoots } from './multi-workspace.ts';
 import { searchPace, TOLD_BY_BYTES, type SearchPace } from './search-in-file.ts';
-import { Enough, foldersOf, isSensitiveIn, mayBeSearched, OFFSET, openedFolder, openIn, SAID_AFTER_MS, shownIn, type SearchedFolder } from './search-tools.ts';
+import { Enough, foldersOf, isSensitiveByLink, isSensitiveIn, mayBeSearched, OFFSET, openedFolder, openIn, SAID_AFTER_MS, shownIn, type SearchedFolder } from './search-tools.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { textPieces } from './text-lines.ts';
 
@@ -61,7 +61,8 @@ async function mapHere({ dir, offset = 0, maxFiles = FILES_AT_ONCE }: RepoMapInp
   const enough = new Enough();
   let [total, next, isAtLeast, isCut] = [0, 0, false, false];
   const progress = ctx.onProgress && paceProgress(ctx.onProgress);
-  const sayFrom = performance.now() + SAID_AFTER_MS;
+  const began = performance.now();
+  const sayFrom = began + SAID_AFTER_MS;
 
   const add = async (folder: SearchedFolder, path: string, open: () => number, most: number): Promise<void> => {
     let fd: number;
@@ -73,6 +74,7 @@ async function mapHere({ dir, offset = 0, maxFiles = FILES_AT_ONCE }: RepoMapInp
       return;
     }
     try {
+      if (await isSensitiveByLink(folder, path, fstatSync(fd), began)) return;
       const found = await declarationsIn(fd, most, pace);
       const { shown = [], total: count = 0 } = found ?? {};
       if (count > shown.length) isCut = true;

@@ -2,7 +2,7 @@
 import { closeSync, fstatSync, realpathSync, type Stats } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { FoundFile, OpenedFile } from '@goodvibes/contracts';
-import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, temporaryPath } from '@goodvibes/sandbox';
+import { detectBubblewrapPath, fileAsItWas, isPathAtOrInside, openInPlace, temporaryPath, whenWhole } from '@goodvibes/sandbox';
 import { inspectWorkspacePath } from './behind-links.ts';
 import { isNoAccessError } from './file-search.ts';
 import { ATTACHMENT_PATH, resolveToolContainment, type ToolExecutionContext } from './index.ts';
@@ -106,7 +106,8 @@ export async function openForTool(
   }
   const opened = openRegularFile(place, path);
   if (!opened.ok) return { error: opened.error };
-  const { fd, stat } = opened;
+  const { fd } = opened;
+  const stat = await whenWhole(fd, place.realPath);
   const changed = (): Error => new Error(`"${path}" was changed while it was being read. Try again.`);
   return { name, sizeBytes: stat.size, read: fileAsItWas(fd, stat, { changed, mayGrow: true }), close: () => closeSync(fd) };
 }

@@ -1,8 +1,8 @@
 /** `fs/read_text_file`: a file an agent has GoodVibes read instead of opening it itself. */
-import { closeSync, fstatSync, readSync } from 'node:fs';
+import { closeSync, readSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { hasRoom, isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, Pace, roomForGrowing, sizeText, whyNotThere } from '@goodvibes/sandbox';
+import { hasRoom, isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, Pace, roomForGrowing, sizeText, whenWhole, whyNotThere } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
@@ -101,7 +101,7 @@ export async function readClientFile(
     // What was looked at is what is read: the place itself, not the path that led there.
     const fd = openInPlace(found.place);
     try {
-      const info = fstatSync(fd);
+      const info = await whenWhole(fd, found.place);
       if (!info.isFile()) return refuse('is not a file');
       const refuseSize = (): never => refuse(
         `is too large for the free memory of this computer (${sizeText(info.size)}). Ask for a part of it with "line" and "limit"`,

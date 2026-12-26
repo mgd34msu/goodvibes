@@ -6,7 +6,9 @@ import {
   SILENCE_MS,
   spawnContainedProcess,
   stripDynamicLinkerEnv,
+  textOnChange,
   type ContainedProcessHandle,
+  type UnfinishedChange,
 } from '@goodvibes/sandbox';
 import {
   ATTACHMENT_PATH,
@@ -360,7 +362,7 @@ def handle(req):
       send({"jsonrpc": "2.0", "id": rid, "result": end_run(params["runId"], int(params["pid"]), params["requests"], float(params["seconds"]))})
       return
     if method == "place":
-      raise Behind(look_behind(params["path"]))
+      raise seen_behind(params["path"])
     if method in READERS:
       THIS_READ.rid = rid
       try:
@@ -616,7 +618,7 @@ ${PYTHON_SSH_PTY_KEEPER_DISPATCH}
       return
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method {method}"}})
   except Behind as e:
-    send({"jsonrpc": "2.0", "id": rid, "result": {"behind": e.args[0], "root": ROOT}})
+    send({"jsonrpc": "2.0", "id": rid, "result": {"behind": e.args[0], "names": e.args[1], "root": ROOT}})
   except Exception as e:
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": str(e)}})
 
@@ -860,6 +862,8 @@ export class SshToolShimClient {
   private left: LeftRun[] = [];
   /** The folder there for outputs that are too long to be shown. It goes when this is closed. */
   private readonly outputs = randomUUID();
+  /** What the session has to say of files there. */
+  readonly notes: string[] = [];
 
   constructor(
     readonly target: ParsedSshTarget,
@@ -1029,6 +1033,8 @@ export class SshToolShimClient {
       else asked?.resolve(result);
     } else if (method === 'exec/chunk') {
       this.passOn(params as { readonly requestId: number; readonly stream: 0 | 1; readonly base64: string });
+    } else if (method === 'file/unfinished') {
+      this.notes.push(textOnChange(params as UnfinishedChange, this.target.destination));
     } else if (typeof method === 'string') {
       const note: SshNotification = { method, params: params && typeof params === 'object' ? params as Record<string, unknown> : {} };
       for (const fn of [...this.notificationListeners]) {
@@ -1293,6 +1299,7 @@ export function installSshToolOverrides(
   isAskedAbout: (toolName: string, path: string) => Promise<boolean> = async () => false,
 ): readonly string[] {
   const overridden: string[] = [];
+  registry.notes = sshClient.notes;
   const wrapTool = <Input = Record<string, unknown>>(
     name: string,
     handler: (input: Input, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
@@ -1320,8 +1327,9 @@ export function installSshToolOverrides(
     overridden.push(name);
   };
 
-  /** Where paths led on the other computer the last time; `undefined` for one without a link. Only that computer can say it. */
+  /** Where paths led on the other computer the last time; `undefined` for one without a link and other names. Only that computer can say it. */
   const places = new Map<string, PlaceThere | undefined>();
+  const pathsOf = ({ place, names }: PlaceThere): readonly string[] => (place === undefined ? names : [place, ...names]);
   const namedPath = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
   /** A tool for a file or a folder. The user is asked about the one that is really read or changed, as on this computer. */
   const wrapFileTool = <Input = Record<string, unknown>>(
@@ -1333,21 +1341,27 @@ export function installSshToolOverrides(
     if (!existing) return;
     const describe = (input: unknown, ctx: ToolActivityContext | undefined, there: PlaceThere | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
       const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
-      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), there.place], placesThere: there.placesThere } : said;
+      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), ...pathsOf(there)], placesThere: there.placesThere } : said;
     };
     wrapTool<Input>(name, async (input, _signal, ctx) => {
       const path = pathOf(input);
       const judgedPaths = new Set(ctx.judged?.targetPaths);
+      const isJudged = (there: PlaceThere): boolean => pathsOf(there).every((one) => judgedPaths.has(one));
       const known = places.get(path);
       const done = await handler(input, {
-        place: known && known.why === undefined && judgedPaths.has(known.place) ? known.place : undefined,
+        known: known && known.why === undefined && isJudged(known) ? known : undefined,
         found: async (there) => {
           places.set(path, there);
-          if (!there || judgedPaths.has(there.place)) return;
+          if (!there || isJudged(there)) return;
           const { label, targetPaths = [], placesThere } = describe(input, ctx, there);
           const { allowed, reason } = await ctx.judged?.again({ label, targetPaths, placesThere }) ?? { allowed: false, reason: 'Name that path itself.' };
-          if (!allowed) throw new Error(`"${path}" leads through a symbolic link to "${there.place}". ${reason ?? 'That was not allowed.'}`);
-          judgedPaths.add(there.place);
+          if (!allowed) {
+            const where = there.place === undefined || judgedPaths.has(there.place)
+              ? `"${path}" is also called ${there.names.map((name) => `"${name}"`).join(' and ')}.`
+              : `"${path}" leads through a symbolic link to "${there.place}".`;
+            throw new Error(`${where} ${reason ?? 'That was not allowed.'}`);
+          }
+          for (const one of pathsOf(there)) judgedPaths.add(one);
         },
       }, ctx);
       if (done.ok && !places.has(path)) places.set(path, undefined);

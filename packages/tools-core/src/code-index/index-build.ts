@@ -3,7 +3,7 @@
  * for an index that is only kept in memory.
  */
 import { closeSync, fstatSync, realpathSync, type Stats } from 'node:fs';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
 import {
   assertLeadsWhereAdded,
@@ -18,7 +18,7 @@ import {
 } from '@goodvibes/sandbox';
 import { ALL_OF_PROJECT, isGoneError, pathPattern, walkFiles, type LeftOut } from '../file-walk.ts';
 import { Ignored, isFileIgnored } from '../ignored-files.ts';
-import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
+import { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import { chunkedRevision, type CodeChunkDraft } from './chunking.ts';
 import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingBreak, type EmbeddingProvider } from './embeddings.ts';
 import { escapesRelativePath, resolveRelativeWithinWorkspaceRoots, resolveSafeNonSymlinkFile, withSlashes } from './file-in-place.ts';
@@ -151,6 +151,7 @@ interface HowToTake {
 }
 
 class IndexUpdate {
+  private readonly began = performance.now();
   private readonly pace = new Pace();
   private roomSeenAt = -Infinity;
   private sentFiles = 0;
@@ -234,13 +235,14 @@ class IndexUpdate {
     }
     if (!stat.isFile()) return 'unreadable';
     const identity = identityOf(stat);
-    if (!isAnew && known?.isWhole && known.identity === identity) return known.isText ? 'unchanged' : 'no text';
+    const isSecret = await isSensitiveByOtherName(this.work.workspaceRoot, join(this.work.workspaceRoot, path), stat, this.began);
+    if (!isAnew && known?.isWhole && known.identity === identity && !(isSecret && known.isText)) return known.isText ? 'unchanged' : 'no text';
     const settled = Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs) < UNSURE_MS ? '' : identity;
     if (!known && this.isDiskNearlyFull()) return 'no room';
 
     let cut: CutFile | undefined;
     try {
-      cut = await readFileToCut({ path, sizeBytes: stat.size, open: file.open }, this.pace);
+      cut = isSecret ? undefined : await readFileToCut({ path, sizeBytes: stat.size, open: file.open }, this.pace);
     } catch {
       return 'unreadable';
     }

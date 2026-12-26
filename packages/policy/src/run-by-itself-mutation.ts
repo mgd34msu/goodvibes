@@ -144,8 +144,17 @@ export function detectRunByItselfMutation(
   candidateCwds: readonly string[],
   allCommandsReadOnly: boolean,
   knownFolders?: KnownFolders,
+  otherNames?: ReadonlyMap<string, readonly string[]>,
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
+  /** With what else the files at these paths are called. */
+  const byAllNames = (paths: readonly string[], cwd: string): readonly string[] => (!otherNames?.size ? paths : [
+    ...paths,
+    ...paths.flatMap((path) => {
+      const at = normalizeCandidatePath(path, cwd, homeDir);
+      return at === null ? [] : otherNames.get(at) ?? [];
+    }),
+  ]);
   const searchPath = parseSearchPath(process.env['PATH']);
   const own = ownFolders(stateHomesFor(req.workspaceRoot, [], req.goodvibesHomes ?? [], homeDir, req.sessionId)).flat();
   const rawExtracted = extractRawInputPaths(req.rawInput);
@@ -156,7 +165,7 @@ export function detectRunByItselfMutation(
     const directPaths = [...(req.targetPaths ?? []), ...nonWorkingDirRawPaths];
     if (directPaths.length > 0) {
       for (const cwd of candidateCwds) {
-        const hit = writesRunByItself(directPaths, cwd, searchPath, homeDir, false, own);
+        const hit = writesRunByItself(byAllNames(directPaths, cwd), cwd, searchPath, homeDir, false, own);
         if (hit) return hit;
       }
     }
@@ -177,7 +186,7 @@ export function detectRunByItselfMutation(
           const trimmed = rawTarget.trim();
           if (!trimmed) return undefined;
           const exp = expandShellAssignedVars(trimmed, assignedMap, homeDir, cwd);
-          const candidates = [...new Set([trimmed, ...exp.values])];
+          const candidates = byAllNames([...new Set([trimmed, ...exp.values])], cwd);
           const hit = writesRunByItself(candidates, cwd, searchPath, homeDir, isDirTree, own);
           if (hit) return hit;
           if (

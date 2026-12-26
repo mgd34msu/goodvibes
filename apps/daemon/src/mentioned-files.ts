@@ -2,6 +2,7 @@
  * The files that somebody names with an `@` in a message: their texts go to the agent behind it. Pictures, PDFs and Office
  * files go as if they had been attached.
  */
+import { lstatSync } from 'node:fs';
 import { mentionsIn } from '@goodvibes/client-runtime';
 import { fileAttached, fileInMessage, fileLeftOut, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
 import { Pace } from '@goodvibes/sandbox';
@@ -9,6 +10,7 @@ import {
   asAttachment,
   attachedAs,
   findNamedFile,
+  isSensitiveByOtherName,
   isSensitiveWorkspaceFilePath,
   readTextPart,
   sameFileAs,
@@ -43,9 +45,12 @@ export interface MentionedFilesOptions {
   readonly isElsewhere?: boolean | undefined;
 }
 
-function find(folder: string, name: string): NamedFile | string | undefined {
+async function find(folder: string, name: string): Promise<NamedFile | string | undefined> {
   const found = findNamedFile(folder, name);
-  return typeof found === 'object' && isSensitiveWorkspaceFilePath(found.place) ? 'a file that may hold secrets' : found;
+  if (typeof found !== 'object') return found;
+  const file = lstatSync(found.path, { throwIfNoEntry: false });
+  const isSecret = isSensitiveWorkspaceFilePath(found.place) || (file && await isSensitiveByOtherName(folder, found.path, file));
+  return isSecret ? 'a file that may hold secrets' : found;
 }
 
 /** A file, or its beginning. A string says why there is none. */
@@ -78,7 +83,7 @@ export async function withMentionedFiles(
   const attachments = message.attachments.filter(({ id, name }) => !id.startsWith(NAMED_FILE) || attachedNames.has(name));
 
   const isGiven = new Set(given.map(({ name }) => name));
-  const looked = new Map<string, ReturnType<typeof find>>();
+  const looked = new Map<string, Awaited<ReturnType<typeof find>>>();
   const files = new Map<string, NamedFile & { readonly name: string }>();
   const missing = new Map<string, string>();
   const pace = new Pace();
@@ -86,7 +91,7 @@ export async function withMentionedFiles(
     let why: readonly [name: string, why: string] | undefined;
     for (const name of names) {
       if (pace.isDue()) await pace.rest();
-      if (!looked.has(name)) looked.set(name, isGiven.has(name) ? undefined : find(folder, name));
+      if (!looked.has(name)) looked.set(name, isGiven.has(name) ? undefined : await find(folder, name));
       const found = looked.get(name);
       if (typeof found === 'object') {
         const known = files.get(found.path);

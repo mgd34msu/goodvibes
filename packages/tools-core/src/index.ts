@@ -1512,8 +1512,9 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
+        const said = output.text();
+        notes.push(...(wrapped.explain?.(said) ?? []));
         if (notes.length > 0) {
-          const said = output.text();
           void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
         }
         await output.finish();

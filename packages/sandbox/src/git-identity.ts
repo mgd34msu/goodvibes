@@ -68,19 +68,45 @@ function pathIn(value: string, file: string, home: string): string | null {
   return own.username === name ? join(own.homedir, rest) : null;
 }
 
-const filesRead = new Map<string, { readonly stamp: string; readonly settings: readonly Setting[] }>();
+const filesRead = new Map<string, { readonly stamp: string; readonly settings: readonly Setting[]; readonly isPlain: boolean }>();
 
-function readSettings(file: string, home: string): readonly Setting[] {
+/** `isPlain`: there is such a file, and nothing else stands in it than names, emails and other files with settings. */
+function readFile(file: string, home: string): { readonly settings: readonly Setting[]; readonly isPlain: boolean } {
   const stamp = stampAt(file);
-  if (stamp === '') return [];
+  if (stamp === '') return { settings: [], isPlain: false };
   const before = filesRead.get(file);
-  if (before?.stamp === stamp) return before.settings;
+  if (before?.stamp === stamp) return before;
   const { bytes, fault } = runConfig(['--file', file, '--no-includes', '-z', '--list'], '/', ['HOME=/']);
-  const settings = fault === undefined
-    ? (bytes?.toString('latin1') ?? '').split('\0').flatMap((entry) => (entry === '' ? [] : settingOf(entry, file, home)))
-    : [{ fault }];
-  filesRead.set(file, { stamp, settings });
-  return settings;
+  const entries = (bytes?.toString('latin1') ?? '').split('\0').filter(Boolean);
+  const settings = fault === undefined ? entries.flatMap((entry) => settingOf(entry, file, home)) : [{ fault }];
+  const isPlain = settings.length === entries.length
+    && settings.every((setting) => 'file' in setting || ('key' in setting && setting.value !== null && NAME_OR_EMAIL.test(setting.key)))
+    && hasPlainText(file) && stampAt(file) === stamp;
+  const read = { stamp, settings, isPlain };
+  filesRead.set(file, read);
+  return read;
+}
+
+const readSettings = (file: string, home: string): readonly Setting[] => readFile(file, home).settings;
+
+/** Whether Git tells of all that stands in a settings file. It doesn't of a comment, or of a section with nothing in it. */
+function hasPlainText(file: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(file, 'latin1');
+  } catch {
+    return false;
+  }
+  /** Whether a condition stands there without a file yet. */
+  let isWaiting = false;
+  for (const line of text.split('\n').map((each) => each.trim()).filter(Boolean)) {
+    const isSection = line.startsWith('[');
+    if (isSection && isWaiting) return false;
+    if (/^\[includeIf "[^"\\]*"\]$/i.test(line)) isWaiting = true;
+    else if (/^path\s*=[^#;\\]*$/i.test(line)) isWaiting = false;
+    else if (!/^(?:\[(?:user|author|committer|include)\]|(?:name|email)\s*=[^#;\\]*)$/i.test(line)) return false;
+  }
+  return !isWaiting;
 }
 
 function settingOf(entry: string, file: string, home: string): readonly Setting[] {
@@ -143,6 +169,13 @@ let systemFile: string | undefined;
 const findSystemFile = (): string => {
   systemFile ??= /^file:([^\0]+)\0/.exec(askGit(['--system', '--show-origin', '-z', '--name-only', '--list']) ?? '')?.[1] ?? '/etc/gitconfig';
   return systemFile;
+};
+
+let hooksOfSystem: string | null | undefined;
+/** Where the settings of the computer say that hooks are, or null. */
+export const systemHooksPath = (): string | null => {
+  if (hooksOfSystem === undefined) hooksOfSystem = askGit(['--system', '--get', 'core.hooksPath'])?.trimEnd() || null;
+  return hooksOfSystem;
 };
 
 /** Whether Git leaves out the settings of the computer in this environment, and whatever stands in their place. */
@@ -232,6 +265,35 @@ export function closedGitSettings(home: string): ReadonlySet<string> {
       return [file, resolveRealOrParent(file)];
     } catch {
       return [file]; // A link that leads to itself
+    }
+  }));
+}
+
+/**
+ * Those of these places that hold nothing but what a command is told anyway (`gitIdentityFolder`, with the same `shown`): it
+ * may as well read them there. A Git that is called by its full path, without the variables of the command, does. The files that
+ * they include have to be in one of the `readable` folders.
+ */
+export function openGitSettings(home: string, shown: readonly string[], readable: readonly string[]): ReadonlySet<string> {
+  // The command is told those in there instead.
+  if (process.env['GIT_CONFIG_GLOBAL']) return new Set();
+  let closed: readonly string[] | undefined;
+  const isReadable = (file: string): boolean => {
+    const path = resolveRealOrParent(file);
+    closed ??= placesClosedToCommands();
+    return readable.some((folder) => isPathAtOrInside(path, folder)) && !closed.some((place) => isPathAtOrInside(path, place));
+  };
+  const isOpen = (file: string, above: readonly string[]): boolean => {
+    if (above.includes(file) || above.length >= 10) return false;
+    const { settings, isPlain } = readFile(file, home);
+    return isPlain && settings.every((setting) => !('file' in setting)
+      || ((setting.condition === null || canApply(setting.condition, shown)) && isReadable(setting.file) && isOpen(setting.file, [...above, file])));
+  };
+  return new Set(gitSettingsFiles(home).flatMap((file) => {
+    try {
+      return isOpen(file, []) ? [file, resolveRealOrParent(file)] : [];
+    } catch {
+      return []; // A link that leads to itself
     }
   }));
 }

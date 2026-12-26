@@ -101,7 +101,7 @@ export function AppTopbar(props: AppTopbarProps) {
       <div className="gv-topbar-group">
         {!pwa.online && (
           <span className="gv-pill gv-pill-warn" role="status" aria-label="Browser offline">
-            <WifiOff size={12} /> Offline
+            <WifiOff size={12} /> <span className="gv-topbar-word">Offline</span>
           </span>
         )}
         {pwa.updateAvailable && !isTauriDesktop() && (
@@ -112,7 +112,7 @@ export function AppTopbar(props: AppTopbarProps) {
             title="Load the page again with the new version of GoodVibes"
             onClick={() => applyPwaUpdate()}
           >
-            <RefreshCw size={12} /> Update
+            <RefreshCw size={12} /> <span className="gv-topbar-word">Update</span>
           </button>
         )}
         {pwa.canInstall && !pwa.installed && !isTauriDesktop() && (
@@ -123,7 +123,7 @@ export function AppTopbar(props: AppTopbarProps) {
             title="Install GoodVibes as an app"
             onClick={() => void promptPwaInstall()}
           >
-            <Download size={12} /> Install
+            <Download size={12} /> <span className="gv-topbar-word">Install</span>
           </button>
         )}
         <Suspense fallback={<span className="gv-autonomy-badge">{autonomyLevel === 'yolo' ? 'YOLO!' : `Auto: ${autonomyLevel}`}</span>}>

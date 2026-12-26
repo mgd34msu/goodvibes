@@ -159,6 +159,8 @@ const EXIT_NOTICE_MS = 500;
 const WORK_CHECK_MS = 5_000;
 /** How long until OpenCode is asked again what it waits for, when it could not be reached. */
 const REQUESTS_RETRY_MS = 1_000;
+/** Two texts of one reply would run together without it. */
+const BETWEEN_TEXTS = '\n\n';
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -864,10 +866,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
       };
 
-      const showText = (text: string): void => {
+      const showText = (text: string, partId: string | undefined): void => {
         if (!text || suppressDeltas?.()) return;
-        appendFull(text);
-        safeInvokeCallback(() => { callbacks.onDelta(text); });
+        // Each part is a text of its own, as the answer to a message is that was added to the reply.
+        const shown = partId !== undefined && state.lastText !== undefined && partId !== state.lastText ? `${BETWEEN_TEXTS}${text}` : text;
+        if (partId !== undefined) state.lastText = partId;
+        appendFull(shown);
+        safeInvokeCallback(() => { callbacks.onDelta(shown); });
       };
       const showThought = (thought: string): void => {
         if (thought && !suppressDeltas?.()) safeInvokeCallback(() => { callbacks.onThinkingDelta?.(thought); });
@@ -900,7 +905,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         seenPartLen.set(partId, Math.max(text.length, shownLength));
         (isFinishedText(part) ? gap.finished : gap.begun).add(partId);
         if (part['type'] === 'reasoning') showThought(text.slice(shownLength));
-        else showText(text.slice(shownLength));
+        else showText(text.slice(shownLength), partId);
       };
 
       const processData = (payload: string): void => {
@@ -1051,7 +1056,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             delta = partDelta;
           }
         }
-        showText(delta);
+        showText(delta, deltaOf ?? partId);
         if (partRec?.['type'] === 'tool') {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
           const toolName = withoutPlace(firstNonEmptyString(partRec['tool']) ?? 'opencode_tool');
@@ -1917,11 +1922,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (state.error) throw openCodeTurnFailure(state.error);
           completedTurns += 1;
           const partsText = rawParts
-            .map((p) => {
+            .flatMap((p) => {
               const pr = asRecord(p);
-              return pr && pr['type'] === 'text' && typeof pr['text'] === 'string' ? pr['text'] : '';
+              return pr?.['type'] === 'text' && typeof pr['text'] === 'string' && pr['text'] ? [pr['text']] : [];
             })
-            .join('');
+            .join(BETWEEN_TEXTS);
           const text = (typeof answer['text'] === 'string' && answer['text'].length > 0)
             ? answer['text']
             : partsText;
@@ -1932,7 +1937,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
               try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
             }
           }
-          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, isComplete: true, ...(usage ? { usage } : {}) };
+          // The answer is only the last message, and a reply that used a tool has more than one.
+          const content = streamedFromEventBus.includes(text) ? streamedFromEventBus : text;
+          return { content, cancelled: combinedSignal.aborted, isComplete: true, ...(usage ? { usage } : {}) };
         };
         /** OpenCode is done but its answer never came: the reply is what OpenCode has written of it. */
         const endWithoutAnswer = async (): Promise<DriverTurnResult> => {

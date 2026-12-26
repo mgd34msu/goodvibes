@@ -3,6 +3,7 @@ import { createInterface, emitKeypressEvents } from 'node:readline';
 import {
   approvalChoices,
   approvedText,
+  isUnknownMethod,
   nameOfProgram,
   scopeText,
   SECRET_WANTED,
@@ -89,6 +90,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -98,7 +100,7 @@ import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts'
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
 import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
-import { CHANGES_OVER_SSH, FILES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
+import { CHANGES_OVER_SSH, MCP_OVER_SSH, MODULE_SWITCH_OVER_SSH, PROGRAM_OVER_SSH, YOLO_QUESTION } from '../tui/setting-switches.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
@@ -118,7 +120,6 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
-import { expandAtFileMentions } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -127,6 +128,10 @@ import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
 /** After this the picker opens without the list of a program that is still starting. */
 const MODELS_WAIT_MS = 15_000;
+const AGENTS_NOT_READ = 'The agents could not be read';
+
+/** What didn't work, and why. */
+const failedLine = (what: string, err: unknown): string => `${what}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -345,8 +350,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   printStatus();
   if (input.startNote) writeInline(`${input.startNote}\n`);
   if (state.agentPaneOpen) {
-    const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-    writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
+    try {
+      const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
+      writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
+    } catch (err) {
+      state.agentPaneOpen = false;
+      writeInlineErr(failedLine(AGENTS_NOT_READ, err));
+    }
   }
 
   const INLINE_DATA_IMAGE_RE = /data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]{16,})/g;
@@ -622,17 +632,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
   // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
   if (parsed.prompt?.trim()) {
-    let promptToSend = parsed.prompt.trim();
-    if (parsed.sshTarget) {
-      if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptToSend)) {
-        writeInlineErr(`${FILES_OVER_SSH}\n`);
-      }
-    } else {
-      const expanded = expandAtFileMentions(promptToSend, folderHereOf(state.activeSessionId));
-      for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
-      promptToSend = expanded.expanded;
-    }
-    await sendMessage(activeClient, 'turn.send', { sessionId: state.activeSessionId, content: promptToSend }, messageHooksFor(parsed.prompt));
+    const sessionId = state.activeSessionId;
+    const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
+    const { content } = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`));
+    await sendMessage(activeClient, 'turn.send', { sessionId, content }, messageHooksFor(parsed.prompt));
   }
 
   await new Promise<void>((resolveLoop) => {
@@ -995,15 +998,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       opts?: WorkspaceModalOptions,
     ): Promise<void> => {
       if (kind === 'context') {
-        const msgs = activeClient.getState().messagesBySession[state.activeSessionId] ?? [];
+        const known = activeClient.getState().messagesBySession[state.activeSessionId];
+        const msgs = known ?? (await activeClient.loadSessionDetail(state.activeSessionId)).messages;
         const totalChars = msgs.reduce((a, m) => a + m.content.length, 0);
         writeInline(`This chat has ${msgs.length} message${msgs.length === 1 ? '' : 's'}, about ${Math.ceil(totalChars / 4).toLocaleString()} tokens.\n`);
       } else if (kind === 'compaction') {
-        const res = await activeClient.call<{ snapshots?: Array<{ snapshotId: string; trigger: string; messagesBefore: number; messagesAfter: number }> }>('compaction.snapshots', { sessionId: state.activeSessionId }).catch(() => ({ snapshots: [] }));
-        const snaps = res.snapshots ?? [];
-        writeInline(snaps.length === 0
-          ? 'This chat was not shortened yet.\n'
-          : `This chat was shortened ${snaps.length === 1 ? 'once' : `${snaps.length} times`}:\n${snaps.map((s) => `  - from ${s.messagesBefore} to ${s.messagesAfter} messages (${sanitizeDisplayText(s.snapshotId)})`).join('\n')}\n`);
+        try {
+          const res = await activeClient.call<{ snapshots?: Array<{ snapshotId: string; trigger: string; messagesBefore: number; messagesAfter: number }> }>('compaction.snapshots', { sessionId: state.activeSessionId });
+          const snaps = res.snapshots ?? [];
+          writeInline(snaps.length === 0
+            ? 'This chat was not shortened yet.\n'
+            : `This chat was shortened ${snaps.length === 1 ? 'once' : `${snaps.length} times`}:\n${snaps.map((s) => `  - from ${s.messagesBefore} to ${s.messagesAfter} messages (${sanitizeDisplayText(s.snapshotId)})`).join('\n')}\n`);
+        } catch (err) {
+          writeInline(failedLine('Whether this chat was shortened could not be read', err));
+        }
       } else if (kind === 'changes') {
         if (parsed.sshTarget) {
           writeInline(`${CHANGES_OVER_SSH}\n`);
@@ -1026,7 +1034,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const { servers } = await activeClient.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
           writeInline(mcpServerListText(servers));
         } catch (err) {
-          writeInline(`The MCP servers could not be read: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+          writeInline(failedLine('The MCP servers could not be read', err));
         }
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
@@ -1035,9 +1043,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             await pickProgramModel(program);
             return;
           }
+          let notRead: unknown;
           const catRes = await activeClient.call<{
             models: Array<{ id: string; provider: string; displayName?: string; available: boolean }>;
-          }>('models.catalog', {}).catch(() => null);
+          }>('models.catalog', {}).catch((err: unknown) => {
+            notRead = err;
+            return null;
+          });
           let modelItems: PickerItem[] = [];
           if (catRes && Array.isArray(catRes.models) && catRes.models.length > 0) {
             modelItems = catRes.models.map((m) => ({
@@ -1047,16 +1059,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               ...(m.displayName && m.displayName !== m.id ? { detail: m.displayName } : {}),
             }));
           } else {
-            const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {}).catch(() => ({ providers: [] }));
-            modelItems = provRes.providers.flatMap((p) => {
-              const label = p.displayName ?? p.name;
-              return (p.defaultModels ?? []).map((m) => ({
-                id: m,
-                label: m,
-                category: p.configured ? `${p.id} ✓` : p.id,
-                ...(label ? { detail: label } : {}),
-              }));
-            });
+            try {
+              const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+              modelItems = provRes.providers.flatMap((p) => {
+                const label = p.displayName ?? p.name;
+                return (p.defaultModels ?? []).map((m) => ({
+                  id: m,
+                  label: m,
+                  category: p.configured ? `${p.id} ✓` : p.id,
+                  ...(label ? { detail: label } : {}),
+                }));
+              });
+            } catch (err) {
+              writeInline(failedLine('The models could not be read', err));
+              return;
+            }
+            if (notRead !== undefined && !isUnknownMethod(notRead)) {
+              writeInline(failedLine('Only some models of each provider are listed, because the whole list could not be read', notRead));
+            }
           }
           const picked = await invokePicker({
             title: 'Models',
@@ -1075,8 +1095,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'settings') {
         writeInline('Read a setting with /settings get <key> and change it with /settings set <key> <value>. Without --inline there is a screen for them.\n');
       } else if (kind === 'autonomy') {
-        const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {}).catch(() => null);
-        writeInline(res ? `Autonomy: ${res.spec.label}. ${res.spec.description}\n` : 'Autonomy: use /autonomy <off|low|medium|high|max|yolo>.\n');
+        try {
+          const res = await activeClient.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {});
+          writeInline(`Autonomy: ${res.spec.label}. ${res.spec.description}\n`);
+        } catch (err) {
+          writeInline(failedLine('The autonomy level could not be read', err));
+        }
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
@@ -1424,9 +1448,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           if (dPicked) {
             await activeClient.call('session.update', { sessionId: state.activeSessionId, driverId: dPicked.id as DriverId });
-            await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch(() => {});
+            let notKept = '';
+            await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch((err: unknown) => {
+              notKept = failedLine('Only in this chat: it could not be saved for new ones', err);
+            });
             printStatus();
-            writeInline(`${nameOfProgram(dPicked.id)} answers from now on.\n`);
+            writeInline(`${nameOfProgram(dPicked.id)} answers from now on.\n${notKept}`);
           }
           return null;
         }
@@ -1546,9 +1573,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           if (tPicked) {
             state.themeId = tPicked.id;
-            await activeClient.call('settings.set', { key: 'display.theme', value: tPicked.id }).catch(() => {});
+            let notKept = '';
+            await activeClient.call('settings.set', { key: 'display.theme', value: tPicked.id }).catch((err: unknown) => {
+              notKept = failedLine('Only until you close this window: it could not be saved', err);
+            });
             printStatus();
-            writeInline(`Theme: ${tPicked.label}.\n`);
+            writeInline(`Theme: ${tPicked.label}.\n${notKept}`);
           }
           return null;
         }
@@ -1841,7 +1871,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline(`\n${renderAgentCockpitPane(state.agentPaneOpen, f.nodes, { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
             safePrompt();
           })
-          .catch(() => {});
+          .catch((err: unknown) => {
+            state.agentPaneOpen = !state.agentPaneOpen;
+            writeInlineErr(`\n${failedLine(AGENTS_NOT_READ, err)}`);
+            safePrompt();
+          });
       }
     };
     if (process.stdin.isTTY && !inlineAccessible) {
@@ -1887,7 +1921,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const st = activeClient.getState();
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
       if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
-        void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch(() => {});
+        void activeClient.call('turn.cancel', { sessionId: state.activeSessionId }).catch((err: unknown) => {
+          writeInlineErr(`\n${failedLine('The reply could not be stopped', err)}`);
+          safePrompt();
+        });
         writeInline(cur?.driverId === 'native'
           ? '\n[Stopping the reply]\n'
           : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
@@ -2129,7 +2166,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           void enterHost(id);
           state.activeModeOverride = modeOverride;
           state.activeAutonomyLevel = autonomyLevel;
-          void activeClient.loadSessionDetail(id).catch(() => {});
+          void activeClient.loadSessionDetail(id).catch((err: unknown) => {
+            writeInlineErr(`\n${failedLine('This chat could not be read', err)}`);
+            safePrompt();
+          });
           writeInline(`Now on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)})\n${said && `${said}\n`}`);
           printStatus();
           safePrompt();

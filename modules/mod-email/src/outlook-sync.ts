@@ -12,6 +12,7 @@ import {
 } from './api-attachments.ts';
 import { addressHeader, replyAddresses } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
+import { notGiven } from './mail-handover.ts';
 import { cutText, KEEP_AFTER_MS, MailTextError, MAX_LIST_BYTES, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
 import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
 import type { FoundMail } from './old-mails.ts';
@@ -70,10 +71,7 @@ async function listInbox(
   request: AccountRequest, url: string, signal: AbortSignal | undefined,
 ): Promise<{ readonly mails: readonly OutlookMail[]; readonly nextLink?: string | undefined }> {
   const resp = await request(url, signal);
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
-  }
+  if (!resp.ok) throw await notGiven('Outlook', 'the list of mails', resp);
   const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Microsoft Graph inbox')) as {
     readonly value?: readonly OutlookMail[];
     readonly '@odata.nextLink'?: unknown;

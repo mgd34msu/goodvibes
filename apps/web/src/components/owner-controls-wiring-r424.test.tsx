@@ -547,14 +547,6 @@ function fireChange(input: MiniElement, nextValue: string): void {
   }
 }
 
-function fireCheckboxChange(input: MiniElement, nextChecked: boolean): void {
-  input.checked = nextChecked;
-  const onChange = getReactProps(input)['onChange'];
-  if (typeof onChange === 'function') {
-    onChange({ target: input, currentTarget: input });
-  }
-}
-
 function findButtonByText(root: MiniElement, textMatch: string): MiniElement {
   const btns = root.querySelectorAll('button');
   const found = btns.find((b) => b.textContent.trim() === textMatch || b.textContent.trim().includes(textMatch));
@@ -1118,50 +1110,33 @@ describe('R424-B4 Owner Controls Wiring', () => {
     }
   });
 
-  test('PlacesView Cluster Mesh Group wires cluster.group.forget and cluster.group.rotateKeys', async () => {
+  test('the group of machines in Places removes the machine that was pressed, after asking, and shows a new join key', async () => {
     const { doc, rootEl } = installMiniDom();
-    let keyGeneration = 1;
     let members = [
-      { nodeId: 'node_local', label: 'Primary Mac', version: '4.2.3', revoked: false },
-      { nodeId: 'node_worker_1', label: 'GPU Box', version: '4.2.3', revoked: false },
-      { nodeId: 'node_old', label: 'Retired Box', version: '4.2.0', revoked: true },
+      { nodeId: 'node_local', label: 'Primary Mac', revoked: false },
+      { nodeId: 'node_worker_1', label: 'GPU Box', revoked: false },
+      { nodeId: 'node_worker_2', label: 'Laptop', revoked: false },
+      { nodeId: 'node_old', label: 'Retired Box', revoked: true },
     ];
 
     const client = new MockOwnerControlsClient({
       'cluster.status': () => ({
-        group: {
-          inGroup: true,
-          nodeId: 'node_local',
-          label: 'Primary Mac',
-          version: '4.2.3',
-          groupId: 'grp_home',
-          groupName: 'home-lab',
-          keyGeneration,
-          synced: true,
-          members: [...members],
-        },
-        mesh: { listening: null, connectedPeers: [] },
-        workerCount: 2,
+        group: { inGroup: true, nodeId: 'node_local', label: 'Primary Mac', groupName: 'home-lab', members: [...members] },
+        mesh: { reachable: { isOn: true, port: 4890 }, connectedPeers: [], waitingPeers: [] },
       }),
       'cluster.listNodes': () => ({ nodes: [] }),
-      'cluster.routes': () => ({ routes: [] }),
-      'ssh.hosts.list': () => ({ hosts: [] }),
-      'tailscale.status': () => ({ installed: false, running: false, peers: [] }),
-      'cloudflare.status': () => ({ configured: false }),
-      'cluster.group.rotateKeys': (params) => {
-        keyGeneration += 1;
-        return {
-          keyGeneration,
-          ...(params?.['rotateJoinKey'] ? { newJoinKey: 'gv_join_rotated_test_key' } : {}),
-        };
-      },
+      'cluster.group.rotateKeys': () => ({ newJoinKey: 'gv_join_rotated_test_key' }),
       'cluster.group.forget': (params) => {
-        const target = String(params?.['targetNodeId']);
-        keyGeneration += 1;
-        members = members.map((m) => (m.nodeId === target ? { ...m, revoked: true } : m));
-        return { ok: true, keyGeneration };
+        members = members.map((m) => (m.nodeId === params?.['targetNodeId'] ? { ...m, revoked: true } : m));
+        return { ok: true };
       },
     });
+    const confirm = async (): Promise<void> => {
+      await act(async () => {
+        doc.body.querySelector('[role="alertdialog"]')!.querySelector('.gv-btn-danger')!.click();
+        await flushMicrotasks();
+      });
+    };
 
     const root = createRoot(toDomContainer(rootEl));
     try {
@@ -1177,75 +1152,27 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
 
-      // Local and already-revoked members do NOT have Forget Member buttons; active remote member DOES
-      expect(doc.body.querySelector('[aria-label="Forget cluster member node_local"]')).toBeNull();
-      expect(doc.body.querySelector('[aria-label="Forget cluster member node_old"]')).toBeNull();
-      expect(doc.body.querySelector('[aria-label="Forget cluster member node_worker_1"]')).not.toBeNull();
+      // This machine leaves the group itself, and one that was removed is not in the list any more
+      expect(doc.body.querySelector('[aria-label="Remove Primary Mac from the group"]')).toBeNull();
+      expect(doc.body.textContent).not.toContain('Retired Box');
 
-      // Toggle "Rotate join key" and click "Rotate Keys"
-      const rotateCheckbox = findByAriaLabel(doc.body, 'Rotate join key');
       await act(async () => {
-        fireCheckboxChange(rotateCheckbox, true);
+        findByAriaLabel(doc.body, 'Remove GPU Box from the group').click();
         await flushMicrotasks();
       });
+      expect(client.calls.some((c) => c.method === 'cluster.group.forget')).toBe(false);
+      await confirm();
+      expect(client.calls.filter((c) => c.method === 'cluster.group.forget').map((c) => c.params)).toEqual([{ targetNodeId: 'node_worker_1' }]);
+      expect(doc.body.querySelector('[aria-label="Remove GPU Box from the group"]')).toBeNull();
+      expect(doc.body.querySelector('[aria-label="Remove Laptop from the group"]')).not.toBeNull();
+
       await act(async () => {
-        findButtonByText(doc.body, 'Rotate Keys').click();
+        findButtonByText(doc.body, 'New join key…').click();
         await flushMicrotasks();
       });
-      const rotateCall = client.calls.find((c) => c.method === 'cluster.group.rotateKeys');
-      expect(rotateCall?.params).toEqual({ rotateJoinKey: true });
+      await confirm();
+      expect(client.calls.find((c) => c.method === 'cluster.group.rotateKeys')?.params).toEqual({ rotateJoinKey: true });
       expect(doc.body.textContent).toContain('gv_join_rotated_test_key');
-      expect(doc.body.textContent).toContain('gen 2');
-
-      // Enter optional reason and click Forget Member on node_worker_1 -> confirm dialog -> calls cluster.group.forget
-      const reasonInput = findByAriaLabel(doc.body, 'Reason for forgetting member');
-      await act(async () => {
-        fireChange(reasonInput, 'decommissioned');
-        await flushMicrotasks();
-      });
-      await act(async () => {
-        findByAriaLabel(doc.body, 'Forget cluster member node_worker_1').click();
-        await flushMicrotasks();
-      });
-      const forgetDialog = doc.body.querySelector('[role="alertdialog"]');
-      expect(forgetDialog).not.toBeNull();
-      const confirmForgetBtn = forgetDialog!.querySelector('.gv-btn-danger');
-      expect(confirmForgetBtn).not.toBeNull();
-      await act(async () => {
-        confirmForgetBtn!.click();
-        await flushMicrotasks();
-      });
-      const forgetCall = client.calls.find((c) => c.method === 'cluster.group.forget');
-      expect(forgetCall?.params).toEqual({
-        targetNodeId: 'node_worker_1',
-        reason: 'decommissioned',
-      });
-      expect(doc.body.querySelector('[aria-label="Forget cluster member node_worker_1"]')).toBeNull();
-      expect(doc.body.textContent).toContain('gen 3');
-
-      // Also verify manual Forget Member by Node ID form
-      await act(async () => {
-        fireChange(findByAriaLabel(doc.body, 'Target member node ID to forget'), 'node_manual_peer');
-        fireChange(findByAriaLabel(doc.body, 'Reason for forgetting member'), 'lost-laptop');
-        await flushMicrotasks();
-      });
-      await act(async () => {
-        findButtonByText(doc.body, 'Forget').click();
-        await flushMicrotasks();
-      });
-      const manualForgetDialog = doc.body.querySelector('[role="alertdialog"]');
-      expect(manualForgetDialog).not.toBeNull();
-      const confirmManualForgetBtn = manualForgetDialog!.querySelector('.gv-btn-danger');
-      expect(confirmManualForgetBtn).not.toBeNull();
-      await act(async () => {
-        confirmManualForgetBtn!.click();
-        await flushMicrotasks();
-      });
-      const forgetCalls = client.calls.filter((c) => c.method === 'cluster.group.forget');
-      expect(forgetCalls[1]?.params).toEqual({
-        targetNodeId: 'node_manual_peer',
-        reason: 'lost-laptop',
-      });
     } finally {
       act(() => root.unmount());
     }

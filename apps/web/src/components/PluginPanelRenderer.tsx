@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
@@ -9,6 +10,7 @@ import {
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
+import { PanelTable } from './PanelTable.tsx';
 
 const MarkdownMessage = lazy(() =>
   import('./MarkdownMessage.tsx').then((m) => ({ default: m.MarkdownMessage })),
@@ -43,11 +45,6 @@ export interface PluginPanelMetric {
   readonly label: string;
   readonly value: string;
   readonly tone?: PluginPanelMetricTone | undefined;
-}
-
-export interface PluginPanelTable {
-  readonly columns: readonly string[];
-  readonly rows: readonly (readonly string[])[];
 }
 
 export interface PluginPanelProgress {
@@ -85,7 +82,7 @@ export interface StructuredPluginPanelContent {
   readonly sections?: readonly PluginPanelSection[] | undefined;
   readonly actions?: readonly PluginPanelAction[] | undefined;
   readonly metrics?: readonly PluginPanelMetric[] | undefined;
-  readonly table?: PluginPanelTable | undefined;
+  readonly table?: PanelTablePart | undefined;
   readonly markdown?: string | undefined;
   readonly progress?: readonly PluginPanelProgress[] | undefined;
   readonly form?: PluginPanelForm | undefined;
@@ -114,7 +111,7 @@ export interface NormalizedStructuredPluginPanel {
   readonly sections: readonly PluginPanelSection[];
   readonly actions: readonly PluginPanelAction[];
   readonly metrics: readonly PluginPanelMetric[];
-  readonly table?: PluginPanelTable | undefined;
+  readonly table?: PanelTablePart | undefined;
   readonly markdown?: string | undefined;
   readonly progress: readonly PluginPanelProgress[];
   readonly form?: PluginPanelForm | undefined;
@@ -248,25 +245,10 @@ export function extractStructuredPluginPanel(
     }
   }
 
-  let table: PluginPanelTable | undefined;
-  if (candidate.table && typeof candidate.table === 'object' && Array.isArray(candidate.table.columns)) {
-    const columns = candidate.table.columns.filter((c): c is string => typeof c === 'string');
-    if (columns.length > 0) {
-      const rows: (readonly string[])[] = [];
-      if (Array.isArray(candidate.table.rows)) {
-        for (const rawRow of candidate.table.rows) {
-          if (!Array.isArray(rawRow)) continue;
-          const cells: string[] = [];
-          for (let i = 0; i < columns.length; i += 1) {
-            const cell = rawRow[i];
-            cells.push(typeof cell === 'string' ? cell : cell == null ? '' : String(cell));
-          }
-          rows.push(cells);
-        }
-      }
-      table = { columns, rows };
-    }
-  }
+  // The service has made texts of all of it. The rows are taken as they are, so that the ones drawn already are left alone.
+  const table = Array.isArray(candidate.table?.columns) && candidate.table.columns.length > 0 && Array.isArray(candidate.table.rows)
+    ? candidate.table
+    : undefined;
 
   const markdown = typeof candidate.markdown === 'string' && candidate.markdown.trim().length > 0
     ? candidate.markdown
@@ -394,6 +376,8 @@ export interface PluginPanelRendererProps {
   /** Whether it was done, when that is known. */
   readonly onInvokeAction?: ((panelId: string, actionId: string, payload?: unknown) => Promise<boolean>) | undefined;
   readonly onRequestDangerAction?: ((req: PluginPanelDangerRequest) => void) | undefined;
+  /** Reads on in a long table. */
+  readonly onMoreRows?: (() => void) | undefined;
 }
 
 export function PluginPanelRenderer(props: PluginPanelRendererProps) {
@@ -405,6 +389,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     invokingActionId = null,
     onInvokeAction,
     onRequestDangerAction,
+    onMoreRows,
   } = props;
 
   const structured = useMemo(() => extractStructuredPluginPanel(panel), [panel]);
@@ -681,46 +666,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
               </div>
             )}
 
-            {structured.table && (
-              <div style={{ overflowX: 'auto' }} data-plugin-panel-table="true">
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                  <thead>
-                    <tr>
-                      {structured.table.columns.map((col, ci) => (
-                        <th
-                          key={`col-${ci}`}
-                          style={{
-                            textAlign: 'left',
-                            padding: '6px 8px',
-                            borderBottom: '1px solid var(--line)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {col}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {structured.table.rows.map((row, ri) => (
-                      <tr key={`row-${ri}`}>
-                        {row.map((cell, ci) => (
-                          <td
-                            key={`cell-${ri}-${ci}`}
-                            style={{
-                              padding: '5px 8px',
-                              borderBottom: '1px solid var(--border-subtle, rgba(255,255,255,0.06))',
-                            }}
-                          >
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            {structured.table && <PanelTable table={structured.table} onMoreRows={onMoreRows} />}
 
             {structured.sections.map((sec, idx) => (
               <div

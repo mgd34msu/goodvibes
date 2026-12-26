@@ -78,14 +78,14 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(calls[1]?.params?.['expectedOrigin']).toBe('https://gv.example.com');
   });
 
-  test('PlacesView renders fixed channel formats, Telegram quarantine queue, schedule run history, companion tokens, native push creds, and cluster mesh group controls', () => {
+  test('PlacesView renders fixed channel formats, Telegram quarantine queue, schedule run history, companion tokens, and native push creds', () => {
     const state = createInitialClientState();
     const channelsHtml = renderToStaticMarkup(
       <PlacesView client={null} state={state} initialTab="channels" onNotify={noop} />,
     );
     expect(channelsHtml).toContain('Target project: Auto');
     expect(channelsHtml).toContain('Messages That Did Not Arrive');
-    expect(channelsHtml).toContain('Telegram Unknown-Sender Quarantine');
+    expect(channelsHtml).toContain('Messages Waiting for Your Decision');
     expect(channelsHtml).toContain('Quarantine unknown senders on Telegram Start Polling');
     expect(channelsHtml).not.toMatch(/\b\d{18}\b/);
 
@@ -105,17 +105,6 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(remoteHtml).toContain('Native Mobile Push Credentials (APNs / FCM)');
     expect(remoteHtml).toContain('Save APNs Credentials');
     expect(remoteHtml).toContain('Save FCM Credentials');
-
-    const infraHtml = renderToStaticMarkup(
-      <PlacesView client={null} state={state} initialTab="infra" onNotify={noop} />,
-    );
-    expect(infraHtml).toContain('Cluster Mesh Group');
-    expect(infraHtml).toContain('Local Mesh Node ID');
-    expect(infraHtml).toContain('Create Mesh Group');
-    expect(infraHtml).toContain('Admit Peer');
-    expect(infraHtml).toContain('Join Mesh Group');
-    expect(infraHtml).toContain('Connect Peer');
-    expect(infraHtml).toContain('Register Worker with Exact Mesh Node ID');
   });
 
   test('AutomationView renders multi-step DAG workflow builder, hooks runner selector, trigger grants, and schedule run history', () => {

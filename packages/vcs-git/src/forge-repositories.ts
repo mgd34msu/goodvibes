@@ -30,6 +30,7 @@ const SAME_SERVER: Readonly<Record<string, string>> = {
   'ssh.github.com': 'github.com',
   'altssh.gitlab.com': 'gitlab.com',
   'altssh.bitbucket.org': 'bitbucket.org',
+  'www.bitbucket.org': 'bitbucket.org',
 };
 
 interface Address {
@@ -122,13 +123,20 @@ interface Server {
 }
 
 /** The server in a browser that the calls to this address are for. */
-function serverOf(callsGoTo: string | undefined): Server | undefined {
+function serverOf(forge: ForgeId, callsGoTo: string | undefined): Server | undefined {
   if (!callsGoTo || !URL.canParse(callsGoTo)) return undefined;
   const { protocol, hostname, port, pathname } = new URL(callsGoTo);
-  const host = hostname.replace(/^api\.(?=(?:github\.com|bitbucket\.org|[^.]+\.ghe\.com)$)/, '');
-  const path = pathname.replace(/\/(?:api\/v\d+|2\.0)\/?$/, '').split('/').filter(Boolean).map(decoded);
+  const name = hostname.replace(/^api\.(?=(?:github\.com|bitbucket\.org|[^.]+\.ghe\.com)$)/, '');
+  const host = SAME_SERVER[name] ?? name;
+  const ofCalls = forge === 'bitbucket' ? /\/(?:2\.0\/*|rest(?:\/.*)?)$/ : /\/api\/v\d+\/*$/;
+  const path = pathname.replace(ofCalls, '').split('/').filter(Boolean).map(decoded);
   return { host, port, path, address: [`${protocol}//${host}${port && `:${port}`}`, ...path].join('/') };
 }
+
+const setUpServer = (forge: ForgeId, setUp: ForgeAddresses): Server | undefined => serverOf(forge, setUp[forge] || USUAL_ADDRESSES[forge]);
+
+/** Where the repositories of a forge are in a browser: at the server that was entered, or else at the usual one. */
+export const serverAddress = (forge: ForgeId, setUp: ForgeAddresses): string | undefined => setUpServer(forge, setUp)?.address;
 
 const startsWith = (path: readonly string[], start: readonly string[]): boolean => start.every((part, i) => part === path[i]);
 
@@ -140,7 +148,7 @@ function repositoryAt(forge: ForgeId, server: string, isSetUp: boolean, path: re
 /** At the servers that are set up. `isElsewhere` when it is at none of them. */
 function findSetUp({ host, port, protocol, path }: Address, setUp: ForgeAddresses): { readonly isElsewhere: boolean; readonly found?: ForgeRepository | undefined } {
   const here = FORGES.flatMap((forge) => {
-    const server = serverOf(setUp[forge] || USUAL_ADDRESSES[forge]);
+    const server = setUpServer(forge, setUp);
     return server?.host === host ? [{ forge, server }] : [];
   });
   const fitting = here

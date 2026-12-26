@@ -502,6 +502,7 @@ describe('R424-B3 WebUI Handoff Target Bearer Token & Checkpoint Restore', () =>
       {
         'git.status': () => ({ branch: 'main', dirty: false, totalAdditions: 0, totalDeletions: 0, files: [] }),
         'git.diff': () => ({ diff: '' }),
+        'git.remotes': () => ({ repositories: [] }),
         'git.worktree.list': () => ({ worktrees: [] }),
         'session.restoreCheckpoint': () => ({ ok: true }),
       },

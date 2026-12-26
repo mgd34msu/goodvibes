@@ -22,18 +22,22 @@ import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
-import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
+import { useForgeList } from '../lib/use-forge-list.ts';
+import { DeleteWorkflow } from './DeleteWorkflow.tsx';
+import { ForgeCards } from './ForgeCards.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
+import { JiraIssues } from './JiraIssues.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { WatchChecksForm } from './WatchChecksForm.tsx';
 import { WatchedFiles, type WatcherExtent } from './WatchedFiles.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
 
@@ -46,6 +50,8 @@ export type AutomationSubTab =
   | 'hooks'
   | 'gitlab'
   | 'forgejo'
+  | 'bitbucket'
+  | 'azure-devops'
   | 'linear'
   | 'jira';
 
@@ -58,6 +64,8 @@ const AUTO_MOD: Record<AutomationSubTab, string> = {
   hooks: 'mod-hooks',
   gitlab: 'forge-gitlab',
   forgejo: 'forge-forgejo',
+  bitbucket: 'forge-bitbucket',
+  'azure-devops': 'forge-azure-devops',
   linear: 'tracker-linear',
   jira: 'tracker-jira',
 };
@@ -71,6 +79,8 @@ const WHEN_OFF: Record<AutomationSubTab, string> = {
   hooks: 'Your own hooks are switched off.',
   gitlab: 'GitLab is switched off.',
   forgejo: 'Forgejo is switched off.',
+  bitbucket: 'Bitbucket is switched off.',
+  'azure-devops': 'Azure DevOps is switched off.',
   linear: 'Linear is switched off.',
   jira: 'Jira is switched off.',
 };
@@ -83,20 +93,6 @@ const TRIGGER_EVENTS: Readonly<Record<string, string>> = {
   'checkpoint.created': 'When a checkpoint is made',
 };
 
-interface MergeRequestRow {
-  readonly iid: number;
-  readonly title: string;
-  readonly state: string;
-  readonly webUrl: string;
-}
-
-interface PullRequestRow {
-  readonly number: number;
-  readonly title: string;
-  readonly state: string;
-  readonly url: string;
-}
-
 interface LinearIssueRow {
   readonly id: string;
   readonly identifier: string;
@@ -105,15 +101,6 @@ interface LinearIssueRow {
   readonly url: string;
 }
 
-interface JiraIssueRow {
-  readonly id: string;
-  readonly key: string;
-  readonly summary: string;
-  readonly status: string;
-}
-
-const iidOf = (row: MergeRequestRow): number => row.iid;
-const numberOf = (row: PullRequestRow): number => row.number;
 const idOf = (row: { readonly id: string }): string => row.id;
 
 interface WorkflowDraftStep {
@@ -148,6 +135,7 @@ interface CiTargetView {
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
   readonly updatedAt?: number;
+  readonly lastError?: string;
 }
 
 interface CiCheckView {
@@ -200,13 +188,14 @@ function createDraftStep(index: number): WorkflowDraftStep {
 
 export function AutomationView(props: {
   readonly client: GoodVibesClient | null;
+  readonly hostId?: string | undefined;
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd: string;
   readonly initialTab?: AutomationSubTab | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeProjectId, activeCwd, initialTab, onNotify } = props;
+  const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
   const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
   /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
@@ -256,21 +245,6 @@ export function AutomationView(props: {
   // CI Watch
   const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
   const [ciChecks, setCiChecks] = useState<Record<string, readonly CiCheckView[]>>({});
-  const [ciOwner, setCiOwner] = useState('');
-  const [ciRepo, setCiRepo] = useState('');
-  const [ciRef, setCiRef] = useState('main');
-
-  // GitLab
-  const [glPath, setGlPath] = useState('');
-  const glMrs = useForgeList<MergeRequestRow>(iidOf, client);
-  const [glTitle, setGlTitle] = useState('');
-  const [glSource, setGlSource] = useState('');
-  const [glTarget, setGlTarget] = useState('main');
-
-  // Forgejo
-  const [fjOwner, setFjOwner] = useState('');
-  const [fjRepo, setFjRepo] = useState('');
-  const fjPrs = useForgeList<PullRequestRow>(numberOf, client);
 
   // Linear
   const [linTeamKey, setLinTeamKey] = useState('');
@@ -278,11 +252,6 @@ export function AutomationView(props: {
   const [linTeamId, setLinTeamId] = useState('');
   const [linTitle, setLinTitle] = useState('');
 
-  // Jira
-  const [jiraJql, setJiraJql] = useState('ORDER BY updated DESC');
-  const jiraIssues = useForgeList<JiraIssueRow>(idOf, client);
-  const [jiraProj, setJiraProj] = useState('');
-  const [jiraSummary, setJiraSummary] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
@@ -295,8 +264,6 @@ export function AutomationView(props: {
   const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
-  const activeTabRef = useRef<AutomationSubTab>(tab);
-  activeTabRef.current = tab;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
@@ -360,28 +327,6 @@ export function AutomationView(props: {
     }
   }, [client]);
 
-  /** Shows a list of the tab `ofTab`, page by page. Its errors are shown as long as that tab is open. */
-  const showForgeList = async <T,>(
-    ofTab: AutomationSubTab,
-    list: ForgeList<T>,
-    readPage: ReadForgePage<T>,
-    why?: WhyRead,
-  ): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeTabRef.current !== ofTab) return;
-    const reqHostGen = hostGenRef.current;
-    await list.load(readPage, (err) => {
-      if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== ofTab) return;
-      if (isRpcNotFound(err)) setOffTab(ofTab);
-      else notifyRpcErr(err);
-    }, why);
-  };
-
-  const loadMergeRequests = (why?: WhyRead): Promise<void> => showForgeList('gitlab', glMrs, async (from, cursor) => {
-    const res = await from.call<{ mergeRequests?: readonly MergeRequestRow[]; nextCursor?: string }>('gitlab.mrs.list', { projectPath: glPath.trim(), cursor });
-    return { items: res.mergeRequests ?? [], nextCursor: res.nextCursor };
-  }, why);
-
   /** Reads what the open tab shows. Without anything, after a press of the person that changed something. */
   const loadTab = async (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
     if (tab === 'workflows') {
@@ -398,10 +343,8 @@ export function AutomationView(props: {
       }, why);
     } else if (tab === 'ci') {
       await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
-    } else if (tab === 'gitlab' && glPath.trim()) {
-      await loadMergeRequests(why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
-      // Their lists are asked for with a press, which says too when it is switched off
+      // They are only asked for something once it is known what for.
       await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
         if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
       });
@@ -418,19 +361,9 @@ export function AutomationView(props: {
     : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
 
-  const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
-    const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
-    return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
-  });
-
-  const loadLinearIssues = (why?: WhyRead): Promise<void> => showForgeList('linear', linIssues, async (from, cursor) => {
+  const loadLinearIssues = (why?: WhyRead): Promise<void> => linIssues.load(async (from, cursor) => {
     const teamKey = linTeamKey.trim();
     const res = await from.call<{ issues?: readonly LinearIssueRow[]; nextCursor?: string }>('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor });
-    return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  }, why);
-
-  const loadJiraIssues = (why?: WhyRead): Promise<void> => showForgeList('jira', jiraIssues, async (from, cursor) => {
-    const res = await from.call<{ issues?: readonly JiraIssueRow[]; nextCursor?: string }>('jira.issues.search', { jql: jiraJql.trim(), cursor });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
   }, why);
 
@@ -446,6 +379,8 @@ export function AutomationView(props: {
           ['hooks', 'Hooks', Webhook],
           ['gitlab', 'GitLab', GitMerge],
           ['forgejo', 'Forgejo', GitPullRequest],
+          ['bitbucket', 'Bitbucket', GitPullRequest],
+          ['azure-devops', 'Azure DevOps', GitPullRequest],
           ['linear', 'Linear', Layers],
           ['jira', 'Jira', Bell],
         ] as const).map(([id, label, Icon]) => (
@@ -458,7 +393,7 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && (offTab === tab || readings[tab]?.isOff) ? (
+      {client && (offTab === tab || readings[tab]?.isOff || (tab === 'linear' && linIssues.reading?.isOff)) ? (
         <SwitchedOff
           key={tab}
           client={client}
@@ -467,6 +402,7 @@ export function AutomationView(props: {
           onOn={() => {
             setOffTab(undefined);
             void loadTab();
+            if (linIssues.reading?.isOff) void loadLinearIssues({ isByPerson: true, isChanged: true });
           }}
           onError={notifyRpcErr}
         >
@@ -656,7 +592,7 @@ export function AutomationView(props: {
                           value={step.placementAffinity}
                           onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
                         >
-                          <option value="">Runs here, unless a machine is named</option>
+                          <option value="">Runs here unless one is named</option>
                           <option value="prefer-remote">Runs on another machine if it can</option>
                           <option value="require-remote">Runs only on another machine</option>
                           <option value="local">Runs here</option>
@@ -766,26 +702,29 @@ export function AutomationView(props: {
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
-                  <div key={w.id} className="gv-row-between">
-                    <div>
+                  <div key={w.id} className="gv-row-between" data-row={w.id}>
+                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                       <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
                       <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="runs in the project you start it from" />
                     </div>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={busyAction !== null}
-                      onClick={() => void runGuardedMutation(
-                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
-                        async (started) => {
-                          setStartedRuns((n) => n + 1);
-                          onNotify(`Started workflow run ${started.runId}`, 'success');
-                        },
-                        `workflow:${w.id}`,
-                      )}
-                    >
-                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
-                    </button>
+                    <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        disabled={busyAction !== null}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
+                          async (started) => {
+                            setStartedRuns((n) => n + 1);
+                            onNotify(`Started workflow run ${started.runId}`, 'success');
+                          },
+                          `workflow:${w.id}`,
+                        )}
+                      >
+                        <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
+                      </button>
+                      <DeleteWorkflow client={client} workflow={w} onDeleted={() => loadTab()} onNotify={onNotify} />
+                    </div>
                   </div>
                 ))}
                 <WorkflowRuns
@@ -794,6 +733,7 @@ export function AutomationView(props: {
                   workflows={workflows}
                   fleet={state.fleet}
                   started={startedRuns}
+                  listChanges={state.listChanges?.workflows}
                   onNotify={onNotify}
                 />
               </div>
@@ -1158,28 +1098,16 @@ export function AutomationView(props: {
 
           {tab === 'ci' && (
             <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Watch GitHub Checks</strong>
-                <input className="gv-input" aria-label="Owner of the repository" placeholder="Owner of the repository" value={ciOwner} onChange={(e) => setCiOwner(e.target.value)} />
-                <input className="gv-input" aria-label="Repository" placeholder="Repository" value={ciRepo} onChange={(e) => setCiRepo(e.target.value)} />
-                <input className="gv-input" aria-label="Branch or commit" placeholder="Branch or commit" value={ciRef} onChange={(e) => setCiRef(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!ciOwner.trim() || !ciRepo.trim() || !ciRef.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('ci.watch.add', { ...madeHere, owner: ciOwner.trim(), repo: ciRepo.trim(), ref: ciRef.trim() }),
-                    async (_, emptied) => {
-                      setCiOwner(emptied(ciOwner));
-                      setCiRepo(emptied(ciRepo));
-                      await loadTab();
-                      onNotify('Watching the checks now', 'success');
-                    },
-                  )}
-                >
-                  Watch
-                </button>
-              </div>
+              <WatchChecksForm
+                key={`${hostId} ${activeCwd}`}
+                client={client}
+                isConnected={state.connection === 'connected'}
+                hostId={hostId}
+                cwd={activeCwd}
+                from={madeHere}
+                onAdded={() => void loadTab()}
+                onNotify={onNotify}
+              />
               <div className="gv-card">
                 <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <ReadingLine reading={readings['ci']} what="The watched checks" onLoad={() => void loadTab({ isByPerson: true })} />
@@ -1196,6 +1124,7 @@ export function AutomationView(props: {
                       <div className="gv-muted" style={{ fontSize: 11 }}>
                         {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
+                      {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
                         <div className="gv-long-list" style={{ fontSize: 12, gap: 2 }}>
                           {ciChecks[t.id]!.map((check, i) => (
@@ -1268,80 +1197,15 @@ export function AutomationView(props: {
             />
           )}
 
-          {tab === 'gitlab' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>New Merge Request</strong>
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="Project, such as group/project" value={glPath} onChange={(e) => setGlPath(e.target.value)} />
-                  <button type="button" className="gv-btn" disabled={!glPath.trim()} onClick={() => void loadMergeRequests()}>Show</button>
-                </div>
-                <input className="gv-input" placeholder="Title" value={glTitle} onChange={(e) => setGlTitle(e.target.value)} />
-                <div className="gv-row">
-                  <input className="gv-input" placeholder="Source branch" value={glSource} onChange={(e) => setGlSource(e.target.value)} />
-                  <input className="gv-input" placeholder="Target branch" value={glTarget} onChange={(e) => setGlTarget(e.target.value)} />
-                </div>
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={busyAction !== null || !glPath.trim() || !glTitle.trim() || !glSource.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('gitlab.mrs.create', {
-                      projectPath: glPath.trim(),
-                      sourceBranch: glSource.trim(),
-                      targetBranch: glTarget.trim() || 'main',
-                      title: glTitle.trim(),
-                    }),
-                    async (_, emptied) => {
-                      setGlTitle(emptied(glTitle));
-                      setGlSource(emptied(glSource));
-                      await loadMergeRequests({ isChanged: true });
-                      onNotify('Created the merge request', 'success');
-                    },
-                    'gitlab.mrs.create',
-                  )}
-                >
-                  {busyAction === 'gitlab.mrs.create' ? 'Creating…' : 'Create Merge Request'}
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Merge Requests{forgeListCount(glMrs)}</strong>
-                <ForgeListRows list={glMrs} noun="merge requests">
-                  {(mr) => (
-                    <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(mr.webUrl)}>
-                      <span>!{mr.iid} {mr.title}</span>
-                      <span className="gv-pill">{mr.state}</span>
-                    </button>
-                  )}
-                </ForgeListRows>
-              </div>
-            </div>
-          )}
-
-          {tab === 'forgejo' && (
-            <div className="gv-card">
-              <strong>Pull Requests on Forgejo or Gitea</strong>
-              <div className="gv-row">
-                <input className="gv-input" placeholder="Owner" value={fjOwner} onChange={(e) => setFjOwner(e.target.value)} />
-                <input className="gv-input" placeholder="Repository" value={fjRepo} onChange={(e) => setFjRepo(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!fjOwner.trim() || !fjRepo.trim()}
-                  onClick={() => void loadForgejoPrs()}
-                >
-                  Show
-                </button>
-              </div>
-              <ForgeListRows list={fjPrs} noun="pull requests">
-                {(pr) => (
-                  <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(pr.url)}>
-                    <span>#{pr.number} {pr.title}</span>
-                    <span className="gv-pill">{pr.state}</span>
-                  </button>
-                )}
-              </ForgeListRows>
-            </div>
+          {(tab === 'gitlab' || tab === 'forgejo' || tab === 'bitbucket' || tab === 'azure-devops') && (
+            <ForgeCards
+              client={client}
+              isConnected={state.connection === 'connected'}
+              hostId={hostId}
+              cwd={activeCwd}
+              forgeId={tab}
+              onNotify={onNotify}
+            />
           )}
 
           {tab === 'linear' && (
@@ -1391,52 +1255,7 @@ export function AutomationView(props: {
             </div>
           )}
 
-          {tab === 'jira' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Issues on Jira</strong>
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Search in Jira's own language (JQL)" placeholder="Search in JQL" value={jiraJql} onChange={(e) => setJiraJql(e.target.value)} />
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void loadJiraIssues()}
-                  >
-                    Search
-                  </button>
-                </div>
-                <input className="gv-input" placeholder="Project, such as ENG" value={jiraProj} onChange={(e) => setJiraProj(e.target.value)} />
-                <input className="gv-input" placeholder="Title of the new issue" value={jiraSummary} onChange={(e) => setJiraSummary(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={busyAction !== null || !jiraProj.trim() || !jiraSummary.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
-                    async (_, emptied) => {
-                      setJiraSummary(emptied(jiraSummary));
-                      await loadJiraIssues({ isChanged: true });
-                      onNotify('Created Jira issue', 'success');
-                    },
-                    'jira.issues.create',
-                  )}
-                >
-                  {busyAction === 'jira.issues.create' ? 'Creating…' : 'Create Issue'}
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Issues{forgeListCount(jiraIssues)}</strong>
-                <ForgeListRows list={jiraIssues} noun="issues">
-                  {(iss) => (
-                    <div className="gv-row-between">
-                      <span><strong>{iss.key}</strong> {iss.summary}</span>
-                      <span className="gv-pill">{iss.status}</span>
-                    </div>
-                  )}
-                </ForgeListRows>
-              </div>
-            </div>
-          )}
+          {tab === 'jira' && <JiraIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} />}
         </>
       )}
       <ConfirmDialog

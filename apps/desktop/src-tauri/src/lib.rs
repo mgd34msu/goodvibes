@@ -3,6 +3,7 @@ mod dictation;
 pub mod discovery;
 pub mod files;
 pub mod hosts;
+pub mod installed;
 mod kept_dictations;
 pub mod media;
 pub mod preview_window;
@@ -15,10 +16,9 @@ pub mod window_state;
 mod tests;
 
 pub use daemon::{
-    collect_daemon_boot_diagnostics_in, daemon_binary_candidates, daemon_boot_log_path,
-    prepare_daemon_boot_log, read_daemon_boot_log_tail, terminate_live_local_daemon_in,
-    DaemonBootDiagnostics, DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult,
-    DaemonWaitingPayload,
+    collect_daemon_boot_diagnostics_in, daemon_boot_log_path, prepare_daemon_boot_log,
+    read_daemon_boot_log_tail, terminate_live_local_daemon_in, DaemonBootDiagnostics,
+    DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult, DaemonWaitingPayload,
 };
 pub use discovery::{
     home_holder, is_daemon_pid_alive, is_daemon_reachable, is_loopback_host, is_valid_loopback_url,
@@ -34,6 +34,7 @@ pub use hosts::{
     DesktopHostProfile, DesktopHostsStore, ShownHost, SwitchHostPayload, DEFAULT_HOST_ID,
     DEFAULT_HOST_LABEL,
 };
+pub use installed::{daemon_binary_candidates, newest_first};
 pub use media::{
     build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
     parse_screenshot_mode, read_bounded_png_file, resolve_whisper_model_candidates,
@@ -73,8 +74,8 @@ use tauri::webview::PageLoadEvent;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
-    ensure_local_daemon_and_notify, get_last_boot_error, restart_local_daemon_and_notify,
-    DaemonBootTracker,
+    ask_to_start_without_secrets, ensure_local_daemon_and_notify, get_last_boot_error,
+    restart_local_daemon_and_notify, DaemonBootTracker,
 };
 use dictation::{
     end_last_recording, end_recording, transcribe_desktop_speech_blocking,
@@ -546,6 +547,13 @@ async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResu
     .map_err(|e| format!("Failed to join daemon restart task: {e}"))
 }
 
+#[tauri::command]
+async fn start_without_secrets() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| ask_to_start_without_secrets(&resolve_v4_home()))
+        .await
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))?
+}
+
 fn build_hosts_submenu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
@@ -971,6 +979,7 @@ pub fn run() {
             start_local_daemon,
             get_daemon_boot_diagnostics,
             restart_local_daemon,
+            start_without_secrets,
             list_desktop_hosts,
             save_desktop_host,
             remove_desktop_host,

@@ -5,7 +5,7 @@
 import { existsSync } from 'node:fs';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from '@goodvibes/kernel/home-lock';
-import { endProgram, endThread, isDiskFull, startThread, unrefTimer } from '@goodvibes/sandbox';
+import { endProgram, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
 import {
   CRASH_LOOP_FAILED_START_THRESHOLD,
   failedStarts,
@@ -38,6 +38,8 @@ export interface ServiceStart {
   isUp(): void;
   /** For when the service has shown that it runs, or ends in order. */
   end(): void;
+  /** For when it is over without having failed, and another one follows in this process. */
+  drop(): void;
 }
 
 const problem = (what: string, err: unknown): void => console.warn(`[goodvibes-daemon] ${what}: ${err instanceof Error ? err.message : String(err)}`);
@@ -127,7 +129,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
   };
   // `cleanLogOutput` logs such an error and ends the program.
   const onError = (err: unknown): void => {
-    if (isDiskFull(err)) drop();
+    if (isDiskFull(err) || whyNoRoom(dataDir) !== undefined) drop();
   };
   if (isNoted) {
     for (const signal of SIGNALS) process.on(signal, onSignal);
@@ -163,5 +165,5 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       }
     }
   };
-  return { isNoted, handOver: () => lock.release(), mayWait, isUp, end };
+  return { isNoted, handOver: () => lock.release(), mayWait, isUp, end, drop: () => { end(); drop(); } };
 }

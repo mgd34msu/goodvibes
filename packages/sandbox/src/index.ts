@@ -47,12 +47,13 @@ export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, re
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
+export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
-export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
+export { freeSpaceIn, freeText, isDiskFull, liesInMemory, sizeText, whyDiskFull, whyNoRoom } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {
@@ -112,7 +113,7 @@ export {
   startIn,
   tooManyLinks,
 } from './paths.ts';
-export { stopCommand } from './stop-command.ts';
+export { asTyped, stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
@@ -188,7 +189,7 @@ export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
-export { isProcessRunning, processName } from './process-start.ts';
+export { isProcessRunning, lockHolder, processName } from './process-start.ts';
 export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
@@ -198,6 +199,7 @@ export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.t
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
+export { requestFromService, whyServiceFailed } from './service-request.ts';
 export {
   hasRoom,
   IncomingMessage,
@@ -208,13 +210,13 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { amountText, JoinedOutput, LongOutput, newLinesIn, shownOutput, shownParts, startSizeOf, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
-export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
-export { forgetOpenFile, makeOpenFile } from './open-file.ts';
+export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+export { forgetOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
   stillRunning, withChildren, type SeenProcess,

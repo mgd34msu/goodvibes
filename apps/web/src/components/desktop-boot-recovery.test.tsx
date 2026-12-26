@@ -455,6 +455,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
     const invoked: string[] = [];
     const reconnects: Array<{ readonly wsUrl: string; readonly token: string }> = [];
     let restartShouldSucceed = false;
+    let waitsForKey: string | undefined;
 
     const { win, doc, rootEl } = installDom(async (cmd) => {
       invoked.push(cmd);
@@ -464,6 +465,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
           lastError: 'Daemon exited with code 1',
           tailLines: ['[100] Launching local daemon', '[101] Fatal: SQLite locked'],
           daemonAlive: false,
+          ...(waitsForKey === undefined ? {} : { waiting: waitsForKey, setAsideIn: '/home/dev/.goodvibes/v4' }),
         };
       }
       if (cmd === 'restart_local_daemon') {
@@ -554,6 +556,24 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
       });
       expect(doc.body.textContent).toContain('GoodVibes is starting (process 77)…');
       expect(doc.body.textContent).not.toContain('Service on This Computer');
+
+      // One that can't open the stored passwords and keys can start without them, once the person has confirmed it
+      waitsForKey = "GoodVibes can't open your stored passwords and API keys: their key is gone from your keychain.";
+      await act(async () => {
+        win.dispatchEvent(new CustomEvent('goodvibes:daemon-waiting', { detail: { message: waitsForKey } }));
+        await flushMicrotasks();
+      });
+      await act(async () => {
+        findButtonByText(doc.body, 'Start without Passwords and Keys').click();
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('in a folder in /home/dev/.goodvibes/v4 whose name begins with');
+      expect(invoked).not.toContain('start_without_secrets');
+      await act(async () => {
+        findButtonByText(doc.body, 'Start without Them').click();
+        await flushMicrotasks();
+      });
+      expect(invoked).toContain('start_without_secrets');
 
       // Successful restart discovers local daemon and triggers reconnect
       restartShouldSucceed = true;

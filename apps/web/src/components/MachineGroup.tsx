@@ -1,0 +1,572 @@
+/** The user's machines as a group: which there are, how they reach each other, and letting one in, connecting it or taking it out. */
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Server } from 'lucide-react';
+import { typedSecret } from '@goodvibes/contracts';
+import {
+  aboutAnswer,
+  aboutNoGroup,
+  aboutRemovingMachine,
+  answerRequest,
+  changeTakesWork,
+  connectMachine,
+  createMachineGroup,
+  disconnectMachine,
+  enteredByHand,
+  joinGroupOf,
+  joinWithAnswer,
+  leaveMachineGroup,
+  letMachineIn,
+  letOthersReach,
+  MACHINE_GROUP_MODULE,
+  MACHINE_GROUP_WORDS as WORDS,
+  machineLine,
+  makeNewJoinKey,
+  readGroupOfAnother,
+  readMachines,
+  removeEnteredByHand,
+  removeMachine,
+  requestToJoin,
+  stopBeingReachable,
+  typedPort,
+  unreachableLine,
+  type GoodVibesClient,
+  type GroupMachine,
+  type MachineGroup as Group,
+  type Machines,
+  type ProgramRpcCall,
+  type WorkingMachine,
+} from '@goodvibes/client-runtime';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError, quietly } from '../lib/step-up-rpc.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
+import { useAct, type Act } from '../lib/use-act.ts';
+import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { AS_TYPED, Field, WARNING } from './FormField.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { Switch } from './ProgramAccountForm.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
+import { SecretInput } from './SecretInput.tsx';
+import { ShownOnce } from './ShownOnce.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
+
+/** Another machine this app is connected with. */
+export interface OtherMachine {
+  readonly id: string;
+  readonly name: string;
+  readonly client: GoodVibesClient;
+}
+
+type Open = 'create' | 'join' | 'letIn';
+
+interface Asked {
+  readonly title: string;
+  readonly message: string;
+  readonly confirmLabel: string;
+  readonly run: () => Promise<string>;
+}
+
+const SMALL = { fontSize: 12 } as const;
+const LONG_TEXT = { minHeight: 72, resize: 'vertical', wordBreak: 'break-all', fontSize: 11 } as const;
+
+const without = (dots: string): string => dots.replace('…', '');
+
+/** What is known of the other machines' groups; `off` for one that has groups switched off, and nothing for one that has not answered yet. */
+function useOtherGroups(others: readonly OtherMachine[]): { readonly groups: ReadonlyMap<string, Group | 'off'>; readonly silent: ReactNode } {
+  const [groups, setGroups] = useState<ReadonlyMap<string, Group | 'off'>>(new Map());
+  const [problems, setProblems] = useState<ReadonlyMap<string, string>>(new Map());
+  const [tries, setTries] = useState(0);
+  const ids = others.map(({ id }) => id).join();
+  useEffect(() => {
+    let isLeft = false;
+    setProblems(new Map());
+    for (const { id, client } of others) {
+      readGroupOfAnother(quietly(client))
+        .then((group) => { if (!isLeft) setGroups((now) => new Map(now).set(id, group)); })
+        .catch((err: unknown) => { if (!isLeft) setProblems((now) => new Map(now).set(id, errMsg(err))); });
+    }
+    return () => { isLeft = true; };
+  }, [ids, tries]);
+  const silent = others.map(({ id, name }) => problems.has(id) && (
+    <div key={id} className="gv-row-wrap" role="alert" style={WARNING}>
+      <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>&quot;{name}&quot; could not be asked whether it is in a group: {problems.get(id)}</span>
+      <button type="button" className="gv-btn" onClick={() => setTries((now) => now + 1)}>Try again</button>
+    </div>
+  ));
+  return { groups, silent };
+}
+
+function JoinKeyField({ value, onText }: { readonly value: string; readonly onText: (text: string) => void }) {
+  return (
+    <Field label={WORDS.joinKey}>
+      <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={value} onText={onText} />
+    </Field>
+  );
+}
+
+function Form({ onSubmit, children }: { readonly onSubmit: () => void; readonly children: ReactNode }) {
+  return (
+    <form
+      className="gv-dest-stack"
+      style={{ gap: 8 }}
+      onSubmit={(event: FormEvent) => {
+        event.preventDefault();
+        onSubmit();
+      }}
+    >
+      {children}
+    </form>
+  );
+}
+
+function CreateGroup({ isOff, onCreate }: { readonly isOff: boolean; readonly onCreate: (name: string) => void }) {
+  const [name, setName] = useState('');
+  const typed = name.trim();
+  return (
+    <Form onSubmit={() => { if (typed && !isOff) onCreate(typed); }}>
+      <Field label={WORDS.groupName}>
+        <input className="gv-input" autoFocus maxLength={64} value={name} onChange={(event) => setName(event.target.value)} />
+      </Field>
+      <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !typed}>Create it</button></span>
+    </Form>
+  );
+}
+
+function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
+  readonly call: ProgramRpcCall;
+  readonly others: readonly OtherMachine[];
+  readonly isOff: boolean;
+  readonly act: Act;
+  readonly onNotify: Notify;
+  readonly onDone: () => void;
+}) {
+  const [key, setKey] = useState('');
+  const [request, setRequest] = useState<string>();
+  const [answer, setAnswer] = useState('');
+  const { groups, silent } = useOtherGroups(others);
+  const members = others.flatMap((other) => {
+    const group = groups.get(other.id);
+    return group !== undefined && group !== 'off' && group.name !== undefined ? [{ ...other, group: group.name }] : [];
+  });
+  const joinKey = typedSecret(key);
+
+  const join = (work: () => Promise<string>): void => {
+    void act(work).then((isDone) => { if (isDone) onDone(); });
+  };
+  return (
+    <div className="gv-dest-stack" style={{ gap: 8 }}>
+      <JoinKeyField value={key} onText={setKey} />
+      {members.map(({ id, name, group, client }) => (
+        <div key={id} className="gv-row-between" style={SMALL}>
+          <span>&quot;{name}&quot; is in the group &quot;{group}&quot;.</span>
+          <button
+            type="button"
+            className="gv-btn gv-btn-accent"
+            disabled={isOff || !joinKey}
+            onClick={() => join(() => joinGroupOf(call, (method, params) => client.call(method, params), group, joinKey))}
+          >
+            Join it
+          </button>
+        </div>
+      ))}
+      {silent}
+      {members.length > 0 && <div className="gv-muted" style={SMALL}>For a group on a machine this app is not connected with:</div>}
+      <div>
+        <div className="gv-section-label">1. {WORDS.request}</div>
+        {request === undefined ? (
+          <button
+            type="button"
+            className="gv-btn"
+            disabled={isOff}
+            onClick={() => void act(async () => {
+              setRequest(await requestToJoin(call));
+              return WORDS.aboutRequest;
+            })}
+          >
+            Show it
+          </button>
+        ) : (
+          <>
+            <div style={SMALL}>{WORDS.aboutRequest}</div>
+            <ShownOnce text={request} onHide={() => setRequest(undefined)} onNotify={onNotify} />
+          </>
+        )}
+      </div>
+      <Form
+        onSubmit={() => {
+          if (!isOff && answer.trim() && joinKey) join(() => joinWithAnswer(call, answer, joinKey));
+        }}
+      >
+        <Field label={`2. ${WORDS.typedAnswer}`}>
+          <textarea {...AS_TYPED} className="gv-input gv-mono" style={LONG_TEXT} value={answer} onChange={(event) => setAnswer(event.target.value)} />
+        </Field>
+        <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !answer.trim() || !joinKey}>Join the group</button></span>
+      </Form>
+    </div>
+  );
+}
+
+function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
+  readonly call: ProgramRpcCall;
+  readonly others: readonly OtherMachine[];
+  /** The one that was just made and is still shown. */
+  readonly knownKey: string | undefined;
+  readonly isOff: boolean;
+  readonly act: Act;
+  readonly onNotify: Notify;
+  /** One is in the group and there is nothing more to do for it. */
+  readonly onDone: () => void;
+}) {
+  const [typedKey, setTypedKey] = useState('');
+  const [request, setRequest] = useState('');
+  const [made, setMade] = useState<{ readonly text: string; readonly machine: string }>();
+  const { groups, silent } = useOtherGroups(others);
+  const joinKey = knownKey ?? typedSecret(typedKey);
+  const candidates = others.flatMap((other) => {
+    const group = groups.get(other.id);
+    return group === 'off' || (group !== undefined && group.name === undefined) ? [{ ...other, isSwitchedOff: group === 'off' }] : [];
+  });
+  return (
+    <div className="gv-dest-stack" style={{ gap: 8 }}>
+      {knownKey === undefined && <JoinKeyField value={typedKey} onText={setTypedKey} />}
+      {candidates.map(({ id, name, client, isSwitchedOff }) => (
+        <div key={id} className="gv-row-between" style={SMALL}>
+          <span>&quot;{name}&quot; is in no group yet.</span>
+          <button
+            type="button"
+            className="gv-btn gv-btn-accent"
+            disabled={isOff || !joinKey}
+            onClick={() => void act(() => letMachineIn(call, { name, isSwitchedOff, call: (method, params) => client.call(method, params) }, joinKey))
+              .then((isDone) => { if (isDone) onDone(); })}
+          >
+            Let it in
+          </button>
+        </div>
+      ))}
+      {silent}
+      {candidates.length > 0 && <div className="gv-muted" style={SMALL}>For a machine this app is not connected with:</div>}
+      <Form
+        onSubmit={() => {
+          if (isOff || !request.trim() || !joinKey) return;
+          void act(async () => {
+            const emptied = emptiedSince();
+            const { said, ...answer } = await answerRequest(call, request, joinKey);
+            setMade(answer);
+            setRequest(emptied(request));
+            return said;
+          });
+        }}
+      >
+        <Field label={WORDS.typedRequest} help={WORDS.whereRequest}>
+          <textarea
+            {...AS_TYPED}
+            className="gv-input gv-mono"
+            style={LONG_TEXT}
+            value={request}
+            onChange={(event) => {
+              setMade(undefined);
+              setRequest(event.target.value);
+            }}
+          />
+        </Field>
+        <span><button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !request.trim() || !joinKey}>Make the answer</button></span>
+      </Form>
+      {made && (
+        <div>
+          <div className="gv-section-label">{WORDS.answer}</div>
+          <div style={SMALL}>{aboutAnswer(made.machine)}</div>
+          <ShownOnce text={made.text} onHide={() => setMade(undefined)} onNotify={onNotify} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MachineRow({ machine, worker, isOff, onConnect, onDisconnect, onWork, onRemove }: {
+  readonly machine: GroupMachine;
+  readonly worker: WorkingMachine | undefined;
+  readonly isOff: boolean;
+  /** Without an address wherever it can be reached. Settles with whether that worked. */
+  readonly onConnect: (address?: string) => Promise<boolean>;
+  readonly onDisconnect: () => void;
+  readonly onWork: (worker: WorkingMachine) => void;
+  readonly onRemove: () => void;
+}) {
+  const [address, setAddress] = useState<string>();
+  const { name, isThis, isConnected, isDisconnected } = machine;
+  const isAway = !isConnected && !isDisconnected;
+  return (
+    <div className="gv-dest-stack" style={{ gap: 4 }}>
+      <div className="gv-row-between" style={SMALL}>
+        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+          <strong>{name}</strong> <span className={isThis || isConnected ? 'gv-muted' : undefined}>{machineLine(machine)}</span>
+        </span>
+        {!isThis && (
+          <span className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+            {isDisconnected && (
+              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name}`} onClick={() => void onConnect()}>{WORDS.connectAgain}</button>
+            )}
+            {isConnected && !isDisconnected && (
+              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Disconnect ${name}`} onClick={onDisconnect}>{WORDS.disconnect}</button>
+            )}
+            {isAway && address === undefined && (
+              <button type="button" className="gv-btn" disabled={isOff} aria-label={`Connect ${name} by address`} onClick={() => setAddress('')}>{WORDS.connect}</button>
+            )}
+            <button type="button" className="gv-btn" disabled={isOff} aria-label={`Remove ${name} from the group`} onClick={onRemove}>{WORDS.remove}</button>
+          </span>
+        )}
+      </div>
+      {worker && (
+        <label className="gv-row" style={SMALL}>
+          <Switch label={`${WORDS.takesWork}: ${name}`} isOn={!worker.draining} disabled={isOff} onChange={() => onWork(worker)} />
+          <span>{WORDS.takesWork}</span>
+        </label>
+      )}
+      {address !== undefined && isAway && (
+        <Form
+          onSubmit={() => {
+            if (isOff || !address.trim()) return;
+            void onConnect(address).then((isDone) => { if (isDone) setAddress(undefined); });
+          }}
+        >
+          <Field label={`Address of "${name}"`} help={WORDS.aboutAddress}>
+            <span className="gv-row">
+              <input {...AS_TYPED} className="gv-input gv-mono" style={{ flex: 1, minWidth: 0 }} autoFocus value={address} onChange={(event) => setAddress(event.target.value)} />
+              <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !address.trim()}>{WORDS.connectAgain}</button>
+              <button type="button" className="gv-btn" onClick={() => setAddress(undefined)}>Leave it</button>
+            </span>
+          </Field>
+        </Form>
+      )}
+    </div>
+  );
+}
+
+function Reachable({ group: { reachable }, refusal, isOff, onChange }: {
+  readonly group: Group;
+  readonly refusal: string | undefined;
+  readonly isOff: boolean;
+  /** Without a port it is no longer reachable. */
+  readonly onChange: (port: number | undefined) => void;
+}) {
+  /** Only what is being typed; the field shows the port that counts otherwise. */
+  const [typed, setTyped] = useState<string>();
+  const text = typed ?? String(reachable.port);
+  const port = typedPort(text);
+  useEffect(() => setTyped(undefined), [reachable.port]);
+  const problem = refusal ?? reachable.problem;
+  return (
+    <div className="gv-dest-stack" style={{ gap: 4 }}>
+      <label className="gv-row-between">
+        <span>{WORDS.reachable}</span>
+        <Switch label={WORDS.reachable} isOn={reachable.isOn} disabled={isOff || (!reachable.isOn && port === undefined)} onChange={(isOn) => onChange(isOn ? port : undefined)} />
+      </label>
+      <div className="gv-muted" style={SMALL}>{WORDS.aboutReachable}</div>
+      {problem && <div role="alert" style={WARNING}>{problem}</div>}
+      <Form onSubmit={() => { if (!isOff && port !== undefined && reachable.isOn) onChange(port); }}>
+        <Field label={WORDS.port}>
+          <span className="gv-row">
+            <input className="gv-input" style={{ width: 90 }} inputMode="numeric" value={text} onChange={(event) => setTyped(event.target.value)} />
+            {reachable.isOn && port !== undefined && (port !== reachable.port || reachable.problem) && (
+              <button type="submit" className="gv-btn" disabled={isOff}>{port === reachable.port ? 'Try again' : 'Use this one'}</button>
+            )}
+          </span>
+        </Field>
+      </Form>
+    </div>
+  );
+}
+
+export function MachineGroup({ client, call, isConnected, changes, others, onNotify }: {
+  readonly client: GoodVibesClient | null;
+  /** Asks for the passkey when the host wants that. */
+  readonly call: ProgramRpcCall;
+  readonly isConnected: boolean;
+  /** Counts up whenever a machine came, went, was connected or lost, or this one became reachable. */
+  readonly changes: number | undefined;
+  readonly others: readonly OtherMachine[];
+  readonly onNotify: Notify;
+}) {
+  const [machines, setMachines] = useState<Machines>();
+  const [open, setOpen] = useState<Open>();
+  const [shownKey, setShownKey] = useState<string>();
+  const [asked, setAsked] = useState<Asked>();
+  /** Why the port that was asked for can't be used. */
+  const [refusal, setRefusal] = useState<string>();
+  const { readings, load } = useReadings(client);
+  const { tellError } = useClientCalls(client, onNotify);
+  const { act, isBusy } = useAct(client, onNotify, () => {
+    setMachines(undefined);
+    setOpen(undefined);
+    setShownKey(undefined);
+    setAsked(undefined);
+    setRefusal(undefined);
+  });
+  const isOff = isBusy || !isConnected;
+
+  const read = (why: WhyRead): void => void load('group', async (from, isNewest) => {
+    const now = await readMachines((method, params) => from.call(method, params));
+    if (!isNewest()) return false;
+    setMachines(now);
+    return true;
+  }, why);
+  useReadingByItself(client, isConnected, changes, read);
+
+  const change: Act = async (work) => {
+    const isDone = await act(work);
+    read({ isChanged: true });
+    return isDone;
+  };
+  const close = (): void => setOpen(undefined);
+  const toggle = (which: Open): void => setOpen((now) => (now === which ? undefined : which));
+  const ask = (question: Asked): void => setAsked(question);
+
+  const create = (name: string): void => void change(async () => {
+    const { joinKey, said } = await createMachineGroup(call, name);
+    setShownKey(joinKey);
+    setOpen(undefined);
+    return said;
+  });
+  const reach = (port: number | undefined): void => void change(async () => {
+    setRefusal(undefined);
+    if (port === undefined) return stopBeingReachable(call);
+    try {
+      return await letOthersReach(call, port);
+    } catch (err) {
+      if (!isStepUpCancelledError(err)) setRefusal(errMsg(err));
+      throw err;
+    }
+  });
+
+  if (readings['group']?.isOff) {
+    return (
+      <SwitchedOff client={client} call={call} moduleId={MACHINE_GROUP_MODULE} onOn={() => read({ isByPerson: true })} onError={tellError}>
+        Working with a group of your machines is switched off.
+      </SwitchedOff>
+    );
+  }
+  const group = machines?.group;
+  const isInGroup = group?.name !== undefined;
+  const strangers = machines ? enteredByHand(machines) : [];
+  const unreachable = group && unreachableLine(group);
+  const keyShown = shownKey !== undefined && (
+    <div className="gv-dest-stack" style={{ gap: 4 }}>
+      <div style={SMALL}>{WORDS.shownKey}</div>
+      <ShownOnce text={shownKey} onHide={() => setShownKey(undefined)} onNotify={onNotify} />
+    </div>
+  );
+  return (
+    <div className="gv-card gv-dest-stack" style={{ gap: 10 }} data-testid="machine-group">
+      <strong className="gv-row"><Server size={13} /> {isInGroup ? `Your group "${group.name}"` : 'A group of your machines'}</strong>
+      <div className="gv-muted" style={SMALL}>{WORDS.about}</div>
+      <ReadingLine reading={readings['group']} what="The machines of your group" onLoad={() => read({ isByPerson: true })} />
+      {group && !isInGroup && (
+        <>
+          <div style={SMALL}>{aboutNoGroup(group)}</div>
+          <div className="gv-row-wrap">
+            <button type="button" className="gv-btn" aria-expanded={open === 'create'} onClick={() => toggle('create')}>{WORDS.create}</button>
+            <button type="button" className="gv-btn" aria-expanded={open === 'join'} onClick={() => toggle('join')}>{WORDS.join}</button>
+          </div>
+          {open === 'create' && <CreateGroup isOff={isOff} onCreate={create} />}
+          {open === 'join' && <JoinGroup call={call} others={others} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
+        </>
+      )}
+      {group && isInGroup && (
+        <>
+          {keyShown}
+          {group.machines.map((machine) => (
+            <MachineRow
+              key={machine.id}
+              machine={machine}
+              worker={machines?.workers.find(({ id }) => id === machine.id)}
+              isOff={isOff}
+              onConnect={(address) => change(() => connectMachine(call, machine, address))}
+              onDisconnect={() => void change(() => disconnectMachine(call, machine))}
+              onWork={(worker) => void change(() => changeTakesWork(call, worker, machine.name))}
+              onRemove={() => ask({
+                title: 'Remove This Machine From the Group?',
+                message: aboutRemovingMachine(machine.name),
+                confirmLabel: 'Remove',
+                run: () => removeMachine(call, machine),
+              })}
+            />
+          ))}
+          {unreachable && <div role="alert" style={WARNING}>{unreachable}</div>}
+          <Reachable group={group} refusal={refusal} isOff={isOff} onChange={reach} />
+          <div className="gv-row-wrap">
+            <button type="button" className="gv-btn" aria-expanded={open === 'letIn'} onClick={() => toggle('letIn')}>{WORDS.letIn}</button>
+            <button
+              type="button"
+              className="gv-btn"
+              disabled={isOff}
+              onClick={() => ask({
+                title: 'Make a New Join Key?',
+                message: WORDS.aboutNewKey,
+                confirmLabel: 'Make It',
+                run: async () => {
+                  const { joinKey, said } = await makeNewJoinKey(call);
+                  setShownKey(joinKey);
+                  return said;
+                },
+              })}
+            >
+              {WORDS.newKey}
+            </button>
+            <button
+              type="button"
+              className="gv-btn"
+              disabled={isOff}
+              onClick={() => ask({
+                title: 'Leave This Group?',
+                message: WORDS.aboutLeaving,
+                confirmLabel: without(WORDS.leave),
+                run: async () => {
+                  const said = await leaveMachineGroup(call);
+                  setShownKey(undefined);
+                  setOpen(undefined);
+                  return said;
+                },
+              })}
+            >
+              {WORDS.leave}
+            </button>
+          </div>
+          {open === 'letIn' && <LetIn call={call} others={others} knownKey={shownKey} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
+        </>
+      )}
+      {strangers.length > 0 && (
+        <div>
+          <div className="gv-section-label">{WORDS.enteredByHand}</div>
+          <div className="gv-muted" style={SMALL}>{WORDS.aboutEnteredByHand}</div>
+          {strangers.map((stranger) => (
+            <div key={stranger.id} className="gv-row-between" style={SMALL}>
+              <span>{stranger.label}</span>
+              <button
+                type="button"
+                className="gv-btn"
+                disabled={isOff}
+                aria-label={`Remove ${stranger.label} from the list`}
+                onClick={() => void change(() => removeEnteredByHand(call, stranger))}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <ConfirmDialog
+        open={asked !== undefined}
+        title={asked?.title ?? ''}
+        message={asked?.message ?? ''}
+        confirmLabel={asked?.confirmLabel ?? ''}
+        danger
+        onCancel={() => setAsked(undefined)}
+        onConfirm={() => {
+          const question = asked;
+          setAsked(undefined);
+          if (question) void change(question.run);
+        }}
+      />
+    </div>
+  );
+}

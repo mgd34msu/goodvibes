@@ -206,7 +206,7 @@ export interface WalkedFile {
 }
 
 /** Nothing is there any more, or something that is no folder. */
-const isGoneError = (err: unknown): boolean => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '');
+export const isGoneError = (err: unknown): boolean => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '');
 
 /** An entry that fits, and the steps for what is in it when it is a folder. */
 interface Entry {

@@ -8,7 +8,7 @@ const NEW_LINE = 10;
 const MANY_BYTES = 4 * 1024 * 1024;
 const SMALL_PIECE_BYTES = 2048;
 
-const amount = (bytes: number): string => (bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : sizeText(bytes));
+export const amountText = (bytes: number): string => (bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : sizeText(bytes));
 
 /** Four bytes at once, since files of any size are counted through. */
 export function newLinesIn(bytes: Uint8Array): number {
@@ -63,7 +63,19 @@ export interface OutputPlace {
   readonly from?: number | undefined;
 }
 
-const startSizeOf = (shown: number): number => Math.floor(shown * 0.6);
+/** How much of what is shown of something long is its beginning. The rest is its end. */
+export const startSizeOf = (shown: number): number => Math.floor(shown * 0.6);
+
+/** What is shown of the beginning and the end that were kept: whole lines, unless they are so long that little would be left. */
+export function shownParts(start: Buffer, end: Buffer): { readonly first: Buffer; readonly last: Buffer; readonly beginsLine: boolean } {
+  const lastLine = start.lastIndexOf(NEW_LINE) + 1;
+  const until = lastLine > start.length / 2 ? lastLine : wholeCharacters(start);
+  const nextLine = end.indexOf(NEW_LINE) + 1;
+  const beginsLine = nextLine > 0 && nextLine < end.length / 2;
+  let from = beginsLine ? nextLine : 0;
+  while (from < 3 && ((end[from] ?? 0) & 0xc0) === 0x80) from += 1;
+  return { first: start.subarray(0, until), last: end.subarray(from), beginsLine };
+}
 
 /**
  * The output of a command, however long it is. Once it is longer than what is shown, only its beginning and its end stay
@@ -229,22 +241,14 @@ const linesOf = ({ newLines, isInLine }: Pick<OutputParts, 'newLines' | 'isInLin
 /** The beginning and the end of a long output, and between them what is missing there and where it can be read. */
 export function shownOutput(output: OutputParts): string {
   const { start, end, bytes, newLines, path, inFile } = output;
-  // Whole lines, unless they are so long that little would be left.
-  const lastLine = start.lastIndexOf(NEW_LINE) + 1;
-  const until = lastLine > start.length / 2 ? lastLine : wholeCharacters(start);
-  const nextLine = end.indexOf(NEW_LINE) + 1;
-  const beginsLine = nextLine > 0 && nextLine < end.length / 2;
-  let skipped = beginsLine ? nextLine : 0;
-  while (skipped < 3 && ((end[skipped] ?? 0) & 0xc0) === 0x80) skipped += 1;
-  const [first, last] = [start.subarray(0, until), end.subarray(skipped)];
-
+  const { first, last, beginsLine } = shownParts(start, end);
   const lines = linesOf(output);
   const from = newLinesIn(first) + 1;
   const to = Math.max(from, newLines - newLinesIn(last) + (beginsLine ? 0 : 1));
-  const missing = `${amount(bytes - first.length - last.length)} of ${amount(bytes)}`;
+  const missing = `${amountText(bytes - first.length - last.length)} of ${amountText(bytes)}`;
   const what = lines === 1 ? `${missing}, all in one line` : `lines ${from} to ${to} of ${lines}, ${missing}`;
   const where = !path ? output.elsewhere ?? 'The rest could not be kept'
-    : inFile < bytes ? `Only the first ${amount(inFile)} of it are in ${path}, because the disk has no room for more`
+    : inFile < bytes ? `Only the first ${amountText(inFile)} of it are in ${path}, because the disk has no room for more`
     : `All of it is in ${path}${lines === 1 ? '' : `, which goes on from line ${from}`}`;
   return `${first.toString('utf8').replace(/\n$/, '')}\n[Left out here: ${what}. ${where}.]\n${last.toString('utf8')}`;
 }

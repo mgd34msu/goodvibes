@@ -738,7 +738,7 @@ export class AcpAgentDriver implements AgentDriver {
     let activeOutput = '';
     // Whether anything of the running reply has come: until then an error for an answer is a refusal of the prompt.
     let replyBegan = false;
-    /** A reply has ended, and the text of the next one starts a paragraph of its own. */
+    /** The text before is over, by a call or by the end of a reply. The next one starts a paragraph of its own. */
     let paragraphDue = false;
     /** Forms of the agent the user has not answered. */
     let openForms = 0;
@@ -1309,7 +1309,7 @@ export class AcpAgentDriver implements AgentDriver {
       const kind = String(update['sessionUpdate'] ?? update['type'] ?? '');
       if (kind !== 'tool_call' && kind !== 'tool_call_update') openTurn?.heard(update);
       if (kind === 'usage_update' || kind === 'rate_limit') {
-        paragraphDue = longWork !== undefined;
+        paragraphDue ||= longWork !== undefined;
         const parsedLimits = normalizeAcpUsageLimits(this.id, update);
         if (parsedLimits) {
           this.lastUsageLimits = parsedLimits;
@@ -1320,6 +1320,7 @@ export class AcpAgentDriver implements AgentDriver {
       if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'plan') {
         replyBegan = true;
       }
+      if (kind === 'tool_call') paragraphDue = true;
       if (kind === 'agent_message_chunk') {
         const said = messageChunkText(update);
         if (said) {
@@ -2163,7 +2164,8 @@ export class AcpAgentDriver implements AgentDriver {
                   try { callbacks.onUsage?.(total); } catch { /* isolate observer callback error */ }
                 }
                 // What an earlier prompt ended with does not count once a later one steers the turn.
-                if (promptNumber === lastPrompt && !turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
+                if (promptNumber !== lastPrompt) paragraphDue = true;
+                else if (!turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
               },
               (err: unknown) => {
                 if (abortHandled && !closed && !stopping) {

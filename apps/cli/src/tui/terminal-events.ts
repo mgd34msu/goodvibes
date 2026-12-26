@@ -5,7 +5,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { setSessionModel } from '../program-models.ts';
 import {
@@ -580,7 +580,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
           } else if (hit.id.startsWith('compaction:') && tui.activeWorkspaceModal?.kind === 'compaction') {
             const idx = Number.parseInt(hit.id.slice('compaction:'.length), 10);
-            if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.entries.length) {
+            if (idx >= tui.activeWorkspaceModal.entries.length && tui.activeWorkspaceModal.selectedIndex === idx) {
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
+            } else if (Number.isFinite(idx) && idx >= 0) {
               tui.activeWorkspaceModal.selectedIndex = idx;
               actions.renderNow();
             }
@@ -707,9 +709,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            const curText = tui.composer.getDisplayText();
-            const suffix = sel.command.endsWith('/') ? '' : ' ';
-            tui.composer.setValue(curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`));
+            tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -1522,10 +1522,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel) {
         if (sel.command.startsWith('@')) {
-          const curText = tui.composer.getDisplayText();
-          const suffix = sel.command.endsWith('/') ? '' : ' ';
-          const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
-          tui.composer.setValue(replaced);
+          tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
         } else {
           const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
           tui.composer.setValue(`/${sel.command}${suffix}`);
@@ -1539,21 +1536,18 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel && sel.command.startsWith('@')) {
         const curText = tui.composer.getDisplayText();
-        const curAtMatch = /(?:^|\s)(@[A-Za-z0-9._/-]*)$/.exec(curText);
-        const typedAtToken = curAtMatch?.[1] ?? '';
+        const typedName = begunMention(curText) ?? '';
         const userExplicitlyPicked = activeSlash.selectedIndex > 0 || tui.slashSelectionMoved;
         if (
           !userExplicitlyPicked
-          && typedAtToken.length > 1
-          && !typedAtToken.endsWith('/')
-          && activeSlash.items.some((it) => it.command === typedAtToken)
+          && typedName.length > 0
+          && !typedName.endsWith('/')
+          && activeSlash.items.some((it) => it.command === `@${typedName}`)
         ) {
           actions.submitComposer();
           return;
         }
-        const suffix = sel.command.endsWith('/') ? '' : ' ';
-        const replaced = curText.replace(/@[A-Za-z0-9._/-]*$/, () => `${sel.command}${suffix}`);
-        tui.composer.setValue(replaced);
+        tui.composer.setValue(completeMention(curText, sel.command.slice(1)));
         actions.renderNow();
         return;
       }

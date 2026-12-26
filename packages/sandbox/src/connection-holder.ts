@@ -1,21 +1,18 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { dlopen, FFIType } from 'bun:ffi';
-import { LIBRARIES } from './connection-checks.ts';
+import { lockLimitsOf, NO_LIMIT, setLockLimits } from './lock-limit.ts';
 import { darwinOpenFiles, darwinProcess, type LoopbackTcpSocketRecord } from './loopback-peer.ts';
 
 /**
  * Tells the user's own programs from everything the service has started: commands, outside programs, extensions, the agent's
  * browser, and whatever these start.
  *
- * On Linux the service marks itself before it starts anything. There is a limit for file locks that the system hands on from
- * each process to all it starts and that nothing heeds since version 2.4.25. Anyone may lower it, but only the administrator may raise
- * it. So the mark stays through a new session, an emptied environment, a parent that has ended and a restart of the service.
+ * On Linux the service marks itself before it starts anything, with the limit for file locks (see "lock-limit.ts") that nobody
+ * but the administrator may raise. So the mark also stays through a restart of the service.
  * On macOS the system itself numbers the jobs it starts, and everything a job starts keeps the number.
  */
 
-const RLIMIT_LOCKS = 10;
 /** Far above any limit someone has set, and each folder with data has its own numbers below. */
 const HIGHEST_MARK = 2n ** 62n;
 const FOLDERS = 2n ** 32n;
@@ -37,32 +34,16 @@ export function currentMarking(): Marking | null {
 
 /** The limit that a process and all below it can't raise. `null` when there is none, `undefined` when it can't be read. */
 function lockLimit(pid: number): bigint | null | undefined {
-  try {
-    const limit = /^Max file locks +\S+ +(\S+)/m.exec(readFileSync(`/proc/${pid}/limits`, 'utf8'))?.[1];
-    if (limit === undefined) return undefined;
-    return limit === 'unlimited' ? null : BigInt(limit);
-  } catch {
-    return undefined;
-  }
-}
-
-function setLockLimit(limit: bigint): void {
-  for (const library of LIBRARIES) {
-    try {
-      const { symbols } = dlopen(library, { setrlimit: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 } });
-      symbols.setrlimit(RLIMIT_LOCKS, new BigUint64Array([limit, limit]));
-      return;
-    } catch {
-      // Not the library of this system.
-    }
-  }
+  const highest = lockLimitsOf(pid)?.highest;
+  return highest === NO_LIMIT ? null : highest;
 }
 
 /** Marks this process, and with it all it starts from now on. Done again for the same folder it changes nothing. */
 export function markWhatIsStarted(dataDir: string): void {
   if (process.platform !== 'linux') return;
-  const around = lockLimit(process.pid);
-  if (around === undefined) return;
+  const limits = lockLimitsOf(process.pid);
+  if (!limits) return;
+  const around = limits.highest === NO_LIMIT ? null : limits.highest;
   const place = existsSync(dataDir) ? realpathSync(dataDir) : resolve(dataDir);
   const folder = BigInt(createHash('sha256').update(place).digest().readUInt32LE());
   if (around !== null && around % FOLDERS === folder) {
@@ -73,7 +54,8 @@ export function markWhatIsStarted(dataDir: string): void {
   const below = around === null || around > HIGHEST_MARK ? HIGHEST_MARK : around;
   const mark = (below / FOLDERS - 1n) * FOLDERS + folder;
   if (mark < 0n) return;
-  setLockLimit(mark);
+  // What it has as its own may be the number of the command that has started it (see `startWithNumber`).
+  setLockLimits({ own: limits.own < mark ? limits.own : mark, highest: mark });
   if (lockLimit(process.pid) === mark) marking = { around };
 }
 

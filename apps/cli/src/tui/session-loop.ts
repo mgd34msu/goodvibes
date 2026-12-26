@@ -3,6 +3,8 @@ import {
   approvalDetailLabel,
   approvalKind,
   approvalNetworkText,
+  begunMention,
+  completeMention,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
@@ -70,9 +72,10 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { completeAtFileCandidates, withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions } from '../tui-helpers.ts';
+import { folderOfSessionHere } from '../session-folder.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -145,7 +148,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
-import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -1557,7 +1560,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'open:mail',
           category: 'Workspace',
           label: 'Mail',
-          description: 'Read, answer and write mail with your email accounts, and open or save the files that came with it.',
+          description: 'Read, answer and write mail with your email accounts, open or save the files that came with it, and connect mailboxes.',
           kind: 'action',
           value: 'Open',
         },
@@ -2054,18 +2057,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const before = line.slice(0, cursor);
     const after = line.slice(cursor);
 
-    const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(before);
-    if (atMatch) {
+    const partial = begunMention(before);
+    if (partial !== undefined) {
       if (tui.deps.sshActive) {
         setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
         return;
       }
-      const partial = atMatch[1] ?? '';
       const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
       if (entries.length === 1) {
-        const safeEntry = stripAllAnsi(entries[0]!);
-        const suffix = safeEntry.endsWith('/') ? '' : ' ';
-        const nextBefore = `${before.slice(0, before.length - partial.length)}${safeEntry}${suffix}`;
+        const nextBefore = completeMention(before, stripAllAnsi(entries[0]!));
         tui.composer.setValue(`${nextBefore}${after}`, nextBefore.length);
         renderNow();
       } else if (entries.length > 1) {
@@ -2512,7 +2512,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes (/diff)', category: 'Screen', detail: 'What was changed in the project and in this chat, with your remarks' },
       { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
       { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
-      { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, and open or save the files that came with it' },
+      { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
       { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
@@ -3371,24 +3371,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       void tui.lines
         .add(line, async () => {
           if (tui.closed) return;
-          let contentToSend = promptText;
-          if (tui.deps.sshActive) {
-            if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut(`${FILES_OVER_SSH}\n`);
-            }
-          } else {
-            const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
-            for (const w of expanded.warnings) {
-              errOut(`${stripAllAnsi(w)}\n`);
-            }
-            contentToSend = expanded.expanded;
-          }
-          onSend(contentToSend);
-          await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
+          const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
+          const { content } = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
+          onSend(content);
+          await sendMessage(tui.client, 'turn.send', { sessionId, content }, {
             ...messageHooks,
             onSent: (messageId) => {
               messageHooks.onSent?.(messageId);
-              onSend(contentToSend, messageId);
+              onSend(content, messageId);
             },
           });
         })

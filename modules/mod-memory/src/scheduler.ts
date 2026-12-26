@@ -4,13 +4,15 @@ import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './in
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /** What looking through the memories led to, in one line. Nothing when it led to nothing. */
-export function formatConsolidationReceipt({ scanned, merged, archived, proposalsCreated }: MemoryConsolidationReceipt): string | null {
+export function formatConsolidationReceipt({ scanned, merged, archived, proposalsCreated, toCompare, problem }: MemoryConsolidationReceipt): string | null {
   const parts: string[] = [];
   if (merged > 0) parts.push(`${merged} merged into others`);
   if (archived > 0) parts.push(`${archived} marked as out of date`);
   if (proposalsCreated > 0) parts.push(proposalsCreated === 1 ? '1 suggestion waits for you' : `${proposalsCreated} suggestions wait for you`);
-  if (parts.length === 0) return null;
-  return `Looked through ${scanned === 1 ? '1 memory' : `${scanned} memories`}: ${parts.join(', ')}.`;
+  if (parts.length === 0 && !problem) return null;
+  if (toCompare) parts.push(`${toCompare} left to compare in the next runs`);
+  const looked = `Looked through ${scanned === 1 ? '1 memory' : `${scanned} memories`}`;
+  return [`${[looked, parts.join(', ')].filter(Boolean).join(': ')}.`, problem].filter(Boolean).join(' ');
 }
 
 export interface MemoryUsageTrackerOptions {

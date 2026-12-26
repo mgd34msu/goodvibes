@@ -10,6 +10,8 @@ const MINUTE_MS = 60_000;
 export const SYNC_EVERY_MS = 15 * MINUTE_MS;
 /** How often it looks what is due. The clock is asked each time, so that after a sleep everything is due soon. */
 const LOOK_EVERY_MS = MINUTE_MS / 2;
+/** So many begin together, and the next when one of them is done. One that does not answer leaves room for the others. */
+const ASKED_AT_ONCE = 3;
 /** How long it waits after each failure in a row. */
 const WAITS_MS: Readonly<Record<CalendarSyncError['kind'], readonly number[]>> = {
   unreachable: [1, 2, 4, 8, 15].map((minutes) => minutes * MINUTE_MS),
@@ -48,6 +50,8 @@ export const hasPassed = (since: number, ms: number, now: number): boolean => no
 export class CalendarKeeper {
   private readonly failures = new Map<string, Failure>();
   private readonly underWay = new Map<string, Promise<unknown>>();
+  /** Those that were due at the last look and have not begun yet. */
+  private due: Iterator<SyncSource> = [].values();
   private looking: ReturnType<typeof setInterval> | undefined;
   private isAsking = false;
   private isOver = false;
@@ -64,6 +68,7 @@ export class CalendarKeeper {
     this.addresses = networkAddresses();
     this.looking = setInterval(() => void this.look(), LOOK_EVERY_MS);
     unrefTimer(this.looking);
+    void this.look();
   }
 
   stop(): void {
@@ -86,7 +91,7 @@ export class CalendarKeeper {
     await Promise.all(sources.filter((source) => isOfIt(source.id)).map((source) => this.syncByItself(source)));
   }
 
-  /** Syncs all that are due, each by itself, so that a slow one holds up nothing else. */
+  /** Syncs all that are due, a few at a time. Each look lets some more begin, so that slow ones hold up nothing else. */
   async look(now = Date.now()): Promise<void> {
     if (this.isAsking || this.isOver) return;
     this.isAsking = true;
@@ -97,9 +102,8 @@ export class CalendarKeeper {
       const sources = await this.getSources();
       const ids = new Set(sources.map(({ id }) => id));
       for (const id of [...this.failures.keys()].filter((key) => !ids.has(key))) this.failures.delete(id);
-      for (const source of sources) {
-        if (!this.underWay.has(source.id) && this.isDue(source, isNetworkNew, now)) void this.syncByItself(source);
-      }
+      this.due = sources.filter((source) => !this.underWay.has(source.id) && this.isDue(source, isNetworkNew, now)).values();
+      for (let begun = 0; begun < ASKED_AT_ONCE; begun += 1) void this.syncDue();
     } catch {
       // The store can be busy or closing: it is asked again the next time.
     } finally {
@@ -122,6 +126,13 @@ export class CalendarKeeper {
       throw err;
     } finally {
       if (this.underWay.get(id) === ended) this.underWay.delete(id);
+    }
+  }
+
+  /** Syncs one after the other of those that are due, until none is left. */
+  private async syncDue(): Promise<void> {
+    for (let next = this.due.next(); !next.done && !this.isOver; next = this.due.next()) {
+      if (!this.underWay.has(next.value.id)) await this.syncByItself(next.value);
     }
   }
 

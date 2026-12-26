@@ -78,7 +78,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Work in several steps, one after another or at the same time, that goes on after a restart',
     capabilities: [
-      'workflows.define', 'workflows.list', 'workflows.run', 'workflows.start',
+      'workflows.define', 'workflows.delete', 'workflows.usedBy', 'workflows.list', 'workflows.run', 'workflows.start',
       'workflows.approveStep', 'workflows.runs', 'workflows.runDetail', 'workflows.cancel',
       'workflows.executeStep',
     ],
@@ -347,8 +347,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Bitbucket',
     version: '4.4.0',
     kind: 'forge',
-    description: 'Pull requests and issues at Bitbucket, in the cloud or on a server of your own',
-    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
+    description: 'Pull requests, checks and issues at Bitbucket, in the cloud or on a server of your own',
+    capabilities: ['bitbucket.prs.list', 'bitbucket.prs.create', 'bitbucket.checks.get', 'bitbucket.issues.list', 'bitbucket.webhooks.verify', 'bitbucket.configure'],
   },
   'forge-azure-devops': {
     id: 'forge-azure-devops',

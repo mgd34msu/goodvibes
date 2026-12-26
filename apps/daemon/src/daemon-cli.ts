@@ -1,13 +1,14 @@
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
-import { HomeLockBusyError } from '@goodvibes/kernel';
+import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
 import { endProgram } from '@goodvibes/sandbox';
-import { KeyOutOfReachError } from '@goodvibes/secrets';
+import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 import { isStartCheck, ownCheckout, relaunchDaemonDetached, relaunchWhenUnwatched } from './relaunch.ts';
-import { startDaemon, type RunningDaemon } from './server.ts';
+import { startWhenThereIsRoom } from './room-to-start.ts';
+import type { RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
 import { adoptUmaskOfShell } from './shell-umask.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
@@ -89,7 +90,7 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
 
   let daemon: RunningDaemon | undefined;
   try {
-    daemon = await startDaemon({
+    daemon = await startWhenThereIsRoom({
       host,
       port,
       start,
@@ -127,8 +128,8 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       },
     });
   } catch (err) {
-    // Up to there the new version starts, and the service will wait for the key.
-    if (isStartCheck() && err instanceof KeyOutOfReachError) endProgram(0);
+    // Up to there the new version starts, and the service will wait for the key or the file that is missing.
+    if (isStartCheck() && err instanceof SecretStoreUnreadableError) endProgram(0);
     if (err instanceof BootRollbackTriggeredError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)
@@ -143,6 +144,11 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       if (isStartCheck() || !isDaemonSupervised()) endProgram(1);
       await untilDataMayBeReadable(resolveGoodVibesV4Home());
       endProgram(START_AGAIN);
+    }
+    // What a person has to know, without where in the program it has happened.
+    if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
+      console.error(`[goodvibes-daemon] ${err.message}`);
+      endProgram(1);
     }
     throw err;
   }

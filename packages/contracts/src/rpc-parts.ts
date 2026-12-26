@@ -51,12 +51,16 @@ export class StoppedError extends Error {}
 export type RefusalCode =
   | 'ANSWERS_WRONG'
   | 'APPROVAL_NEEDED'
+  | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
   | 'FORBIDDEN'
   | 'NO_ADDRESS'
   | 'NO_TAILSCALE'
+  | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
-  | 'SESSION_NOT_FOUND';
+  | 'SERVICE_REFUSED'
+  | 'SESSION_NOT_FOUND'
+  | 'SIGN_IN_NEEDED';
 
 /** For a handler. The app goes by the code, which it gets with the words: they are for people, and may change. */
 export class RefusedError extends Error {

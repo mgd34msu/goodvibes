@@ -66,7 +66,7 @@ import { textToShow } from './file-text.ts';
 import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
-import { answerForModel } from './long-answer.ts';
+import { answerForModel, LongAnswer } from './long-answer.ts';
 import { paceProgress } from './mcp/progress.ts';
 import { writeNewFile } from './new-file.ts';
 import { createRepoMapTool } from './repo-map.ts';
@@ -1957,6 +1957,11 @@ export class ToolRegistry {
   /** What the model gets of a tool's answer: of one longer than `shown` characters the beginning, the end, and where the rest is. */
   async answerForModel(answer: string, shown: number, sessionId: string): Promise<string> {
     return answer.length <= shown ? answer : answerForModel(answer, shown, this.folderOf?.(sessionId));
+  }
+
+  /** The same for one that comes piece by piece, with `shown` in bytes. */
+  longAnswer(shown: number, sessionId: string): LongAnswer {
+    return new LongAnswer(shown, this.folderOf?.(sessionId));
   }
 
   register(tool: CoreToolDefinition): void {

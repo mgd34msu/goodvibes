@@ -9,9 +9,9 @@
  *   bun scripts/build-plugin-sdk.ts --out-dir dist-sdk [--tarball dist-sdk-tar/goodvibes-plugin-sdk-v4.tgz]
  */
 
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { temporaryFolder } from './temporary-folder.ts';
 
 interface CliArgs {
   readonly outDir: string;
@@ -135,21 +135,17 @@ if (!existsSync(join(outDistDir, 'index.js')) || !existsSync(join(outDistDir, 'i
 // 3. Optionally package npm/bun-installable .tgz (with standard `package/` root folder)
 if (args.tarballPath) {
   mkdirSync(dirname(args.tarballPath), { recursive: true });
-  const stageParent = mkdtempSync(join(tmpdir(), 'gv-sdk-pack-'));
-  try {
-    const pkgRoot = join(stageParent, 'package');
-    mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
-    copyFileSync(join(args.outDir, 'package.json'), join(pkgRoot, 'package.json'));
-    copyFileSync(join(args.outDir, 'README.md'), join(pkgRoot, 'README.md'));
-    if (existsSync(join(args.outDir, 'LICENSE'))) {
-      copyFileSync(join(args.outDir, 'LICENSE'), join(pkgRoot, 'LICENSE'));
-    }
-    copyFileSync(join(outDistDir, 'index.js'), join(pkgRoot, 'dist', 'index.js'));
-    copyFileSync(join(outDistDir, 'index.d.ts'), join(pkgRoot, 'dist', 'index.d.ts'));
-    runSync(['tar', '-czf', args.tarballPath, '-C', stageParent, 'package'], repoRoot);
-  } finally {
-    rmSync(stageParent, { recursive: true, force: true });
+  const stageParent = temporaryFolder('gv-sdk-pack-');
+  const pkgRoot = join(stageParent, 'package');
+  mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
+  copyFileSync(join(args.outDir, 'package.json'), join(pkgRoot, 'package.json'));
+  copyFileSync(join(args.outDir, 'README.md'), join(pkgRoot, 'README.md'));
+  if (existsSync(join(args.outDir, 'LICENSE'))) {
+    copyFileSync(join(args.outDir, 'LICENSE'), join(pkgRoot, 'LICENSE'));
   }
+  copyFileSync(join(outDistDir, 'index.js'), join(pkgRoot, 'dist', 'index.js'));
+  copyFileSync(join(outDistDir, 'index.d.ts'), join(pkgRoot, 'dist', 'index.d.ts'));
+  runSync(['tar', '-czf', args.tarballPath, '-C', stageParent, 'package'], repoRoot);
   console.log(`[build-plugin-sdk] Built @goodvibes/plugin-sdk ${sdkPkgJson.version} -> ${args.outDir} & ${args.tarballPath}`);
 } else {
   console.log(`[build-plugin-sdk] Built @goodvibes/plugin-sdk ${sdkPkgJson.version} -> ${args.outDir}`);

@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { copyFile, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { cloneFile, freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { cloneFile, freeSpaceIn, freeText, isDiskFull, sizeText, syncDirectoryBestEffort, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 import type { UndoReason } from './boot-rollback.ts';
 import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './kept-database.ts';
 import type { KnownDatabase } from './known-databases.ts';
@@ -26,13 +26,22 @@ export function isRegularNonSymlinkFile(filePath: string): boolean {
 
 /** The disk is too full for the copy. Nothing has been changed yet. */
 export class NoRoomForCopyError extends Error {
-  private readonly why: string;
-
-  constructor(folder: string, needed: number, free: number) {
-    const missing = `a copy of your data from before the update needs ${sizeText(needed)} in ${folder}, and ${sizeText(free)} are free, so ${sizeText(needed - free)} are missing`;
-    super(`There is not enough space on the disk: ${missing}.`);
+  /** `why` is a sentence without its end, and `needed` the bytes of the copy. */
+  private constructor(private readonly why: string, readonly needed: number) {
+    super(`${why.charAt(0).toUpperCase()}${why.slice(1)}.`);
     this.name = 'NoRoomForCopyError';
-    this.why = `there is not enough space on the disk: ${missing}`;
+  }
+
+  static missing(folder: string, needed: number, free: number): NoRoomForCopyError {
+    return new NoRoomForCopyError(
+      `there is not enough space on the disk: a copy of your data from before the update needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free, so ${sizeText(needed - free)} are missing`,
+      needed,
+    );
+  }
+
+  /** For when there seemed to be enough. */
+  static after(noRoom: string, needed: number): NoRoomForCopyError {
+    return new NoRoomForCopyError(`a copy of your data from before the update could not be written, as ${noRoom}`, needed);
   }
 
   /** Why `version`, which cannot start for it, has to go for now. */
@@ -139,16 +148,32 @@ export class DatabaseBackup {
       }
     } catch (err) {
       this.removeUnfinished();
-      if (isDiskFull(err)) this.expectRoom();
-      throw err;
+      throw this.reasonOf(err);
     } finally {
       db.close();
     }
-    removeDatabaseBackup(this.path);
-    renameSync(unfinished, this.path);
-    syncDirectoryBestEffort(dirname(path));
-    writeFileAtomic(this.metaPath, JSON.stringify(meta(), null, 2), { mode: 0o600, ensurePrivateParent: false });
+    try {
+      removeDatabaseBackup(this.path);
+      renameSync(unfinished, this.path);
+      syncDirectoryBestEffort(dirname(path));
+      writeFileAtomic(this.metaPath, JSON.stringify(meta(), null, 2), { mode: 0o600, ensurePrivateParent: false });
+    } catch (err) {
+      // Without what it is a copy of, nobody could go back to it.
+      this.removeUnfinished();
+      this.drop();
+      throw this.reasonOf(err);
+    }
     return true;
+  }
+
+  /** On a disk that takes no more, SQLite may only say that it can't open a file or read it. */
+  private reasonOf(err: unknown): unknown {
+    const { path } = this.database;
+    const folder = dirname(path);
+    const noRoom = whyNoRoom(folder) ?? (isDiskFull(err) ? whyDiskFull(err, folder, copyNeeds(path)) : undefined);
+    if (noRoom === undefined) return err;
+    this.expectRoom();
+    return NoRoomForCopyError.after(noRoom, copyNeeds(path));
   }
 
   /** What a power cut has left would stay for good. */
@@ -164,7 +189,7 @@ export class DatabaseBackup {
     const isTooFull = (): boolean => (freeSpaceIn(folder) ?? Infinity) < needed;
     // One of an earlier update is replaced anyway.
     if (isTooFull()) this.drop();
-    if (isTooFull()) throw new NoRoomForCopyError(folder, needed, freeSpaceIn(folder) ?? 0);
+    if (isTooFull()) throw NoRoomForCopyError.missing(folder, needed, freeSpaceIn(folder) ?? 0);
   }
 
   drop(): void {

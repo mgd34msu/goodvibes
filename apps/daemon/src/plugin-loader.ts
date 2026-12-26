@@ -63,6 +63,7 @@ import {
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { PanelTables } from './panel-tables.ts';
 import { PluginLogs } from './plugin-logs.ts';
 
 export interface DaemonPluginCommand {
@@ -110,6 +111,11 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'git_push',
   'git_pull',
   // Opt-in first-party module tools
+  'azdo_prs',
+  'azdo_work_items',
+  'bitbucket_checks',
+  'bitbucket_issues',
+  'bitbucket_prs',
   'bookmarks_save',
   'bookmarks_search',
   'browser_act',
@@ -155,12 +161,15 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'payments_window_status',
   'payments_window_submit_order',
   'schedules_create',
+  'schedules_delete',
   'schedules_list',
+  'schedules_toggle',
   'skills_list',
   'skills_read',
   'ssh_exec',
   'ssh_hosts',
   'tailscale_status',
+  'workflows_delete',
   'workflows_list',
   'workflows_run',
 ]);
@@ -444,6 +453,7 @@ export class DaemonPluginHost {
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
   /** Pages of panels that were made and not fetched yet. */
   private readonly madePages = new Map<string, string>();
+  readonly panelTables = new PanelTables();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
   private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
   private readonly pendingUiPrompts = new Map<string, {
@@ -900,6 +910,7 @@ export class DaemonPluginHost {
           const lowerPanelId = id.trim().toLowerCase();
           this.panels.delete(`${pluginId}:${lowerPanelId}`);
           this.madePages.delete(`${pluginId}:${lowerPanelId}`);
+          this.panelTables.drop(pluginId);
           if (lowerPanelId !== id) {
             this.panels.delete(`${pluginId}:${id}`);
           }
@@ -2646,6 +2657,7 @@ export class DaemonPluginHost {
     this.channelPlugins.clear();
     this.panels.clear();
     this.madePages.clear();
+    this.panelTables.drop();
     this.eventSubscriptions.clear();
     this.activatedSkillBundles.clear();
     this.skillBundleSkillIds.clear();

@@ -9,7 +9,6 @@ import { redactLocalText } from '@goodvibes/redaction';
 import {
   CODE_VECTOR_DIMS,
   HASHED_EMBEDDING_PROVIDER,
-  decodeEmbeddingBlob,
   distanceToSimilarity,
   embeddingSpaceKey,
   encodeEmbeddingBlob,
@@ -21,13 +20,12 @@ import {
   type VectorBackend,
 } from '@goodvibes/tools-core';
 import {
-  consolidationSurvivorBattery,
   curatorScoreBattery,
-  duplicateAlignmentBattery,
   memoryClassBattery,
   memoryReviewPriorityBattery,
   memorySearchRerankBattery,
 } from './batteries.ts';
+import { compareByMeaning, countWaiting, keepComparison, nextTurn, pairKey, type Comparison } from './comparing.ts';
 import {
   MemoryConsolidationScheduler,
   MemoryUsageTracker,
@@ -103,10 +101,15 @@ export interface MemoryConsolidationReceipt {
   readonly id: string;
   readonly createdAt: number;
   readonly scope: string;
+  /** How many memories there are. The titles and texts of all were compared. */
   readonly scanned: number;
   readonly merged: number;
   readonly archived: number;
   readonly proposalsCreated: number;
+  /** With a decision model: how many this run compared by meaning, how many are left for the next, and what went wrong. */
+  readonly compared?: number | undefined;
+  readonly toCompare?: number | undefined;
+  readonly problem?: string | undefined;
 }
 
 export interface MemoryConsolidationProposal {
@@ -286,7 +289,12 @@ const MAX_MEMORY_SEARCH_TOOL_OUTPUT_CHARS = 12_000;
 const MEMORY_SEARCH_TOOL_FRAME_CHARS = 400;
 const MAX_MEMORY_TOOL_ITEM_TITLE_CHARS = 200;
 const MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS = 800;
-const CONSOLIDATION_JUDGMENT_TOTAL_BUDGET_MS = 30_000;
+/** How long one run of the consolidation goes on comparing by meaning. The next one takes the memories that are left. */
+const CONSOLIDATION_RUN_MS = 30_000;
+/** How many memories the consolidation reads at once. */
+const CONSOLIDATION_PAGE = 1_000;
+/** How many merged and deleted memories stay in the list of decisions. */
+const KEPT_DECISIONS = 2_000;
 const REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS = 20_000;
 
 function isTrustedOwnerMemory(rec: Pick<MemoryRecord, 'writtenBy'>): boolean {
@@ -1241,19 +1249,24 @@ export class MemoryStore {
     return r ? rowToMemoryRecord(r) : undefined;
   }
 
+  /** What waits for the user stays, and so does each "keep" as long as its memories are there: without it they were asked again. */
   private pruneConsolidationProposals(): void {
     this.db.query(`
       DELETE FROM mod_memory_consolidation_proposals
-      WHERE id NOT IN (
+      WHERE status NOT IN ('pending', 'kept') AND id NOT IN (
         SELECT id FROM mod_memory_consolidation_proposals
-        ORDER BY
-          CASE status WHEN 'pending' THEN 2 WHEN 'kept' THEN 1 ELSE 0 END DESC,
-          COALESCE(decided_at, created_at) DESC,
-          created_at DESC,
-          rowid DESC
-        LIMIT ?
+        WHERE status NOT IN ('pending', 'kept')
+        ORDER BY COALESCE(decided_at, created_at) DESC, created_at DESC, rowid DESC
+        LIMIT ${KEPT_DECISIONS}
       )
-    `).run(2_000);
+    `).run();
+    this.db.query(`
+      DELETE FROM mod_memory_consolidation_proposals
+      WHERE status = 'kept' AND (
+        primary_id NOT IN (SELECT id FROM mod_memories)
+        OR (secondary_id IS NOT NULL AND secondary_id NOT IN (SELECT id FROM mod_memories))
+      )
+    `).run();
   }
 
   delete(id: string): boolean {
@@ -1352,35 +1365,18 @@ export class MemoryStore {
     readonly totalAssessed: number;
     readonly totalReferenced: number;
   } {
-    const all = this.list(undefined, undefined, 2000);
-    const now = Date.now();
-    let active = 0;
-    let expired = 0;
-    let stale = 0;
-    let contradicted = 0;
-    let totalInjected = 0;
-    let totalAssessed = 0;
-    let totalReferenced = 0;
-    for (const rec of all) {
-      const ts = getTemporalStatus(rec, now);
-      if (ts === 'active') active += 1;
-      else if (ts === 'expired') expired += 1;
-      if (rec.reviewState === 'stale') stale += 1;
-      if (rec.reviewState === 'contradicted') contradicted += 1;
-      totalInjected += rec.injectedCount;
-      totalAssessed += rec.assessedCount;
-      totalReferenced += rec.referencedCount;
-    }
-    return {
-      total: all.length,
-      active,
-      expired,
-      stale,
-      contradicted,
-      totalInjected,
-      totalAssessed,
-      totalReferenced,
-    };
+    return this.db.query<ReturnType<MemoryStore['usageStats']>, [{ $now: number }]>(`
+      SELECT
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE COALESCE(valid_from <= $now, 1) AND COALESCE(valid_until > $now, 1)) AS active,
+        COUNT(*) FILTER (WHERE COALESCE(valid_from <= $now, 1) AND valid_until <= $now) AS expired,
+        COUNT(*) FILTER (WHERE review_state = 'stale') AS stale,
+        COUNT(*) FILTER (WHERE review_state = 'contradicted') AS contradicted,
+        COALESCE(SUM(injected_count), 0) AS totalInjected,
+        COALESCE(SUM(assessed_count), 0) AS totalAssessed,
+        COALESCE(SUM(referenced_count), 0) AS totalReferenced
+      FROM mod_memories
+    `).get({ $now: Date.now() })!;
   }
 
   async reviewQueue(opts?: {
@@ -1461,64 +1457,76 @@ export class MemoryStore {
     return [...scored.map((s) => s.rec), ...overflow].slice(0, limit);
   }
 
-  private listStaleCandidates(
-    scope: 'global' | 'project' | 'session' | undefined,
-    now: number,
-    limit = 1000,
-  ): MemoryRecord[] {
-    const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
-    const staleCutoff = now - staleThresholdMs;
-    const rows = this.db.query<RawMemoryRow, [string | null, string | null, number, number]>(`
-      SELECT *
+  /** Memories that nobody changed for 90 days, and those that were given to the agent five times or more and never used. */
+  private listStale(scope: MemoryRecord['scope'] | undefined, now: number): ReadonlyArray<{
+    readonly id: string;
+    readonly title: string;
+    readonly assessedCount: number;
+    readonly isUnused: boolean;
+    readonly isMarked: boolean;
+  }> {
+    return this.db.query<Pick<RawMemoryRow, 'id' | 'title' | 'assessed_count' | 'referenced_count' | 'review_state'>, [string | null, string | null, number]>(`
+      SELECT id, title, assessed_count, referenced_count, review_state
       FROM mod_memories
       WHERE (? IS NULL OR scope = ?)
         AND (updated_at < ? OR (assessed_count >= 5 AND referenced_count = 0))
-      ORDER BY updated_at ASC, rowid ASC
-      LIMIT ?
-    `).all(scope ?? null, scope ?? null, staleCutoff, limit);
-    return rows.map(rowToMemoryRecord);
+      ORDER BY updated_at DESC, rowid DESC
+    `).all(scope ?? null, scope ?? null, now - 90 * 24 * 60 * 60 * 1000).map((row) => ({
+      id: row.id,
+      title: row.title,
+      assessedCount: row.assessed_count,
+      isUnused: row.assessed_count >= 5 && row.referenced_count === 0,
+      isMarked: row.review_state === 'stale',
+    }));
   }
 
-  private collectDeterministicConsolidation(opts?: {
+  /** Compares the title and the text of every memory, and yields now and then, for others to get their turn. */
+  private *collectDeterministicConsolidation(opts?: {
     readonly scope?: 'global' | 'project' | 'session' | undefined;
     readonly now?: number | undefined;
-  }): {
+  }): Generator<void, {
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
     readonly now: number;
-  } {
-    const recentItems = this.list(opts?.scope, undefined, 1000);
+  }> {
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
-    const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
-    const staleItems = this.listStaleCandidates(opts?.scope, now, 1000);
-    const seenIds = new Set<string>();
-    const items: MemoryRecord[] = [];
+    // Only what tells the memories apart is kept of each. Those that share it are read again below.
+    const byTitle = new Map<string, string[]>();
+    const byContent = new Map<string, string[]>();
     const orderById = new Map<string, number>();
-    for (const item of [...recentItems, ...staleItems]) {
-      if (seenIds.has(item.id)) continue;
-      seenIds.add(item.id);
-      orderById.set(item.id, items.length);
-      items.push(item);
-    }
-    const byTitle = new Map<string, MemoryRecord[]>();
-    for (const item of items) {
-      const k = `${item.scope}::${item.scopeId ?? ''}::${item.title.trim().toLowerCase()}`;
-      const bucket = byTitle.get(k) ?? [];
-      bucket.push(item);
-      byTitle.set(k, bucket);
+    const put = (groups: Map<string, string[]>, row: RawMemoryRow, text: string): void => {
+      const key = createHash('sha256').update(JSON.stringify([row.scope, row.scope_id ?? '', text])).digest('base64');
+      const group = groups.get(key);
+      if (group) group.push(row.id);
+      else groups.set(key, [row.id]);
+    };
+    const page = this.db.query<RawMemoryRow & { at: number }, [string | null, string | null, number]>(
+      `SELECT rowid AS at, * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND rowid < ? ORDER BY rowid DESC LIMIT ${CONSOLIDATION_PAGE}`,
+    );
+    for (let before = Number.MAX_SAFE_INTEGER; ;) {
+      const rows = page.all(opts?.scope ?? null, opts?.scope ?? null, before);
+      for (const row of rows) {
+        before = row.at;
+        orderById.set(row.id, orderById.size);
+        put(byTitle, row, row.title.trim().toLowerCase());
+        const content = row.content.trim().toLowerCase();
+        if (content.length >= 12) put(byContent, row, content);
+      }
+      if (rows.length < CONSOLIDATION_PAGE) break;
+      yield;
     }
 
     const proposals: MemoryConsolidationProposal[] = [];
 
     const seenPairs = new Set<string>();
-    for (const bucket of byTitle.values()) {
-      if (bucket.length < 2) continue;
-      const ordered = [...bucket].sort((a, b) => compareConsolidationPriority(a, b, orderById));
+    for (const ids of byTitle.values()) {
+      if (ids.length < 2) continue;
+      const bucket = [...this.getManyByIds(ids).values()];
+      const ordered = bucket.sort((a, b) => compareConsolidationPriority(a, b, orderById));
       const [anchor, ...rest] = ordered;
       for (const dup of rest) {
         const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup, undefined, orderById);
-        const pairKey = [primary.id, secondary.id].sort().join('::');
-        seenPairs.add(pairKey);
+        seenPairs.add(pairKey(primary.id, secondary.id));
         const isExact = primary.content.trim().toLowerCase() === secondary.content.trim().toLowerCase();
         const summary = isExact
           ? `Exact duplicate of "${primary.title}" (${primary.id} vs ${secondary.id})`
@@ -1536,24 +1544,16 @@ export class MemoryStore {
     }
 
     // Also catch exact identical content under different titles in the same scope + scopeId
-    const byContent = new Map<string, MemoryRecord[]>();
-    for (const item of items) {
-      const normalized = item.content.trim().toLowerCase();
-      if (normalized.length < 12) continue;
-      const k = `${item.scope}::${item.scopeId ?? ''}::${normalized}`;
-      const bucket = byContent.get(k) ?? [];
-      bucket.push(item);
-      byContent.set(k, bucket);
-    }
-    for (const bucket of byContent.values()) {
-      if (bucket.length < 2) continue;
-      const ordered = [...bucket].sort((a, b) => compareConsolidationPriority(a, b, orderById));
+    for (const ids of byContent.values()) {
+      if (ids.length < 2) continue;
+      const bucket = [...this.getManyByIds(ids).values()];
+      const ordered = bucket.sort((a, b) => compareConsolidationPriority(a, b, orderById));
       const [anchor, ...rest] = ordered;
       for (const dup of rest) {
         const { primary, secondary } = pickConsolidationPrimaryAndSecondary(anchor!, dup, undefined, orderById);
-        const pairKey = [primary.id, secondary.id].sort().join('::');
-        if (seenPairs.has(pairKey)) continue;
-        seenPairs.add(pairKey);
+        const key = pairKey(primary.id, secondary.id);
+        if (seenPairs.has(key)) continue;
+        seenPairs.add(key);
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: 'duplicate',
@@ -1566,29 +1566,25 @@ export class MemoryStore {
       }
     }
 
-    for (const item of items) {
-      // Never auto-delete; mark stale on >90d inactivity OR assessed >= 5 times with 0 references
-      const ageStale = now - item.updatedAt > staleThresholdMs;
-      const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
-      if (ageStale || unusedDecay) {
-        proposals.push({
-          id: `prop_${randomUUID().slice(0, 10)}`,
-          kind: 'stale',
-          status: 'pending',
-          primaryId: item.id,
-          summary: unusedDecay
-            ? `Unreferenced memory "${item.title}" (0/${item.assessedCount} assessed turns)`
-            : `Stale memory "${item.title}" (>90 days since last update)`,
-          createdAt: now,
-        });
-      }
+    // Never deleted without the user
+    for (const item of this.listStale(opts?.scope, now)) {
+      proposals.push({
+        id: `prop_${randomUUID().slice(0, 10)}`,
+        kind: 'stale',
+        status: 'pending',
+        primaryId: item.id,
+        summary: item.isUnused
+          ? `Unreferenced memory "${item.title}" (0/${item.assessedCount} assessed turns)`
+          : `Stale memory "${item.title}" (>90 days since last update)`,
+        createdAt: now,
+      });
     }
 
     const receipt: MemoryConsolidationReceipt = {
       id: `cons_${randomUUID().slice(0, 10)}`,
       createdAt: now,
       scope: opts?.scope ?? 'all',
-      scanned: items.length,
+      scanned: orderById.size,
       merged: 0,
       archived: 0,
       proposalsCreated: proposals.length,
@@ -1601,13 +1597,16 @@ export class MemoryStore {
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
   } {
-    const { receipt, proposals, now } = this.collectDeterministicConsolidation(opts);
+    const steps = this.collectDeterministicConsolidation(opts);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    const { receipt, proposals, now } = step.value;
     return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now });
   }
 
   /**
-   * Async consolidation combining deterministic checks, semantic near-duplicate vector pairs,
-   * and System One `duplicateAlignmentBattery` + `consolidationSurvivorBattery`.
+   * Compares the titles and texts of all memories and, with a decision model, by meaning those that were not compared yet.
+   * It goes on with these for `CONSOLIDATION_RUN_MS`; the next run takes the rest.
    */
   async consolidateAsync(opts?: {
     readonly scope?: 'global' | 'project' | 'session' | undefined;
@@ -1634,161 +1633,64 @@ export class MemoryStore {
         proposals: [],
       };
     }
-    const base = this.collectDeterministicConsolidation({ scope: opts?.scope, now });
+    const steps = this.collectDeterministicConsolidation({ scope: opts?.scope, now });
+    let step = steps.next();
+    for (; !step.done; step = steps.next()) await nextTurn();
+    const base = step.value;
     const proposals: MemoryConsolidationProposal[] = [...base.proposals];
-    let merged = 0;
+    let receipt = base.receipt;
+    let comparison: Comparison | undefined;
+    let spaceId = '';
 
     if (opts?.judgmentPort) {
-      const items = this.list(opts.scope, undefined, 200);
-      const asyncOrderById = new Map(items.map((item, idx) => [item.id, idx]));
+      const until = performance.now() + CONSOLIDATION_RUN_MS;
+      const isOver = (): boolean => performance.now() > until;
+      let problem: string | undefined;
       try {
-        await this.reindexStale(200, opts.signal);
-      } catch {
-        // Continue with existing vectors and deterministic consolidation when embedding provider fails
+        while (!isOver() && (await this.reindexStale(200, opts.signal)).indexed > 0) await nextTurn();
+      } catch (error) {
+        // Those that were embedded before are compared all the same.
+        problem = `Some memories can't be compared by meaning yet: ${error instanceof Error ? error.message : String(error)}`;
       }
-      if (opts.signal?.aborted) {
-        return {
-          receipt: { ...base.receipt, archived: 0, proposalsCreated: 0 },
-          proposals: [],
-        };
+      spaceId = embeddingSpaceKey(this.provider);
+      comparison = await compareByMeaning({
+        db: this.db,
+        spaceId,
+        scope: opts.scope,
+        port: opts.judgmentPort,
+        read: (id) => this.get(id),
+        known: new Set(proposals.flatMap((p) => p.secondaryId ? [pairKey(p.primaryId, p.secondaryId)] : [])),
+        isOver,
+        signal: opts.signal,
+      });
+      for (const { item, other, keep } of comparison.same) {
+        const { primary, secondary } = pickConsolidationPrimaryAndSecondary(item, other, keep === 'keep_b' ? other.id : item.id);
+        proposals.push({
+          id: `prop_${randomUUID().slice(0, 10)}`,
+          kind: 'duplicate',
+          status: 'pending',
+          primaryId: primary.id,
+          secondaryId: secondary.id,
+          summary: `Semantic overlap (${keep}): "${item.title}" vs "${other.title}"`,
+          createdAt: now,
+        });
       }
-      const checkedPairs = new Set<string>(
-        proposals.filter((p) => p.secondaryId).map((p) => [p.primaryId, p.secondaryId!].sort().join('::')),
-      );
-      const spaceId = embeddingSpaceKey(this.provider);
-      const vecRows = this.db.query<{ record_id: string; embedding: Uint8Array }, [string]>(
-        'SELECT record_id, embedding FROM mod_memory_vectors WHERE space_id = ?',
-      ).all(spaceId);
-      const byId = new Map(items.map((i) => [i.id, i]));
-      const vecById = new Map<string, number[]>();
-      const scopedBuckets = new Map<
-        string,
-        {
-          readonly rows: { record_id: string; embedding: Uint8Array }[];
-          readonly entries: { rowid: number; embedding: Uint8Array }[];
-        }
-      >();
-      for (const row of vecRows) {
-        const rec = byId.get(row.record_id);
-        if (!rec) continue;
-        vecById.set(row.record_id, Array.from(decodeEmbeddingBlob(row.embedding)));
-        const bucketKey = `${rec.scope}::${rec.scopeId ?? ''}`;
-        let bucket = scopedBuckets.get(bucketKey);
-        if (!bucket) {
-          bucket = { rows: [], entries: [] };
-          scopedBuckets.set(bucketKey, bucket);
-        }
-        const localIdx = bucket.rows.length;
-        bucket.rows.push(row);
-        bucket.entries.push({ rowid: localIdx, embedding: row.embedding });
-      }
-
-      const deadlineMs = Date.now() + CONSOLIDATION_JUDGMENT_TOTAL_BUDGET_MS;
-      let budgetExhausted = false;
-      for (const item of items.slice(0, 40)) {
-        if (opts.signal?.aborted || budgetExhausted) break;
-        const vec = vecById.get(item.id);
-        if (!vec) continue;
-        const bucket = scopedBuckets.get(`${item.scope}::${item.scopeId ?? ''}`);
-        if (!bucket || bucket.entries.length < 2) continue;
-        const neighbors = topKCosineSearch(vec, bucket.entries, 4)
-          .map((n) => ({ id: bucket.rows[n.rowid]?.record_id ?? '', similarity: n.similarity }))
-          .filter((n) => n.id && n.id !== item.id && n.similarity >= 0.72);
-        for (const nb of neighbors) {
-          if (opts.signal?.aborted) break;
-          const remainingMs = deadlineMs - Date.now();
-          if (remainingMs < 250) {
-            budgetExhausted = true;
-            break;
-          }
-          const pairKey = [item.id, nb.id].sort().join('::');
-          if (checkedPairs.has(pairKey)) continue;
-          checkedPairs.add(pairKey);
-          const other = byId.get(nb.id);
-          if (!other || other.scope !== item.scope || (other.scopeId ?? '') !== (item.scopeId ?? '')) continue;
-          const controller = new AbortController();
-          const onExternalAbort = (): void => {
-            controller.abort(opts.signal?.reason ?? new Error('Memory consolidation aborted'));
-          };
-          opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-          const timer = setTimeout(
-            () => controller.abort(new DOMException('Memory consolidation judgment timed out', 'TimeoutError')),
-            Math.min(10_000, remainingMs),
-          );
-          unrefTimer(timer);
-          try {
-            const itemText = `${item.title}: ${item.content}`;
-            const otherText = `${other.title}: ${other.content}`;
-            const dupRun = await duplicateAlignmentBattery.run(
-              opts.judgmentPort,
-              { existing: itemText, candidate: otherText },
-              { site: 'mod-memory.consolidate', signal: controller.signal },
-            );
-            const isSameFact = dupRun.readings.same_fact.outcome === 'act' && dupRun.readings.same_fact.verdict === 'yes';
-            dupRun.recordAction(isSameFact ? 'memory:consolidate:same-fact' : 'memory:consolidate:distinct');
-            if (isSameFact && !opts.signal?.aborted) {
-              const surv = await consolidationSurvivorBattery.run(
-                opts.judgmentPort,
-                {
-                  a: {
-                    text: itemText,
-                    updatedAt: item.updatedAt,
-                    writtenBy: item.writtenBy ?? 'owner',
-                    trustTier: isTrustedOwnerMemory(item) ? 'owner' : 'untrusted',
-                  },
-                  b: {
-                    text: otherText,
-                    updatedAt: other.updatedAt,
-                    writtenBy: other.writtenBy ?? 'owner',
-                    trustTier: isTrustedOwnerMemory(other) ? 'owner' : 'untrusted',
-                  },
-                },
-                { site: 'mod-memory.consolidate', signal: controller.signal },
-              );
-              const choice = surv.readings.survivor.choice;
-              surv.recordAction(`memory:consolidate:survivor:${choice}`);
-              if (choice !== 'keep_both') {
-                const { primary, secondary } = pickConsolidationPrimaryAndSecondary(
-                  item,
-                  other,
-                  choice === 'keep_b' ? other.id : item.id,
-                  asyncOrderById,
-                );
-                proposals.push({
-                  id: `prop_${randomUUID().slice(0, 10)}`,
-                  kind: 'duplicate',
-                  status: 'pending',
-                  primaryId: primary.id,
-                  secondaryId: secondary.id,
-                  summary: `Semantic overlap (${choice}): "${item.title}" vs "${other.title}"`,
-                  createdAt: now,
-                });
-              }
-            }
-          } catch {
-            // Skip failed judgment call safely
-          } finally {
-            clearTimeout(timer);
-            opts.signal?.removeEventListener('abort', onExternalAbort);
-          }
-        }
-      }
+      problem = comparison.problem ?? problem;
+      receipt = {
+        ...receipt,
+        compared: comparison.done.length,
+        toCompare: Math.max(0, countWaiting(this.db, spaceId, opts.scope) - comparison.done.length),
+        ...(problem ? { problem } : {}),
+      };
     }
 
     if (opts?.signal?.aborted) {
       return {
-        receipt: { ...base.receipt, archived: 0, proposalsCreated: 0 },
+        receipt: { ...base.receipt, proposalsCreated: 0 },
         proposals: [],
       };
     }
-
-    const receipt: MemoryConsolidationReceipt = {
-      ...base.receipt,
-      merged,
-      archived: 0,
-      proposalsCreated: proposals.length,
-    };
-    return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now });
+    return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now }, comparison && (() => keepComparison(this.db, spaceId, comparison)));
   }
 
   private computePairFingerprint(idA: string, idB: string): string | null {
@@ -1809,28 +1711,16 @@ export class MemoryStore {
     readonly staleTargets: readonly { readonly id: string; readonly reason: string }[];
     readonly freshProposals: readonly MemoryConsolidationProposal[];
   } {
-    const staleTargets: Array<{ readonly id: string; readonly reason: string }> = [];
-    if (staleOptions) {
-      const liveItems = this.listStaleCandidates(staleOptions.scope, staleOptions.now, 1000);
-      const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
-      for (const item of liveItems) {
-        const ageStale = staleOptions.now - item.updatedAt > staleThresholdMs;
-        const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
-        if ((ageStale || unusedDecay) && item.reviewState !== 'stale') {
-          staleTargets.push({
-            id: item.id,
-            reason: unusedDecay ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days',
-          });
-        }
-      }
-    }
+    const staleTargets = !staleOptions ? [] : this.listStale(staleOptions.scope, staleOptions.now)
+      .filter(({ isMarked }) => !isMarked)
+      .map(({ id, isUnused }) => ({ id, reason: isUnused ? 'Never referenced across 5+ assessed turns' : 'Inactive >90 days' }));
 
     const existingPending = this.db.query<
       { kind: string; primary_id: string; secondary_id: string | null },
-      [number]
+      []
     >(
-      "SELECT kind, primary_id, secondary_id FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC, rowid DESC LIMIT ?",
-    ).all(2_000);
+      "SELECT kind, primary_id, secondary_id FROM mod_memory_consolidation_proposals WHERE status = 'pending'",
+    ).all();
     const pendingKeys = new Set(
       existingPending.map((r) => canonicalProposalKey(r.kind, r.primary_id, r.secondary_id)),
     );
@@ -1843,10 +1733,10 @@ export class MemoryStore {
         decided_at: number | null;
         kept_fingerprint: string | null;
       },
-      [number]
+      []
     >(
-      "SELECT kind, primary_id, secondary_id, created_at, decided_at, kept_fingerprint FROM mod_memory_consolidation_proposals WHERE status = 'kept' AND secondary_id IS NOT NULL ORDER BY COALESCE(decided_at, created_at) DESC, created_at DESC, rowid DESC LIMIT ?",
-    ).all(2_000);
+      "SELECT kind, primary_id, secondary_id, created_at, decided_at, kept_fingerprint FROM mod_memory_consolidation_proposals WHERE status = 'kept' AND secondary_id IS NOT NULL ORDER BY COALESCE(decided_at, created_at) DESC, created_at DESC, rowid DESC",
+    ).all();
     const latestKeptByKey = new Map<string, { readonly watermark: number; readonly fingerprint: string | null }>();
     for (const row of existingKeptPairs) {
       const key = canonicalProposalKey(row.kind, row.primary_id, row.secondary_id);
@@ -1892,6 +1782,8 @@ export class MemoryStore {
       readonly scope?: 'global' | 'project' | 'session' | undefined;
       readonly now: number;
     },
+    /** Written together with the rest. */
+    keepCompared?: () => void,
   ): {
     readonly receipt: MemoryConsolidationReceipt;
     readonly proposals: readonly MemoryConsolidationProposal[];
@@ -1924,7 +1816,7 @@ export class MemoryStore {
         proposalsCreated: freshProposals.length,
       };
       this.db.query(
-        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, merged, archived, proposals_created) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, merged, archived, proposals_created, compared, to_compare, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       ).run(
         persistedReceipt.id,
         persistedReceipt.createdAt,
@@ -1933,7 +1825,11 @@ export class MemoryStore {
         persistedReceipt.merged,
         persistedReceipt.archived,
         persistedReceipt.proposalsCreated,
+        persistedReceipt.compared ?? null,
+        persistedReceipt.toCompare ?? null,
+        persistedReceipt.problem ?? null,
       );
+      keepCompared?.();
       this.db.query(`
         DELETE FROM mod_memory_consolidation_runs
         WHERE id NOT IN (
@@ -1962,7 +1858,10 @@ export class MemoryStore {
     readonly pendingTotal: number;
   } {
     const runRows = this.db.query<
-      { id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number },
+      {
+        id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number;
+        compared: number | null; to_compare: number | null; problem: string | null;
+      },
       [number, number]
     >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?').all(limit, offset);
     const propRows = this.db.query<
@@ -1983,6 +1882,9 @@ export class MemoryStore {
         merged: r.merged,
         archived: r.archived,
         proposalsCreated: r.proposals_created,
+        ...(r.compared === null ? {} : { compared: r.compared }),
+        ...(r.to_compare === null ? {} : { toCompare: r.to_compare }),
+        ...(r.problem === null ? {} : { problem: r.problem }),
       })),
       pendingProposals: propRows.map((p) => {
         const primary = this.get(p.primary_id);

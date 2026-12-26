@@ -10,6 +10,7 @@ import {
   lookForUpdate,
   nameOfProgram,
   newIdempotencyKey,
+  parseContractCriteria,
   readWholeList,
   searchChats,
   sendToChannel,
@@ -852,8 +853,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Show or hide the agents that work right now',
       usage: '/agent',
       async run(_args, ctx) {
-        const open = ctx.toggleAgentPane();
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
+        const open = ctx.toggleAgentPane();
         ctx.write(renderAgentCockpitPane(open, res.nodes, { approvals: ctx.client.getState().approvals, theme: ctx.getTheme?.() }));
       },
     }),
@@ -985,6 +986,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             projectId: ctx.projectId,
             title,
             goal,
+            criteria: parseContractCriteria(goal),
           });
           ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;

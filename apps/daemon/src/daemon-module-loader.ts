@@ -560,6 +560,7 @@ export function populateOptInCatalog(deps: {
     secretPort: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      setAll: (changes) => { secrets.setAll(changes); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },

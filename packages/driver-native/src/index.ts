@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -136,6 +136,7 @@ import { loadCustomProviders } from './connection-file.ts';
 export {
   connectionKeyName,
   connectionKeyPart,
+  connectionsAsNow,
   nameStoredKey,
   readConnectionFile,
   removeConnection,
@@ -229,7 +230,7 @@ export interface NativeDriverOptions {
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
-  readonly secretWriter?: ((key: string, value: string) => void) | undefined;
+  readonly saveSecrets?: ((changes: SecretChanges) => void) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -411,10 +412,10 @@ export class NativeAgentDriver implements AgentDriver {
       fetchImpl: options.fetchImpl,
       ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
       onTokensUpdated: (bundle: CodexTokenBundle) => {
-        this.options.secretWriter?.('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken);
-        if (bundle.refreshToken) {
-          this.options.secretWriter?.('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken);
-        }
+        this.options.saveSecrets?.({
+          OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken,
+          OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || undefined,
+        });
       },
     });
     this.copilotAuth = new GitHubCopilotSessionManager({

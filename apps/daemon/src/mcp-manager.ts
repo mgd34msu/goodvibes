@@ -47,6 +47,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
 import { isAuthorization, keyHeaderOf, shownNames, withKey, withVariables } from './mcp-keys.ts';
+import { saveWithKeys } from './save-with-keys.ts';
 import { projectFolderOf } from './work-project.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlyMap<string, AbortSignal>>();
@@ -227,6 +228,9 @@ function isSameMcpResource(a: string | undefined, b: string | undefined): boolea
   const withoutQuery = (url: string | undefined): string => normalizeMcpUrlForComparison(url).replace(/\?.*$/, '');
   return isAtServerOf(b ?? '', a) && withoutQuery(a) === withoutQuery(b);
 }
+
+const asSaved = (record: Readonly<Record<string, string>> | undefined): string | undefined =>
+  record && Object.keys(record).length > 0 ? JSON.stringify(record) : undefined;
 
 export function parseSaved<T = Record<string, string>>(raw: string | undefined): T | undefined {
   if (!raw) return undefined;
@@ -1167,42 +1171,23 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const notKept: McpNotKept[] = [];
 
       const save = (): void => {
-        const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
-        const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
-        const prevSavedOAuth = signInIsForAnother || replacesSignIn ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
-        let headersTouched = false;
-        let envTouched = false;
-        let oauthTouched = false;
-        try {
-          if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
-            secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
-            headersTouched = true;
-          } else if (headersGiven || !keepsHeaders) {
-            headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
-          }
-          if (cfg.headers === undefined && !keepsHeaders && !cfg.renames && prevSavedHeaders !== undefined) {
-            const old = parseSaved(prevSavedHeaders);
-            const isOnlyKey = cfg.key !== undefined && Object.keys(old ?? {}).length === 1 && keyHeaderOf(old, savedKeyHeader) !== undefined;
-            if (!isOnlyKey) notKept.push('headers');
-          }
-          if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
-            secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
-            envTouched = true;
-          } else if (envGiven || !keepsEnv) {
-            envTouched = secrets.delete(`mcp.${cfg.id}.env`);
-            if (!envGiven && prevSavedEnv !== undefined) notKept.push('variables');
-          }
-          if (signInIsForAnother || replacesSignIn) {
-            oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-            if (oauthTouched && signInIsForAnother) notKept.push('sign-in');
-          }
-          if (cfg.renames) {
-            const signIn = secrets.get(mcpOAuthSecretKey(cfg.renames));
-            if (signIn && oldSignInKey) secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, signIn, 'daemon-needed');
-            if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
-            if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
-            if (signIn && !oldSignInKey) notKept.push('sign-in');
-          }
+        const savedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+        const signIn = cfg.renames ? secrets.get(mcpOAuthSecretKey(cfg.renames)) : undefined;
+        const newEnv = asSaved(effectiveEnv);
+        const dropsEnv = !newEnv && (envGiven || !keepsEnv);
+        if (cfg.headers === undefined && !keepsHeaders && !cfg.renames && savedHeaders !== undefined) {
+          const old = parseSaved(savedHeaders);
+          const isOnlyKey = cfg.key !== undefined && Object.keys(old ?? {}).length === 1 && keyHeaderOf(old, savedKeyHeader) !== undefined;
+          if (!isOnlyKey) notKept.push('headers');
+        }
+        if (dropsEnv && !envGiven && secrets.has(`mcp.${cfg.id}.env`)) notKept.push('variables');
+        if (signInIsForAnother && secrets.has(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`)) notKept.push('sign-in');
+        if (cfg.renames) {
+          if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
+          if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
+          if (signIn && !oldSignInKey) notKept.push('sign-in');
+        }
+        saveWithKeys(sink.db, () => {
           sink.db.query(`
             INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1222,31 +1207,11 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             shownVariables.length > 0 ? JSON.stringify(shownVariables) : null,
             Date.now(),
           );
-        } catch (persistErr) {
-          if (headersTouched) {
-            try {
-              if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
-              else secrets.delete(`mcp.${cfg.id}.headers`);
-            } catch { /* ignore rollback error */ }
-          }
-          if (envTouched) {
-            try {
-              if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
-              else secrets.delete(`mcp.${cfg.id}.env`);
-            } catch { /* ignore rollback error */ }
-          }
-          if (oauthTouched && prevSavedOAuth !== undefined) {
-            try {
-              secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, prevSavedOAuth, 'daemon-needed');
-            } catch { /* ignore rollback error */ }
-          }
-          if (oldSignInKey) {
-            try {
-              secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-            } catch { /* ignore rollback error */ }
-          }
-          throw persistErr;
-        }
+        }, () => secrets.setAll({
+          [`mcp.${cfg.id}.headers`]: asSaved(effectiveHeaders) ?? (headersGiven || !keepsHeaders ? null : undefined),
+          [`mcp.${cfg.id}.env`]: newEnv ?? (dropsEnv ? null : undefined),
+          [`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`]: (oldSignInKey && signIn) || (signInIsForAnother || replacesSignIn ? null : undefined),
+        }));
       };
 
       const dropOldSignIns = (): void => {

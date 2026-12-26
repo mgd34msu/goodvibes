@@ -1085,6 +1085,7 @@ describe('Cycle 12 Phase B: plugin selector/serialization, multi-hop vault indir
       secretPort: {
         get: (k) => map.get(k),
         set: () => { throw new Error('Simulated vault write failure'); },
+        setAll: () => { throw new Error('Simulated vault write failure'); },
         delete: () => false,
       },
       onPeerLinksReady: (st) => { capturedPeerStoreRef.current = st; },

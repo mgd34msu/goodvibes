@@ -291,7 +291,7 @@ export function createDaemonChannelBridge(deps: {
     });
     const { data } = input;
     const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
-    const authorizedDevices = remote.listDevices(500, { includeRevoked: false }).filter((d) => {
+    const authorizedDevices = remote.listDevices({ includeRevoked: false }).filter((d) => {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });

@@ -12,8 +12,12 @@ export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './channels.ts';
 export * from './sign-in-fields.ts';
+export * from './stored-keys.ts';
+export * from './speech-services.ts';
 export * from './forges.ts';
 export * from './machine-group.ts';
+export * from './linked-computers.ts';
+export * from './remote-access.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
 export * from './running-hooks.ts';
@@ -92,5 +96,7 @@ export type {
   GoodVibesClientOptions,
   GoodVibesResumeOptions,
 } from './ws-framing.ts';
+
+export { charsRead } from './socket-reads.ts';
 
 export { GoodVibesClient } from './client.ts';

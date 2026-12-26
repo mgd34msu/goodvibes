@@ -59,20 +59,29 @@ export function withFoldersWrittenOut(req: PolicyRequest): { readonly req: Polic
     const { text, known } = withTemporaryFolders(written, () => (folders ??= req.temporaryFolders?.(req.sandboxed === true)));
     knownFolders = known;
     return text;
-  }, true);
+  });
   return { req: next, knownFolders };
 }
 
-/** `isTrimmed`: a line break at the end of the command makes no difference. */
-function withCommand(req: PolicyRequest, change: (written: string) => string, isTrimmed = false): PolicyRequest {
-  const commands = new Set([
-    ...(req.command ? [isTrimmed ? req.command.trim() : req.command] : []),
-    ...extractCommandCandidatesFromRawInput(req.rawInput, req.command),
-  ]);
-  const [written] = commands;
-  if (commands.size !== 1 || written === undefined) return req;
+/** A command without the line breaks and spaces around it, which the shell passes over. After a backslash they are part of it. */
+function withoutBlankEnds(command: string): string {
+  const bare = command.trim();
+  const at = command.indexOf(bare);
+  const isBlank = !/[^ \t\n]/.test(command.slice(0, at) + command.slice(at + bare.length));
+  return isBlank && !bare.endsWith('\\') ? bare : command;
+}
+
+/** The one command among these texts, or nothing when there are several. */
+export function theOneCommand(texts: readonly string[]): string | undefined {
+  const [command, another] = new Set(texts.map(withoutBlankEnds));
+  return another === undefined ? command : undefined;
+}
+
+function withCommand(req: PolicyRequest, change: (written: string) => string): PolicyRequest {
+  const written = theOneCommand([...(req.command ? [req.command] : []), ...extractCommandCandidatesFromRawInput(req.rawInput, req.command)]);
+  if (written === undefined) return req;
   const plain = change(written);
-  if (plain === written) return req;
+  if (plain === (req.command ?? written)) return req;
   const rawInput = req.rawInput && Object.fromEntries(Object.entries(req.rawInput)
     .map(([key, value]) => [key, typeof value === 'string' && value.trim() === written.trim() ? plain : value]));
   const next: PolicyRequest = { ...req, ...(req.command ? { command: plain } : {}), ...(rawInput ? { rawInput } : {}) };

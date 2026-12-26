@@ -10,6 +10,7 @@ import {
   probeTermCaps,
   stringToLine,
   TerminalBuffer,
+  textColumns,
   type Line,
   type SurfaceLayer,
   type TerminalCapabilities,
@@ -1235,26 +1236,6 @@ export function userMessageRows(text: string, colsRaw: number, theme: TuiThemePa
   return [...top, ...(isLongText(text) ? textGroups(text, key, { cols, width: innerWidth }, rows) : rows(text)), ...bottom];
 }
 
-/** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
-export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false, signInTo?: string): string[] {
-  const safe = sanitizeDisplayText(message);
-  const ways: ReadonlyArray<readonly [command: string, label: string]> = [
-    ...(signInTo ? [[`/login ${sanitizeDisplayText(signInTo)}`, 'sign in'] as const] : []),
-    ['/retry', 'try again'],
-    ...(signInTo ? [] : [['/model', 'switch model'] as const]),
-  ];
-  if (noColor || !theme.accent) {
-    return ['', `  ✕ ${safe}`, `    ${ways.map(([command, label]) => `${command} ${label}`).join('  ·  ')}`, ''];
-  }
-  const t = getThemeTokens(theme);
-  return [
-    '',
-    `  ${hexToFgSgr(t.error, { bold: true })}✕ ${safe}\x1b[0m`,
-    `    ${ways.map(([command, label]) => `${renderKeycapPill(command, t, true)} ${hexToFgSgr(t.textFaint)}${label}\x1b[0m`).join('   ')}`,
-    '',
-  ];
-}
-
 /**
  * Pure frame builder: computes the exact full-screen row array, bottom-aligned viewport,
  * search highlights, centered vaporwave splash, 1-row gradient header, borderless tinted
@@ -1751,7 +1732,11 @@ export function buildScreenFrame(
     leftParts.push(`${fg(tokens.primary)}${state.header.activeFleetCount} agent${state.header.activeFleetCount === 1 ? '' : 's'}${rst}`);
   }
   if (state.header.statusMessage) {
-    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(singleLine(state.header.statusMessage), Math.max(16, Math.floor(cols * 0.42)))}${rst}`);
+    const said = singleLine(state.header.statusMessage);
+    const width = cols - 6;
+    // It stands there for some seconds only. Where it doesn't fit beside the others, it is shown instead of them.
+    if (getDisplayWidth(stripAnsi(leftParts.join('  '))) + 2 + getDisplayWidth(said) > width) leftParts.length = 0;
+    leftParts.push(`${fg(tokens.warning)}${truncateDisplay(said, width)}${rst}`);
   }
   for (const ps of (state.header.pluginStatuses ?? []).slice(0, 2)) {
     leftParts.push(`${fg(tokens.accent)}${truncateDisplay(sanitizeDisplayText(ps.text), 24)}${rst}`);
@@ -2123,6 +2108,18 @@ export function buildScreenFrame(
 
   if (secretRow && secretRowY >= 0 && !state.modal && !state.search?.active) {
     for (const c of secretRow.controls) modalHitTargets.push({ id: `secret:${c.id}`, x: c.x, y: secretRowY, width: c.width, height: 1 });
+  }
+
+  if (!state.modal) {
+    // After the list above the message box, which lies over them.
+    fittedViewportCellLines.slice(0, transcriptHeight).forEach((line, at) => {
+      const offered = line[0]?.offers;
+      if (!offered?.way) return;
+      const { from, to } = textColumns(line);
+      modalHitTargets.push({
+        id: `way:${offered.replyId}:${offered.way}`, x: from, y: transcriptStartRow + at, width: to - from, height: 1, comesByItself: true,
+      });
+    });
   }
 
   if (state.modal) {

@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Cpu, KeyRound, RefreshCw } from 'lucide-react';
-import { classifyTurnFailure } from '../lib/turn-failure.ts';
+import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
+import { AlertTriangle, ChevronDown, ChevronRight, Cpu, KeyRound, RefreshCw, Settings } from 'lucide-react';
 
 export function TurnFailureRow(props: {
   readonly errorText: string;
@@ -8,8 +8,9 @@ export function TurnFailureRow(props: {
   readonly onRetry?: (() => void) | undefined;
   readonly onSwitchModel?: (() => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
+  readonly onOpenSettings?: ((section: 'providers' | 'permissions') => void) | undefined;
 }) {
-  const { errorText, retrying, onRetry, onSwitchModel, onSignIn } = props;
+  const { errorText, retrying, onRetry, onSwitchModel, onSignIn, onOpenSettings } = props;
   const [showDetail, setShowDetail] = useState(false);
   const classified = classifyTurnFailure(errorText);
 
@@ -34,6 +35,15 @@ export function TurnFailureRow(props: {
         {classified.canSignIn && onSignIn && (
           <button type="button" className="gv-btn" onClick={onSignIn}>
             <KeyRound size={12} /> Sign In or Enter a Key
+          </button>
+        )}
+        {classified.settings && onOpenSettings && (
+          <button
+            type="button"
+            className="gv-btn"
+            onClick={() => onOpenSettings(classified.settings === 'permissions' ? 'permissions' : 'providers')}
+          >
+            <Settings size={12} /> {classified.settings === 'permissions' ? 'Permission Settings' : 'Connection Settings'}
           </button>
         )}
         <button type="button" className="gv-btn" onClick={() => setShowDetail((v) => !v)}>

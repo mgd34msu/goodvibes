@@ -360,8 +360,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
         },
         getBufferedAmount: () => buffered,
       },
-      // An eighth of it waits in memory, the others on the disk, or in memory as well where the folder is in memory itself.
-      { folder, mostInMemory: 120_000, highWaterBytes: 1024 },
+      // So much of it waits in memory, the rest on the disk, or in memory as well where the folder is in memory itself.
+      { folder, mostInMemory: 15_000, highWaterBytes: 1024 },
     );
 
     for (const message of messages) outbox.send(message);
@@ -376,31 +376,6 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
     expect(readdirSync(folder)).toEqual([]);
     rmSync(folder, { recursive: true, force: true });
 
-    // A client for which nowhere is room any more gets closed with 1013 and onDropped count
-    let closedCode: number | undefined;
-    let droppedCount = 0;
-    const tightOutbox = new WebSocketOutbox(
-      {
-        send: () => 1,
-        close: (code) => { closedCode = code; },
-        getBufferedAmount: () => 50_000,
-      },
-      { mostInMemory: 128, onDropped: (count) => { droppedCount = count; }, highWaterBytes: 64 },
-    );
-    // On its way, waiting, and too much.
-    tightOutbox.send('A'.repeat(100));
-    tightOutbox.send('B'.repeat(100));
-    expect(closedCode).toBeUndefined();
-    tightOutbox.send('C'.repeat(100));
-    expect(closedCode).toBe(1013);
-    expect(droppedCount).toBeGreaterThan(0);
-    // P2-6: sending after abort reports dropped count
-    const droppedBefore = droppedCount;
-    tightOutbox.send('after-abort');
-    expect(droppedCount).toBe(1);
-    expect(droppedBefore).toBeGreaterThan(0);
-    tightOutbox.close();
-
     // P1-7: sweepStaleWebSocketOutboxes removes dead-PID directories and preserves live-PID directories
     const sweepRoot = createTempDir('gv-sweep-');
     try {
@@ -413,6 +388,64 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       expect(existsSync(liveDir)).toBe(true);
     } finally {
       rmSync(sweepRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('a client on a slow line is never closed, is sent no more than it reads, and gets every event once and in order', async () => {
+    const sink = new EventSink(':memory:');
+    const hub = new KernelWsHub(sink, new ModuleRegistry(sink));
+    try {
+      const commit = (n: number): void => {
+        sink.commit([{ event: { type: 'fleet.removed', nodeId: `${n}-${'x'.repeat(4000)}` } }]);
+      };
+      commit(0);
+      const onTheLine: string[] = [];
+      let isClosed = false;
+      const outbox = new WebSocketOutbox(
+        { send: (data) => { onTheLine.push(data); return data.length; }, close: () => { isClosed = true; } },
+        { onRoom: () => handlers.onRoom() },
+      );
+      const handlers = hub.attach({
+        send: (frame) => outbox.send(JSON.stringify(frame)),
+        sendRaw: (serialized) => outbox.send(serialized),
+        hasRoom: () => outbox.hasRoom(),
+        goByReads: () => outbox.goByReads(),
+      });
+      const firstSeq = sink.getCurrentSeq();
+      await handlers.onMessage(JSON.stringify({ kind: 'subscribe', sinceSeq: firstSeq, readReports: true }));
+
+      // 2 MB while the client reads nothing
+      const events = 500;
+      for (let n = 1; n <= events; n += 1) commit(n);
+      const unread = onTheLine.join('').length;
+      expect(unread).toBeLessThan(100_000);
+
+      const seqs: number[] = [];
+      const pieces = new WebSocketMessageAssembler();
+      let read = 0;
+      for (let turns = 0; seqs.length < events && turns < 200_000; turns += 1) {
+        const text = onTheLine.shift();
+        if (text === undefined) {
+          // The rest is read from the log meanwhile
+          await new Promise((resolve) => setImmediate(resolve));
+          continue;
+        }
+        read += text.length;
+        const frame = pieces.accept(JSON.parse(text)) as WsServerFrame | undefined;
+        if (frame?.kind === 'event') seqs.push(frame.envelope.seq);
+        outbox.clientHasRead(read);
+      }
+      expect(seqs).toEqual(Array.from({ length: events }, (_, i) => firstSeq + 1 + i));
+      expect(isClosed).toBe(false);
+
+      // It reads along again
+      commit(events + 1);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(onTheLine.join('')).toContain(`"nodeId":"${events + 1}-`);
+      outbox.close();
+    } finally {
+      hub.dispose();
+      sink.close();
     }
   });
 

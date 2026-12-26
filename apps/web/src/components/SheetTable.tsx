@@ -1,10 +1,15 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
-
-type Rows = readonly (readonly string[])[];
+import { memo, useLayoutEffect, useRef, useState } from 'react';
+import type { SheetRows as Rows } from '@goodvibes/documents';
 
 /** A sheet of up to this size is drawn in one go. */
 const PLAIN_ROWS = 500;
 const PLAIN_CELLS = 32_000;
+/** All columns of a sheet are drawn as long as it doesn't have more of them. */
+const PLAIN_COLUMNS = 1_024;
+/** So many columns of a wider sheet are drawn together. */
+const COLUMNS_TOGETHER = 128;
+/** Higher pages go beyond what browsers can scroll. Of a longer sheet, the rows that aren't in the page take less room. */
+const HIGHEST = 8_000_000;
 const MAX_CHARS_WIDE = 48;
 
 const BOX = { maxHeight: '52vh', overflow: 'auto' } as const;
@@ -14,81 +19,125 @@ const FIRST_ROW_CELL = { ...CELL, fontWeight: 600 };
 /** An empty row is as high as one with a line of text. */
 const ROW = { height: 'calc(1lh + 9px)' };
 
-/** All rows of a sheet. Of a long one, only those near the visible part are in the page. */
+/** All rows of a sheet, which can still be coming. Of a large one, only what is near the visible part is in the page. */
 export function SheetTable({ rows }: { readonly rows: Rows }) {
-  const longest = useMemo(() => longestTexts(rows), [rows]);
-  if (rows.length > PLAIN_ROWS || rows.length * longest.length > PLAIN_CELLS) return <LongSheet rows={rows} longest={longest} />;
+  const { longest } = rows;
+  if (rows.length > PLAIN_ROWS || rows.length * longest.length > PLAIN_CELLS) {
+    const partRows = Math.min(50, Math.max(5, Math.floor(2000 / longest.length)));
+    return <LongSheet key={partRows} rows={rows} longest={longest} partRows={partRows} />;
+  }
   return (
     <div style={BOX}>
       <table style={{ ...TABLE, width: '100%' }}>
-        <SheetRows rows={rows} from={0} to={rows.length} columnCount={longest.length} />
+        <SheetRows rows={rows} from={0} to={rows.length} left={0} right={longest.length} />
       </table>
     </div>
   );
 }
 
-function LongSheet({ rows, longest }: { readonly rows: Rows; readonly longest: readonly number[] }) {
+const sumOf = (numbers: readonly number[]): number => numbers.reduce((sum, one) => sum + one, 0);
+
+/** `longest`: for each column, how long its longest text is. `partRows`: so many rows are drawn together. */
+function LongSheet({ rows, longest, partRows }: { readonly rows: Rows; readonly longest: readonly number[]; readonly partRows: number }) {
   const scroller = useRef<HTMLDivElement>(null);
-  const partRows = Math.min(50, Math.max(5, Math.floor(2000 / longest.length)));
+  const table = useRef<HTMLTableElement>(null);
   const partCount = Math.ceil(rows.length / partRows);
+  const isWide = longest.length > PLAIN_COLUMNS;
   // The same for every row, whichever of them are in the page.
   const widths = longest.map((length) => Math.min(length, MAX_CHARS_WIDE) + 3);
+  const width = sumOf(widths);
   // Rows with much text are higher than others, which shows once they are drawn.
   const heights = useRef(new Map<number, number>());
   const [rowHeight, setRowHeight] = useState<number>();
-  const [shown, setShown] = useState({ first: 0, last: 1 });
+  /** The parts of the rows, and the columns from `left` up to `right`. */
+  const [shown, setShown] = useState({ first: 0, last: 1, left: 0, right: COLUMNS_TOGETHER });
 
-  const heightOf = (part: number): number => heights.current.get(part) ?? Math.min(partRows, rows.length - part * partRows) * (rowHeight ?? 27);
+  const lastShown = Math.min(shown.last, partCount - 1);
+  const isDrawn = (part: number): boolean => part >= shown.first && part <= lastShown;
+  const rowHeightNow = rowHeight ?? 27;
+  /** How much of its height a part takes as long as it isn't in the page. */
+  const scale = Math.min(1, HIGHEST / (rows.length * rowHeightNow));
+  const roomOf = (part: number): number =>
+    (heights.current.get(part) ?? Math.min(partRows, rows.length - part * partRows) * rowHeightNow) * (isDrawn(part) ? 1 : scale);
+  const roomOfAll = (from: number, to: number): number => {
+    let sum = 0;
+    for (let part = from; part < to; part += 1) sum += roomOf(part);
+    return sum;
+  };
   const measure = (part: number, body: HTMLTableSectionElement): void => {
-    const change = body.offsetHeight - heightOf(part);
-    const box = scroller.current;
-    // What is being read stays where it is when a part above it comes out higher than thought.
-    if (box && change !== 0 && body.offsetTop < box.scrollTop) box.scrollTop += change;
     heights.current.set(part, body.offsetHeight);
     if (rowHeight === undefined) setRowHeight(Math.min(...Array.from(body.rows, (row) => row.offsetHeight)));
   };
-  const heightOfAll = (from: number, to: number): number => {
-    let sum = 0;
-    for (let part = from; part < to; part += 1) sum += heightOf(part);
-    return sum;
-  };
+  /** The part at the upper edge of the box, and how far above the edge it begins. */
+  const atEdge = useRef({ part: 0, above: 0, scrollTop: 0, wasDrawn: true, isEnd: false, rowCount: 0 });
   const showWhatIsNear = (): void => {
     const box = scroller.current;
     if (!box) return;
+    const { scrollTop, clientHeight, scrollHeight } = box;
     const margin = partRows * 16;
     let top = 0;
-    let first = 0;
-    while (first < partCount - 1 && top + heightOf(first) < box.scrollTop - margin) {
-      top += heightOf(first);
-      first += 1;
+    let part = 0;
+    const goTo = (edge: number): number => {
+      for (let room = roomOf(part); part < partCount - 1 && top + room < edge; room = roomOf(part)) {
+        top += room;
+        part += 1;
+      }
+      return part;
+    };
+    const first = goTo(scrollTop - margin);
+    goTo(scrollTop);
+    const isEnd = scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 1;
+    atEdge.current = { part, above: scrollTop - top, scrollTop, wasDrawn: isDrawn(part), isEnd, rowCount: rows.length };
+    const last = goTo(scrollTop + clientHeight + margin);
+    let [left, right] = [0, COLUMNS_TOGETHER];
+    if (isWide) {
+      const pixels = (table.current?.offsetWidth ?? 0) / width;
+      const widthOfNext = (from: number): number => sumOf(widths.slice(from, from + COLUMNS_TOGETHER)) * pixels;
+      let edge = widthOfNext(0);
+      while (right < widths.length && edge < box.scrollLeft) {
+        left = right;
+        right += COLUMNS_TOGETHER;
+        edge += widthOfNext(left);
+      }
+      while (right < widths.length && edge < box.scrollLeft + 2 * box.clientWidth) {
+        edge += widthOfNext(right);
+        right += COLUMNS_TOGETHER;
+      }
     }
-    let last = first;
-    while (last < partCount - 1 && top + heightOf(last) < box.scrollTop + box.clientHeight + margin) {
-      top += heightOf(last);
-      last += 1;
-    }
-    setShown((now) => (now.first === first && now.last === last ? now : { first, last }));
+    setShown((now) => (now.first === first && now.last === last && now.left === left && now.right === right ? now : { first, last, left, right }));
   };
-  useLayoutEffect(showWhatIsNear);
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    const { part, above, scrollTop, wasDrawn, isEnd, rowCount } = atEdge.current;
+    // What is being read stays where it is when parts above it come into the page, leave it or are higher than thought.
+    const aboveNow = wasDrawn === isDrawn(part) ? above : wasDrawn ? above * scale : above / scale;
+    const change = roomOfAll(0, part) + aboveNow - scrollTop;
+    if (box && scale < 1 && isEnd && rowCount === rows.length) box.scrollTop = box.scrollHeight;
+    else if (box && Math.abs(change) >= 1) box.scrollTop += change;
+    showWhatIsNear();
+  });
 
-  const last = Math.min(shown.last, partCount - 1);
+  const left = isWide ? shown.left : 0;
+  const right = isWide ? Math.min(shown.right, widths.length) : widths.length;
+  // The columns on both sides that are not in the page have one in their place.
+  const columns = [...(left > 0 ? [sumOf(widths.slice(0, left))] : []), ...widths.slice(left, right), ...(right < widths.length ? [sumOf(widths.slice(right))] : [])];
   return (
     <div ref={scroller} style={{ ...BOX, overflowAnchor: 'none' }} onScroll={showWhatIsNear}>
-      {/* A million rows have to stay below the height a browser can handle. */}
-      <table style={{ ...TABLE, lineHeight: 1.5, tableLayout: 'fixed', width: `${widths.reduce((sum, width) => sum + width, 0)}ch`, minWidth: '100%' }}>
-        <colgroup>{widths.map((width, i) => <col key={i} style={{ width: `${width}ch` }} />)}</colgroup>
-        <Gap height={heightOfAll(0, shown.first)} />
-        {Array.from({ length: last - shown.first + 1 }, (_, i) => shown.first + i).map((part) => (
+      <table ref={table} style={{ ...TABLE, lineHeight: 1.5, tableLayout: 'fixed', width: `${width}ch`, minWidth: '100%' }}>
+        <colgroup>{columns.map((each, i) => <col key={i} style={{ width: `${each}ch` }} />)}</colgroup>
+        <Gap height={roomOfAll(0, shown.first)} />
+        {Array.from({ length: lastShown - shown.first + 1 }, (_, i) => shown.first + i).map((part) => (
           <SheetRows
             key={part}
             rows={rows}
             from={part * partRows}
             to={Math.min(rows.length, (part + 1) * partRows)}
-            columnCount={widths.length}
+            left={left}
+            right={right}
             onDrawn={(body) => measure(part, body)}
           />
         ))}
-        <Gap height={heightOfAll(last + 1, partCount)} />
+        <Gap height={roomOfAll(lastShown + 1, partCount)} />
       </table>
     </div>
   );
@@ -99,20 +148,13 @@ function Gap({ height }: { readonly height: number }) {
   return <tbody aria-hidden="true"><tr style={{ height }} /></tbody>;
 }
 
-/** For each column, how long its longest text is. */
-function longestTexts(rows: Rows): readonly number[] {
-  const longest: number[] = [];
-  for (const row of rows) {
-    for (let i = 0; i < row.length; i += 1) longest[i] = Math.max(longest[i] ?? 4, row[i]?.length ?? 0);
-  }
-  return longest;
-}
-
-const SheetRows = memo(function SheetRows({ rows, from, to, columnCount, onDrawn }: {
+const SheetRows = memo(function SheetRows({ rows, from, to, left, right, onDrawn }: {
   readonly rows: Rows;
   readonly from: number;
   readonly to: number;
-  readonly columnCount: number;
+  /** The columns from this one up to `right`. */
+  readonly left: number;
+  readonly right: number;
   readonly onDrawn?: ((body: HTMLTableSectionElement) => void) | undefined;
 }) {
   const body = useRef<HTMLTableSectionElement>(null);
@@ -123,11 +165,12 @@ const SheetRows = memo(function SheetRows({ rows, from, to, columnCount, onDrawn
     <tbody ref={body}>
       {rows.slice(from, to).map((row, i) => (
         <tr key={from + i} style={ROW}>
-          {Array.from({ length: columnCount }, (_, column) => (
+          {left > 0 && <td aria-hidden="true" />}
+          {Array.from({ length: right - left }, (_, column) => left + column).map((column) => (
             <td key={column} style={from + i === 0 ? FIRST_ROW_CELL : CELL}>{row[column] ?? ''}</td>
           ))}
         </tr>
       ))}
     </tbody>
   );
-}, (before, now) => before.rows === now.rows && before.from === now.from && before.to === now.to);
+}, (before, now) => before.rows === now.rows && before.from === now.from && before.to === now.to && before.left === now.left && before.right === now.right);

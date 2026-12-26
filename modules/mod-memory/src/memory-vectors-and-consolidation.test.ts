@@ -1489,7 +1489,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       const hitsSingleSwitch = await searchPromise;
       expect(hitsSingleSwitch).toEqual([]);
 
-      // 3. hybridSearch racing double switch (A -> B -> C): skips vector scoring cleanly without cross-space match
+      // 3. hybridSearch racing double switch (A -> B -> C): asks the provider that is in use in the end
       let enterA2!: () => void;
       const enteredA2 = new Promise<void>((r) => { enterA2 = r; });
       let relA2!: () => void;
@@ -1545,7 +1545,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       relB2();
 
       const hitsDoubleSwitch = await doubleSearchP;
-      expect(hitsDoubleSwitch).toEqual([]);
+      expect(hitsDoubleSwitch.map(({ record }) => record.id)).toEqual([rec.id]);
     } finally {
       db.close();
     }

@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -44,8 +45,11 @@ const MOD_PEER_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
 ];
 import {
   assertSafeServiceBaseUrl,
+  mayHaveArrived,
+  NoAnswerError,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestsToOther,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -338,6 +342,7 @@ export class PeerLinkStore {
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
     readonly allowInsecureHttp?: boolean | undefined;
   }): Promise<{
+    readonly url: URL;
     readonly rpcUrl: URL;
     readonly addresses: readonly string[];
     readonly usePinnedTransport: boolean;
@@ -371,6 +376,7 @@ export class PeerLinkStore {
     const basePath = dest.url.pathname.replace(/\/$/, '');
     const rpcUrl = new URL(`${dest.url.origin}${basePath}/api/rpc`);
     return {
+      url: dest.url,
       rpcUrl,
       addresses: dest.addresses,
       usePinnedTransport,
@@ -443,9 +449,27 @@ export class PeerLinkStore {
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
     readonly allowInsecureHttp?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<unknown> {
-    const target = await this.resolvePeerRpcTarget(input);
-    return this.postPeerRpc(target, input.method, input.params, input.bearerToken);
+    const { url, addresses, usePinnedTransport, fetchImpl, requestFn } = await this.resolvePeerRpcTarget(input);
+    const send = requestsToOther({
+      name: 'The linked computer',
+      url,
+      addresses,
+      requestFn,
+      ...(usePinnedTransport && addresses.length > 0 ? {} : { fetchImpl }),
+    });
+    const { method, bearerToken: token, signal } = input;
+    try {
+      return { ok: true, result: await callOtherService(send, { method, params: input.params ?? {}, token, signal, mayHaveArrived }) };
+    } catch (err) {
+      const said = redactKnownValues(err instanceof Error ? err.message : String(err), [token]);
+      if (err instanceof RefusedThereError) {
+        const itsWords = err.said && redactKnownValues(err.said, [token]);
+        throw new PeerRpcError(`The linked computer refused this: ${said}`, method, err.status, itsWords);
+      }
+      throw new PeerRpcError(said, method, undefined, undefined, err instanceof NoAnswerError ? err.code : undefined);
+    }
   }
 
   /**
@@ -546,12 +570,12 @@ export function createPeerLinksModule(
           bearerToken: z.string().min(1),
           allowInsecureHttp: z.boolean().optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const caller = getCallerPrincipal?.();
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
             throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
           }
-          return getStore().forwardRpc(p);
+          return getStore().forwardRpc({ ...p, signal: call.signal });
         },
       });
       ctx.registerRpc({

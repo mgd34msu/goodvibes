@@ -3,6 +3,7 @@
  * and tells nobody how much that is. So a long answer is given to it in portions, the next when the last has mostly arrived.
  */
 import { unrefTimer } from '@goodvibes/contracts';
+import { GONE_AFTER_MS } from '@goodvibes/kernel';
 import { unsentTo } from '@goodvibes/sandbox';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
@@ -25,8 +26,16 @@ export class AnswerPortions {
   /** Only looked for once an answer is long. */
   private unsent: (() => number | undefined) | undefined;
 
-  /** `goOn` is called when there is room again. */
-  constructor(private readonly connection: Connection, private readonly goOn: () => void, private readonly portionBytes = PORTION_BYTES) {}
+  /**
+   * `goOn` is called when there is room again, and `gone` when nothing at all of what is on its way has been read for so
+   * long that the reader must be gone.
+   */
+  constructor(
+    private readonly connection: Connection,
+    private readonly goOn: () => void,
+    private readonly portionBytes = PORTION_BYTES,
+    private readonly gone?: () => void,
+  ) {}
 
   hasRoom(): boolean {
     return this.givenBytes < this.portionBytes;
@@ -50,15 +59,24 @@ export class AnswerPortions {
   private async untilRead(unsent: () => number | undefined): Promise<void> {
     this.isLooking = true;
     let most = 0;
+    let left = 0;
+    let lastReadMs = performance.now();
     // The system is given more as soon as it has room. Half empty, nothing waits in front of it.
     const isMostlyRead = (): boolean => {
       const bytes = unsent() ?? 0;
+      if (bytes !== left) lastReadMs = performance.now();
+      left = bytes;
       most = Math.max(most, bytes);
       return bytes <= most / 2;
     };
     // What was given last is with the system only after this.
     await pause(0);
     for (let ms = LOOK_AGAIN_MS; !this.isOver && !isMostlyRead(); ms = Math.min(2 * ms, LOOK_AGAIN_MAX_MS)) {
+      if (this.gone && performance.now() - lastReadMs > GONE_AFTER_MS) {
+        this.isOver = true;
+        this.gone();
+        break;
+      }
       await pause(ms);
       // Then Bun may still have some, which it hands over now.
       if (isMostlyRead()) await pause(0);

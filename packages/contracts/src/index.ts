@@ -595,6 +595,8 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     sinceSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     sessionId: z.string().max(256).optional(),
     domains: z.array(EventDomainSchema).max(EVENT_DOMAINS.length).optional(),
+    /** The client tells how much it has read once it is asked (`hello`), and takes messages whose chunks come mixed. */
+    readReports: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('unsubscribe'),
@@ -634,6 +636,8 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
     protocolVersion: z.number().int().positive().optional(),
     minClientProtocolVersion: z.number().int().positive().optional(),
     version: z.string().optional(),
+    /** Asks the client to tell how much it has read. */
+    readReports: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('subscribed'),

@@ -195,6 +195,7 @@ export type WorkspaceModalKind =
   | 'permissions'
   | 'effort'
   | 'speech-language'
+  | 'speech'
   | 'setup'
   | 'settings'
   | 'autonomy'
@@ -212,6 +213,11 @@ export type WorkspaceModalKind =
   | 'purchases'
   | 'ssh'
   | 'cluster'
+  | 'forges'
+  | 'board'
+  | 'proposals'
+  | 'remote'
+  | 'linked'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -220,6 +226,8 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** The provider that is looked for is opened when it is a connection of one's own; the others are only shown. */
+  readonly opensConnection?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
   readonly signInTo?: ProgramRef | undefined;
 }

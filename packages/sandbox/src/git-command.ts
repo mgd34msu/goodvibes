@@ -37,7 +37,7 @@ export interface GitCommand {
   readonly writable: readonly string[];
   /** For every Git of the command. `GIT_CONFIG_GLOBAL` is always set, the others only where the command has none of its own. */
   readonly env: Readonly<Record<string, string>>;
-  /** Where every Git says that it starts. */
+  /** Where every Git says that it starts, if it does that at a socket. */
   readonly socket?: string | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
@@ -774,13 +774,13 @@ const inCondition = (path: string): string => `"gitdir:${path.replace(/[*?[\\]/g
 
 /**
  * Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. Null if
- * the files of the repositories are needed for it (`GitFiles`), and Git can't say when it starts.
+ * the files of the repositories are needed for it (`GitFiles`), and no Git would wait for them.
  */
 export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string): GitCommand | null {
   const folder = join(dir, GIT_COMMAND_FOLDER);
-  const { env, writable, socket } = reports.begin();
+  const { env, writable, socket, isGated } = reports.begin();
   const isAlone = copies.some(({ files }) => files);
-  if (isAlone && !socket) return null;
+  if (isAlone && !isGated) return null;
   mkdirSync(folder, { mode: 0o700 });
   const person = isAlone ? join(folder, 'person') : gitSettings;
   const included = `[include]\n\tpath = ${settingText(gitSettings)}\n`;

@@ -1070,7 +1070,9 @@ export async function handleDaemonManagementCommand(input: {
       if (loopbackWarning) {
         errOut(`${loopbackWarning}\n\n`);
       }
-      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
+      // Many phones read it only when it is dark on light, whatever the colors of the terminal are.
+      const picture = stripAllAnsi(qr.ascii).split('\n').map((line) => (process.stdout.isTTY ? `\x1b[38;5;16;48;5;231m${line}\x1b[0m` : line)).join('\n');
+      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n\n${picture}\n`);
     }
     return 0;
   }

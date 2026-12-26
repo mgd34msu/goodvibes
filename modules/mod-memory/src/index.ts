@@ -7,17 +7,17 @@ import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  CODE_VECTOR_DIMS,
-  HASHED_EMBEDDING_PROVIDER,
-  distanceToSimilarity,
-  embeddingSpaceKey,
-  encodeEmbeddingBlob,
-  holdsWordLike,
-  loadSqliteVecOrFallback,
-  normalizeVector,
-  topKCosineSearch,
+  type CloseEntry,
   type EmbeddingProvider,
-  type VectorBackend,
+  type EntryFilter,
+  type EntryTexts,
+  EntryVectors,
+  type EntryVectorStats,
+  holdsWordLike,
+  partOfEntry,
+  piecesOf,
+  placeInEntry,
+  type WriteInSteps,
 } from '@goodvibes/tools-core';
 import {
   curatorScoreBattery,
@@ -83,6 +83,8 @@ export interface MemorySearchHit {
   readonly retrievalMode: 'hybrid' | 'lexical' | 'semantic';
   readonly temporalStatus: TemporalStatus;
   readonly vectorSimilarity?: number | undefined;
+  /** Which piece of the text is the closest to the query. */
+  readonly closestPiece?: number | undefined;
 }
 
 export interface MemorySearchOptions {
@@ -122,14 +124,8 @@ export interface MemoryConsolidationProposal {
   readonly createdAt: number;
 }
 
-export interface MemoryVectorStats {
-  readonly backend: VectorBackend;
-  readonly dims: number;
-  readonly spaceId: string;
-  readonly semanticRetrievalAvailable: boolean;
+export interface MemoryVectorStats extends EntryVectorStats {
   readonly totalRecords: number;
-  readonly indexedCount: number;
-  readonly awaitingReembed: number;
 }
 
 interface RawMemoryRow {
@@ -244,10 +240,6 @@ function rowToMemoryRecord(r: RawMemoryRow): MemoryRecord {
   };
 }
 
-function isSemanticProvider(provider: EmbeddingProvider): boolean {
-  return provider.id !== HASHED_EMBEDDING_PROVIDER.id && provider.semanticRetrievalAvailable;
-}
-
 function normalizeBm25Scores(ranks: readonly number[]): number[] {
   if (ranks.length === 0) return [];
   const magnitudes = ranks.map((r) => (Number.isFinite(r) ? Math.max(0, -r) : 0));
@@ -278,8 +270,8 @@ const MAX_SEARCH_QUERY_CHARS = 2_000;
 const MAX_SEARCH_TERMS = 24;
 const MAX_KEPT_RANKINGS = 8;
 const MAX_CONSOLIDATION_RUNS = 200;
+/** These hold for what is typed or called in, which is refused beyond them. Nothing that comes in is cut. */
 const MAX_MEMORY_TITLE_CHARS = 512;
-const MAX_MEMORY_CONTENT_CHARS = 32_768;
 const MAX_MEMORY_TAGS = 32;
 const MAX_MEMORY_TAG_CHARS = 64;
 const MAX_MEMORY_PROVENANCE = 32;
@@ -293,6 +285,8 @@ const MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS = 800;
 const CONSOLIDATION_RUN_MS = 30_000;
 /** How many memories the consolidation reads at once. */
 const CONSOLIDATION_PAGE = 1_000;
+/** A longer memory is written so that nothing else waits for the disk because of it. */
+const LARGE_WRITE_CHARS = 100_000;
 /** How many merged and deleted memories stay in the list of decisions. */
 const KEPT_DECISIONS = 2_000;
 const REVIEW_QUEUE_JUDGMENT_TOTAL_BUDGET_MS = 20_000;
@@ -302,8 +296,8 @@ function isTrustedOwnerMemory(rec: Pick<MemoryRecord, 'writtenBy'>): boolean {
 }
 
 function compareConsolidationPriority(
-  a: MemoryRecord,
-  b: MemoryRecord,
+  a: Pick<MemoryRecord, 'id' | 'updatedAt' | 'writtenBy'>,
+  b: Pick<MemoryRecord, 'id' | 'updatedAt' | 'writtenBy'>,
   orderById?: ReadonlyMap<string, number>,
 ): number {
   const aTrusted = isTrustedOwnerMemory(a) ? 0 : 1;
@@ -320,12 +314,12 @@ function compareConsolidationPriority(
   return a.id.localeCompare(b.id);
 }
 
-function pickConsolidationPrimaryAndSecondary(
-  a: MemoryRecord,
-  b: MemoryRecord,
+function pickConsolidationPrimaryAndSecondary<Memory extends Pick<MemoryRecord, 'id' | 'updatedAt' | 'writtenBy'>>(
+  a: Memory,
+  b: Memory,
   preferredId?: string,
   orderById?: ReadonlyMap<string, number>,
-): { readonly primary: MemoryRecord; readonly secondary: MemoryRecord } {
+): { readonly primary: Memory; readonly secondary: Memory } {
   const aTrusted = isTrustedOwnerMemory(a);
   const bTrusted = isTrustedOwnerMemory(b);
   // Hard invariant: an untrusted memory can NEVER take primaryId over a trusted owner memory.
@@ -341,9 +335,29 @@ function clampMemoryInt(value: number | undefined, fallback: number, min: number
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
-/** What the vector of a memory is made from. */
-function embeddedText(record: MemoryRecord): string {
-  return `${record.title}\n${record.content}\n${record.tags.join(' ')}`;
+/** What the vectors of a memory are made from. */
+function textsOf({ id, title, content, tags, revision }: MemoryRecord): EntryTexts {
+  return { id, revision, texts: piecesOf(content).map(({ text }) => `${firstChars(title, MAX_MEMORY_TITLE_CHARS)}\n${text}\n${tags.join(' ')}`) };
+}
+
+function memoryFilter({ scope, scopeId, visibleSessionId, includeExpired, now }: {
+  readonly scope?: 'global' | 'project' | 'session' | undefined;
+  readonly scopeId?: string | undefined;
+  readonly visibleSessionId?: string | null | undefined;
+  readonly includeExpired: boolean;
+  readonly now: number;
+}): EntryFilter {
+  const clauses = ['1'];
+  const params: (string | number | null)[] = [];
+  const need = (sql: string, ...values: (string | number | null)[]): void => {
+    clauses.push(sql);
+    params.push(...values);
+  };
+  if (scope !== undefined) need('m.scope = ?', scope);
+  if (scopeId !== undefined) need('m.scope_id = ?', scopeId);
+  if (visibleSessionId !== undefined) need('(m.scope != \'session\' OR m.scope_id = ?)', visibleSessionId);
+  if (!includeExpired) need('(m.valid_from IS NULL OR m.valid_from <= ?) AND (m.valid_until IS NULL OR m.valid_until > ?)', now, now);
+  return { sql: clauses.join(' AND '), params };
 }
 
 function nonOwnerWriterOf(record: MemoryRecord): string | undefined {
@@ -392,10 +406,9 @@ function extractBoundedSearchTerms(query: string): string[] {
 }
 
 export class MemoryStore {
-  private readonly backend: VectorBackend;
-  private vec0Available = false;
-  private provider: EmbeddingProvider;
+  private readonly vectors: EntryVectors;
   private readonly nodeId: string;
+  private readonly writeLarge: (write: () => void) => void;
   /** Called when a memory comes, changes or goes, or when something was looked through or decided. Not when one is used. */
   onListChanged: (() => void) | undefined;
   /** The order of the hits of the latest searches, for the pages that follow the first. */
@@ -406,49 +419,26 @@ export class MemoryStore {
     options?: {
       readonly embeddingProvider?: EmbeddingProvider | undefined;
       readonly nodeId?: string | undefined;
+      /** Does one large write, so that nothing else waits for the disk because of it. */
+      readonly writeLarge?: ((write: () => void) => void) | undefined;
+      /** Does many writes, one small piece of `writes` after the other. */
+      readonly writeInSteps?: WriteInSteps | undefined;
     },
   ) {
-    this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
     this.nodeId = options?.nodeId?.trim() || 'local';
+    this.writeLarge = options?.writeLarge ?? ((write) => write());
     runSchemaMigrations(this.db, 'mod-memory', MOD_MEMORY_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
     this.syncFtsIfNeeded();
-    this.backend = loadSqliteVecOrFallback(this.db);
-    const activeSpace = embeddingSpaceKey(this.provider);
-    this.ensureVec0Schema(this.activeDimensions(this.provider));
-    this.reconcileVectorSpace(activeSpace);
-  }
-
-  private activeDimensions(provider: EmbeddingProvider = this.provider): number {
-    const raw = provider.dimensions;
-    return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : CODE_VECTOR_DIMS;
-  }
-
-  private ensureVec0Schema(dims: number): void {
-    if (this.backend !== 'sqlite-vec') {
-      this.vec0Available = false;
-      return;
-    }
-    try {
-      const existingRow = this.db.query<{ sql: string | null }, []>(
-        "SELECT sql FROM sqlite_master WHERE name = 'mod_memory_vec0' LIMIT 1",
-      ).get();
-      const existingDimsMatch = existingRow?.sql ? /float\[(\d+)\]/i.exec(existingRow.sql) : null;
-      const existingDims = existingDimsMatch ? Number.parseInt(existingDimsMatch[1]!, 10) : undefined;
-      if (existingRow && existingDims !== dims) {
-        this.db.exec('DROP TABLE IF EXISTS mod_memory_vec0');
-      }
-      this.db.exec(
-        `CREATE VIRTUAL TABLE IF NOT EXISTS mod_memory_vec0 USING vec0(record_id TEXT PRIMARY KEY, embedding float[${dims}])`,
-      );
-      if (this.getMeta('vec0_dims') !== String(dims)) {
-        this.setMeta('vec0_dims', String(dims));
-      }
-      this.vec0Available = true;
-    } catch {
-      this.vec0Available = false;
-    }
+    this.vectors = new EntryVectors(this.db, {
+      entries: 'mod_memories',
+      vectors: 'mod_memory_vectors',
+      nearest: 'mod_memory_vec0',
+      meta: 'mod_memory_meta',
+      id: 'record_id',
+      revision: 'source_revision',
+    }, { provider: options?.embeddingProvider, writeInSteps: options?.writeInSteps });
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -480,59 +470,6 @@ export class MemoryStore {
     return needsRebuild;
   }
 
-  private reconcileVectorSpace(activeSpace: string): void {
-    const prevSpace = this.getMeta('embedding_space');
-    const hasForeignVecs = Boolean(
-      this.db.query<{ x: number }, [string]>(
-        'SELECT 1 AS x FROM mod_memory_vectors WHERE space_id != ? LIMIT 1',
-      ).get(activeSpace),
-    );
-    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs;
-    if (spaceChanged) {
-      this.db.query('DELETE FROM mod_memory_vectors WHERE space_id != ?').run(activeSpace);
-    }
-    if (this.vec0Available) {
-      try {
-        let needsResync = spaceChanged;
-        if (!needsResync) {
-          const activeIds = new Set(
-            this.db.query<{ record_id: string }, [string]>(
-              'SELECT record_id FROM mod_memory_vectors WHERE space_id = ?',
-            ).all(activeSpace).map((r) => r.record_id),
-          );
-          const vec0Rows = this.db.query<{ record_id: string }, []>(
-            'SELECT record_id FROM mod_memory_vec0',
-          ).all();
-          const vec0Ids = new Set(vec0Rows.map((r) => r.record_id));
-          if (vec0Rows.length !== activeIds.size || vec0Ids.size !== activeIds.size) {
-            needsResync = true;
-          } else {
-            for (const id of vec0Ids) {
-              if (!activeIds.has(id)) {
-                needsResync = true;
-                break;
-              }
-            }
-          }
-        }
-        if (needsResync) {
-          this.db.exec('DELETE FROM mod_memory_vec0');
-          const activeRows = this.db.query<{ record_id: string; embedding: Uint8Array }, [string]>(
-            'SELECT record_id, embedding FROM mod_memory_vectors WHERE space_id = ?',
-          ).all(activeSpace);
-          for (const row of activeRows) {
-            try {
-              this.db.query('INSERT INTO mod_memory_vec0 (record_id, embedding) VALUES (?, ?)').run(row.record_id, row.embedding);
-            } catch { /* ignore incompatible dim */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
-    if (prevSpace !== activeSpace) {
-      this.setMeta('embedding_space', activeSpace);
-    }
-  }
-
   getMeta(key: string): string | undefined {
     return this.db.query<{ value: string }, [string]>('SELECT value FROM mod_memory_meta WHERE key = ?').get(key)?.value;
   }
@@ -544,14 +481,11 @@ export class MemoryStore {
   }
 
   setEmbeddingProvider(provider: EmbeddingProvider): void {
-    const nextSpace = embeddingSpaceKey(provider);
-    this.provider = provider;
-    this.ensureVec0Schema(this.activeDimensions(provider));
-    this.reconcileVectorSpace(nextSpace);
+    this.vectors.provider = provider;
   }
 
   getEmbeddingProvider(): EmbeddingProvider {
-    return this.provider;
+    return this.vectors.provider;
   }
 
   save(input: {
@@ -570,19 +504,15 @@ export class MemoryStore {
     readonly validFrom?: number | undefined;
     readonly validUntil?: number | undefined;
   }): MemoryRecord {
-    const id = (input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`).slice(0, 128);
+    const id = input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`;
     const scope = input.scope ?? 'global';
-    const safeScopeId = input.scopeId?.trim().slice(0, 256) || undefined;
-    const safeTitle = firstChars(input.title.trim(), MAX_MEMORY_TITLE_CHARS);
-    const safeContent = firstChars(input.content.trim(), MAX_MEMORY_CONTENT_CHARS);
-    if (!safeTitle || !safeContent) {
+    const scopeId = input.scopeId?.trim() || null;
+    const title = input.title.trim();
+    const content = input.content.trim();
+    if (!title || !content) {
       throw new Error('Memory title and content cannot be empty');
     }
-    const tags = [...new Set(
-      (input.tags ?? [])
-        .map((t) => firstChars(t.trim(), MAX_MEMORY_TAG_CHARS).toLowerCase())
-        .filter(Boolean),
-    )].slice(0, MAX_MEMORY_TAGS);
+    const tags = [...new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))];
     const cls: MemoryClass = input.cls ?? 'fact';
     const rawConfidence = input.confidence !== undefined && Number.isFinite(input.confidence)
       ? input.confidence
@@ -595,18 +525,14 @@ export class MemoryStore {
       ? Math.floor(input.validUntil)
       : null;
     const reviewState: MemoryReviewState = input.reviewState ?? 'fresh';
-    const staleReason = input.staleReason ? firstChars(input.staleReason.trim(), 512) : undefined;
-    const provenance = [...new Set(
-      (input.provenance ?? [])
-        .map((p) => firstChars(p.trim(), MAX_MEMORY_PROVENANCE_CHARS))
-        .filter(Boolean),
-    )].slice(0, MAX_MEMORY_PROVENANCE);
-    const writtenBy = input.writtenBy ? firstChars(input.writtenBy.trim(), 128) : undefined;
-    const revision = computeContentRevision(safeTitle, safeContent, tags);
+    const staleReason = input.staleReason?.trim();
+    const provenance = [...new Set((input.provenance ?? []).map((p) => p.trim()).filter(Boolean))];
+    const writtenBy = input.writtenBy?.trim();
+    const revision = computeContentRevision(title, content, tags);
     const updatedAt = Date.now();
     const lamportRev = scope === 'session' ? 0 : nextMemoryLamportRev(this.db);
 
-    this.db.query(`
+    const write = (): void => void this.db.query(`
       INSERT INTO mod_memories (
         id, scope, scope_id, title, content, tags_json,
         cls, confidence, review_state, stale_reason, provenance_json, written_by,
@@ -634,9 +560,9 @@ export class MemoryStore {
     `).run(
       id,
       scope,
-      safeScopeId ?? null,
-      safeTitle,
-      safeContent,
+      scopeId,
+      title,
+      content,
       JSON.stringify(tags),
       cls,
       confidence,
@@ -651,6 +577,8 @@ export class MemoryStore {
       lamportRev,
       updatedAt,
     );
+    if (content.length > LARGE_WRITE_CHARS) this.writeLarge(write);
+    else write();
     if (scope !== 'session') {
       this.db.query('DELETE FROM mod_memory_tombstones WHERE memory_id = ?').run(id);
     }
@@ -660,84 +588,24 @@ export class MemoryStore {
     return record;
   }
 
-  async indexRecords(records: readonly MemoryRecord[], signal?: AbortSignal): Promise<number> {
-    if (records.length === 0 || signal?.aborted) return 0;
-    const provider = this.provider;
-    const spaceId = embeddingSpaceKey(provider);
-    const texts = records.map(embeddedText);
-    const vectors = await provider.embedBatch(texts, signal);
-    if (signal?.aborted) return 0;
-    const now = Date.now();
-    const tx = this.db.transaction(() => {
-      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId) return 0;
-      let indexed = 0;
-      const revStmt = this.db.query<{ revision: string }, [string]>('SELECT revision FROM mod_memories WHERE id = ?');
-      for (let i = 0; i < records.length; i += 1) {
-        const rec = records[i]!;
-        const vec = vectors[i];
-        if (!vec) continue;
-        // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
-        const currentRow = revStmt.get(rec.id);
-        if (!currentRow || currentRow.revision !== rec.revision) continue;
-        const dims = this.activeDimensions(provider);
-        const normalized = normalizeVector(vec, dims);
-        const blob = encodeEmbeddingBlob(normalized, dims);
-        this.db.query(`
-          INSERT INTO mod_memory_vectors (record_id, embedding, space_id, source_revision, updated_at)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(record_id) DO UPDATE SET
-            embedding = excluded.embedding,
-            space_id = excluded.space_id,
-            source_revision = excluded.source_revision,
-            updated_at = excluded.updated_at
-        `).run(rec.id, blob, spaceId, rec.revision, now);
-        if (this.vec0Available) {
-          try {
-            this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(rec.id);
-            this.db.query('INSERT INTO mod_memory_vec0 (record_id, embedding) VALUES (?, ?)').run(rec.id, blob);
-          } catch {
-            // Keep pure-ts-cosine table authoritative
-          }
-        }
-        indexed += 1;
-      }
-      return indexed;
-    });
-    return tx();
+  /** Makes the vectors of these memories, and says how many have theirs now. */
+  indexRecords(records: readonly MemoryRecord[], signal?: AbortSignal): Promise<number> {
+    return this.vectors.keep(records.map(textsOf), signal);
   }
 
+  /** Makes vectors for memories that wait for them, until about `limit` pieces of text are done. Says how many memories have theirs now. */
   async reindexStale(limit = 500, signal?: AbortSignal): Promise<{ readonly indexed: number; readonly spaceId: string }> {
-    const spaceId = embeddingSpaceKey(this.provider);
-    if (signal?.aborted) return { indexed: 0, spaceId };
-    const safeLimit = clampMemoryInt(limit, 500, 1, 2_000);
-    const rows = this.db.query<RawMemoryRow, [string, number]>(`
-      SELECT m.*
-      FROM mod_memories m
-      LEFT JOIN mod_memory_vectors v ON v.record_id = m.id
-      WHERE v.record_id IS NULL OR v.space_id != ? OR v.source_revision != m.revision
-      ORDER BY m.updated_at DESC, m.rowid DESC
-      LIMIT ?
-    `).all(spaceId, safeLimit);
-    const records = rows.map(rowToMemoryRecord);
-    const indexed = await this.indexRecords(records, signal);
+    const { spaceId } = this.vectors;
+    const indexed = await this.vectors.catchUp(clampMemoryInt(limit, 500, 1, 2_000), (id) => {
+      const record = this.get(id);
+      return record && textsOf(record);
+    }, signal);
     return { indexed, spaceId };
   }
 
   vectorStats(): MemoryVectorStats {
-    const spaceId = embeddingSpaceKey(this.provider);
-    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_memories').get()?.c ?? 0;
-    const indexed = this.db.query<{ c: number }, [string]>(
-      'SELECT COUNT(*) AS c FROM mod_memory_vectors v JOIN mod_memories m ON m.id = v.record_id WHERE v.space_id = ? AND v.source_revision = m.revision',
-    ).get(spaceId)?.c ?? 0;
-    return {
-      backend: this.vec0Available ? 'sqlite-vec' : 'pure-ts-cosine',
-      dims: this.activeDimensions(this.provider),
-      spaceId,
-      semanticRetrievalAvailable: isSemanticProvider(this.provider),
-      totalRecords: total,
-      indexedCount: indexed,
-      awaitingReembed: Math.max(0, total - indexed),
-    };
+    const stats = this.vectors.stats();
+    return { ...stats, totalRecords: stats.indexedCount + stats.awaitingReembed };
   }
 
   list(scope?: 'global' | 'project' | 'session', scopeId?: string, limit = 500, offset = 0): MemoryRecord[] {
@@ -981,61 +849,6 @@ export class MemoryStore {
     };
   }
 
-  /** How close memories are to a query, the closest first, without those that have nothing in common with it. */
-  private similarMemories(
-    query: readonly number[],
-    spaceId: string,
-    filters: {
-      readonly scope?: 'global' | 'project' | 'session' | undefined;
-      readonly scopeId?: string | undefined;
-      readonly visibleSessionId?: string | null | undefined;
-      readonly includeExpired: boolean;
-      readonly now: number;
-    },
-  ): Array<{ readonly id: string; readonly similarity: number }> {
-    const from = `
-      FROM mod_memory_vectors v
-      JOIN mod_memories m ON m.id = v.record_id
-      WHERE v.space_id = ?
-        AND (? IS NULL OR m.scope = ?)
-        AND (? IS NULL OR m.scope_id = ?)
-        AND (? = 0 OR m.scope != 'session' OR (? IS NOT NULL AND m.scope_id = ?))
-        AND (? = 1 OR ((m.valid_from IS NULL OR m.valid_from <= ?) AND (m.valid_until IS NULL OR m.valid_until > ?)))
-    `;
-    const params: (string | number | null)[] = [
-      spaceId,
-      filters.scope ?? null,
-      filters.scope ?? null,
-      filters.scopeId ?? null,
-      filters.scopeId ?? null,
-      filters.visibleSessionId === undefined ? 0 : 1,
-      filters.visibleSessionId ?? null,
-      filters.visibleSessionId ?? null,
-      filters.includeExpired ? 1 : 0,
-      filters.now,
-      filters.now,
-    ];
-    let found: Array<{ readonly id: string; readonly similarity: number }> | undefined;
-    if (this.vec0Available) {
-      try {
-        found = this.db.query<{ id: string; distance: number }, [Uint8Array, ...(string | number | null)[]]>(
-          `SELECT v.record_id AS id, vec_distance_L2(v.embedding, ?) AS distance ${from} ORDER BY distance`,
-        ).all(encodeEmbeddingBlob(query, query.length), ...params)
-          .map(({ id, distance }) => ({ id, similarity: distanceToSimilarity(distance) }));
-      } catch {
-        // Fall through to pure-ts cosine
-      }
-    }
-    if (!found) {
-      const rows = this.db.query<{ id: string; embedding: Uint8Array }, (string | number | null)[]>(
-        `SELECT v.record_id AS id, v.embedding ${from}`,
-      ).all(...params);
-      found = topKCosineSearch(query, rows.map(({ embedding }, rowid) => ({ rowid, embedding })), rows.length)
-        .map(({ rowid, similarity }) => ({ id: rows[rowid]!.id, similarity }));
-    }
-    return found.filter(({ similarity }) => similarity > 0.05);
-  }
-
   /** The hits by how well they fit: all of them, or enough to choose `limit` from. */
   private async rankHits(query: string, opts: MemorySearchOptions | undefined, limit: number | 'all'): Promise<MemorySearchHit[]> {
     if (opts?.signal?.aborted) return [];
@@ -1070,88 +883,20 @@ export class MemoryStore {
       hydratedById.set(hit.record.id, hit.record);
     }
 
-    const vectorScoreById = new Map<string, number>();
-    let vectorSemanticAvailable = isSemanticProvider(this.provider);
+    const closest = new Map<string, CloseEntry>();
     if (trimmed.length > 0 && mode !== 'lexical') {
       try {
-        let queryProvider = this.provider;
-        let querySpaceId = embeddingSpaceKey(queryProvider);
-        let [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
-        if (opts?.signal?.aborted) return [];
-        if (embeddingSpaceKey(this.provider) !== querySpaceId) {
-          queryProvider = this.provider;
-          querySpaceId = embeddingSpaceKey(queryProvider);
-          [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
-          if (opts?.signal?.aborted) return [];
-        }
-        if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
-          vectorSemanticAvailable = isSemanticProvider(queryProvider);
-          const spaceId = querySpaceId;
-          const dims = this.activeDimensions(queryProvider);
-          const qNormalized = normalizeVector(qVec, dims);
-          const hasFilter = !includeExpired || opts?.scope !== undefined || opts?.scopeId !== undefined || visibleSessionId !== undefined;
-          const desiredK = limit === 'all' ? Infinity : limit * 2;
-          let vec0Queried = false;
-          let needsFilteredFallback = false;
-          if (this.vec0Available && limit !== 'all') {
-            const oversampleK = hasFilter ? Math.min(256, Math.max(desiredK, limit * 8)) : Math.min(256, desiredK);
-            try {
-              const qBlob = encodeEmbeddingBlob(qNormalized, dims);
-              const knn = this.db.query<{ record_id: string; distance: number }, [Uint8Array, number]>(
-                'SELECT record_id, distance FROM mod_memory_vec0 WHERE embedding MATCH ? AND k = ?',
-              ).all(qBlob, oversampleK);
-              vec0Queried = true;
-              if (knn.length > 0) {
-                const matched = this.fetchRecordsByIdsFiltered(
-                  knn.map((row) => row.record_id),
-                  {
-                    scope: opts?.scope,
-                    scopeId: opts?.scopeId,
-                    visibleSessionId,
-                  },
-                );
-                for (const [id, rec] of matched.entries()) {
-                  hydratedById.set(id, rec);
-                }
-                let activeMatchedCount = 0;
-                for (const row of knn) {
-                  const rec = matched.get(row.record_id);
-                  if (!rec) continue;
-                  if (!includeExpired && getTemporalStatus(rec, now) !== 'active') continue;
-                  const sim = distanceToSimilarity(row.distance);
-                  if (sim <= 0.05) continue;
-                  if (vectorScoreById.size < desiredK) {
-                    vectorScoreById.set(row.record_id, sim);
-                    activeMatchedCount += 1;
-                  }
-                }
-                const lastSim = distanceToSimilarity(knn[knn.length - 1]!.distance);
-                const hasUnseenAboveThreshold = knn.length >= oversampleK && lastSim > 0.05;
-                needsFilteredFallback = hasFilter && activeMatchedCount < limit && hasUnseenAboveThreshold;
-              }
-            } catch {
-              // Fall through to pure-ts cosine
-            }
-          }
-          if (!vec0Queried || needsFilteredFallback) {
-            const similar = this.similarMemories(qNormalized, spaceId, {
-              scope: opts?.scope,
-              scopeId: opts?.scopeId,
-              visibleSessionId,
-              includeExpired,
-              now,
-            });
-            for (const { id, similarity } of similar.slice(0, desiredK)) {
-              vectorScoreById.set(id, Math.max(similarity, vectorScoreById.get(id) ?? 0));
-            }
-          }
+        const filter = memoryFilter({ scope: opts?.scope, scopeId: opts?.scopeId, visibleSessionId, includeExpired, now });
+        for (const entry of await this.vectors.closestTo(trimmed, filter, limit === 'all' ? Infinity : limit * 2, opts?.signal)) {
+          closest.set(entry.id, entry);
         }
       } catch {
         // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
       }
+      if (opts?.signal?.aborted) return [];
     }
 
-    const candidateIds = new Set<string>([...lexicalRank.keys(), ...vectorScoreById.keys()]);
+    const candidateIds = new Set<string>([...lexicalRank.keys(), ...closest.keys()]);
     const missingIds = [...candidateIds].filter((id) => !hydratedById.has(id));
     if (missingIds.length > 0) {
       for (const [id, rec] of this.getManyByIds(missingIds).entries()) {
@@ -1159,19 +904,21 @@ export class MemoryStore {
       }
     }
 
-    const isLikeQuery = vectorSemanticAvailable ? () => true : holdsWordLike(trimmed);
+    const { isSemantic } = this.vectors;
+    const isLikeQuery = isSemantic ? () => true : holdsWordLike(trimmed);
     const hits: MemorySearchHit[] = [];
     for (const id of candidateIds) {
       const rec = hydratedById.get(id);
       if (!rec) continue;
-      if (!lexicalRank.has(id) && !isLikeQuery(embeddedText(rec))) continue;
+      const close = closest.get(id);
+      if (!lexicalRank.has(id) && close && !isLikeQuery(textsOf(rec).texts[close.piece] ?? '')) continue;
       if (opts?.scope !== undefined && rec.scope !== opts.scope) continue;
       if (opts?.scopeId !== undefined && rec.scopeId !== opts.scopeId) continue;
       if (!isVisibleToSession(rec, visibleSessionId)) continue;
       const temporalStatus = getTemporalStatus(rec, now);
       if (!opts?.includeExpired && temporalStatus !== 'active') continue;
       const lex = lexicalRank.get(id) ?? 0;
-      const vec = vectorScoreById.get(id) ?? 0;
+      const vec = close?.similarity ?? 0;
       const ageMs = Number.isFinite(now) && Number.isFinite(rec.updatedAt)
         ? Math.max(0, now - rec.updatedAt)
         : 180 * 86_400_000;
@@ -1183,7 +930,7 @@ export class MemoryStore {
       const retrievalMode: 'hybrid' | 'lexical' | 'semantic' =
         lex > 0 && vec > 0
           ? 'hybrid'
-          : vec > 0 && vectorSemanticAvailable
+          : vec > 0 && isSemantic
             ? 'semantic'
             : 'lexical';
       hits.push({
@@ -1191,7 +938,7 @@ export class MemoryStore {
         score: combined,
         retrievalMode,
         temporalStatus,
-        ...(vec > 0 ? { vectorSimilarity: vec } : {}),
+        ...(close ? { vectorSimilarity: vec, closestPiece: close.piece } : {}),
       });
     }
 
@@ -1216,7 +963,7 @@ export class MemoryStore {
           trimmed,
           hits.slice(0, 10).map((h) => ({
             id: h.record.id,
-            content: `${h.record.title}: ${firstChars(h.record.content, 400)}`,
+            content: `${h.record.title}: ${partOfEntry(h.record.content, trimmed, 400, h.closestPiece)}`,
           })),
           { site: 'mod-memory.hybrid-search', signal: controller.signal },
         );
@@ -1269,25 +1016,27 @@ export class MemoryStore {
     `).run();
   }
 
+  /** Deletes a memory with its vectors. What is left is a mark, so that a copy on another machine doesn't bring it back. */
+  private remove(id: string): boolean {
+    this.vectors.forget(id);
+    const existing = this.db.query<{ scope: string }, [string]>('SELECT scope FROM mod_memories WHERE id = ?').get(id);
+    if (!existing) return false;
+    this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id);
+    if (existing.scope !== 'session') recordMemoryTombstone(this.db, id, this.nodeId);
+    return true;
+  }
+
   delete(id: string): boolean {
     const tx = this.db.transaction(() => {
-      const existing = this.db.query<{ scope: string }, [string]>('SELECT scope FROM mod_memories WHERE id = ?').get(id);
-      this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(id);
       this.db.query(
         "UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
       ).run(id, id);
-      const deleted = this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id).changes > 0;
-      if (deleted && existing && (existing.scope === 'global' || existing.scope === 'project')) {
-        recordMemoryTombstone(this.db, id, this.nodeId);
-      }
+      const deleted = this.remove(id);
       this.pruneConsolidationProposals();
       return deleted;
     });
     const deleted = tx();
     if (deleted) this.onListChanged?.();
-    if (deleted && this.vec0Available) {
-      try { this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(id); } catch { /* ignore */ }
-    }
     return deleted;
   }
 
@@ -1305,10 +1054,7 @@ export class MemoryStore {
     entry: ReplicatedMemoryEntry,
     options?: IngestReplicatedMemoryOptions & { readonly reembed?: boolean | undefined },
   ): Promise<MemoryReplicationIngestResult> {
-    const res = ingestReplicatedMemoryIntoDb(this.db, entry, {
-      ...options,
-      vec0Available: this.vec0Available,
-    });
+    const res = ingestReplicatedMemoryIntoDb(this.db, entry, options);
     if (res.applied) this.onListChanged?.();
     if (res.applied && res.needsReembed && options?.reembed !== false) {
       const rec = this.get(res.memoryId);
@@ -1320,7 +1066,7 @@ export class MemoryStore {
   }
 
   ingestReplicatedTombstone(tombstone: ReplicatedMemoryTombstone, options?: { readonly authenticatedSenderId?: string | undefined }): MemoryReplicationIngestResult {
-    const res = ingestReplicatedTombstoneIntoDb(this.db, tombstone, { ...options, vec0Available: this.vec0Available });
+    const res = ingestReplicatedTombstoneIntoDb(this.db, tombstone, options);
     if (res.applied) this.onListChanged?.();
     return res;
   }
@@ -1652,7 +1398,7 @@ export class MemoryStore {
         // Those that were embedded before are compared all the same.
         problem = `Some memories can't be compared by meaning yet: ${error instanceof Error ? error.message : String(error)}`;
       }
-      spaceId = embeddingSpaceKey(this.provider);
+      spaceId = this.vectors.spaceId;
       comparison = await compareByMeaning({
         db: this.db,
         spaceId,
@@ -1693,12 +1439,17 @@ export class MemoryStore {
     return this.persistConsolidation(receipt, proposals, opts?.dryRun, { scope: opts?.scope, now }, comparison && (() => keepComparison(this.db, spaceId, comparison)));
   }
 
+  /** What tells whether a memory has changed, without its text. */
+  private versionOf(id: string): { readonly revision: string; readonly updated_at: number } | undefined {
+    return this.db.query<{ revision: string; updated_at: number }, [string]>('SELECT revision, updated_at FROM mod_memories WHERE id = ?').get(id) ?? undefined;
+  }
+
   private computePairFingerprint(idA: string, idB: string): string | null {
     const [firstId, secondId] = idA <= idB ? [idA, idB] : [idB, idA];
-    const first = this.get(firstId);
-    const second = this.get(secondId);
+    const first = this.versionOf(firstId);
+    const second = this.versionOf(secondId);
     if (!first || !second) return null;
-    return `${first.id}:${first.revision}|${second.id}:${second.revision}`;
+    return `${firstId}:${first.revision}|${secondId}:${second.revision}`;
   }
 
   private computeConsolidationPlan(
@@ -1749,9 +1500,9 @@ export class MemoryStore {
     }
     const freshProposals = proposals.filter((p) => {
       // Re-verify liveness so deleted memories never yield dangling proposals
-      const primary = this.get(p.primaryId);
+      const primary = this.versionOf(p.primaryId);
       if (!primary) return false;
-      const secondary = p.secondaryId !== undefined ? this.get(p.secondaryId) : undefined;
+      const secondary = p.secondaryId !== undefined ? this.versionOf(p.secondaryId) : undefined;
       if (p.secondaryId !== undefined && !secondary) return false;
 
       const key = canonicalProposalKey(p.kind, p.primaryId, p.secondaryId);
@@ -1759,7 +1510,7 @@ export class MemoryStore {
       if (p.secondaryId && secondary) {
         const kept = latestKeptByKey.get(key);
         if (kept) {
-          const timestampsUnchanged = primary.updatedAt <= kept.watermark && secondary.updatedAt <= kept.watermark;
+          const timestampsUnchanged = primary.updated_at <= kept.watermark && secondary.updated_at <= kept.watermark;
           const currentFingerprint = this.computePairFingerprint(p.primaryId, p.secondaryId);
           const revisionsUnchanged = kept.fingerprint === null || currentFingerprint === kept.fingerprint;
           if (timestampsUnchanged && revisionsUnchanged) {
@@ -1844,9 +1595,11 @@ export class MemoryStore {
       this.pruneConsolidationProposals();
       return { receipt: persistedReceipt, proposals: freshProposals };
     });
-    const result = runTx.immediate();
+    let result: ReturnType<typeof runTx> | undefined;
+    // A run can have found hundreds of pairs, and compared thousands of memories.
+    this.writeLarge(() => { result = runTx.immediate(); });
     this.onListChanged?.();
-    return result;
+    return result!;
   }
 
   /** The runs and what waits for a decision, each newest first and page by page, with how many there are. */
@@ -1913,7 +1666,6 @@ export class MemoryStore {
   }
 
   decideProposal(proposalId: string, action: 'merge' | 'delete' | 'keep'): { readonly ok: boolean; readonly status: string } {
-    let deletedVecId: string | undefined;
     const result = this.db.transaction((): { readonly ok: boolean; readonly status: string } => {
       const prop = this.db.query<
         { id: string; kind: string; primary_id: string; secondary_id: string | null; status: string },
@@ -1940,13 +1692,6 @@ export class MemoryStore {
           ...(secondary.title.toLowerCase() === primary.title.toLowerCase() ? [] : [secondary.title]),
           ...(primary.content.includes(secondary.content) ? [] : [secondary.content]),
         ].join('\n\n');
-        const storedLength = mergedContent.trim().length;
-        if (storedLength > MAX_MEMORY_CONTENT_CHARS) {
-          throw new Error(
-            `These two memories are too long to merge: together ${storedLength.toLocaleString('en-US')} characters, `
-            + `and one memory holds ${MAX_MEMORY_CONTENT_CHARS.toLocaleString('en-US')}. Both stay as they are.`,
-          );
-        }
         const mergedWrittenBy = (primary.writtenBy && primary.writtenBy !== 'owner')
           ? primary.writtenBy
           : (secondary.writtenBy && secondary.writtenBy !== 'owner')
@@ -1967,9 +1712,7 @@ export class MemoryStore {
           ...(primary.validFrom !== undefined ? { validFrom: primary.validFrom } : {}),
           ...(primary.validUntil !== undefined ? { validUntil: primary.validUntil } : {}),
         });
-        this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(secondary.id);
-        this.db.query('DELETE FROM mod_memories WHERE id = ?').run(secondary.id);
-        deletedVecId = secondary.id;
+        this.remove(secondary.id);
         const now = Date.now();
         this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged', decided_at = ? WHERE id = ?").run(now, proposalId);
         this.db.query(
@@ -1980,9 +1723,7 @@ export class MemoryStore {
       }
       if (action === 'delete') {
         const deletedId = this.deletedByProposal(prop);
-        this.db.query('DELETE FROM mod_memory_vectors WHERE record_id = ?').run(deletedId);
-        this.db.query('DELETE FROM mod_memories WHERE id = ?').run(deletedId);
-        deletedVecId = deletedId;
+        this.remove(deletedId);
         const now = Date.now();
         this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted', decided_at = ? WHERE id = ?").run(now, proposalId);
         this.db.query(
@@ -2007,10 +1748,6 @@ export class MemoryStore {
       return { ok: true, status: 'kept' };
     })();
     this.onListChanged?.();
-
-    if (deletedVecId && this.vec0Available) {
-      try { this.db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(deletedVecId); } catch { /* ignore */ }
-    }
     return result;
   }
 }
@@ -2034,6 +1771,8 @@ export function createMemoryModule(
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly onReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
     readonly onConsolidationReceipt?: ((receipt: MemoryConsolidationReceipt, formatted: string) => void) | undefined;
+    readonly writeLarge?: ((write: () => void) => void) | undefined;
+    readonly writeInSteps?: WriteInSteps | undefined;
   },
 ): GoodVibesModule {
   let store: MemoryStore | null = null;
@@ -2047,6 +1786,8 @@ export function createMemoryModule(
     if (!store) {
       store = new MemoryStore(db, {
         embeddingProvider: options?.embeddingProvider,
+        writeLarge: options?.writeLarge,
+        writeInSteps: options?.writeInSteps,
       });
     }
     return store;
@@ -2101,6 +1842,11 @@ export function createMemoryModule(
         }
         return s;
       };
+      const makeVectors = async (record: MemoryRecord): Promise<void> => {
+        const making = s.indexRecords([record], activeDisposeController.signal).catch(() => {});
+        // Those of a long one can take a while. Until they are there, it is found by its words.
+        if (piecesOf(record.content).length === 1) await making;
+      };
       usageTracker = new MemoryUsageTracker({
         store: s,
         judgmentPort: options?.judgmentPort,
@@ -2123,7 +1869,7 @@ export function createMemoryModule(
           scope: z.enum(['global', 'project', 'session']).optional(),
           scopeId: z.string().max(256).optional(),
           title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
-          content: z.string().trim().min(1).max(MAX_MEMORY_CONTENT_CHARS),
+          content: z.string().trim().min(1),
           tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).optional(),
           cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
           confidence: z.number().int().min(0).max(100).optional(),
@@ -2134,11 +1880,8 @@ export function createMemoryModule(
           validUntil: z.number().int().optional(),
         }),
         handler: async (p) => {
-          const activeStore = assertActive();
-          const rec = activeStore.save(p);
-          if (isActive()) {
-            await activeStore.indexRecords([rec], activeDisposeController.signal).catch(() => {});
-          }
+          const rec = assertActive().save(p);
+          await makeVectors(rec);
           return rec;
         },
       });
@@ -2325,7 +2068,7 @@ export function createMemoryModule(
         riskClass: 'write',
         inputSchema: z.object({
           title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
-          content: z.string().trim().min(1).max(MAX_MEMORY_CONTENT_CHARS),
+          content: z.string().trim().min(1),
           scope: z.enum(['global', 'project', 'session']).optional(),
           tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).optional(),
           cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
@@ -2415,16 +2158,14 @@ export function createMemoryModule(
                   }
                 : {}),
           });
-          if (isActive()) {
-            await activeStore.indexRecords([saved], activeDisposeController.signal).catch(() => {});
-          }
+          await makeVectors(saved);
           return { output: `Saved memory ${saved.id}: ${saved.title}`, detail: saved.id };
         },
       });
       ctx.registerTool?.({
         name: 'memory_search',
         description: 'Search saved cross-session memories using hybrid FTS5 + semantic vectors, best match first. '
-          + 'The answer says how many there are; offset goes on after those already seen. A long memory is cut there: id reads one whole.',
+          + 'The answer says how many there are; offset goes on after those already seen. Of a long memory comes the part that fits the query: id reads one whole.',
         riskClass: 'read',
         inputSchema: z.object({
           query: z.string().max(16_384).optional(),
@@ -2469,7 +2210,7 @@ export function createMemoryModule(
             const record = activeStore.get(id);
             if (!record || !isVisible(record)) return { output: `There is no memory with the id ${id}.`, isError: true };
             const writer = nonOwnerWriterOf(record);
-            const room = MAX_MEMORY_SEARCH_TOOL_OUTPUT_CHARS - MEMORY_SEARCH_TOOL_FRAME_CHARS - record.title.length;
+            const room = Math.max(MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, MAX_MEMORY_SEARCH_TOOL_OUTPUT_CHARS - MEMORY_SEARCH_TOOL_FRAME_CHARS - record.title.length);
             if (!writer) return { output: `[${record.id} | ${record.cls}] ${record.title}\n${textPiece(record.content, offset, room)}`, detail: record.title };
             tellUntrustedRead(record, writer);
             const safeTitle = sanitizeUntrustedToolText(record.title);
@@ -2503,17 +2244,22 @@ export function createMemoryModule(
             shown += 1;
             return true;
           };
-          for (const { record, retrievalMode } of hits) {
+          for (const { record, retrievalMode, closestPiece } of hits) {
             const writer = nonOwnerWriterOf(record);
             const goOn = (at: number): string => `The rest: id ${sanitizeToolProvenanceToken(record.id)}, offset ${at}.`;
+            /** Of a long one the part that fits the query. */
+            const shownOf = (clean: (text: string) => string): string => {
+              const from = placeInEntry(record.content, parsed.query ?? '', MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, closestPiece, clean);
+              return textPiece(clean(record.content), from, MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, goOn);
+            };
             if (writer) {
               const safeTitle = shortTitle(sanitizeUntrustedToolText(record.title), MAX_MEMORY_TOOL_ITEM_TITLE_CHARS);
-              const safeContent = textPiece(sanitizeUntrustedToolText(record.content), 0, MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, goOn);
+              const safeContent = shownOf(sanitizeUntrustedToolText);
               if (!add(untrustedLines, `- ${untrustedMemoryTag(record, writer, retrievalMode)} ${safeTitle}: ${safeContent}`)) break;
               tellUntrustedRead(record, writer);
             } else {
               const title = shortTitle(record.title, MAX_MEMORY_TOOL_ITEM_TITLE_CHARS);
-              const content = textPiece(record.content, 0, MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS, goOn);
+              const content = shownOf((text) => text);
               if (!add(trustedLines, `- [${record.id} | ${record.cls} | ${retrievalMode}] ${title}: ${content}`)) break;
             }
           }

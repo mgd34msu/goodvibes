@@ -44,6 +44,7 @@ import {
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
 import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
+import { LongEvents } from './long-events.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
@@ -264,6 +265,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly keepers: ((event: SessionEvent) => void)[] = [];
   private readonly fanoutQueue: EventEnvelope[] = [];
+  private readonly longEvents = new LongEvents();
   private fanningOut = false;
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
@@ -1124,8 +1126,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** What a very long reply has more than is stored of it need not be stored before this: either it says nothing of the text, or it brings all of it. */
   private isLongTextInTime(event: SessionEvent): boolean {
     if (event.type === 'turn.usage' || event.type === 'fleet.upserted') return true;
-    return (event.type === 'turn.completed' || event.type === 'turn.cancelled')
-      && this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId) !== undefined;
+    return (event.type === 'turn.completed' || event.type === 'turn.cancelled') && this.deltaCoalescer.unstoredText(event) !== undefined;
+  }
+
+  /** The last piece of a very long reply, for those who read the log. The message gets it with the end of the turn. */
+  private lastPieceBefore(event: SessionEvent): SessionEvent | undefined {
+    if (event.type !== 'turn.completed' && event.type !== 'turn.cancelled') return undefined;
+    const piece = this.deltaCoalescer.unstoredText(event);
+    if (!piece) return undefined;
+    const { sessionId, turnId, assistantMessageId, delta, offset } = piece;
+    return { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta, offset };
   }
 
   /**
@@ -1252,31 +1262,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       );
       let lastSeq = 0;
 
-      const record = (entry: CommitEntry): void => {
+      const log = (event: SessionEvent, sessionId: string | undefined, at: number): void => {
         const eventId = randomUUID();
+        const seq = Number(insertEvent.run(eventId, at, sessionId ?? null, event.type, eventToStore(event)).lastInsertRowid);
+        lastSeq = seq;
+        committed.push({ seq, eventId, ts: at, ...(sessionId !== undefined ? { sessionId } : {}), event });
+      };
+      const record = (entry: CommitEntry): void => {
         const sessionId = entry.sessionId ?? inferSessionId(entry.event);
         const at = entry.at ?? now;
-        const res = insertEvent.run(
-          eventId,
-          at,
-          sessionId ?? null,
-          entry.event.type,
-          eventToStore(entry.event),
-        );
-        const seq = Number(res.lastInsertRowid);
-        lastSeq = seq;
+        const lastPiece = this.lastPieceBefore(entry.event);
+        if (lastPiece) log(lastPiece, sessionId, at);
+        log(entry.event, sessionId, at);
         this.applyProjection(entry.event, at);
         if (entry.toolOutput !== undefined && entry.event.type === 'turn.tool_result') {
           this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)')
             .run(entry.event.sessionId, entry.event.turnId, entry.event.callId, Bun.zstdCompressSync(entry.toolOutput));
         }
-        committed.push({
-          seq,
-          eventId,
-          ts: at,
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          event: entry.event,
-        });
         const message = this.transcript.replyToHold(entry.event, at);
         if (!message) return;
         record({ event: { type: 'message.upserted', message }, sessionId: message.sessionId, at });
@@ -1361,8 +1363,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     final: string,
     now: number,
   ): string | null {
-    const unstored = this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId);
-    return this.transcript.settle(event.assistantMessageId, final, now, unstored);
+    return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
   }
 
   private applyProjection(event: SessionEvent, now: number): void {
@@ -2436,6 +2437,46 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ];
   }
 
+  /**
+   * Puts messages that were written elsewhere behind one of the conversation shown, before what was written here since. One
+   * that is there already is only brought up to date. The outputs are compressed with zstd. False when the conversation shown
+   * does not have the message `afterId`.
+   */
+  addMessagesBehind(
+    sessionId: string,
+    afterId: string,
+    added: readonly MessageRecord[],
+    toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
+  ): boolean {
+    const session = this.getSession(sessionId);
+    const shown = this.listMessages(sessionId);
+    const at = shown.findIndex(({ id }) => id === afterId);
+    if (!session || at < 0) return false;
+    const there = new Map(shown.map((message) => [message.id, message]));
+    const next = shown.slice(at + 1).find(({ id }) => !added.some((message) => message.id === id));
+    let last = shown[at]!;
+    const entries = added.map((message): CommitEntry => {
+      const { parentId, branchId, createdAt } = there.get(message.id) ?? {
+        parentId: last.id,
+        branchId: last.branchId,
+        createdAt: Math.max(last.createdAt, Math.min(message.createdAt, next ? next.createdAt - 1 : Infinity)),
+      };
+      last = {
+        ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
+      };
+      return { event: { type: 'message.upserted', message: last }, sessionId };
+    });
+    if (last.id !== afterId && session.activeLeafId === afterId) {
+      entries.push({ event: { type: 'session.updated', session: { ...session, activeLeafId: last.id } }, sessionId });
+    }
+    this.commit(entries, [], () => {
+      const insert = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+      for (const { turnId, callId, body } of toolOutputs) insert.run(sessionId, turnId, callId, body);
+      if (next) this.db.query('UPDATE messages SET parent_id = ? WHERE id = ? AND parent_id = ?').run(last.id, next.id, afterId);
+    });
+    return true;
+  }
+
   /** List all active streaming messages in a session across all branches. */
   listStreamingMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);
@@ -2765,7 +2806,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
     try {
-      return await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      const page = await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      return { ...page, events: page.events.map((envelope) => this.longEvents.shared(envelope)) };
     } catch (err) {
       if (this.closed) throw err;
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);

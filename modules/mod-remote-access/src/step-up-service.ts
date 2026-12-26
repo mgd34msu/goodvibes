@@ -265,13 +265,13 @@ export class StepUpService {
       return {
         admitted: false,
         activeCredentials: 0,
-        reason: 'Add a passkey first. Without one, nothing could be changed from elsewhere any more.',
+        reason: 'Add a passkey first. Without one, nothing could be changed from your other devices any more.',
       };
     }
     return {
       admitted: true,
       activeCredentials: activeOwnerCreds,
-      reason: enable ? 'What is changed from elsewhere needs a passkey now.' : 'What is changed from elsewhere needs no passkey any more.',
+      reason: enable ? 'What you change from your other devices needs a passkey now.' : 'What you change from your other devices needs no passkey any more.',
     };
   }
 
@@ -585,7 +585,7 @@ export class StepUpService {
         ).get()?.c ?? 0;
         if (activeOwnerCount <= 1) {
           throw new Error(
-            'This is your last active passkey, and what is changed from elsewhere needs one. Add another, or switch that off first.',
+            'This is your last active passkey, and what you change from your other devices needs one. Add another, or switch that off first.',
           );
         }
       }
@@ -695,7 +695,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        reason: 'From elsewhere this needs a passkey, and there is none yet. Add one in the web app on the computer GoodVibes runs on, in Places, Remote Access.',
+        reason: 'On a computer other than the one GoodVibes runs on, this needs a passkey, and there is none yet. Add one in the web app on the computer it runs on, in Places, Remote Access.',
       };
     }
 
@@ -706,7 +706,7 @@ export class StepUpService {
         refusalCode: 'missing-assertion',
         ...describeStepUpRefusal('missing-assertion'),
         // For the terminal app and the command line, which can't use one. The web app asks for it.
-        reason: 'From elsewhere this needs your passkey, which only the web app can use.',
+        reason: 'On a computer other than the one GoodVibes runs on, this needs your passkey, and only the web app can use it.',
       };
     }
 

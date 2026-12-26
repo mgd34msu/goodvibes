@@ -1,34 +1,22 @@
 /** The conversations Muse has stored, asked of one `muse serve` that runs for that alone. */
-import { titleFrom, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
+import { titleFrom, type ProgramConversation } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   AskedProgram,
   CannotListConversationsError,
-  describeTaskList,
   orAborted,
   ProgramRefusalError,
-  readTaskList,
-  storedAttachment,
   StoredMessages,
+  writtenAt,
+  type AddedMessages,
   type StoredConversation,
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
+import { addedIn, positionOf } from './added-turns.ts';
 import type { MuseSubprocessLike } from './index.ts';
-
-type Json = Readonly<Record<string, unknown>>;
-
-const record = (value: unknown): Json =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
-const records = (value: unknown): readonly Json[] => (Array.isArray(value) ? value.map(record) : []);
-/** The first of these that says something. */
-const words = (...values: readonly unknown[]): string | undefined =>
-  values.find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
-const time = (value: unknown): number | undefined => {
-  const at = typeof value === 'number' ? value : Date.parse(String(value ?? ''));
-  return Number.isFinite(at) && at > 0 ? at : undefined;
-};
+import { putItem, record, records, time, words, type Json } from './stored-items.ts';
 
 /** Takes over a Muse that was just started, ready to be asked. It has ended when this throws. */
 export async function openMuse(program: MuseSubprocessLike, signal: AbortSignal | undefined): Promise<AskedProgram> {
@@ -62,6 +50,11 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
       throw new CannotListConversationsError('This version of Muse does not list its conversations. A newer one does.');
     }
   };
+  const readWhole = async (sessionId: string): Promise<{ readonly read: Json; readonly about: Json; readonly readAt: number | undefined }> => {
+    const read = await ask('session/read', { sessionId, excludeItems: false });
+    const about = record(read['session']);
+    return { read, about, readAt: await writtenAt(words(about['path'])) };
+  };
   return {
     list: async ({ cwd, cursor, limit }): Promise<StoredConversationPage> => {
       const page = await ask('session/list', {
@@ -77,17 +70,26 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
       };
     },
     read: async ({ id, cwd }): Promise<StoredConversation> => {
-      const { session, history } = await ask('session/read', { sessionId: id, excludeItems: false });
-      const about = record(session);
+      const { read, about, readAt } = await readWhole(id);
+      const items = records(record(read['history'])['items']);
       const said = new StoredMessages();
       let requests = 0;
       const pace = new Pace();
-      for (const item of records(record(history)['items'])) {
+      for (const item of items) {
         if (item['kind'] === 'userMessage') requests += 1;
         putItem(said, item, `plan-${requests}`);
         if (pace.isDue()) await pace.rest();
       }
-      return said.finish({ title: titleOf(about), cwd: words(about['workspaceRoot']) ?? cwd, model: words(about['modelId']) });
+      return said.finish({
+        title: titleOf(about),
+        cwd: words(about['workspaceRoot']) ?? cwd,
+        model: words(about['modelId']),
+        end: positionOf(items.findLast((item) => words(item['turnId'])), readAt),
+      });
+    },
+    readAdded: async ({ sessionId, cwd, left, known }): Promise<AddedMessages> => {
+      const { read, readAt } = await readWhole(left.sessionId);
+      return addedIn(read, { sessionId, cwd, known, readAt });
     },
     isOver: () => muse.isOver,
     close: () => muse.close(),
@@ -109,55 +111,4 @@ function listed(session: Json): ProgramConversation | undefined {
     cwd,
     ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
   };
-}
-
-function putItem(said: StoredMessages, item: Json, planId: string): void {
-  const { kind, status } = item;
-  if (item['retracted'] === true) return;
-  const at = time(item['recordedAt']);
-  if (kind === 'userMessage') {
-    said.user(words(item['displayText'], item['text'], textIn(item['content'])) ?? '', at, picturesIn(item));
-  } else if (kind === 'agentMessage' || kind === 'message') {
-    said.text(words(item['text'], textIn(item['content'])) ?? '', at);
-  } else if (kind === 'reasoning' || kind === 'thinking') {
-    said.thinking(words(item['text'], item['summary'], textIn(item['summary'])) ?? '', at);
-  } else if (kind === 'toolCall' || kind === 'commandExecution' || kind === 'tool' || kind === 'webSearch') {
-    putCall(said, item, planId, at);
-  } else if (kind === 'error') {
-    said.failed(words(item['message'], item['text'], item['fallbackText']) ?? 'Muse could not answer and did not say why.', at);
-  }
-  if ((kind === 'agentMessage' || kind === 'toolCall') && (status === 'cancelled' || status === 'interrupted')) said.stopped();
-}
-
-const textIn = (content: unknown): string => records(content).flatMap((part) => words(part['text']) ?? []).join('\n');
-
-function picturesIn(item: Json): readonly AttachmentRecord[] {
-  return records(item['content']).flatMap((part, i) => (part['type'] === 'image'
-    ? storedAttachment(`${String(item['itemId'])}-${i}`, 'picture', String(part['mediaType'] ?? ''), String(part['base64Data'] ?? '')) ?? []
-    : []));
-}
-
-function putCall(said: StoredMessages, item: Json, planId: string, at: number | undefined): void {
-  const { status } = item;
-  const toolName = words(item['toolName'], item['tool'], item['name']) ?? String(item['kind']);
-  if (toolName === 'write_todos') {
-    const steps = readTaskList(record(item['input'])['items'] ?? record(item['input'])['todos'] ?? item['items']);
-    const shown = describeTaskList(steps ?? []);
-    if (!shown) return;
-    said.call({ callId: planId, ...shown.call }, at);
-    said.result(planId, { status: 'done', ...shown.result }, undefined);
-    return;
-  }
-  const callId = words(item['itemId'], item['callId']);
-  if (!callId) return;
-  said.call({ callId, toolName, label: words(item['label'], item['title'], item['commandText'], item['objective'], item['summary']) ?? `Muse ${toolName}` }, at);
-  if (status === 'inProgress' || status === 'cancelled' || status === 'interrupted') return;
-  const text = words(item['visibleOutput'], item['output'], item['detail'], item['error'], record(item['error'])['message']);
-  const isError = status === 'failed' || status === 'declined' || status === 'error' || item['isError'] === true;
-  said.result(callId, {
-    status: isError ? 'error' : 'done',
-    detail: text,
-    ...(isError ? { error: text ?? 'Tool error' } : {}),
-    ...(text ? { output: { kind: 'text', text } } : {}),
-  }, undefined);
 }

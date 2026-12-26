@@ -65,6 +65,8 @@ export interface ShellWord {
   readonly hasUnquotedBrace?: boolean | undefined;
   /** True when this word was produced by expanding an unquoted bash brace expression (`{a,b}` or `{x..y}`). */
   readonly fromBraceExpansion?: boolean | undefined;
+  /** True for a brace expression as it is written that comes to more words than are taken for it. The first of them stand before it. */
+  readonly hasMoreWords?: boolean | undefined;
   /** Raw unquoted here-document bodies attached to a `<<EOF` / `<<-EOF` delimiter token. */
   readonly heredocBodies?: readonly string[] | undefined;
   /** Raw quoted here-document bodies attached to a `<<'EOF'` / `<<"EOF"` / `<<\EOF` delimiter token (no shell expansion). */

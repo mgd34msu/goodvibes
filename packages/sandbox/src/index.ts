@@ -201,6 +201,7 @@ export {
   letCommandsFinish,
   readPieces,
   readStreamBounded,
+  detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
   signalCommand,

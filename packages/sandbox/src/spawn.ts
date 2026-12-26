@@ -2,9 +2,11 @@ import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  type ContainmentCapabilities,
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
   detectBubblewrapPath,
+  detectContainmentCapabilities,
   detectLandlockBackend,
   detectSeatbeltPath,
   type SandboxBackend,
@@ -23,6 +25,7 @@ import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
+import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
@@ -43,6 +46,16 @@ setBackendSyncProbeRunner((cmd, options) => {
     ...(res.stderr instanceof Uint8Array ? { stderr: res.stderr } : {}),
   };
 });
+
+/** All that programs are confined and limited with here. The tries run at the same time. */
+export async function detectWhatConfines(): Promise<ContainmentCapabilities & { readonly linuxCgroup: boolean }> {
+  const systemdRun = process.platform === 'linux' ? Bun.which('systemd-run') : null;
+  const scope = systemdRun === null ? undefined : Bun.spawn(scopeTry(systemdRun), { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const capabilities = detectContainmentCapabilities();
+  const exitCode = await scope?.exited;
+  const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : { runProbe: () => ({ exitCode, stdout: new Uint8Array() }) });
+  return { ...capabilities, linuxCgroup: available };
+}
 
 /** Kept, because their input ends when they are forgotten. */
 const forAfterEnd: Bun.Subprocess[] = [];

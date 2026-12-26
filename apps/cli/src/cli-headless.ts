@@ -1089,11 +1089,12 @@ export async function executeHeadlessRun(
       }
     };
 
-    const onSignal = (): void => {
-      cancelAndFinish('cancelled', () => {
-        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
-      }, true);
+    const emitCancelled = (content = ''): void => {
+      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content });
+      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}Stopped before the end.\n`);
     };
+
+    const onSignal = (): void => cancelAndFinish('cancelled', emitCancelled, true);
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 
@@ -1138,7 +1139,7 @@ export async function executeHeadlessRun(
           targetTurnId = env.event.turnId;
           promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
         } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
+          emitCancelled();
           finish(exitCodeForStopReason('cancelled'));
         }
         return;
@@ -1328,9 +1329,7 @@ export async function executeHeadlessRun(
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
         const partialContent = env.event.partialContent;
-        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
-        });
+        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(partialContent));
       } else if (env.event.type === 'turn.failed') {
         const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);

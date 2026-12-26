@@ -141,18 +141,42 @@ export function useReadings(client: GoodVibesClient | null): {
   };
 }
 
-/** A list that is read when the screen comes up, and again whenever `changes` counts up or the connection is back. */
-export function useListReading<T extends { readonly id: string }>(
+/** Reads when a screen comes up or shows something else, and again whenever `changes` is another one or the connection is back. */
+export function useReadingByItself(
   client: GoodVibesClient | null,
   isConnected: boolean,
-  changes: number | undefined,
+  changes: number | string | undefined,
+  load: (why: WhyRead) => void,
+  shown = '',
+): void {
+  const before = useRef({ client, changes, shown });
+  useEffect(() => {
+    const isSame = before.current.client === client && before.current.shown === shown;
+    const isChanged = isSame && before.current.changes !== changes;
+    before.current = { client, changes, shown };
+    if (isConnected) load({ isChanged });
+  }, [client, isConnected, changes, shown]);
+}
+
+export interface ListReading<T, A = undefined> {
+  readonly list: PagedList<T, A>;
+  readonly reading: Reading | undefined;
+  /** Reads the list again. With `start` it is another list that is wanted, such as another folder, and that begins at once. */
+  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<void>;
+}
+
+/** A list that is read when the screen comes up, and again whenever `changes` is another one or the connection is back. */
+export function useListReading<T extends { readonly id: string }, A = undefined>(
+  client: GoodVibesClient | null,
+  isConnected: boolean,
+  changes: number | string | undefined,
   readPage: (
     call: ProgramRpcCall,
     page: { readonly query: string; readonly limit: number; readonly offset: number },
-  ) => Promise<{ readonly items: readonly T[]; readonly total: number }>,
+  ) => Promise<{ readonly items: readonly T[]; readonly total: number; readonly about?: A | undefined }>,
   /** The person opened this very list with a press, so the first reading may ask for the passkey. */
   isOpenedByPress = false,
-): { readonly list: PagedList<T>; readonly reading: Reading | undefined; readonly load: (why?: WhyRead) => void } {
+): ListReading<T, A> {
   const [reading, setReading] = useState<Reading>();
   const now = useRef({
     client,
@@ -168,7 +192,7 @@ export function useListReading<T extends { readonly id: string }>(
     byItself: undefined as Promise<unknown> | undefined,
   }).current;
 
-  const list = usePagedList<T>(
+  const list = usePagedList<T, A>(
     client,
     async (from, page) => {
       const answer = await readPage(now.mayAsk ? (method, params, options) => from.call(method, params, options) : quietly(from), page);
@@ -182,8 +206,8 @@ export function useListReading<T extends { readonly id: string }>(
     }),
   );
 
-  const read = async ({ isByPerson = false, isChanged = false }: WhyRead): Promise<void> => {
-    if (now.isAsked) {
+  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<void> => {
+    if (now.isAsked && !start) {
       now.isDue ||= isChanged;
       return;
     }
@@ -191,10 +215,10 @@ export function useListReading<T extends { readonly id: string }>(
     const { turn, byItself } = now;
     now.isAsked = isByPerson;
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
-    if (isByPerson) await byItself?.catch(() => {});
+    if (isByPerson && !start) await byItself?.catch(() => {});
     if (turn !== now.turn) return;
     now.mayAsk = isByPerson;
-    const reload = list.reload();
+    const reload = (start ?? list.reload)();
     if (!isByPerson) now.byItself = reload;
     try {
       await reload;
@@ -229,5 +253,5 @@ export function useListReading<T extends { readonly id: string }>(
     void read({ isByPerson, isChanged });
   }, [client, isConnected, changes]);
 
-  return { list, reading, load: (why = { isByPerson: true }) => void read(why) };
+  return { list, reading, load: (why = { isByPerson: true }, start?) => read(why, start) };
 }

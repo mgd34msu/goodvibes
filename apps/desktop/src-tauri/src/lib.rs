@@ -6,6 +6,7 @@ pub mod hosts;
 pub mod media;
 pub mod preview_window;
 pub mod routes;
+mod saved_files;
 pub mod single_instance;
 pub mod window_state;
 
@@ -81,6 +82,7 @@ use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
 use routes::extract_host_id_from_hash_route;
+use saved_files::{forget_files_of, save_piece, SavedPiece};
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
 use window_state::{
@@ -251,6 +253,26 @@ async fn transcribe_desktop_speech(
 #[tauri::command]
 fn end_desktop_speech(window: tauri::WebviewWindow) {
     end_recording(window.label());
+}
+
+#[tauri::command]
+async fn save_file_piece(
+    window: tauri::WebviewWindow,
+    file: Option<u64>,
+    name: String,
+    piece: String,
+    is_last: bool,
+) -> Result<SavedPiece, String> {
+    let places = window.path();
+    let folder = places
+        .download_dir()
+        .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
+        .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        save_piece(&folder, window.label(), file, &name, &piece, is_last)
+    })
+    .await
+    .map_err(|e| format!("Failed to join save file task: {e}"))?
 }
 
 #[tauri::command]
@@ -637,15 +659,17 @@ pub fn run() {
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
-        // Nobody is left to end a recording when its page is loaded again or its window closed
+        // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
             if load.event() == PageLoadEvent::Started {
                 end_recording(webview.label());
+                forget_files_of(webview.label());
             }
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 end_recording(window.label());
+                forget_files_of(window.label());
             }
         });
 
@@ -836,6 +860,7 @@ pub fn run() {
             capture_desktop_screenshot,
             transcribe_desktop_speech,
             end_desktop_speech,
+            save_file_piece,
             reveal_in_file_manager,
             open_workspace_file,
         ])

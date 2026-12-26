@@ -178,7 +178,9 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
+import { openCalendarScreen } from './calendar-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
+import { tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
@@ -1034,6 +1036,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'cluster',
     'work',
     'mail',
+    'calendar',
     'purchases',
     'import',
   ]);
@@ -1188,6 +1191,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
+    if (kind === 'calendar') { openCalendarScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -1471,6 +1475,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           category: 'Workspace',
           label: 'Mail',
           description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          kind: 'action',
+          value: 'Open',
+        },
+        {
+          id: 'open:calendar',
+          category: 'Workspace',
+          label: 'Calendar',
+          description: 'See your events by days, add and change them, answer invitations, and connect other calendars.',
           kind: 'action',
           value: 'Open',
         },
@@ -2395,6 +2407,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
       { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
@@ -2436,6 +2449,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
+    if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
     if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
@@ -2923,6 +2937,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
+    tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow) refreshDecisionModel(tui, actions);
     syncSpinner();

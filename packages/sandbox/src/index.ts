@@ -192,10 +192,11 @@ export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, typ
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export {
-  commandsEnded,
   endCommand,
+  endingGroups,
   keepLauncher,
   launchDetachedCommand,
+  letCommandsFinish,
   readPieces,
   readStreamBounded,
   runContained,
@@ -211,6 +212,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

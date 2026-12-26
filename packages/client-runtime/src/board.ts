@@ -48,7 +48,7 @@ export async function moveBoardCard(call: ProgramRpcCall, card: BoardCard, statu
 /** Takes a card for a while. */
 export async function takeBoardCard(call: ProgramRpcCall, card: BoardCard): Promise<BoardCard> {
   return cardOf(await call('kanban.cards.claim', {
-    cardId: card.id, workerId: TAKEN_BY_USER,expectedVersion: card.version, wipCap: USER_WIP_CAP,
+    cardId: card.id, workerId: TAKEN_BY_USER, expectedVersion: card.version, wipCap: USER_WIP_CAP,
   }));
 }
 

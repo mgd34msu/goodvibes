@@ -256,12 +256,12 @@ export async function snapshotControlsInternalImpl(
         updatedAt: Date.now(),
       });
       const read = shownText?.(rawSnap) ?? [
-        rawSnap.textExcerpt.slice(0, KEPT_TEXT_CHARS),
+        firstChars(rawSnap.textExcerpt, KEPT_TEXT_CHARS),
         ...rawSnap.controls.flatMap((c) => [c.name, c.selector, !c.sensitive ? (c.value ?? '') : '']).filter(Boolean),
       ].join('\n');
       host.recordUntrustedRead(livePage, readerSessionId, rawLiveUrl, [rawSnap.url, rawSnap.title, read].filter(Boolean).join('\n'));
       for (const frame of shownFrames) {
-        const beginning = host.scrubForPage(frame.text, pageId, livePage.sessionId).slice(0, KEPT_TEXT_CHARS);
+        const beginning = firstChars(host.scrubForPage(frame.text, pageId, livePage.sessionId), KEPT_TEXT_CHARS);
         host.recordUntrustedRead(livePage, readerSessionId, frame.url, beginning);
       }
     } else {

@@ -540,7 +540,7 @@ async function nameCheckpoint(
     return listDifferences(top, ['diff-tree', '-r', parent, tree], c);
   };
   const [commitSha, differences] = await whenAllEnded([
-    storeCheckpointCommit(gitFolder, { tree,parents: [...(parent ? [parent] : []), notes.sha], message: input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}` }, run, c),
+    storeCheckpointCommit(gitFolder, { tree, parents: [...(parent ? [parent] : []), notes.sha], message: input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}` }, run, c),
     // The checkpoint is there, also when its files can't be counted.
     readDifferences().catch(() => undefined),
   ]);

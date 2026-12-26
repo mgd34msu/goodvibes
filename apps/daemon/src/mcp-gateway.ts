@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
+import { firstChars, type PermissionMode, type RiskClass, type ToolActivitySummary } from '@goodvibes/contracts';
 import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -594,7 +594,7 @@ export class McpUpstreamGateway {
           workspaceRoot,
           toolName: tool.name,
           riskClass,
-          summary: `MCP gateway ${record.serverName}/${requestedName}`,
+          summary: `MCP ${record.serverName}:${requestedName}`,
           rawInput: argsObj,
           ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
           ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
@@ -682,7 +682,7 @@ export class McpUpstreamGateway {
           workspaceRoot,
           toolName: `mcp_${record.serverName}_read_resource`,
           riskClass: 'read',
-          summary: `MCP gateway readResource ${record.serverName}: ${uri.slice(0, 120)}`,
+          summary: `MCP ${record.serverName}: read ${firstChars(uri, 120)}`,
           rawInput: { uri },
           turnInputParty: channelParty,
           goodvibesHomes: [this.daemon.dataDir],
@@ -1041,7 +1041,7 @@ export class McpUpstreamGateway {
         workspaceRoot: wsRoot,
         toolName: `mcp_${serverName}_apps_read`,
         riskClass: 'read',
-        summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
+        summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         rawInput: { uri },
         ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],
@@ -1073,7 +1073,7 @@ export class McpUpstreamGateway {
         workspaceRoot: wsRoot,
         toolName: `mcp_${serverName}_apps_read`,
         riskClass: 'read',
-        summary: `MCP Apps HTML resource ${serverName}: ${uri.slice(0, 120)}`,
+        summary: `MCP ${serverName}: show ${firstChars(uri, 120)}`,
         mode: effectiveMode,
         ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
         goodvibesHomes: [this.daemon.dataDir],

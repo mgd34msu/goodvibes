@@ -326,7 +326,7 @@ export class KanbanBoardStore {
     const priority = Math.max(-100, Math.min(100, Math.floor(input.priority ?? 0)));
     const wipGroup = firstChars(input.wipGroup?.trim() || 'default', 128);
     const contractId = input.contractId?.trim() || null;
-    const sourceRef = input.sourceRef?.trim().slice(0, 512) || null;
+    const sourceRef = firstChars(input.sourceRef?.trim() ?? '', 512) || null;
     const tainted = Boolean(input.tainted || quarantined);
     const exposed = Boolean(input.exposed || quarantined);
     const quarantineReason = firstChars(input.quarantineReason?.trim() ?? '', 512) || null;

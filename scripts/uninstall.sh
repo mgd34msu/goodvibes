@@ -279,8 +279,16 @@ is_running() {
 }
 
 program_of() {
-  local program
+  local program file
   program="$(readlink "/proc/$1/exe" 2>/dev/null || ps -ww -o comm= -p "$1" 2>/dev/null || true)"
+  case "${program}" in
+    /*) ;;
+    *)
+      # On macOS this is the word it was started with, such as `goodvibes`. Its file is the first that lsof names.
+      file="$(lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n '/^n/{s/^n//p;q;}' || true)"
+      program="${file:-${program}}"
+      ;;
+  esac
   program="${program% (deleted)}"
   printf '%s\n' "${program%.previous}"
 }

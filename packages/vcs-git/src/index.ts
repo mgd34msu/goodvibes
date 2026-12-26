@@ -15,6 +15,7 @@ import {
   Pace,
   planGitFilters,
   readStreamBounded,
+  removeTreeSync,
   runContained,
   runGitAlsoOutsideSparse,
   spawnContainedProcess,
@@ -1213,7 +1214,7 @@ export async function getGitChanges(
     parseNumstatZ(counted.stdout, counts);
     return { diff: res.stdout, counts: [...counts].map(([path, { add, del }]) => ({ path, added: add, removed: del })) };
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    removeTreeSync(tmpDir);
   }
 }
 
@@ -1229,7 +1230,7 @@ async function diffBeforeFirstCommit(cwd: string, pathArgs: readonly string[], c
     await git(cwd, ['add', '--intent-to-add', '--ignore-errors', '--', '.'], indexOpts);
     return await git(cwd, [...DIFF_ARGS, nothing.stdout.trim(), ...pathArgs], { ...indexOpts, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    removeTreeSync(tmpDir);
   }
 }
 
@@ -1383,7 +1384,7 @@ export async function createWorktree(input: {
     if (!res.ok) throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   } catch (err) {
     if (createdEmptyTarget) {
-      try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(target); } catch { /* ignore */ }
     }
     // Git makes the branch before the files, and it would be in the way of the next try.
     if (!branchWasThere) await git(safeRepoRoot, ['update-ref', '-d', branchRef], c);
@@ -1476,9 +1477,9 @@ export async function removeWorktree(
   if (isContainmentRequested(c) || found.folder !== 'own') {
     const adminDir = worktreeAdminDirInCommonDir(target, resolveRepoCommonGitDir(safeRepoRoot));
     if (adminDir === null) throw new Error(`The worktree ${target} was not removed, because what Git keeps about it was not found`);
-    if (found.folder === 'own') rmSync(target, { recursive: true, force: true });
+    if (found.folder === 'own') removeTreeSync(target);
     // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
-    rmSync(adminDir, { recursive: true, force: true });
+    removeTreeSync(adminDir);
     return;
   }
   // Without `--force` Git keeps every worktree that has submodules, also when nothing is only in them. A second one is for a locked worktree.
@@ -2516,7 +2517,7 @@ export async function createHiddenCheckpoint(input: {
       createdAt: Date.now(),
     };
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    removeTreeSync(tmpDir);
   }
 }
 
@@ -2703,7 +2704,7 @@ export async function restoreHiddenCheckpoint(input: {
         }
         if (st?.isDirectory()) {
           if (holdsRepositories(name)) continue;
-          rmSync(place, { recursive: true, force: true });
+          removeTreeSync(place);
         }
         if (!staysOut.has(name)) toPutBack.set(name, content);
         if (pace.isDue()) await pace.rest();
@@ -2767,7 +2768,7 @@ export async function restoreHiddenCheckpoint(input: {
       removedFiles: removedFiles.map(forCaller),
     };
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    removeTreeSync(tmpDir);
   }
 }
 
@@ -2860,7 +2861,7 @@ export async function commitStaged(
       res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, hookRun, onStart: (pid) => onStart?.(pid, meant) });
       if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
+      removeTreeSync(tmpDir);
     }
   } else {
     res = await git(cwd, args, { ...c, env: dates, hookRun, onStart: (pid) => onStart?.(pid, undefined) });

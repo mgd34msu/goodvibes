@@ -39,7 +39,7 @@ import type {
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
-import { arrivedMessages, rememberUnanswered, unansweredMessage, type MessageHooks } from '../send-message.ts';
+import { arrivedMessages, rememberUnanswered, unansweredMessage, type FilesOnTheWay, type MessageHooks } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -102,6 +102,7 @@ import {
 } from './palette-probe.ts';
 import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
+import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
@@ -134,6 +135,7 @@ export type ActiveWorkspaceModal =
   | ConnectionScreen
   | ChannelScreen
   | PurchaseScreen
+  | PagesModal
   | ContractChangeScreen
   | {
       readonly kind: 'context';
@@ -587,6 +589,8 @@ export interface TuiSessionState {
   showThinking: boolean;
   showUsage: boolean;
   statusMessage: string | undefined;
+  /** The large files that go before a message of a session. */
+  sentFiles: { readonly sessionId: string; readonly files: FilesOnTheWay } | undefined;
   statusClearTimer: ReturnType<typeof setTimeout> | null;
   escapeFlushTimer: ReturnType<typeof setTimeout> | null;
   pasteTimeoutTimer: ReturnType<typeof setTimeout> | null;
@@ -917,6 +921,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     showThinking: deps.verbose,
     showUsage: !deps.quiet,
     statusMessage: undefined,
+    sentFiles: undefined,
     statusClearTimer: null,
     escapeFlushTimer: null,
     pasteTimeoutTimer: null,
@@ -1033,6 +1038,11 @@ export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined
 /** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
 export function isAnswering(s: TuiSessionState): boolean {
   return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
+}
+
+/** The large files that go before the message just sent in the session on screen. */
+export function shownFilesOnTheWay(s: TuiSessionState): FilesOnTheWay | undefined {
+  return s.sentFiles?.sessionId === s.activeSessionId ? s.sentFiles.files : undefined;
 }
 
 /** What the session's program goes on with after its reply, as one line. */

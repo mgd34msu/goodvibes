@@ -1,0 +1,267 @@
+/** The messages of an MCP server, put together from the pieces they come in. */
+import { freemem, totalmem } from 'node:os';
+
+/** What is known of a message that was not kept. */
+export interface TooLargeMessage {
+  readonly chars: number;
+  /** The request it answers; missing when it is no answer. */
+  readonly answers?: number | undefined;
+}
+
+export type RoomFor = (chars: number) => boolean;
+
+/** A message of this length always has room. */
+const ALWAYS_KEPT = 16 * 1024 * 1024;
+/** The pieces, the whole text, what is read out of it, and what is made of that for the chat. */
+const COPIES = 6;
+/** JavaScript has no texts of more than four times this length, and needs twice the length to put one together. */
+const LONGEST_TEXT = 2 ** 29;
+
+/** macOS only counts as free what nothing was ever kept in, though it gives much more when it is asked. */
+const freeMemory = (): number => (process.platform === 'darwin' ? Math.max(freemem(), totalmem() / 4) : freemem());
+
+const hasRoomFor: RoomFor = (chars) => chars < LONGEST_TEXT && chars * COPIES < freeMemory();
+
+export class IncomingMessage {
+  private parts: string[] = [];
+  private chars = 0;
+  private looksAgainAt = ALWAYS_KEPT;
+  private head: MessageHead | undefined;
+
+  constructor(private readonly roomFor: RoomFor = hasRoomFor) {}
+
+  /** What is known of it so far, once it is too large. */
+  get tooLarge(): TooLargeMessage | undefined {
+    return this.head && { chars: this.chars, answers: this.head.answers };
+  }
+
+  add(piece: string): void {
+    this.chars += piece.length;
+    if (this.head) {
+      this.head.read(piece);
+      return;
+    }
+    this.parts.push(piece);
+    if (this.chars <= this.looksAgainAt) return;
+    this.looksAgainAt = this.chars + ALWAYS_KEPT;
+    if (this.roomFor(this.chars)) return;
+    this.head = new MessageHead();
+    for (const part of this.parts) this.head.read(part);
+    this.parts = [];
+  }
+
+  /** The message, or what is known of it when it was too large; what comes next is another one. */
+  take(): string | TooLargeMessage {
+    const { tooLarge, parts } = this;
+    this.parts = [];
+    this.chars = 0;
+    this.looksAgainAt = ALWAYS_KEPT;
+    this.head = undefined;
+    return tooLarge ?? parts.join('');
+  }
+}
+
+/** Finds which request a message answers without keeping the message: reads the names and the `id` at the top of its JSON. */
+class MessageHead {
+  private depth = 0;
+  private isInText = false;
+  private isEscaped = false;
+  /** The text or number that is being read, as far as it can matter. */
+  private word = '';
+  private name = '';
+  private isName = true;
+  private id = '';
+  private isAnswer = false;
+
+  get answers(): number | undefined {
+    const id = Number(this.id);
+    return this.isAnswer && this.id !== '' && Number.isFinite(id) ? id : undefined;
+  }
+
+  read(piece: string): void {
+    let nextEscape = -2;
+    for (let at = 0; at < piece.length;) {
+      if (this.isEscaped) {
+        this.isEscaped = false;
+        at += 1;
+        continue;
+      }
+      if (this.isInText) {
+        const end = piece.indexOf('"', at);
+        if (nextEscape !== -1 && nextEscape < at) nextEscape = piece.indexOf('\\', at);
+        const escape = nextEscape !== -1 && (end === -1 || nextEscape < end) ? nextEscape : -1;
+        const stop = escape !== -1 ? escape : end === -1 ? piece.length : end;
+        if (this.depth === 1 && this.isName && this.word.length < 16) this.word += piece.slice(at, Math.min(stop, at + 16));
+        at = stop + 1;
+        if (escape !== -1) this.isEscaped = true;
+        else if (end !== -1) this.isInText = false;
+        continue;
+      }
+      this.readSign(piece[at]!);
+      at += 1;
+    }
+  }
+
+  private readSign(sign: string): void {
+    if (sign === '"') {
+      this.isInText = true;
+      if (this.depth === 1 && this.isName) this.word = '';
+    } else if (sign === '{' || sign === '[') {
+      this.depth += 1;
+    } else if (sign === '}' || sign === ']') {
+      this.depth -= 1;
+      if (this.depth === 0) this.endValue();
+    } else if (this.depth === 1 && sign === ':') {
+      this.name = this.word;
+      this.word = '';
+      this.isName = false;
+      if (this.name === 'result' || this.name === 'error') this.isAnswer = true;
+    } else if (this.depth === 1 && sign === ',') {
+      this.endValue();
+    } else if (this.depth === 1 && !this.isName && this.word.length < 32) {
+      this.word += sign;
+    }
+  }
+
+  private endValue(): void {
+    if (this.name === 'id' && !this.isName) this.id = this.word.trim();
+    this.name = '';
+    this.word = '';
+    this.isName = true;
+  }
+}
+
+export interface ParsedSseEvent {
+  readonly event: string;
+  readonly data: string;
+  /** Its data was too large to be kept. */
+  readonly tooLarge?: TooLargeMessage | undefined;
+  readonly id?: string | undefined;
+  readonly retryMs?: number | undefined;
+}
+
+/** What is kept of a line that holds no data. */
+const MAX_OTHER_LINE_CHARS = 64 * 1024;
+/** `data: ` */
+const FIELD_CHARS = 6;
+
+export class SseFrameParser {
+  private readonly data: IncomingMessage;
+  private dataLines = 0;
+  private isData = false;
+  /** The line so far, unless it holds data. */
+  private line = '';
+  private isAfterCr = false;
+  private eventName = 'message';
+  private lastId: string | undefined;
+  private retryMs: number | undefined;
+  private hasFields = false;
+
+  constructor(roomFor?: RoomFor) {
+    this.data = new IncomingMessage(roomFor);
+  }
+
+  /** What is known of the event that is coming in, once its data is too large. */
+  get tooLarge(): TooLargeMessage | undefined {
+    return this.data.tooLarge;
+  }
+
+  push(chunk: string): ParsedSseEvent[] {
+    const out: ParsedSseEvent[] = [];
+    let at = this.isAfterCr && chunk.startsWith('\n') ? 1 : 0;
+    if (chunk) this.isAfterCr = false;
+    let cr = -2;
+    let nl = -2;
+    while (at < chunk.length) {
+      if (nl !== -1 && nl < at) nl = chunk.indexOf('\n', at);
+      if (cr !== -1 && cr < at) cr = chunk.indexOf('\r', at);
+      const end = nl === -1 || (cr !== -1 && cr < nl) ? cr : nl;
+      if (end === -1) {
+        this.addToLine(chunk.slice(at));
+        break;
+      }
+      this.addToLine(chunk.slice(at, end));
+      const event = this.endLine();
+      if (event) out.push(event);
+      at = end + 1;
+      if (end !== cr) continue;
+      if (at === chunk.length) this.isAfterCr = true;
+      else if (chunk[at] === '\n') at += 1;
+    }
+    return out;
+  }
+
+  flush(): ParsedSseEvent[] {
+    this.isAfterCr = false;
+    const event = this.line || this.isData ? this.endLine() : undefined;
+    const last = this.endEvent();
+    return [event, last].filter((one) => one !== undefined);
+  }
+
+  private addToLine(piece: string): void {
+    if (this.isData) {
+      this.data.add(piece);
+      return;
+    }
+    const isKnown = this.line.length >= FIELD_CHARS;
+    if (isKnown && this.line.length >= MAX_OTHER_LINE_CHARS) return;
+    this.line += isKnown ? piece.slice(0, MAX_OTHER_LINE_CHARS) : piece;
+    if (isKnown || this.line.length < FIELD_CHARS) return;
+    if (this.line.startsWith('data:')) this.beginData(this.line.slice('data:'.length));
+    else this.line = this.line.slice(0, MAX_OTHER_LINE_CHARS);
+  }
+
+  private beginData(value: string): void {
+    this.line = '';
+    this.isData = true;
+    if (this.dataLines > 0) this.data.add('\n');
+    this.dataLines += 1;
+    this.data.add(value.startsWith(' ') ? value.slice(1) : value);
+  }
+
+  private endLine(): ParsedSseEvent | undefined {
+    const { line } = this;
+    if (this.isData) {
+      this.isData = false;
+      this.hasFields = true;
+      return undefined;
+    }
+    this.line = '';
+    if (line === '') return this.endEvent();
+    if (line.startsWith(':')) return undefined;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '');
+    if (field === 'data') {
+      this.beginData(value);
+      this.isData = false;
+      this.hasFields = true;
+    } else if (field === 'event') {
+      this.eventName = value || 'message';
+      this.hasFields = true;
+    } else if (field === 'id' && !value.includes('\0')) {
+      this.lastId = value;
+      this.hasFields = true;
+    } else if (field === 'retry' && /^\d+$/.test(value)) {
+      this.retryMs = Math.min(60_000, Number(value));
+      this.hasFields = true;
+    }
+    return undefined;
+  }
+
+  private endEvent(): ParsedSseEvent | undefined {
+    const data = this.data.take();
+    const { eventName, hasFields, retryMs } = this;
+    this.eventName = 'message';
+    this.dataLines = 0;
+    this.retryMs = undefined;
+    this.hasFields = false;
+    if (!hasFields) return undefined;
+    return {
+      event: eventName,
+      ...(typeof data === 'string' ? { data } : { data: '', tooLarge: data }),
+      ...(this.lastId !== undefined ? { id: this.lastId } : {}),
+      ...(retryMs !== undefined ? { retryMs } : {}),
+    };
+  }
+}

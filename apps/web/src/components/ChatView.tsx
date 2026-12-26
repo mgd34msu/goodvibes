@@ -33,6 +33,7 @@ import {
 import {
   acpSelection,
   DRIVER_IDS,
+  fileSizeText,
   PROGRAM_NAMES,
   type ApprovalRecord,
   type ApprovalAnswer,
@@ -47,6 +48,7 @@ import {
 } from '@goodvibes/contracts';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { shownMessage } from '@goodvibes/contracts/own-turn';
+import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -96,7 +98,7 @@ import {
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -197,19 +199,6 @@ export async function retryFailedTurn(params: {
       : {}),
   }, { idempotencyKey: newIdempotencyKey() });
   return true;
-}
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : '');
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
@@ -359,6 +348,7 @@ export function ChatView(props: {
   const draft = useDraft(activeSessionId, hostId);
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
   const isSending = draft.sending !== undefined && draft.sending.client === client;
+  const onTheWay = isSending ? draft.onTheWay : undefined;
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -979,23 +969,8 @@ export function ChatView(props: {
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
     const next: DraftFile[] = [];
-    const maxBytes = 8 * 1024 * 1024;
-    const maxTotalBytes = 10 * 1024 * 1024;
-    let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
-    const skipped = new Map<string, string[]>();
-    const skip = (file: File, reason: string): void => {
-      skipped.set(reason, [...(skipped.get(reason) ?? []), file.name]);
-    };
+    const unread: string[] = [];
     for (const file of Array.from(fileList)) {
-      if (file.size > maxBytes) {
-        skip(file, 'larger than 8 MB');
-        continue;
-      }
-      if (totalBytes + file.size > maxTotalBytes) {
-        skip(file, 'one message takes 10 MB of files');
-        continue;
-      }
-      totalBytes += file.size;
       const lowerName = file.name.toLowerCase();
       const docMime = file.type === 'application/pdf' || lowerName.endsWith('.pdf')
         ? 'application/pdf'
@@ -1006,21 +981,31 @@ export function ChatView(props: {
             : lowerName.endsWith('.pptx')
               ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
               : '';
-      const dataBase64 = await readFileAsBase64(file).catch(() => undefined);
-      if (dataBase64 === undefined) {
-        skip(file, 'could not be read');
-        continue;
-      }
-      next.push({
+      const about = {
         id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
         mimeType: docMime || file.type || 'text/plain',
         sizeBytes: file.size,
-        dataBase64,
-      });
+      };
+      if (!standsInMessage(file.size, [...attachments, ...next])) {
+        // So that it is here when the message goes out.
+        void import('../lib/large-files.ts').catch(() => {});
+        next.push({ ...about, content: file });
+        continue;
+      }
+      const dataBase64 = await blobAsBase64(file, file.name).catch(() => undefined);
+      if (dataBase64 === undefined) unread.push(file.name);
+      else next.push({ ...about, dataBase64 });
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
-    for (const [reason, names] of skipped) onNotify(`Skipped ${names.join(', ')}: ${reason}`, 'error');
+    if (unread.length > 0) onNotify(`Skipped ${unread.join(', ')}: could not be read`, 'error');
+  };
+
+  const removeAttachment = (file: DraftFile): void => {
+    setAttachments((prev) => prev.filter((a) => a.id !== file.id));
+    if (file.content === undefined || !client || !activeSessionId) return;
+    // What was sent of it before a stop goes too.
+    void import('../lib/large-files.ts').then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -1062,10 +1047,14 @@ export function ChatView(props: {
       const sid = await onEnsureSession();
       if (!sid || !isCurrent()) return;
       const isSteer = steer && isTurnActive;
+      const files = sending.files.some((file) => file.content)
+        ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
+        : sending.files;
+      if (!files) return;
       await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
         sessionId: sid,
-        content: raw || `Attached ${sending.files.map((file) => file.name).join(', ')}`,
-        ...(sending.files.length > 0 ? { attachments: sending.files } : {}),
+        content: raw || `Attached ${files.map((file) => file.name).join(', ')}`,
+        ...(files.length > 0 ? { attachments: files } : {}),
       }, { idempotencyKey: newIdempotencyKey() });
       done = 'message';
       if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
@@ -2078,12 +2067,22 @@ export function ChatView(props: {
                     type="button"
                     className="gv-icon-btn"
                     aria-label={`Remove ${att.name}`}
-                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                    // While the files are on their way, Stop is what ends it.
+                    disabled={onTheWay !== undefined}
+                    onClick={() => removeAttachment(att)}
                   >
                     <X size={11} />
                   </button>
                 </span>
               ))}
+              {onTheWay && (
+                <span className="gv-pill gv-attach-chip">
+                  Sending {Math.floor((onTheWay.sentBytes / onTheWay.totalBytes) * 100)}% of {fileSizeText(onTheWay.totalBytes)}
+                  <button type="button" className="gv-icon-btn" aria-label="Stop sending the files" title="Stop. The message stays here." onClick={onTheWay.stop}>
+                    <Square size={11} />
+                  </button>
+                </span>
+              )}
             </div>
           )}
 

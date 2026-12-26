@@ -6,6 +6,7 @@ import {
   boundToolOutput,
   DriverIdSchema,
   endRunsInCopy,
+  fileSizeText,
   MAX_HANDOFF_ORIGIN_CHARS,
   MAX_HANDOFF_SUBAGENT_DEPTH,
   MAX_SESSION_NOTE_CHARS,
@@ -71,6 +72,7 @@ import {
   type ArrivedPlace,
 } from './handoff-folders.ts';
 import { createHandoffWaiting, type HandoffWaiting } from './handoff-waiting.ts';
+import { isPageRecord, pageRecordOf } from './mcp-pages.ts';
 import { readSeenFile } from './seen-files.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
@@ -363,6 +365,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const toolOutputs: NonNullable<HandoffEnvelopeV2['toolOutputs']> = {};
     const notes: NonNullable<HandoffEnvelopeV2['notes']> = {};
     const modelMessages: NonNullable<HandoffEnvelopeV2['modelMessages']> = {};
+    /** The attachments that are kept beside the messages. */
+    const attachedFiles: Array<{ readonly sessionId: string; readonly hash: string; readonly name: string; readonly sizeBytes: number }> = [];
     let shownCharsLeft = MAX_HANDOFF_SHOWN_CHARS;
 
     /** Take along what a session shows besides its messages, as far as there is room. */
@@ -377,7 +381,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (keptNotes.length > 0) notes[sessionId] = keptNotes;
       const outputs: NonNullable<HandoffEnvelopeV2['toolOutputs']>[string] = [];
       for (const { turnId, tools } of [...messages].reverse()) {
-        const callIds = (tools ?? []).filter((t) => t.output).map((t) => t.callId);
+        const callIds = (tools ?? []).flatMap((t) => [...(t.output ? [t.callId] : []), ...(t.page ? [pageRecordOf(t.callId)] : [])]);
         if (!turnId || callIds.length === 0 || shownCharsLeft <= 0) continue;
         for (const { callId, text: kept } of daemon.sink.getToolOutputs(sessionId, turnId, callIds)) {
           const text = redactExportText(kept, exportCtx);
@@ -422,6 +426,9 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         exportCtx,
       ) as ThreadHandoffBundleV2['session'];
       const sourceMessages = daemon.sink.listMessages(sessionId);
+      for (const { name, sizeBytes, storedAs: hash } of [...sourceMessages, ...daemon.sink.listQueued(sessionId)].flatMap((m) => m.attachments ?? [])) {
+        if (hash !== undefined) attachedFiles.push({ sessionId, hash, name, sizeBytes });
+      }
       const fullMessages = sourceMessages.map((m) => cleanMessage(m, exportCtx));
       exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
@@ -541,17 +548,26 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
     };
     const files = Object.entries(modelMessages).flatMap(([sessionId, moved]) => [...filesToMove(moved)].map((hash) => ({ sessionId, hash })));
-    if (files.length === 0) return envelope;
+    if (files.length === 0 && attachedFiles.length === 0) return envelope;
     // What there is room for beside all the rest.
     let bytesLeft = MAX_HANDOFF_V2_BYTES - Buffer.byteLength(JSON.stringify(envelope)) - 1024;
     const modelFiles: NonNullable<HandoffEnvelopeV2['modelFiles']> = {};
-    for (const { sessionId, hash } of files) {
-      const content = modelFiles[hash] === undefined ? readSeenFile(daemon.dataDir, sessionId, hash) : undefined;
-      if (content === undefined || content.length + 100 > bytesLeft) continue;
+    const staysHere: string[] = [];
+    for (const { sessionId, hash, name, sizeBytes = 0 } of [...attachedFiles, ...files.map((file) => ({ ...file, name: undefined, sizeBytes: undefined }))]) {
+      if (modelFiles[hash] !== undefined) continue;
+      const isTooLarge = sizeBytes * 4 / 3 + 100 > bytesLeft;
+      const content = isTooLarge ? undefined : readSeenFile(daemon.dataDir, sessionId, hash);
+      if (content === undefined || content.length + 100 > bytesLeft) {
+        if (name !== undefined) {
+          staysHere.push(`"${name}" (${fileSizeText(sizeBytes)}) ${isTooLarge ? 'is too large to go along' : 'is not there any more'}.`);
+          bytesLeft -= name.length + 100;
+        }
+        continue;
+      }
       bytesLeft -= content.length + 100;
       modelFiles[hash] = content;
     }
-    return { ...envelope, modelFiles };
+    return { ...envelope, modelFiles, ...(warnings.length + staysHere.length > 0 ? { warnings: [...warnings, ...staysHere] } : {}) };
   };
 
   interface ImportedNodeLike {
@@ -701,7 +717,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
       const outputs = (validated.toolOutputs?.[node.session.id] ?? []).map((o) => ({
         ...o,
-        text: boundToolOutput({ kind: 'text', text: o.text }).text,
+        // Without its middle, what is kept for a page could not be read any more.
+        text: isPageRecord(o.callId) ? o.text : boundToolOutput({ kind: 'text', text: o.text }).text,
       }));
       const arrivedOutputs = new Set(outputs.map((o) => callKey(o.turnId, o.callId)));
       const messageIds = new Map<string, string>();
@@ -837,6 +854,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       daemon.sink.addToolOutputs(created.id, outputs);
       keepMovedConversation(daemon.sink, daemon.dataDir, created.id, {
         conversation: validated.modelMessages?.[node.session.id] ?? [],
+        attached: [...node.messages, ...node.queued].flatMap((m) => m.attachments ?? []).flatMap(({ storedAs }) => storedAs ?? []),
         files: validated.modelFiles ?? {},
         messageIds,
       });

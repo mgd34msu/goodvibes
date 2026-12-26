@@ -56,6 +56,7 @@ import {
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { readLargeFile, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
@@ -77,6 +78,7 @@ export {
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
+export { beginningOf, readTextPart, type TextPart } from './large-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -120,13 +122,10 @@ export {
   buildMcpToolInfos,
   DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES,
   DEFAULT_MAX_MCP_RESOURCE_BYTES,
-  DEFAULT_MAX_SSE_EVENT_BYTES,
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
-  MAX_JSON_RESPONSE_BYTES,
   MAX_MCP_RESOURCE_BYTES,
   MAX_POST_SSE_RESUME_ATTEMPTS,
-  MAX_STDIO_LINE_BYTES,
   McpHttpClient,
   McpHttpRedirectError,
   McpHttpSseClient,
@@ -188,7 +187,15 @@ export interface ReadImage {
   readonly fileId?: string | undefined;
   /** Of a PDF only these pages, from 1 on. */
   readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
+  /** How many pages the whole PDF has, when `dataBase64` holds only `pages` of it. */
+  readonly partOf?: number | undefined;
 }
+
+/**
+ * A file of the conversation: its bytes, with its text when that is not what they are; or, when it can be large, where it
+ * is, and where a command finds it.
+ */
+export type AttachedFile = { readonly bytes: Buffer; readonly text?: string | undefined } | LargeFilePlace;
 
 /** What the path of a file begins with that is attached to the conversation: "attachment:<id>/<name>". */
 export const ATTACHMENT_PATH = 'attachment:';
@@ -215,6 +222,8 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
+  /** Gets the answer of an MCP tool as its server gave it, for the page of that tool. */
+  readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
@@ -223,6 +232,7 @@ export interface ToolExecutionContext {
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   /** When true (e.g. plan mode or non-owner turn), all workspace roots including `cwd` are treated as read-only. */
   readonly isReadOnlySession?: boolean | undefined;
+  readonly workingCopiesDir?: string | undefined;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -307,6 +317,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposureReason?: string | undefined;
   /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
   readonly uiResourceUri?: string | undefined;
+  /** `true` for one that only the pages of its server call: no session gets it. */
+  readonly isForPagesOnly?: boolean | undefined;
   /** The folder of the only project whose sessions get this tool; without it every session does. */
   readonly project?: string | undefined;
   /** A tool of a module that puts a file into the project, under the name its input has in `path`. */
@@ -607,8 +619,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  /** A file of the conversation, by its ID and name, with its text when that is not what its bytes are. */
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
@@ -920,7 +931,20 @@ export function createBuiltinCoreTools(options?: {
     };
   };
 
-  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined; pages?: string | undefined }> = {
+  type ReadInput = { path: string; startLine?: number | undefined; endLine?: number | undefined; pages?: string | undefined };
+
+  /** What `read` gives of a file that is too large to be opened as a whole. */
+  const readLarge = async (input: ReadInput, place: LargeFilePlace, signal: AbortSignal | undefined): Promise<ToolRunOutput> => {
+    const { path, startLine, endLine } = input;
+    const pages = input.pages === undefined ? undefined : pageRange(input.pages);
+    if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
+    if (endLine !== undefined && endLine < (startLine ?? 1)) {
+      return { ok: false, output: '', error: `Invalid line range for "${path}": endLine (${endLine}) must be >= startLine (${startLine ?? 1}).` };
+    }
+    return readLargeFile({ path, startLine, endLine, pages }, place, MAX_READ_OUTPUT_CHARS, signal);
+  };
+
+  const readTool: CoreToolDefinition<ReadInput> = {
     name: 'read',
     riskClass: 'read',
     description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace.',
@@ -940,9 +964,8 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
         const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
-        return file
-          ? readBytes(input, file.bytes, file.text)
-          : { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        if (!file) return { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        return 'file' in file ? readLarge(input, file, ctx.signal) : readBytes(input, file.bytes, file.text);
       }
       const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
@@ -968,18 +991,8 @@ export function createBuiltinCoreTools(options?: {
       const full = inspected.fullPath;
       const isNamedMedia = MEDIA_ENDINGS.test(full);
       const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
-      if (!textRead.ok) {
-        return {
-          ok: false,
-          output: '',
-          error: textRead.reason !== 'too-large'
-            ? textRead.error
-            : isNamedMedia
-              ? `Media file exceeds ${MAX_ATTACHMENT_BYTES} byte limit`
-              : `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`,
-        };
-      }
-      return readBytes(input, textRead.bytes);
+      if (textRead.ok) return readBytes(input, textRead.bytes);
+      return textRead.reason === 'too-large' ? readLarge(input, { file: full }, ctx.signal) : { ok: false, output: '', error: textRead.error };
     },
   };
 
@@ -2821,10 +2834,12 @@ export class ToolRegistry {
     });
   }
 
-  /** With a session, only a tool of its project. */
+  /** With a session, only a tool of its project that is not kept for pages. */
   get(name: string, sessionId?: string): CoreToolDefinition | undefined {
     const tool = this.tools.get(name);
-    if (sessionId === undefined || tool?.project === undefined) return tool;
+    if (sessionId === undefined) return tool;
+    if (tool?.isForPagesOnly) return undefined;
+    if (tool?.project === undefined) return tool;
     return tool.project === this.projectOf?.(sessionId) ? tool : undefined;
   }
 
@@ -2832,7 +2847,7 @@ export class ToolRegistry {
   list(sessionId?: string): CoreToolDefinition[] {
     const known = [...this.tools.values()];
     if (sessionId === undefined) return known;
-    const all = known.filter((tool) => tool.whyWithheld?.(sessionId) === undefined);
+    const all = known.filter((tool) => !tool.isForPagesOnly && tool.whyWithheld?.(sessionId) === undefined);
     if (all.every((tool) => tool.project === undefined)) return all;
     const project = this.projectOf?.(sessionId);
     return all.filter((tool) => tool.project === undefined || tool.project === project);

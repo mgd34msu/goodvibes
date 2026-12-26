@@ -13,6 +13,8 @@ export interface MessagingChannel {
   readonly listenerActive?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
+  /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
+  readonly missedProblem?: string | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
@@ -95,19 +97,39 @@ export interface HeldMessage {
   readonly createdAt: number;
 }
 
-/** Of either kind the service gives out so many at once, the newest first. The ones before come when these are done. */
-export const WAITING_MESSAGES = 100;
-
-export async function undeliveredMessages(call: ProgramRpcCall, channelId: string): Promise<readonly UndeliveredMessage[]> {
-  const { items } = await call('channels.dlq.list', { status: 'queued', channelId }) as { readonly items: readonly UndeliveredMessage[] };
-  return items.filter((item) => item.channelId === channelId);
+/** A part of the messages that wait, the newest first, and how many wait in all. */
+export interface WaitingMessages<Message> {
+  readonly items: readonly Message[];
+  readonly total: number;
 }
 
-export async function heldMessages(call: ProgramRpcCall, channelId: string): Promise<readonly HeldMessage[]> {
-  const { reviews } = await call('channels.delegated.list', { state: 'pending', channelId }) as {
-    readonly reviews: ReadonlyArray<Omit<HeldMessage, 'text'> & { readonly content: string }>;
+interface WaitingPart {
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** A service up to 4.4.0 gives the newest 100 of all channels and no total. */
+function waitingMessages<Message extends { readonly channelId: string }>(all: readonly Message[], total: number | undefined, channelId: string | undefined): WaitingMessages<Message> {
+  const items = channelId === undefined ? all : all.filter((message) => message.channelId === channelId);
+  return { items, total: total ?? items.length };
+}
+
+/** Of one channel, or of all of them. */
+export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<UndeliveredMessage>> {
+  const { items, total } = await call('channels.dlq.list', { status: 'queued', ...(channelId ? { channelId } : {}), ...part }) as {
+    readonly items: readonly UndeliveredMessage[];
+    readonly total?: number;
   };
-  return reviews.filter((review) => review.channelId === channelId).map(({ id, sender, content, createdAt }) => ({ id, channelId, sender, text: content, createdAt }));
+  return waitingMessages(items, total, channelId);
+}
+
+/** Of one channel, or of all of them. */
+export async function heldMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<HeldMessage>> {
+  const { reviews, total } = await call('channels.delegated.list', { state: 'pending', ...(channelId ? { channelId } : {}), ...part }) as {
+    readonly reviews: ReadonlyArray<Omit<HeldMessage, 'text'> & { readonly content: string }>;
+    readonly total?: number;
+  };
+  return waitingMessages(reviews.map(({ id, channelId: from, sender, content, createdAt }) => ({ id, channelId: from, sender, text: content, createdAt })), total, channelId);
 }
 
 /** `false` when the channel has another address by now and `toNewAddress` was not said. Throws the reason when the channel did not take it. */

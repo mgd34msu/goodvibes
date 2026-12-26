@@ -5,13 +5,13 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
   ALLOWED_PLUGIN_EXTENSIONS,
@@ -819,7 +819,7 @@ export async function buildPluginPackage(input: PluginBuildInput): Promise<Plugi
     });
     return { ...built, otherFiles };
   } finally {
-    rmSync(stagedDir, { recursive: true, force: true });
+    removeTreeSync(stagedDir);
   }
 }
 

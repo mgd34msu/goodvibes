@@ -366,7 +366,7 @@ describe('Encrypted Home Backup & Import', () => {
     }
   });
 
-  test('the home folders of plugins go along as they are, without caches, and one that is too large is named', async () => {
+  test('plugins, their home folders and skills go along whole, whatever their files are called, and what is left out is named', async () => {
     const root = makePrivateTempDir('gv-bk-plugins-');
     const from = join(root, 'from');
     const to = join(root, 'to');
@@ -386,20 +386,54 @@ describe('Encrypted Home Backup & Import', () => {
     symlinkSync(join(from, home, '.local/bin/tool'), join(from, home, 'run'));
     symlinkSync('/nowhere/else', join(from, home, 'away'));
     for (let i = 0; i <= 5_000; i += 1) put(from, `plugin-homes/hook-pack-large/${i}`, '');
+    put(from, 'ecosystem/plugins/machines/schemas/daemon.json', '{}');
+    put(from, 'skills/release/templates/owner.md', 'owner');
+    symlinkSync('templates/owner.md', join(from, 'skills/release/latest.md'));
+    symlinkSync('/nowhere/else', join(from, 'skills/release/away.md'));
+    // What agents have not committed yet, a file from a mail that the user has changed, and a sign-in of the agent's browser
+    put(from, 'worktrees/subagent-1/src/new.ts', 'not committed');
+    put(from, 'worktrees/subagent-1/node_modules/left/index.js', 'again');
+    symlinkSync('/nowhere/else', join(from, 'worktrees/subagent-1/shared'));
+    const cutOff = 'opened-files/file_1/0b0f0a0c-1111-4222-8333-444455556666.part';
+    put(from, 'opened-files/file_1/Offer.docx', 'changed');
+    put(from, cutOff, 'cha');
+    const profile = 'browser/profiles/default';
+    put(from, `${profile}/Default/Cookies`, 'signed in');
+    put(from, `${profile}/Default/Code Cache/js/1`, 'again');
+    symlinkSync('computer-1234', join(from, profile, 'SingletonLock'));
+    put(from, 'notes.txt', 'mine');
     put(to, `${home}/Notes/old.txt`, 'old');
     symlinkSync('/nowhere', join(to, home, 'run'));
+    put(to, 'skills/release/templates/former.md', 'old');
 
     const exported = await exportEncryptedHomeBackup({ dataDir: from, outFile, passphrase, secretsStoreOptions: { keyStorage: 'file' }, kdfN: TEST_KDF_N });
-    const missing = [{ kind: 'hook-pack', id: 'large', reason: 'it is too large' }];
-    expect(exported.missingPluginHomes).toMatchObject(missing);
+    expect(exported.leftOut).toEqual([
+      { path: `${profile}/Default/Code Cache`, reason: 'it is a cache' },
+      { path: 'notes.txt', reason: 'GoodVibes does not know it' },
+      { path: cutOff, reason: 'it was cut off before it was whole' },
+      { path: `${home}/.cache`, reason: 'it is a cache' },
+      { path: `${home}/build`, reason: 'it is a cache' },
+      { path: 'skills/release/away.md', reason: 'it is a link to "/nowhere/else", which is somewhere else' },
+      { path: 'worktrees/subagent-1/node_modules', reason: 'package managers fill it again' },
+    ]);
     const imported = await importEncryptedHomeBackup({ inFile: outFile, targetDir: to, passphrase, mode: 'migrate', force: true, keyStorage: 'file' });
-    expect(imported.missingPluginHomes).toMatchObject(missing);
+    expect(imported.leftOut).toEqual(exported.leftOut);
+    expect(readdirSync(join(to, 'plugin-homes/hook-pack-large'))).toHaveLength(5_001);
+    expect(readFileSync(join(to, 'ecosystem/plugins/machines/schemas/daemon.json'), 'utf8')).toBe('{}');
+    expect(readdirSync(join(to, 'skills'), { recursive: true }).map(String).sort()).toEqual([
+      'release', 'release/latest.md', 'release/templates', 'release/templates/owner.md',
+    ]);
+    expect(readFileSync(join(to, 'skills/release/latest.md'), 'utf8')).toBe('owner');
     expect(readdirSync(join(to, home), { recursive: true }).map(String).sort()).toEqual([
       '.local', '.local/bin', '.local/bin/tool', 'Notes', 'Notes/Prüfung.txt', 'away', 'empty', 'run',
     ]);
     expect(readFileSync(join(to, home, 'Notes/Prüfung.txt'), 'utf8')).toBe('mine');
     expect(statSync(join(to, home, '.local/bin/tool')).mode & 0o777).toBe(0o700);
     expect([readlinkSync(join(to, home, 'run')), readlinkSync(join(to, home, 'away'))]).toEqual(['.local/bin/tool', '/nowhere/else']);
+    expect(readFileSync(join(to, 'worktrees/subagent-1/src/new.ts'), 'utf8')).toBe('not committed');
+    expect(readlinkSync(join(to, 'worktrees/subagent-1/shared'))).toBe('/nowhere/else');
+    expect(readFileSync(join(to, 'opened-files/file_1/Offer.docx'), 'utf8')).toBe('changed');
+    expect(readdirSync(join(to, profile), { recursive: true }).map(String).sort()).toEqual(['Default', 'Default/Cookies']);
   });
 
   test('mode="clone" rotates mod_cluster_identity.node_id, clears all 11 host-bound tables, and binds secrets to target OS keychain', async () => {
@@ -642,19 +676,13 @@ describe('Encrypted Home Backup & Import', () => {
     kept.dispose();
   });
 
-  test('offline export fails closed when owner.writer.sqlite is locked, while online export succeeds with dbSnapshots + allowWithoutLock', async () => {
+  test('offline export fails closed when owner.writer.sqlite is locked, while the service that holds the lock can export', async () => {
     const srcHome = makePrivateTempDir('gv-bk-lock-src-');
     const outDir = makePrivateTempDir('gv-bk-lock-out-');
     const dstDir = makePrivateTempDir('gv-bk-lock-dst-');
     const passphrase = 'lock-check-passphrase';
 
     seedSampleHome(srcHome);
-
-    // Pre-capture snapshot before holding lock (simulating online daemon VACUUM INTO)
-    const snapPath = join(outDir, 'precaptured.db');
-    const srcDb = new Database(join(srcHome, 'goodvibes.db'));
-    srcDb.exec(`VACUUM INTO '${snapPath.replace(/'/g, "''")}';`);
-    srcDb.close();
 
     // Hold writer lock
     const lockDb = new Database(join(srcHome, 'owner.writer.sqlite'));
@@ -675,7 +703,6 @@ describe('Encrypted Home Backup & Import', () => {
         dataDir: srcHome,
         outFile: onlineOut,
         passphrase,
-        dbSnapshots: { goodvibesDb: snapPath },
         allowWithoutLock: true,
         secretsStoreOptions: { keyStorage: 'file' },
         kdfN: TEST_KDF_N,

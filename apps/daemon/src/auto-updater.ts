@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, statfsSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
+  freeSpaceIn,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  removeTreeSync,
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -164,16 +166,6 @@ const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
-
-function freeSpaceIn(folder: string): number | undefined {
-  try {
-    const { bavail, blocks, bsize } = statfsSync(folder);
-    // Some network disks do not tell.
-    return blocks > 0 ? bavail * bsize : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function extractSha256ForAsset(checksumsText: string, assetName: string): string | null {
   for (const line of checksumsText.split(/\r?\n/)) {
@@ -786,7 +778,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) rmSync(workDir, { recursive: true, force: true });
+        if (outcome) removeTreeSync(workDir);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -824,7 +816,7 @@ export class DaemonAutoUpdater {
       this.paused = true;
     } catch (err) {
       // What could not be taken back is for the next start.
-      if (!isUnfinished(binDir, work)) rmSync(workDir, { recursive: true, force: true });
+      if (!isUnfinished(binDir, work)) removeTreeSync(workDir);
       if (this.stopped) {
         return { status: 'disabled' };
       }

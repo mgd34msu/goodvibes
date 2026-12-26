@@ -5,6 +5,7 @@
 import type { Database } from 'bun:sqlite';
 import type { EmailAccountProvider } from './accounts.ts';
 import { bareSubject, LOCAL_THREAD, localThread } from './answered-mail.ts';
+import { dropWalks, takeOverWalks } from './mail-walks.ts';
 
 export interface Mailbox {
   readonly provider: EmailAccountProvider;
@@ -33,6 +34,10 @@ function unconnected(db: Database): readonly FormerAccount[] {
   return db.query<FormerAccount, []>(
     `SELECT id, provider, email_address AS emailAddress, imap_host AS imapHost FROM mod_email_former_accounts WHERE account_id IS NULL`,
   ).all();
+}
+
+function isSame({ provider, emailAddress, imapHost }: FormerAccount, account: Mailbox): boolean {
+  return provider !== null && emailAddress !== null && isSameMailbox(account, { provider, emailAddress, imapHost });
 }
 
 export interface OtherNames {
@@ -100,16 +105,19 @@ export function takeOverMails(db: Database, former: string, now: string): void {
     }
     db.query('UPDATE mod_emails SET account_id = ? WHERE account_id = ?').run(now, former);
     db.query('UPDATE mod_email_former_accounts SET account_id = ? WHERE id = ? OR account_id = ?').run(now, former, former);
+    takeOverWalks(db, former, now);
   })();
 }
 
 /** An account was connected: it gets the mails of the former ones that were the same mailbox. */
 export function connectFormer(db: Database, account: Mailbox & { readonly id: string }): void {
-  // Connected again under the id it had
-  db.query('DELETE FROM mod_email_former_accounts WHERE id = ? AND account_id IS NULL').run(account.id);
-  for (const { id, provider, emailAddress, imapHost } of unconnected(db)) {
-    if (provider !== null && emailAddress !== null && isSameMailbox(account, { provider, emailAddress, imapHost })) takeOverMails(db, id, account.id);
+  // The id was in use before, for this mailbox or another one
+  const before = unconnected(db).find(({ id }) => id === account.id);
+  if (before) {
+    db.query('DELETE FROM mod_email_former_accounts WHERE id = ?').run(account.id);
+    if (!isSame(before, account)) dropWalks(db, account.id);
   }
+  for (const former of unconnected(db)) if (isSame(former, account)) takeOverMails(db, former.id, account.id);
 }
 
 /** An account is removed. When its mailbox is connected a second time, as `other`, its mails go there. */

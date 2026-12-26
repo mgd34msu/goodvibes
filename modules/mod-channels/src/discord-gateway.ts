@@ -84,6 +84,35 @@ export interface DiscordInboundMessage {
   readonly isSystem?: boolean | undefined;
 }
 
+/** A message as Discord describes it; undefined when it has no text or no one wrote it. */
+export function discordMessageOf(raw: unknown): DiscordInboundMessage | undefined {
+  const d = (raw && typeof raw === 'object' && !Array.isArray(raw))
+    ? (raw as {
+        id?: unknown;
+        channel_id?: unknown;
+        content?: unknown;
+        author?: { id?: unknown; username?: unknown; bot?: unknown; system?: unknown } | null;
+      })
+    : {};
+  const author = (d.author && typeof d.author === 'object' && !Array.isArray(d.author)) ? d.author : undefined;
+  const authorId = typeof author?.id === 'string' ? author.id.trim() : '';
+  if (
+    typeof d.id !== 'string' || !d.id
+    || typeof d.channel_id !== 'string' || !d.channel_id
+    || typeof d.content !== 'string' || !d.content.trim()
+    || !authorId
+  ) return undefined;
+  return {
+    id: d.id,
+    channelId: d.channel_id,
+    authorId,
+    authorName: typeof author?.username === 'string' && author.username.trim() ? author.username : authorId,
+    content: d.content,
+    isBot: Boolean(author?.bot),
+    isSystem: Boolean(author?.system),
+  };
+}
+
 /**
  * Discord Gateway v10 WebSocket client lifted from v3 `platform/channels/discord-gateway.ts`:
  * - Fetches `/gateway/bot` URL
@@ -110,6 +139,8 @@ export class DiscordGatewayClient {
   private awaitingAck = false;
   private fatalCloseCode: number | null = null;
   private reconnectAttempts = 0;
+  /** The number of the bot this is connected as. */
+  userId: string | undefined;
 
   constructor(
     private readonly options: {
@@ -393,8 +424,9 @@ export class DiscordGatewayClient {
     if (pkt.op === 0) {
       if (pkt.t === 'READY') {
         const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
-          ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown })
+          ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown; user?: { id?: unknown } | null })
           : {};
+        if (typeof d.user?.id === 'string') this.userId = d.user.id;
         if (typeof d.session_id === 'string' && d.session_id) this.sessionId = d.session_id;
         if (typeof d.resume_gateway_url === 'string' && d.resume_gateway_url) {
           try { this.resumeGatewayUrl = this.formatGatewayWsUrl(d.resume_gateway_url); } catch { this.resumeGatewayUrl = null; }
@@ -409,32 +441,8 @@ export class DiscordGatewayClient {
         this.reconnectAttempts = 0;
         this.options.onStateChange?.('resumed');
       } else if (pkt.t === 'MESSAGE_CREATE') {
-        const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
-          ? (pkt.d as {
-              id?: unknown;
-              channel_id?: unknown;
-              content?: unknown;
-              author?: { id?: unknown; username?: unknown; bot?: unknown; system?: unknown } | null;
-            })
-          : {};
-        const author = (d.author && typeof d.author === 'object' && !Array.isArray(d.author)) ? d.author : undefined;
-        const authorId = typeof author?.id === 'string' ? author.id.trim() : '';
-        if (
-          typeof d.id === 'string' && d.id
-          && typeof d.channel_id === 'string' && d.channel_id
-          && typeof d.content === 'string' && d.content.trim().length > 0
-          && authorId.length > 0
-        ) {
-          this.options.onMessage({
-            id: d.id,
-            channelId: d.channel_id,
-            authorId,
-            authorName: typeof author?.username === 'string' && author.username.trim() ? author.username : authorId,
-            content: d.content,
-            isBot: Boolean(author?.bot),
-            isSystem: Boolean(author?.system),
-          });
-        }
+        const message = discordMessageOf(pkt.d);
+        if (message) this.options.onMessage(message);
       }
     }
   }

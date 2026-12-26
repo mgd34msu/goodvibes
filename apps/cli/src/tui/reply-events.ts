@@ -153,10 +153,13 @@ export function toolBead(
     : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
   const isLeftRunning = tool.status === 'done' && startsInBackground(tool.label);
   const changed = changeParts(info.added ?? 0, info.removed ?? 0);
-  const result = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
+  const said = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
     : isLeftRunning ? [{ text: 'in the background', tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
         : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output);
+  const result = tool.page && ended
+    ? [...said ?? [], { text: `${said?.length ? ' · ' : ''}has a page in the web app`, tone: 'plain' } as const]
+    : said;
   return {
     kind: 'bead',
     id: `tool:${tool.callId}`,

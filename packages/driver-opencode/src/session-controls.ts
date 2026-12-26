@@ -188,7 +188,7 @@ export function buildOpenCodePermissionRules(
     level,
     editAllowed: !isNonOwner && level === 'medium' && !folders.primaryReadOnly,
     // A path with a wildcard in it would open other folders as well; OpenCode has no way to escape one.
-    extraFolders: folders.rwRoots
+    extraFolders: [...folders.rwRoots, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])]
       .filter((folder) => !/[*?]/.test(folder))
       .map((folder) => `${folder.replace(/[\\/]+$/, '')}/*`),
   };
@@ -467,9 +467,11 @@ export function openCodeFiles(attachments: readonly AttachmentRecord[] | undefin
     filename: image.name,
     url: image.path ? pathToFileURL(image.path).href : `data:${image.mimeType};base64,${image.dataBase64}`,
   }));
-  const documents = (attachments ?? []).flatMap(({ name, mimeType, path }) => {
+  const documents = (attachments ?? []).flatMap(({ name, mimeType, path, storedAs, dataBase64 }) => {
     const mime = mimeType.split(';', 1)[0]!.trim().toLowerCase();
-    return path && (mime === 'text/plain' || mime === 'application/pdf')
+    // OpenCode puts the whole file into its request, so one that is too large for that only has its path in the message.
+    const isTooLarge = storedAs !== undefined && dataBase64 === undefined;
+    return path && !isTooLarge && (mime === 'text/plain' || mime === 'application/pdf')
       ? [{ mime, filename: name, url: pathToFileURL(path).href }]
       : [];
   });

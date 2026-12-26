@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
@@ -47,7 +47,7 @@ import {
   type DriverUsageWindow,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { removeTree, stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
@@ -568,7 +568,7 @@ export class AcpAgentDriver implements AgentDriver {
       }
       throw err;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await removeTree(cwd);
     }
   }
 
@@ -692,7 +692,7 @@ export class AcpAgentDriver implements AgentDriver {
             ...movedRoBinds,
             ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : []),
           ],
-          extraRwBinds: optionRwBinds,
+          extraRwBinds: [...optionRwBinds, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])],
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         }));
@@ -1201,7 +1201,11 @@ export class AcpAgentDriver implements AgentDriver {
         return;
       }
       if (method === 'fs/read_text_file' && traits?.readsFilesThroughUs) {
-        const roots = [sessionOpts.cwd, ...extraWorkspaceRoots, ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : [])];
+        const roots = [
+          sessionOpts.cwd,
+          ...extraWorkspaceRoots,
+          ...[sessionOpts.attachmentsDir, sessionOpts.workingCopiesDir].filter((dir) => dir !== undefined),
+        ];
         const answer = await readClientFile(params, sessionOpts.cwd, roots).then(
           (result) => ({ result }),
           (err: unknown) => ({
@@ -1362,6 +1366,11 @@ export class AcpAgentDriver implements AgentDriver {
         const { label: title } = call;
         const toolName = call.kind ?? 'tool';
         const finalStatus = acpFinalStatus(call.status);
+        activeCallbacks.onMcpCall?.(callId, {
+          toolName: call.title ?? toolName,
+          arguments: call.rawInput,
+          ...(finalStatus && call.rawOutput !== undefined ? { result: call.rawOutput } : {}),
+        });
         if (!finalStatus || (finalStatus === 'done' && openTurn?.holdsRow(callId))) {
           openRows.add(callId);
           activeCallbacks.onToolCall({

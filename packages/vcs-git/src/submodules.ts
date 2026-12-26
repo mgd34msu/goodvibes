@@ -1,5 +1,6 @@
-import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, type Dirent } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {
@@ -92,7 +93,7 @@ async function findChangesNotShown(top: string, entries: readonly string[], c: V
     const changed = await listAllGit(top, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--name-only', '-z'], copy);
     return changed.filter((name) => isMarked.has(name));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

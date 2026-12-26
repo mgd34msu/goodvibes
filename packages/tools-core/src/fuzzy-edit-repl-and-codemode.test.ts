@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { z } from 'zod';
-import { SseFrameParser } from './mcp-clients.ts';
+import { SseFrameParser } from './mcp/messages.ts';
 import {
   assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
@@ -34,7 +34,6 @@ import {
   installVerifiedBundle,
   listInstalledBundles,
   loadLimitedPluginInSandbox,
-  MAX_JSON_RESPONSE_BYTES,
   MAX_REPL_SCRIPT_BYTES,
   McpHttpClient,
   McpHttpRedirectError,
@@ -1266,7 +1265,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       pluginId: 'ui-loop',
       pluginDir: detachedLoopDir,
       trustTier: 'untrusted',
-      timeoutMs: 120,
+      timeoutMs: 2_000,
       host: { ui: { confirm: async () => true } },
     });
     await Promise.resolve();
@@ -1297,7 +1296,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       pluginDir: getterDir,
       trustTier: 'limited',
       declaredCapabilities: ['register.tool'],
-      timeoutMs: 120,
+      timeoutMs: 2_000,
     });
     try {
       const hangTool = plug.tools.find((t) => t.name === 'hangGetter')!;
@@ -2267,7 +2266,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     const makeOversizedJsonStream = (): ReadableStream<Uint8Array> => {
       const oneMb = new Uint8Array(1024 * 1024);
       oneMb.fill(0x20);
-      let remaining = Math.ceil(MAX_JSON_RESPONSE_BYTES / oneMb.length) + 1;
+      let remaining = 17;
       return new ReadableStream<Uint8Array>({
         pull(controller) {
           if (remaining <= 0) {
@@ -2280,20 +2279,20 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       });
     };
     const truncHttpClient = new McpHttpClient(
-      { id: 'trunc-http', url: 'https://mcp-trunc.example.com/mcp', cwd: tmpdir() },
+      { id: 'trunc-http', url: 'https://mcp-trunc.example.com/mcp', cwd: tmpdir(), roomFor: () => false },
       (async (_input: string | URL | Request, _init?: RequestInit): Promise<Response> =>
         new Response(makeOversizedJsonStream(), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })) as typeof fetch,
     );
-    await expect(truncHttpClient.request('tools/list', {})).rejects.toThrow(/exceeded .* byte cap/i);
+    await expect(truncHttpClient.request('tools/list', {})).rejects.toThrow(/too large for the free memory/);
 
     // McpHttpSseClient: start() aborts SSE stream & clears messageEndpoint on initialize failure, and truncated inline 200 JSON throws
     let sseAbortedOnInitFail = false;
     const encR3 = new TextEncoder();
     const sseFailStartClient = new McpHttpSseClient(
-      { id: 'sse-fail-start', url: 'https://mcp-ssefail.example.com/sse', cwd: tmpdir() },
+      { id: 'sse-fail-start', url: 'https://mcp-ssefail.example.com/sse', cwd: tmpdir(), roomFor: () => false },
       (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if ((init?.method ?? 'GET') === 'GET') {
@@ -2316,7 +2315,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
         return new Response('not found', { status: 404 });
       }) as typeof fetch,
     );
-    await expect(sseFailStartClient.start()).rejects.toThrow(/exceeded .* byte cap/i);
+    await expect(sseFailStartClient.start()).rejects.toThrow(/too large for the free memory/);
     expect(sseAbortedOnInitFail).toBe(true);
     expect(sseFailStartClient.getMessageEndpoint()).toBeUndefined();
 

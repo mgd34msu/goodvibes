@@ -24,6 +24,10 @@ export interface McpToolInfo extends McpToolDescriptor {
   readonly serverId: string;
   readonly qualifiedName: string;
   readonly title?: string | undefined;
+  /** `false` for one that the pages of its server may not call. */
+  readonly isForPages?: boolean | undefined;
+  /** It says how its answer is built, so a program that only passes on text gives JSON. */
+  readonly isStructured?: boolean | undefined;
 }
 
 export interface McpResourceContentItem {
@@ -31,6 +35,7 @@ export interface McpResourceContentItem {
   readonly mimeType?: string | undefined;
   readonly text?: string | undefined;
   readonly blob?: string | undefined;
+  readonly _meta?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface McpReadResourceResult {
@@ -50,6 +55,7 @@ export interface RawMcpToolMetaCandidate {
   readonly description?: string | undefined;
   readonly inputSchema?: Record<string, unknown> | undefined;
   readonly title?: string | undefined;
+  readonly outputSchema?: unknown;
   readonly _meta?: unknown;
 }
 
@@ -167,6 +173,17 @@ export function validateMcpResourceUri(
   return uri;
 }
 
+/** What a client says at the start to be given the tools with a page. */
+export const MCP_APPS_EXTENSION = { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } as const;
+
+/** Who may call a tool, as its server says in `_meta.ui.visibility`; both, where it says nothing. */
+export function mcpToolCallers(meta: unknown): { readonly model: boolean; readonly page: boolean } {
+  const ui = meta && typeof meta === 'object' ? (meta as Record<string, unknown>)['ui'] : undefined;
+  const visibility = ui && typeof ui === 'object' ? (ui as Record<string, unknown>)['visibility'] : undefined;
+  if (!Array.isArray(visibility)) return { model: true, page: true };
+  return { model: visibility.includes('model'), page: visibility.includes('app') };
+}
+
 /**
  * Extract and strictly validate MCP Apps `_meta.ui.resourceUri` (or legacy `_meta["ui/resourceUri"]`)
  * from a discovered MCP tool's `_meta` object. Only valid `ui://...` URIs are accepted.
@@ -247,6 +264,9 @@ export function parseMcpReadResourceResult(
     if (typeof blobRaw === 'string') {
       totalBytes += Buffer.byteLength(blobRaw, 'utf8');
     }
+    const meta = rec['_meta'];
+    const isMeta = meta !== null && typeof meta === 'object' && !Array.isArray(meta);
+    if (isMeta) totalBytes += Buffer.byteLength(JSON.stringify(meta), 'utf8');
     if (totalBytes > maxBytes) {
       throw new Error(`MCP resource "${requestedUri}" exceeded maximum allowed size of ${maxBytes} bytes.`);
     }
@@ -255,6 +275,7 @@ export function parseMcpReadResourceResult(
       ...(mimeType !== undefined ? { mimeType } : {}),
       ...(typeof textRaw === 'string' ? { text: textRaw } : {}),
       ...(typeof blobRaw === 'string' ? { blob: blobRaw } : {}),
+      ...(isMeta ? { _meta: meta as Record<string, unknown> } : {}),
     });
   }
 
@@ -272,6 +293,7 @@ export function buildMcpToolInfos(
         : { declarable: true as const };
     const exposure: McpToolExposure = declarability.declarable ? 'direct' : 'codemode';
     const uiResourceUri = extractMcpToolUiResourceUri(t._meta);
+    const isForPages = mcpToolCallers(t._meta).page;
     return {
       serverId,
       qualifiedName: formatMcpToolName(serverId, t.name),
@@ -282,6 +304,8 @@ export function buildMcpToolInfos(
       exposure,
       ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
+      ...(isForPages ? {} : { isForPages }),
+      ...(t.outputSchema !== undefined ? { isStructured: true } : {}),
     };
   });
 }

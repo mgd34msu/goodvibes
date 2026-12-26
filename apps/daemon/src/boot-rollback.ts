@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
 import { DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
@@ -760,7 +760,7 @@ export class BootRollbackCoordinator {
       failed: { version: this.currentVersion, reason, stayed: previousVersion },
     };
     const places = placesToExchange(restorable);
-    for (const path of places) rmSync(asideOf(path), { recursive: true, force: true });
+    for (const path of places) removeTreeSync(asideOf(path));
     const undoNext: BegunUndo = {
       message,
       reason,

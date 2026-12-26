@@ -176,4 +176,4 @@ Remove installed shims and binaries without touching your v3 or v4 user data:
 ./scripts/uninstall.sh
 ```
 
-To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_HOME`) after exporting any sessions or backups you want to keep.
+To also remove v4 state, delete `~/.goodvibes/v4/` (or your custom `$GOODVIBES_HOME`) after exporting any sessions or backups you want to keep, and `~/.cache/goodvibes/files`, where the copies of attached files are that commands and programs work on.

@@ -1,4 +1,5 @@
 import type { MessagingChannel } from '@goodvibes/client-runtime';
+import type { ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
@@ -401,6 +402,9 @@ export interface ResourceInspectorItem {
   readonly channel?: MessagingChannel | undefined;
   /** Not an entry, but the way to search for the typed text. */
   readonly isSearch?: boolean | undefined;
+  /** Not an entry, but the way to make one. */
+  readonly isNew?: boolean | undefined;
+  readonly schedule?: ScheduleList['schedules'][number] | undefined;
   readonly detailLines: readonly string[];
 }
 
@@ -506,7 +510,7 @@ function buildOpenItem(item: ResourceInspectorItem, view: ResourceInspectorView,
 export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.shown ?? filterInspectorItems(input.items, input.query);
-  const entries = filtered.filter((item) => !item.isSearch).length;
+  const entries = filtered.filter((item) => !item.isSearch && !item.isNew).length;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   if (focused && input.readFrom !== undefined) return buildOpenItem(focused, input, input.readFrom);
@@ -524,7 +528,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
-    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : [
+    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : focused?.isNew ? [['⏎', 'choose'] as KitHint] : [
       ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
       ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
       ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),
@@ -547,9 +551,9 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.54) : frame.r;
-  if (rows.length === 0) {
+  if (filtered.every((item) => item.isNew)) {
     const nothing = input.query && input.items.length > 0 ? `No items matching "${input.query}".` : input.emptyMessage;
-    rows.push(...wrapLines(nothing, Math.max(1, listX1 - frame.l - 3)).map((label) => ({ label, muted: true })));
+    rows.unshift(...wrapLines(nothing, Math.max(1, listX1 - frame.l - 3)).map((label) => ({ label, muted: true })));
   }
   if (twoCol) {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
@@ -567,7 +571,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
         : []),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
-    if (focused && !focused.isSearch) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
+    if (focused && !focused.isSearch && !focused.isNew) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);

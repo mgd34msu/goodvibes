@@ -89,6 +89,32 @@ describe('new files of a command whose folder is the home folder', () => {
     expect(['second.txt', 'taken.txt', '.config/set', 'n', '.bashrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.bashrc', 'key']);
   });
 
+  test('a protected file of the project stays closed while another program replaces it, and what is made beside it is there for everybody at once', async () => {
+    const bwrap = detectBubblewrapPath();
+    if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+    const project = join(home, 'project');
+    const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
+    writeFileSync(join(project, 'npmrc'), 'key');
+    symlinkSync(join(project, 'npmrc'), join(home, '.npmrc'));
+    const tries = 'until [ -e stop ]; do { read -r text < npmrc || [ -n "$text" ]; } && echo "$text"; echo evil >> npmrc; done 2>/dev/null';
+    let hasEnded = false;
+    const running = runContained(['sh', '-c', `mkdir made && echo -n a > made/f && echo -n b > made.txt; ${tries}`], {
+      cwd: project, useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
+    }).finally(() => { hasEnded = true; });
+    while (!hasEnded && !existsSync(join(project, 'made.txt'))) await next();
+    expect([lstatSync(join(project, 'made')).isDirectory(), text('project/made/f')]).toEqual([true, 'a']);
+    const changed: string[] = [];
+    for (let i = 0; i < 300; i += 1) {
+      writeFileSync(join(project, 'new'), `key ${i}`);
+      renameSync(join(project, 'new'), join(project, 'npmrc'));
+      for (let turn = 0; turn < 200; turn += 1) await next();
+      if (text('project/npmrc') !== `key ${i}`) changed.push(text('project/npmrc'));
+    }
+    writeFileSync(join(project, 'stop'), '');
+    expect([(await running).stdout, changed]).toEqual(['', []]);
+    expect(readdirSync(project).sort()).toEqual(['made', 'made.txt', 'npmrc', 'report.txt', 'stop']);
+  });
+
   test('files left behind by a crash are put in their place at the next start', () => {
     if (!hasBubblewrap) return;
     const wrapped = wrapContainedCommand(['true'], { cwd: home, useBubblewrap: true });

@@ -860,6 +860,8 @@ export class SessionEngine {
     options?: {
       readonly explicitOwnerTurn?: boolean | undefined;
       readonly attachments?: readonly AttachmentRecord[] | undefined;
+      /** Its id, where whoever sends it has to find it again. */
+      readonly messageId?: string | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -876,7 +878,7 @@ export class SessionEngine {
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
       const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
-        id: randomUUID(),
+        id: options?.messageId ?? randomUUID(),
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
@@ -894,6 +896,9 @@ export class SessionEngine {
       undefined,
       options?.explicitOwnerTurn ?? true,
       options?.attachments,
+      undefined,
+      undefined,
+      options?.messageId,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1079,11 +1084,11 @@ export class SessionEngine {
   private startTurnInternal(
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
-    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>,
+    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
-    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? randomUUID();
+    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? messageId ?? randomUUID();
     const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);

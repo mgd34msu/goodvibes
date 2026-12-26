@@ -445,6 +445,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           sessionId: sessionOpts.sessionId,
           workspaceRoots: workspaceBinds,
           extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
+          extraRwBinds: sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : undefined,
           stdin: 'ignore',
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
@@ -991,6 +992,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               });
             } else {
               const rawTitle = firstNonEmptyString(stateRec?.['title']) ?? `OpenCode ${toolName}`;
+              safeInvokeCallback(() => { callbacks.onMcpCall?.(callId, { toolName, arguments: stateRec?.['input'] }); });
               safeInvokeCallback(() => {
                 callbacks.onToolCall({
                   callId,

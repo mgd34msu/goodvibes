@@ -1,5 +1,6 @@
 import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   createTempCheckpointIndexDir,
   execHardenedGit,
@@ -160,7 +161,7 @@ export async function onNames<T>(
     writeFileSync(list, joinNames(names));
     return await run([`--pathspec-from-file=${list}`, '--pathspec-file-nul'], { ...c, extraRwBinds: [dir] });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

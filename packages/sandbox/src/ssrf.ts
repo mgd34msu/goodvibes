@@ -1,6 +1,8 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
+import { pipeline, type Readable } from 'node:stream';
+import { createGunzip } from 'node:zlib';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo } from './connection-checks.ts';
@@ -575,6 +577,8 @@ export interface PinnedRequestInit {
   readonly signal?: AbortSignal | undefined;
   /** For a request that waits as long as it takes: it ends when the other side is gone without having said so. */
   readonly isOpenEnded?: boolean | undefined;
+  /** Asks for a compressed answer, which a slow line carries several times as fast, and unpacks it. */
+  readonly isPacked?: boolean | undefined;
 }
 
 /** No answer came, or not all of it. The sentence is for the person; whatever decides goes by `code`. */
@@ -627,8 +631,13 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
   const path = `${targetUrl.pathname}${targetUrl.search}`;
 
   const headers: Record<string, string> = { ...(init?.headers ?? {}) };
-  const hasHost = Object.keys(headers).some((k) => k.toLowerCase() === 'host');
-  if (!hasHost) headers['host'] = targetUrl.host;
+  const isGiven = (name: string): boolean => Object.keys(headers).some((k) => k.toLowerCase() === name);
+  if (!isGiven('host')) headers['host'] = targetUrl.host;
+  if (init?.isPacked) {
+    headers['accept-encoding'] = 'gzip';
+    // Google packs an answer only for a program that also has the word in its name.
+    if (!isGiven('user-agent')) headers['user-agent'] = `GoodVibes/${GOODVIBES_VERSION} (gzip)`;
+  }
 
   const lookup: NonNullable<http.RequestOptions['lookup']> = (
     _host,
@@ -720,6 +729,12 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
           settleResolve(new Response(null, { status, headers: respHeaders }));
           return;
         }
+        let content: Readable = res;
+        if (init?.isPacked && /^(?:x-)?gzip$/i.test(respHeaders.get('content-encoding') ?? '')) {
+          content = pipeline(res, createGunzip(), () => { /* the stream below hears of it */ });
+          respHeaders.delete('content-encoding');
+          respHeaders.delete('content-length');
+        }
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             streamController = controller;
@@ -729,14 +744,14 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               res.destroy();
               return;
             }
-            res.on('data', (chunk: Buffer | Uint8Array) => {
+            content.on('data', (chunk: Buffer | Uint8Array) => {
               if (streamClosed) return;
               controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
               if ((controller.desiredSize ?? 0) <= 0) {
-                res.pause();
+                content.pause();
               }
             });
-            res.on('end', () => {
+            content.on('end', () => {
               cleanupAbort();
               if (streamClosed) return;
               streamClosed = true;
@@ -746,7 +761,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
                 controller.close();
               }
             });
-            res.on('close', () => {
+            content.on('close', () => {
               cleanupAbort();
               if (streamClosed) return;
               streamClosed = true;
@@ -758,19 +773,24 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
                 controller.close();
               }
             });
-            res.on('error', (err) => {
+            content.on('error', (err) => {
               cleanupAbort();
               if (streamClosed) return;
               streamClosed = true;
-              controller.error(init?.signal?.aborted ? makeAbortError() : inWords(err, targetUrl));
+              if (init?.signal?.aborted) controller.error(makeAbortError());
+              else if (content === res) controller.error(inWords(err, targetUrl));
+              else controller.error('code' in err && String(err.code).startsWith('Z_')
+                ? new Error(`${targetUrl.hostname} sent a compressed answer that is damaged`, { cause: err })
+                : new NoAnswerError(targetUrl, 'ECONNRESET', err));
             });
           },
           pull() {
-            if (!streamClosed) res.resume();
+            if (!streamClosed) content.resume();
           },
           cancel() {
             streamClosed = true;
             cleanupAbort();
+            content.destroy();
             res.destroy();
           },
         });

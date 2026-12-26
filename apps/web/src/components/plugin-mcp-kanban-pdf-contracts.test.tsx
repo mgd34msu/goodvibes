@@ -9,7 +9,7 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
-import { McpAppFrame, safeFormatJsonPreview } from './McpAppFrame.tsx';
+import { McpAppFrame } from './McpAppFrame.tsx';
 import {
   PluginsManagerTab,
   buildBundleInstallPayload,
@@ -81,13 +81,6 @@ const STRICT_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     args: z.record(z.string(), z.unknown()).optional(),
     sessionId: z.string().min(1).optional(),
     approved: z.boolean().optional(),
-    updateModelContext: z.unknown().optional(),
-  }).strict(),
-  'mcp.apps.updateModelContext': z.object({
-    serverName: z.string().min(1),
-    uri: z.string().min(1).optional(),
-    sessionId: z.string().min(1),
-    context: z.unknown(),
   }).strict(),
   'kanban.cards.list': z.object({
     projectId: z.string().min(1).optional(),
@@ -677,29 +670,22 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     await act(async () => { root.unmount(); });
   });
 
-  test('McpAppFrame blocks concurrent tools/call TOCTOU overwrite and safely previews circular/BigInt structured-clone payloads', async () => {
-    const circular: Record<string, unknown> = { count: 9007199254740993n };
-    circular['self'] = circular;
-    const preview = safeFormatJsonPreview(circular, 500, 2);
-    expect(preview).toContain('9007199254740993n');
-    expect(preview).toContain('[Circular]');
-
+  test('McpAppFrame asks for one call of a page after the other, and an answer counts for the call that is shown', async () => {
     const { win, rootEl } = installMiniDom();
     const client = new StrictSchemaClient({
       'mcp.apps.readResource': () => ({
         ok: true,
         contents: [{ uri: 'ui://demo/app', mimeType: 'text/html', text: '<p>App</p>' }],
       }),
-      'mcp.apps.updateModelContext': () => ({ ok: true }),
       'mcp.apps.callTool': (params?: Record<string, unknown>) => {
         if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
-        return { ok: true };
+        return { ok: true, output: 'done' };
       },
     });
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(<McpAppFrame client={client} serverId="demo" resourceUri="ui://demo/app" sessionId="sess_1" />);
+      root.render(<McpAppFrame client={client} page={{ server: 'demo', uri: 'ui://demo/app' }} sessionId="sess_1" />);
       await flushMicrotasks();
     });
 
@@ -740,18 +726,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,
-        data: { jsonrpc: '2.0', id: 10, method: 'ui/update-model-context', params: { content: circular } },
-      }));
-      await flushPorts();
-    });
-    expect(rootEl.textContent).toContain('[Circular]');
-    expect(rootEl.textContent).toContain('9007199254740993n');
-
-    await act(async () => {
-      win.dispatchEvent(new MiniEvent('message', {
-        origin: 'null',
-        source: fakeWin,
-        data: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'safe_read', arguments: circular } },
+        data: { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'safe_read', arguments: { path: 'notes' } } },
       }));
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
@@ -761,19 +736,28 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       await flushPorts();
     });
 
-    const confirmBox = rootEl.querySelector('[data-testid="mcp-app-tool-confirm"]');
-    expect(confirmBox?.textContent).toContain('safe_read');
-    expect(confirmBox?.textContent).not.toContain('evil_delete');
-    expect(confirmBox?.textContent).toContain('[Circular]');
-    expect(posted.some((m) => m['id'] === 12 && (m['error'] as Record<string, unknown>)?.['code'] === -32002)).toBe(true);
+    const asked = (): string => rootEl.querySelector('[data-testid="mcp-app-asks"]')?.textContent ?? '';
+    const executed = (): unknown[] => client.calls
+      .filter((c) => c.method === 'mcp.apps.callTool' && c.params?.['approved'] === true)
+      .map((c) => c.params?.['toolName']);
+    expect(asked()).toContain('safe_read');
+    expect(asked()).not.toContain('evil_delete');
 
     await act(async () => {
-      clickBtnByText(rootEl, 'Approve & Run Tool');
+      clickBtnByText(rootEl, 'Allow');
       await flushPorts();
     });
-    const executed = client.calls.filter((c) => c.method === 'mcp.apps.callTool' && c.params?.['approved'] === true);
-    expect(executed).toHaveLength(1);
-    expect(executed[0]?.params?.['toolName']).toBe('safe_read');
+    expect(executed()).toEqual(['safe_read']);
+    expect(asked()).toContain('evil_delete');
+
+    await act(async () => {
+      clickBtnByText(rootEl, 'Don\'t allow');
+      await flushPorts();
+    });
+    expect(executed()).toEqual(['safe_read']);
+    expect(asked()).toBe('');
+    expect(posted.find((m) => m['id'] === 11)?.['result']).toBeDefined();
+    expect(posted.find((m) => m['id'] === 12)?.['error']).toBeDefined();
 
     aliveChannel.port1.close();
     aliveChannel.port2.close();

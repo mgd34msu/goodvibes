@@ -440,7 +440,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         entry: 'index.js',
         trustTier: 'limited',
         declaredCapabilities: ['register.tool'],
-        timeoutMs: 300,
+        timeoutMs: 2_000,
         host: {
           onQuarantined: (r) => { quarantinedReason = r; },
         },
@@ -496,7 +496,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
           api.registerTool('burn_after_io', { riskClass: 'read', type: 'object' }, async function() {
             await api.ui.confirm('go?');
             var x = 0;
-            for (var i = 0; i < 5000000; i += 1) { x += i; }
+            while (true) { x += 1; }
             return { ok: true, x: x };
           });
         };
@@ -508,7 +508,8 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         entry: 'index.js',
         trustTier: 'limited',
         declaredCapabilities: ['register.tool'],
-        timeoutMs: 80,
+        // Loading it has to fit in too, also on a busy computer.
+        timeoutMs: 2_000,
         host: {
           ui: { confirm: async () => true },
         },

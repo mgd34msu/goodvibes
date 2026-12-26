@@ -42,6 +42,19 @@ export function claudeToolLabel(name: string, input: unknown, cwd: string): stri
   }
 }
 
+/** The answer of an MCP tool in the form its server gave it, as far as Claude Code passes it on. */
+export function claudeMcpResult(content: unknown, isError: boolean): { readonly content: readonly unknown[]; readonly isError?: boolean } {
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? content : [];
+  return {
+    content: blocks.map((block: unknown) => {
+      const rec = asRecord(block);
+      const source = asRecord(rec?.['source']);
+      return source ? { type: rec?.['type'], data: source['data'], mimeType: source['media_type'] } : block;
+    }),
+    ...(isError ? { isError } : {}),
+  };
+}
+
 /** What a finished call gave back: the lines an edit changed, the part of a file it read, or its text. */
 export function claudeToolOutput(result: unknown, text: string | undefined, cwd: string): ToolOutput | undefined {
   const rec = asRecord(result);

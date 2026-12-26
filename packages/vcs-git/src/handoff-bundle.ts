@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, removeTreeSync } from '@goodvibes/sandbox';
 import { isReadable } from './checkpoint-notes.ts';
 import { hashSizeOf } from './exact-files.ts';
 import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
@@ -265,7 +265,7 @@ async function withTemporaryIndex<T>(
       exactFiles: true,
     }, dir);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

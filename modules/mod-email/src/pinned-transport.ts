@@ -5,8 +5,10 @@ import { readCharacters, unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  SILENCE_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
@@ -68,14 +70,6 @@ export function buildContainedUrl(baseOriginAndPrefix: string, rawSegment: strin
   return parsed.toString();
 }
 
-export function combineEmailSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const active: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
-  for (const s of signals) {
-    if (s) active.push(s);
-  }
-  return active.length === 1 ? active[0]! : AbortSignal.any(active);
-}
-
 export async function connectPinnedMailSocket(params: {
   readonly host: string;
   readonly port: number;
@@ -93,7 +87,7 @@ export async function connectPinnedMailSocket(params: {
   const bareHost = params.host.replace(/^\[|\]$/g, '');
   const isIpLiteral = net.isIP(bareHost) !== 0 || IP_LITERAL_HOST_RE.test(params.host);
   let lastErr: unknown;
-  for (const addr of params.addresses) {
+  for (const [index, addr] of params.addresses.entries()) {
     if (params.signal?.aborted) {
       throw new Error(`${params.label} connect aborted`);
     }
@@ -127,11 +121,12 @@ export async function connectPinnedMailSocket(params: {
           sock.destroy();
           reject(new Error(`${params.label} connect aborted`));
         };
+        // Another address gets its turn sooner than the last one is given up.
         const timer = setTimeout(() => {
           cleanup();
           sock.destroy();
           reject(new Error(`${params.label} connect timed out`));
-        }, 12_000);
+        }, index < params.addresses.length - 1 ? 12_000 : SILENCE_MS);
         unrefTimer(timer);
         if (params.signal) {
           if (params.signal.aborted) {
@@ -159,16 +154,35 @@ export async function connectPinnedMailSocket(params: {
   throw lastErr instanceof Error ? lastErr : new Error(`${params.label} connect failed for "${params.host}"`);
 }
 
-export async function pinnedEmailHttpsFetch(
+interface MailRequestInit {
+  readonly method?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly body?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+const SERVICES: Readonly<Record<string, string>> = { 'gmail.googleapis.com': 'Gmail', 'graph.microsoft.com': 'Outlook' };
+
+/** Asks a mail service. The answer may take as long as it needs; when nothing at all comes for a minute, it fails. */
+export function pinnedEmailHttpsFetch(
   rawUrl: string,
   fetchImpl: typeof fetch,
   dnsLookupFn: DnsLookupFn | undefined,
-  init: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly body?: string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
+  init: MailRequestInit,
+): Promise<Response> {
+  const host = URL.parse(rawUrl)?.hostname ?? rawUrl;
+  return requestUntilSilent(
+    SERVICES[host] ?? host,
+    (signal) => ask(rawUrl, fetchImpl, dnsLookupFn, { ...init, signal }),
+    init.signal,
+  );
+}
+
+async function ask(
+  rawUrl: string,
+  fetchImpl: typeof fetch,
+  dnsLookupFn: DnsLookupFn | undefined,
+  init: MailRequestInit,
 ): Promise<Response> {
   const parsed = assertSafePublicHttpsUrl(rawUrl);
   const shouldResolve = fetchImpl === fetch || dnsLookupFn !== undefined;
@@ -176,7 +190,7 @@ export async function pinnedEmailHttpsFetch(
     ? await resolveSafePublicDestination(parsed.toString(), dnsLookupFn, { requireHttps: true })
     : { url: parsed, addresses: [] as readonly string[] };
   if (fetchImpl === fetch && dest.addresses.length > 0) {
-    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, isPacked: true });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
@@ -199,6 +213,10 @@ const MAX_SMTP_RESPONSE_LINES = 500;
 const MAX_IMAP_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_IMAP_CONTINUATION_LINES = 2000;
 const MAIL_RESUME_WATERMARK = Math.floor(MAX_MAIL_LINE_BUFFER / 2);
+/** A mail is sent in pieces of this size, each of which shows that the server still takes something. */
+const SEND_BYTES = 64 * 1024;
+/** How long a server may take over a mail it has got before it says that it took it (RFC 5321, 4.5.3.2.6). */
+const MAIL_TAKEN_MS = 10 * 60_000;
 
 export interface ImapResponseChunk {
   readonly line: string;
@@ -214,17 +232,15 @@ export function setNamedIn(answer: string): string | undefined {
   return /"charset"\s+"([^"]+)"/i.exec(answer)?.[1];
 }
 
-const MAIL_IDLE_TIMEOUT_MS = 15_000;
-const MAIL_COMMAND_DEADLINE_MS = 30_000;
-export const MAIL_SESSION_DEADLINE_MS = 60_000;
-
-/** Read SMTP/IMAP protocol responses safely with O(N) chunked buffering, backpressure, overall deadlines, abort propagation, and clean listener detachment for STARTTLS. */
+/**
+ * Read SMTP/IMAP protocol responses safely with O(N) chunked buffering, backpressure, abort propagation, and clean
+ * listener detachment for STARTTLS. An answer may take as long as it needs, and so may a mail on its way to the server;
+ * one that sends nothing and takes nothing for `silenceMs` counts as gone.
+ */
 export function createLineSocketReader(
   sock: net.Socket | tls.TLSSocket,
   options?: {
-    readonly idleTimeoutMs?: number | undefined;
-    readonly commandDeadlineMs?: number | undefined;
-    readonly sessionDeadlineMs?: number | undefined;
+    readonly silenceMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ): {
@@ -233,6 +249,8 @@ export function createLineSocketReader(
   readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
   readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
+  /** Sends a whole mail, as fast as the server takes it. */
+  sendAll: (bytes: Buffer) => Promise<void>;
   isClosed: () => boolean;
   detach: () => void;
 } {
@@ -246,9 +264,7 @@ export function createLineSocketReader(
   let aborted = Boolean(options?.signal?.aborted);
   let overflowed = false;
   let paused = false;
-  const idleTimeoutMs = Math.max(100, options?.idleTimeoutMs ?? MAIL_IDLE_TIMEOUT_MS);
-  const commandDeadlineMs = Math.max(idleTimeoutMs, options?.commandDeadlineMs ?? MAIL_COMMAND_DEADLINE_MS);
-  const sessionDeadlineAt = Date.now() + Math.max(commandDeadlineMs, options?.sessionDeadlineMs ?? MAIL_SESSION_DEADLINE_MS);
+  let silenceMs = options?.silenceMs ?? SILENCE_MS;
 
   const notify = (): void => {
     while (waiters.length > 0) waiters.shift()!();
@@ -357,40 +373,36 @@ export function createLineSocketReader(
     }
   }
 
-  const waitMore = async (commandDeadlineAt: number): Promise<void> => {
+  /** Goes on when the server sends something or takes what was sent, or the connection ends. */
+  const heard = (): Promise<void> => new Promise<void>((resolve, reject) => {
+    const waiter = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      const idx = waiters.indexOf(waiter);
+      if (idx !== -1) waiters.splice(idx, 1);
+      closed = true;
+      try { sock.destroy(); } catch { /* ignore */ }
+      const minutes = silenceMs / 60_000;
+      reject(new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`));
+    }, silenceMs);
+    unrefTimer(timer);
+    waiters.push(waiter);
+  });
+
+  const waitMore = async (): Promise<void> => {
     if (aborted) throw new Error('Mail operation aborted');
     if (overflowed) throw new Error('Mail server response exceeded buffer limit');
     if (closed) throw new Error('Mail socket closed unexpectedly');
-    const now = Date.now();
-    const effectiveDeadline = Math.min(commandDeadlineAt, sessionDeadlineAt);
-    const remainingMs = Math.min(idleTimeoutMs, effectiveDeadline - now);
-    if (remainingMs <= 0) {
-      closed = true;
-      try { sock.destroy(); } catch { /* ignore */ }
-      throw new Error('Mail server timed out (overall deadline exceeded)');
-    }
     if (paused) {
       paused = false;
       sock.resume();
     }
-    await new Promise<void>((resolve, reject) => {
-      const waiter = (): void => {
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        const idx = waiters.indexOf(waiter);
-        if (idx !== -1) waiters.splice(idx, 1);
-        closed = true;
-        try { sock.destroy(); } catch { /* ignore */ }
-        reject(new Error('Mail server timed out'));
-      }, remainingMs);
-      unrefTimer(timer);
-      waiters.push(waiter);
-    });
+    await heard();
   };
 
-  const nextLine = async (commandDeadlineAt: number): Promise<string> => {
+  const nextLine = async (): Promise<string> => {
     while (true) {
       if (aborted) throw new Error('Mail operation aborted');
       if (overflowed) throw new Error('Mail server response exceeded buffer limit');
@@ -416,15 +428,15 @@ export function createLineSocketReader(
         sock.destroy();
         throw new Error(`Mail server line exceeded max length (${MAX_MAIL_LINE_BUFFER} bytes)`);
       }
-      await waitMore(commandDeadlineAt);
+      await waitMore();
     }
   };
 
-  const readExactBytes = async (count: number, commandDeadlineAt: number): Promise<Buffer> => {
+  const readExactBytes = async (count: number): Promise<Buffer> => {
     while (queuedBytes < count) {
       if (aborted) throw new Error('Mail operation aborted');
       if (overflowed) throw new Error('Mail server response exceeded buffer limit');
-      await waitMore(commandDeadlineAt);
+      await waitMore();
     }
     if (aborted) throw new Error('Mail operation aborted');
     if (overflowed) throw new Error('Mail server response exceeded buffer limit');
@@ -456,13 +468,28 @@ export function createLineSocketReader(
       }
       sock.write(`${line}\r\n`);
     },
+    async sendAll(bytes: Buffer) {
+      const onDrain = (): void => notify();
+      sock.on('drain', onDrain);
+      try {
+        for (let at = 0; at < bytes.length; at += SEND_BYTES) {
+          if (aborted) throw new Error('Mail operation aborted');
+          // Why the server ended the connection can stand in what it sent before.
+          if (closed) return;
+          sock.write(bytes.subarray(at, at + SEND_BYTES));
+          while (sock.writableNeedDrain && !closed) await heard();
+        }
+        silenceMs = MAIL_TAKEN_MS;
+      } finally {
+        sock.off('drain', onDrain);
+      }
+    },
     async readSmtpResponse() {
-      const commandDeadlineAt = Date.now() + commandDeadlineMs;
       const lines: string[] = [];
       let totalBytes = 0;
       let code = 0;
       while (true) {
-        const line = await nextLine(commandDeadlineAt);
+        const line = await nextLine();
         totalBytes += Buffer.byteLength(line, 'utf8') + 2;
         if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) {
           closed = true;
@@ -481,7 +508,6 @@ export function createLineSocketReader(
       }
     },
     async readImapChunksUntilTag(tag: string) {
-      const commandDeadlineAt = Date.now() + commandDeadlineMs;
       const chunks: ImapResponseChunk[] = [];
       let charset: string | undefined;
       let totalBytes = 0;
@@ -494,7 +520,7 @@ export function createLineSocketReader(
         }
       };
       while (true) {
-        const line = await nextLine(commandDeadlineAt);
+        const line = await nextLine();
         trackBytes(Buffer.byteLength(line, 'utf8') + 2);
         if (line.startsWith(`${tag} `)) {
           chunks.push({ line });
@@ -510,7 +536,7 @@ export function createLineSocketReader(
           }
           trackBytes(litBytes);
           charset = setNamedIn(line) ?? (line.startsWith('* ') ? undefined : charset);
-          const literalBytes = litBytes > 0 ? await readExactBytes(litBytes, commandDeadlineAt) : Buffer.alloc(0);
+          const literalBytes = litBytes > 0 ? await readExactBytes(litBytes) : Buffer.alloc(0);
           const literal = isUtf8(literalBytes) ? literalBytes.toString('utf8') : readCharacters(literalBytes, charset);
           chunks.push({ line, literal, literalBytes });
           continue;
@@ -532,11 +558,10 @@ export function createLineSocketReader(
       return lines;
     },
     async readImapUntilContinuationOrTag(tag: string) {
-      const commandDeadlineAt = Date.now() + commandDeadlineMs;
       const lines: string[] = [];
       let totalBytes = 0;
       while (true) {
-        const line = await nextLine(commandDeadlineAt);
+        const line = await nextLine();
         totalBytes += Buffer.byteLength(line, 'utf8') + 2;
         if (lines.length >= MAX_IMAP_CONTINUATION_LINES || totalBytes > MAX_IMAP_RESPONSE_BYTES) {
           closed = true;

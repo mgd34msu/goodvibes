@@ -2,6 +2,7 @@ import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
 import {
   emptyHost,
   findHostByName,
+  formatRouteTierBadge,
   HostNotPairedError,
   hostToPair,
   normalizeDaemonWsUrl,
@@ -9,7 +10,6 @@ import {
   typedHostOf,
 } from '@goodvibes/client-runtime/hosts';
 import {
-  formatRouteTierBadge,
   loadSavedHostProfiles,
   type CliHostSummary,
   type CliHostSwitchResult,
@@ -232,8 +232,8 @@ function submitHostForm(
     });
 }
 
-/** Shows the machine the terminal works on now, with the session it was given there. */
-export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActions, res: CliHostSwitchResult): void {
+/** Shows the machine the terminal works on now, with the session it was given there, and what was said about that. */
+export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActions, res: CliHostSwitchResult, said?: string): void {
   tui.hostGen += 1;
   tui.modalGen += 1;
   tui.sessionSwitchGen += 1;
@@ -246,7 +246,7 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   }
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
-  actions.resyncActiveSession(`Now on ${label} (${tier})`);
+  actions.resyncActiveSession(`Now on ${label} (${tier})`, said);
   actions.followCommits();
   actions.renderNow();
 }

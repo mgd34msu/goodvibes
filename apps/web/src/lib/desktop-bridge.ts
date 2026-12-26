@@ -64,24 +64,6 @@ export type WaitForDesktopDaemonResult =
       readonly status: 'timeout' | 'aborted';
     };
 
-export interface DesktopHostProfile {
-  readonly id: string;
-  readonly label: string;
-  readonly url: string;
-  readonly relayUrl?: string | null | undefined;
-  readonly relay_url?: string | null | undefined;
-  readonly routeTier?: string | undefined;
-  readonly route_tier?: string | undefined;
-  readonly isDefault?: boolean | undefined;
-  readonly is_default?: boolean | undefined;
-}
-
-export interface DesktopHostsStore {
-  readonly activeHostId?: string | undefined;
-  readonly active_host_id?: string | undefined;
-  readonly hosts: readonly DesktopHostProfile[];
-}
-
 export interface DesktopMenuEventHandlers {
   readonly onOpenSettings?: (() => void) | undefined;
   readonly onToggleInspector?: (() => void) | undefined;
@@ -539,13 +521,22 @@ export async function sendDesktopNotification(title: string, body: string): Prom
   }
 }
 
+/** What the connections to the computers in the desktop app's list are called: this and the name of the host. */
+export const HOST_ENV = 'host:';
+
+/** In the desktop app's window: the host it is on by choice, so that it is there again after the page was loaded anew. Empty for a connection outside the list. */
+export const HOST_OF_WINDOW = 'gv_host';
+
+/** @param route such as `#/chat`. The new window shows it on the same computer as this one. */
 export async function openNewDesktopWindow(route?: string): Promise<boolean> {
   if (!isTauriDesktop()) {
     window.open(route ?? window.location.href, '_blank', 'noopener,noreferrer');
     return true;
   }
+  const hostId = safeGetSessionStorage(HOST_OF_WINDOW);
+  const there = hostId ? `#/host/${hostId}${route?.replace(/^#/, '') ?? ''}` : route;
   try {
-    const res = await invokeTauri<string>('open_new_window', route ? { route } : {});
+    const res = await invokeTauri<string>('open_new_window', there ? { route: there } : {});
     return Boolean(res);
   } catch {
     return false;
@@ -753,19 +744,18 @@ export function subscribeDesktopMenuEvents(handlers: DesktopMenuEventHandlers): 
   return () => { for (const u of unsubs) u(); };
 }
 
-export async function listDesktopHosts(): Promise<DesktopHostsStore | null> {
-  if (!isTauriDesktop()) return null;
-  try {
-    return await invokeTauri<DesktopHostsStore>('list_desktop_hosts');
-  } catch {
-    return null;
-  }
-}
+/** The page changes its address as soon as it shows something. */
+let isOpenedToShow = typeof window !== 'undefined' && !/^(?:#\/?(?:chat)?)?$/.test(window.location.hash);
+
+/** Whether this window was opened to show something particular, and not just to have one. */
+export const isWindowOpenedToShow = (): boolean => isOpenedToShow;
 
 export async function takePendingDeepLink(): Promise<string | null> {
   if (!isTauriDesktop()) return null;
   try {
-    return await invokeTauri<string | null>('take_pending_deep_link');
+    const route = await invokeTauri<string | null>('take_pending_deep_link');
+    if (route) isOpenedToShow = true;
+    return route;
   } catch {
     return null;
   }

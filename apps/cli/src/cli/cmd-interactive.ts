@@ -1,4 +1,5 @@
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
   permissionModeToAutonomyLevel,
@@ -22,7 +23,6 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
-  formatRouteTierBadge,
   type createSwitchableGoodVibesClient,
 } from '../cli-hosts.ts';
 import {
@@ -168,12 +168,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       say: window.say,
       sendPrompt: window.sendPrompt,
       howToChoose: window.howToChoose,
-      goOnThere: ({ opened, project: startedIn, session: chat, activeModeOverride, activeAutonomyLevel }) => {
-        const { previous, ...host } = hostController.moveTo(opened);
-        state.startedIn = startedIn;
-        window.enter(host, { id: chat.id, modeOverride: activeModeOverride, autonomyLevel: activeAutonomyLevel });
+      goOnThere: ({ opened, project: startedIn, session: { id }, activeModeOverride: modeOverride, activeAutonomyLevel: autonomyLevel }, said) => {
+        window.enter(() => {
+          const { previous, ...host } = hostController.moveTo(opened);
+          state.startedIn = startedIn;
+          leaving = { client: previous, isOver: leaveHost({ lifecycle, client: previous, session, isNewChat: input.isNewChat }) };
+          return { host, id, modeOverride, autonomyLevel, said };
+        });
         window.sendPrompt();
-        leaving = { client: previous, isOver: leaveHost({ lifecycle, client: previous, session, isNewChat: input.isNewChat }) };
       },
     });
   });

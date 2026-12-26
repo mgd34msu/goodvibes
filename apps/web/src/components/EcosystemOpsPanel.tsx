@@ -1,11 +1,10 @@
 import { useState } from 'react';
 import { GitPullRequest, Kanban, MessageSquare, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import type { ReadListPage } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
+import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { Board } from './Board.tsx';
@@ -153,7 +152,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
     }
   };
 
-  const showForgeList = async <T,>(label: string, list: ForgeList<T>, readPage: ReadListPage<T>): Promise<void> => {
+  const showForgeList = async <T,>(label: string, list: ForgeList<T>, readPage: ReadForgePage<T>): Promise<void> => {
     if (!client || busy) return;
     const req = hostGuard.capture();
     setBusy(true);
@@ -171,29 +170,29 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
 
   const ofSession = activeSessionId ? { sessionId: activeSessionId } : {};
 
-  const loadBitbucketPrs = (): Promise<void> => showForgeList('bitbucket.prs.list', bbPrs, async (cursor) => {
-    const res = await callWithStepUp<{ pullRequests?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.prs.list', {
+  const loadBitbucketPrs = (): Promise<void> => showForgeList('bitbucket.prs.list', bbPrs, async (from, cursor) => {
+    const res = await from.call<{ pullRequests?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.prs.list', {
       workspace: bbWorkspace.trim(), repoSlug: bbRepoSlug.trim(), cursor, ...ofSession,
     });
     return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
   });
 
-  const loadBitbucketIssues = (): Promise<void> => showForgeList('bitbucket.issues.list', bbIssues, async (cursor) => {
-    const res = await callWithStepUp<{ issues?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.issues.list', {
+  const loadBitbucketIssues = (): Promise<void> => showForgeList('bitbucket.issues.list', bbIssues, async (from, cursor) => {
+    const res = await from.call<{ issues?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.issues.list', {
       workspace: bbWorkspace.trim(), repoSlug: bbRepoSlug.trim(), cursor, ...ofSession,
     });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
   });
 
-  const loadAzurePrs = (): Promise<void> => showForgeList('azdo.prs.list', azPrs, async (cursor) => {
-    const res = await callWithStepUp<{ pullRequests?: readonly AzurePullRequestRow[]; nextCursor?: string }>('azdo.prs.list', {
+  const loadAzurePrs = (): Promise<void> => showForgeList('azdo.prs.list', azPrs, async (from, cursor) => {
+    const res = await from.call<{ pullRequests?: readonly AzurePullRequestRow[]; nextCursor?: string }>('azdo.prs.list', {
       organization: azOrg.trim(), project: azProject.trim(), repository: azRepo.trim(), cursor, ...ofSession,
     });
     return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
   });
 
-  const loadAzureWorkItems = (): Promise<void> => showForgeList('azdo.workItems.list', azWorkItems, async (cursor) => {
-    const res = await callWithStepUp<{ workItems?: readonly AzureWorkItemRow[]; nextCursor?: string }>('azdo.workItems.list', {
+  const loadAzureWorkItems = (): Promise<void> => showForgeList('azdo.workItems.list', azWorkItems, async (from, cursor) => {
+    const res = await from.call<{ workItems?: readonly AzureWorkItemRow[]; nextCursor?: string }>('azdo.workItems.list', {
       organization: azOrg.trim(), project: azProject.trim(), cursor, ...ofSession,
     });
     return { items: res.workItems ?? [], nextCursor: res.nextCursor };

@@ -1,13 +1,13 @@
 /** Looks through the memories for repeated, contradicting and old ones, asks what is to become of them, and shows what was done. */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Check, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { countOf } from '../lib/readings.ts';
+import { countOf, isRead, useListReading, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { usePagedList } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const TEXT_CHARS = 400;
 
@@ -51,32 +51,32 @@ interface ConsolidationPage {
   readonly pendingTotal?: number;
 }
 
-export function ConsolidationReceipts({ client, onChanged, onNotify }: {
+export function ConsolidationReceipts({ client, isConnected, onChanged, onNotify }: {
   readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
   readonly onChanged: () => void;
   readonly onNotify: Notify;
 }) {
   const [isScanning, setIsScanning] = useState(false);
   const [decidingId, setDecidingId] = useState<string>();
   const [toDelete, setToDelete] = useState<ConsolidationProposal>();
-  const { run, tellError } = useClientCalls(client, onNotify, () => {
+  const { run } = useClientCalls(client, onNotify, () => {
     setIsScanning(false);
     setDecidingId(undefined);
     setToDelete(undefined);
   });
-  const receipts = usePagedList<ConsolidationReceipt>(client, async (c, { limit, offset }) => {
-    const { receipts: items = [], total } = await c.call<ConsolidationPage>('memory.consolidation.receipts', { limit, offset, pendingLimit: 0 });
+  const { list: receipts, ...past } = useListReading<ConsolidationReceipt>(client, isConnected, undefined, async (call, { limit, offset }) => {
+    const { receipts: items = [], total } = await call('memory.consolidation.receipts', { limit, offset, pendingLimit: 0 }) as ConsolidationPage;
     return { items, total: total ?? items.length };
-  }, tellError);
-  const proposals = usePagedList<ConsolidationProposal>(client, async (c, { limit, offset }) => {
-    const { pendingProposals: items = [], pendingTotal } = await c.call<ConsolidationPage>('memory.consolidation.receipts', { limit: 1, pendingLimit: limit, pendingOffset: offset });
+  });
+  const { list: proposals, ...open } = useListReading<ConsolidationProposal>(client, isConnected, undefined, async (call, { limit, offset }) => {
+    const { pendingProposals: items = [], pendingTotal } = await call('memory.consolidation.receipts', { limit: 1, pendingLimit: limit, pendingOffset: offset }) as ConsolidationPage;
     return { items, total: pendingTotal ?? items.length };
-  }, tellError);
-
-  const load = async (): Promise<void> => {
-    await Promise.all([receipts.reload(), proposals.reload()]).catch(tellError);
+  });
+  const load = async (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => {
+    // One after the other, so that the passkey is asked for once
+    if (await past.load(why)) await open.load(why);
   };
-  useEffect(() => { void load(); }, [client]);
 
   const scan = async (): Promise<void> => {
     if (isScanning) return;
@@ -160,10 +160,14 @@ export function ConsolidationReceipts({ client, onChanged, onNotify }: {
         </div>
       )}
 
+      {/* Both come from the same answer of the service, so one line says it for both */}
+      <ReadingLine reading={isRead(past.reading) && !past.reading?.waits ? open.reading : past.reading} what="The memories to decide on and the past runs" onLoad={() => void load({ isByPerson: true })} />
       {receipts.items.length === 0 ? (
-        <div className="gv-muted" style={{ fontSize: 12 }}>
-          It has not run yet. It finds memories that repeat or contradict each other, and old ones.
-        </div>
+        isRead(past.reading) && (
+          <div className="gv-muted" style={{ fontSize: 12 }}>
+            It has not run yet. It finds memories that repeat or contradict each other, and old ones.
+          </div>
+        )
       ) : (
         <div className="gv-long-list" data-testid="memory-receipts">
           {receipts.items.map((receipt) => (

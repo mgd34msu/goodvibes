@@ -164,8 +164,11 @@ export function useReadingByItself(
 export interface ListReading<T, A = undefined> {
   readonly list: PagedList<T, A>;
   readonly reading: Reading | undefined;
-  /** Reads the list again. With `start` it is another list that is wanted, such as another folder, and that begins at once. */
-  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<void>;
+  /**
+   * Reads the list again, and says whether that worked. With `start` it is another list that is wanted, such as another
+   * folder, and that begins at once.
+   */
+  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<boolean>;
 }
 
 /** A list that is read when the screen comes up, and again whenever `changes` is another one or the connection is back. */
@@ -209,31 +212,34 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     }),
   );
 
-  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<void> => {
+  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<boolean> => {
     if (now.isAsked && !start) {
       now.isDue ||= isChanged;
-      return;
+      return false;
     }
     now.turn += 1;
     const { turn, byItself } = now;
     now.isAsked = isByPerson;
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
     if (isByPerson && !start) await byItself?.catch(() => {});
-    if (turn !== now.turn) return;
+    if (turn !== now.turn) return false;
     now.mayAsk = isByPerson;
     const reload = (start ?? list.reload)();
     if (!isByPerson) now.byItself = reload;
+    let hasWorked = true;
     try {
       await reload;
     } catch (err) {
+      hasWorked = false;
       if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
     }
-    if (!isByPerson || turn !== now.turn) return;
+    if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;
     now.mayAsk = false;
-    if (!now.isDue) return;
+    if (!now.isDue) return hasWorked;
     now.isDue = false;
     void read({});
+    return hasWorked;
   };
 
   useEffect(() => {

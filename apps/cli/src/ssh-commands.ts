@@ -10,14 +10,27 @@ RUN_ID = os.urandom(8).hex()
 HAS_PROC = os.path.isdir("/proc/self")
 OUTPUTS = {"folder": None, "are_done": False}
 
+# So much of an output is sent before the other side has taken it
+AHEAD = 2 * 1024 * 1024
+
 def new_command():
-  return {"proc": None, "begun": threading.Event(), "ended_by": None, "over": threading.Event(), "has_ended": None}
+  return {
+    "proc": None, "begun": threading.Event(), "ended_by": None, "over": threading.Event(), "has_ended": None,
+    "sent": 0, "taken": 0, "more": threading.Event(),
+  }
+
+def output_taken(requestId, bytes):
+  entry = COMMANDS.get(requestId)
+  if entry:
+    entry["taken"] += bytes
+    entry["more"].set()
 
 def mark_of(run_id, rid):
   return "%s:%s" % (run_id, rid)
 
-def running_here():
-  """Every process of this machine: its parent, its group, and whether it is over already."""
+def running_here(marks):
+  """Every process of this machine: its parent, its group, whether it is over already, and whether it has one of the marks."""
+  variables = [("GOODVIBES_COMMAND=" + mark).encode() for mark in marks]
   found = {}
   if HAS_PROC:
     for name in os.listdir("/proc"):
@@ -26,34 +39,61 @@ def running_here():
       try:
         with open("/proc/" + name + "/stat", "rb") as f:
           state, parent, group = f.read().rpartition(b")")[2].split()[:3]
-        found[int(name)] = (int(parent), int(group), state == b"Z")
       except (OSError, ValueError):
-        pass
+        continue
+      try:
+        with open("/proc/" + name + "/environ", "rb") as f:
+          given = f.read().split(b"\0")
+      except OSError:
+        given = []
+      found[int(name)] = (int(parent), int(group), state == b"Z", any(one in given for one in variables))
     return found
-  listed = subprocess.run(
-    ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="],
-    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-  ).stdout
-  for line in listed.splitlines():
-    fields = line.split()
-    if len(fields) >= 4:
-      found[int(fields[0])] = (int(fields[1]), int(fields[2]), fields[3].startswith(b"Z"))
+  texts, last = {}, None
+  for line in list_processes().split(b"\n"):
+    fields = re.match(rb"\s*(\d+)\s+(\d+)\s+(\d+)\s+([A-Z?]\S*)(?:\s|$)", line)
+    if fields and int(fields.group(1)) not in found:
+      last = int(fields.group(1))
+      found[last] = (int(fields.group(2)), int(fields.group(3)), fields.group(4).startswith(b"Z"), False)
+      texts[last] = [line[fields.end():]]
+    elif last is not None:
+      # A command line or a variable goes on
+      texts[last].append(line)
+  for pid, lines in texts.items():
+    words = b" ".join(lines).split()
+    if any(one in words for one in variables):
+      found[pid] = found[pid][:3] + (True,)
   return found
 
-def is_marked(pid, marks):
+# With the environment behind the command line: as macOS wants it, as the other systems without /proc do, and without it.
+LISTINGS = ["-AwwE", "-Awwe", "-Aww"]
+
+def list_processes():
+  while True:
+    listed = subprocess.run(
+      ["ps", LISTINGS[0], "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "command="],
+      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if (listed.returncode == 0 and listed.stdout.strip()) or len(LISTINGS) == 1:
+      return listed.stdout
+    LISTINGS.pop(0)
+
+def session_of(pid):
   try:
-    with open("/proc/%d/environ" % pid, "rb") as f:
-      given = f.read().split(b"\0")
+    return os.getsid(pid)
   except OSError:
-    return False
-  return any(("GOODVIBES_COMMAND=" + mark).encode() in given for mark in marks)
+    return None
 
 def started_by(marks, pid=None):
   """What these commands have started and still runs, also what went into a session of its own or has lost its parent."""
-  here = running_here()
-  found = set(one for one, (_, group, _) in here.items() if (pid is not None and pid in (one, group)) or is_marked(one, marks))
+  here = running_here(marks)
+  found = set(one for one, (_, group, _, is_marked) in here.items() if is_marked or (pid is not None and pid in (one, group)))
+  # Each command begins in a session of its own, so all that is in a session with something of it belongs to it too.
+  sessions = set(session_of(one) for one in found) - set([None, 0, os.getsid(0)])
+  if pid is not None:
+    sessions.add(pid)
+  found |= set(one for one in here if session_of(one) in sessions)
   while True:
-    more = set(one for one, (parent, _, _) in here.items() if parent in found) - found
+    more = set(one for one, (parent, _, _, _) in here.items() if parent in found) - found
     if not more:
       break
     found |= more
@@ -104,8 +144,7 @@ def is_shim(pid):
 
 def end_run(run_id, shim, requests):
   """Ends the commands of a connection that is gone. None when it can't be made sure that they have ended."""
-  was_there = is_shim(shim)
-  if was_there:
+  if is_shim(shim):
     # It ends all it has started, and then itself
     until = time.monotonic() + 8
     try:
@@ -114,9 +153,11 @@ def end_run(run_id, shim, requests):
       pass
     while is_shim(shim) and time.monotonic() < until:
       time.sleep(0.05)
-  if HAS_PROC:
-    return end_commands([mark_of(run_id, rid) for rid in requests])
-  return True if was_there and not is_shim(shim) else None
+  has_ended = end_commands([mark_of(run_id, rid) for rid in requests])
+  if HAS_PROC or not has_ended:
+    return has_ended
+  # macOS doesn't show the environment of its own programs, such as sh, so there can be more than what was found
+  return True if OUTPUTS["folder"] and os.path.exists(os.path.join(OUTPUTS["folder"], "ended-" + run_id)) else None
 
 def open_outputs(name):
   """Where outputs go that are too long to be shown. /var/tmp is on the disk, /tmp is often in memory."""
@@ -281,6 +322,11 @@ def run_command(rid, params):
         except subprocess.TimeoutExpired:
           pass
         continue
+      if until is None and entry["sent"] - entry["taken"] > AHEAD:
+        # The command waits until its output is taken
+        entry["more"].wait(wait)
+        entry["more"].clear()
+        continue
       ready, _, _ = select.select(list(pipes), [], [], wait)
       for pipe in ready:
         try:
@@ -293,6 +339,7 @@ def run_command(rid, params):
         if until is not None and now >= until:
           late += len(piece)
         if is_streamed:
+          entry["sent"] += len(piece)
           send({"jsonrpc": "2.0", "method": "exec/chunk", "params": {"requestId": rid, "stream": pipes[pipe], "base64": base64.b64encode(piece).decode()}})
         else:
           outputs[pipes[pipe]].add(piece)
@@ -335,13 +382,23 @@ def run_command(rid, params):
       proc.stderr.close()
 
 def end_all_commands():
-  ending = [threading.Thread(target=end_command, args=(rid, "stopped"), daemon=True) for rid in list(COMMANDS)]
+  commands = dict(COMMANDS)
+  ending = [threading.Thread(target=end_command, args=(rid, "stopped"), daemon=True) for rid in commands]
   for one in ending:
     one.start()
   for one in ending:
     one.join(10)
-  if OUTPUTS["are_done"] and OUTPUTS["folder"]:
+  if not OUTPUTS["folder"]:
+    return
+  if OUTPUTS["are_done"]:
     shutil.rmtree(OUTPUTS["folder"], ignore_errors=True)
+  elif not HAS_PROC and all(entry["over"].is_set() and entry["has_ended"] is not False for entry in commands.values()):
+    # Nobody listens any more. The next connection finds it here.
+    try:
+      os.makedirs(OUTPUTS["folder"], mode=0o700, exist_ok=True)
+      os.close(os.open(os.path.join(OUTPUTS["folder"], "ended-" + RUN_ID), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError:
+      pass
 `;
 
 /** A command on the other machine that was stopped, or whose connection was lost. */

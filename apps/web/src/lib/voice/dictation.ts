@@ -2,15 +2,16 @@
  * Dictations. One lasts until it is stopped, and what was said gets into its message even when something else has ended
  * it. Loaded with the first one.
  */
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { NOT_REACHED, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { diagnoseRecorderFailure, NO_MICROPHONE, NO_RECORDER } from '@goodvibes/contracts/recorder-failure';
 import { RECORDINGS_CHANGED, WRITING_STOPPED, type KeptRecording } from '@goodvibes/contracts/recordings';
 import { discardDesktopDictation, endDesktopSpeech, transcribeDesktopSpeech } from '../desktop-actions.ts';
 import { isDesktopShell } from '../desktop-bridge.ts';
 import { errMsg } from '../rpc-helpers.ts';
 import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { VoiceStreamClient } from '../voice-stream-client.ts';
-import { microphoneProblem } from './microphone-problem.ts';
-import { SentRecording, callUntilAnswered, recordInto } from './recording.ts';
+import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { SentRecording, callUntilAnswered, canRecord, recordInto, untilConnected } from './recording.ts';
 
 export interface DictationTask {
   readonly client: GoodVibesClient | null;
@@ -37,6 +38,14 @@ type Way = (task: BegunDictation) => Promise<boolean>;
 interface BegunDictation extends DictationTask {
   /** Called whenever the microphone is on for sure. */
   readonly onRecording: () => void;
+  /** Why the ways before this one had no sound of the microphone. Told only when no other way has any. */
+  refused: string | undefined;
+  /** The service on this computer isn't reached, so nobody has tried its microphone. */
+  isServiceAway: boolean;
+}
+
+function refuse(task: BegunDictation, why: string | undefined): void {
+  if (task.refused === undefined || task.refused === NO_RECORDER || task.refused === NO_MICROPHONE) task.refused = why ?? task.refused;
 }
 
 const WRITTEN_DOWN = 'What you said is in your message now';
@@ -79,7 +88,14 @@ const withDesktop: Way = async (task) => {
   waitNoLonger();
   window.removeEventListener('goodvibes:dictation-has-sound', onSound);
   task.stop.removeEventListener('abort', end);
-  if (!result?.available && !isStopped(task)) return false;
+  if (!result?.available && !isStopped(task)) {
+    // Without a program to record or write down with, nothing has tried the microphone
+    if (result?.reason !== undefined && result.backend !== 'none') {
+      const complaint = / has ended by itself:([^]*)$/.exec(result.reason)?.[1];
+      refuse(task, complaint === undefined ? result.reason : diagnoseRecorderFailure(complaint).summary);
+    }
+    return false;
+  }
   task.onEnd();
   if (!hasSound && isStopped(task) && !result?.text && !result?.kept) return true;
   if (!isStopped(task)) sayWhy(task, result?.endedBecause);
@@ -129,7 +145,9 @@ function untilCaptureEnds(client: GoodVibesClient, captureId: string, stop: Abor
 /** The service records with the microphone of its own computer, when this browser runs on it. */
 const withService: Way = async (task) => {
   const { client, language, stop } = task;
-  if (!client?.isDaemonHere() || client.getState().connection !== 'connected') return false;
+  if (!client?.isDaemonHere()) return false;
+  task.isServiceAway = client.getState().connection !== 'connected';
+  if (task.isServiceAway) return false;
   const voice = new VoiceStreamClient(client);
   const waitNoLonger = sayWhatItWaitsFor(task);
   const begunAt = Date.now();
@@ -137,12 +155,12 @@ const withService: Way = async (task) => {
   const leave = (): void => left.abort();
   window.addEventListener('pagehide', leave);
   stop.addEventListener('abort', leave);
-  const started = await voice.startCapture({ enableNoiseSuppression: true, language }, left.signal).catch(() => undefined);
+  const started = await voice.startCapture({ enableNoiseSuppression: true, language }, left.signal);
   waitNoLonger();
   window.removeEventListener('pagehide', leave);
   stop.removeEventListener('abort', leave);
   if (isStopped(task)) {
-    if (started?.mode === 'daemon') {
+    if (started.mode === 'daemon') {
       void voice.cancelCapture();
     } else {
       // The first sound may have come just when it was stopped
@@ -152,7 +170,10 @@ const withService: Way = async (task) => {
     }
     return true;
   }
-  if (started?.mode !== 'daemon') return false;
+  if (started.mode === 'fallback') {
+    if (started.isTried) refuse(task, started.reason);
+    return false;
+  }
   task.onKept(started.captureId);
   task.onStart();
   task.onRecording();
@@ -164,7 +185,10 @@ const withService: Way = async (task) => {
       onStopped: ({ endedBecause, diagnosis }) => { if (!isStopped(task) && !diagnosis) sayWhy(task, endedBecause); },
     });
     // A service up to 4.4.0 answers before it has any sound
-    if (capture?.sampleCount === 0 && !capture.recordingId && !isStopped(task)) return false;
+    if (capture?.sampleCount === 0 && !capture.recordingId && !isStopped(task)) {
+      refuse(task, capture.diagnosis?.summary);
+      return false;
+    }
     if (text) {
       task.onText(text);
       task.onNotice(WRITTEN_DOWN, 'success');
@@ -327,7 +351,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
   try {
     if (isStopped(task)) stop();
     else task.stop.addEventListener('abort', stop, { once: true });
-    const why = await recordInto(sent, stream, stopper.signal, untilQuiet);
+    const why = await recordInto(sent, { stream, stop: stopper.signal, onBegun: task.onStart, untilQuiet });
     task.onEnd();
     const reason = problem ?? why;
     if (!isStopped(task)) sayWhy(task, reason);
@@ -348,26 +372,40 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
 
 const withRecorder: Way = async (task) => {
   const { client } = task;
-  if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
+  if (!canRecord() || !navigator.mediaDevices?.getUserMedia || !client) {
     task.onEnd();
-    task.onNotice('This browser can\'t record what you say', 'error');
+    task.onNotice(task.refused ?? 'This browser can\'t record what you say', 'error');
     return true;
   }
   let stream: MediaStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia(ONE_CHANNEL);
   } catch (err) {
+    // The service may find one, or knows why it doesn't
+    if (task.isServiceAway && err instanceof Error && err.name === 'NotFoundError') {
+      task.onNotice(`${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
+      await untilConnected(client, task.stop);
+      if (isStopped(task)) {
+        task.onNotice('The dictation was not begun', 'info');
+        return true;
+      }
+      if (await withService(task)) return true;
+    }
     task.onEnd();
-    task.onNotice(microphoneProblem(err), 'error');
+    task.onNotice(microphoneProblem(err, task.refused), 'error');
     return true;
   }
   if (isStopped(task)) {
     for (const track of stream.getTracks()) track.stop();
     return true;
   }
-  task.onStart();
-  task.onRecording();
-  await dictateFrom(stream, client, task);
+  await dictateFrom(stream, client, {
+    ...task,
+    onStart: () => {
+      task.onStart();
+      task.onRecording();
+    },
+  });
   return true;
 };
 
@@ -375,7 +413,8 @@ const withRecorder: Way = async (task) => {
 const withoutMicrophone: Way = async (task) => {
   if (window.isSecureContext !== false) return false;
   task.onEnd();
-  task.onNotice('This browser gives GoodVibes the microphone only when you open it over https', 'error');
+  const overHttps = 'This browser gives GoodVibes the microphone only when you open it over https';
+  task.onNotice(task.refused === undefined || task.refused === NO_RECORDER ? overHttps : task.refused, 'error');
   return true;
 };
 
@@ -387,6 +426,8 @@ export async function dictate(asked: DictationTask): Promise<void> {
       if (!isTold) asked.onNotice('Recording. Click the microphone again when you are done.', 'info');
       isTold = true;
     },
+    refused: undefined,
+    isServiceAway: false,
   };
   for (const way of [withDesktop, withService, withoutMicrophone, withRecognition, withRecorder]) {
     if (await way(task)) break;

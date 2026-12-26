@@ -25,6 +25,69 @@ export function searchedWords(query: string): string[] {
   return [...words.values()];
 }
 
+/** What `foldSearchText` makes of the letters that the index keeps as they are written. */
+const FOLDED_LETTERS: readonly (readonly [string, string])[] = [
+  ['ss', 'ß'], ['ae', 'æǣǽ'], ['oe', 'œ'], ['ij', 'ĳ'], ['ff', 'ﬀ'], ['fi', 'ﬁ'], ['fl', 'ﬂ'], ['ffi', 'ﬃ'], ['ffl', 'ﬄ'], ['d', 'đ'], ['i', 'ıḯ'], ['l', 'łḹ'], ['r', 'ṝ'], ['s', 'ṥṧṩ'], ['c', 'ḉ'],
+  ['a', 'ấầẩẫậắằẳẵặǟǡǻ'], ['e', 'ếềểễệḕḗḝ'], ['o', 'øǿốồổỗộớờởỡợȫȭȱǭṍṏṑṓ'], ['u', 'ứừửữựǖǘǚǜṹṻ'],
+  ['α', 'άἀἁἂἃἄἅἆἇὰᾀᾁᾂᾃᾄᾅᾆᾇᾰᾱᾲᾳᾴᾶᾷ'], ['ε', 'έἐἑἒἓἔἕὲ'], ['η', 'ήἠἡἢἣἤἥἦἧὴᾐᾑᾒᾓᾔᾕᾖᾗῂῃῄῆῇ'], ['ι', 'ίϊΐἰἱἲἳἴἵἶἷὶῐῑῒῖῗ'],
+  ['ο', 'όὀὁὂὃὄὅὸ'], ['υ', 'ύϋΰὐὑὒὓὔὕὖὗὺῠῡῢῦῧ'], ['ω', 'ώὠὡὢὣὤὥὦὧὼᾠᾡᾢᾣᾤᾥᾦᾧῲῳῴῶῷ'], ['ρ', 'ῤῥ'],
+  ['а', 'ӑӓ'], ['г', 'ѓ'], ['е', 'ёѐӗ'], ['ж', 'ӂӝ'], ['з', 'ӟ'], ['и', 'йѝӣӥ'], ['і', 'ї'], ['к', 'ќ'], ['о', 'ӧ'], ['у', 'ўӯӱӳ'], ['ч', 'ӵ'], ['ы', 'ӹ'], ['э', 'ӭ'],
+];
+/** Those letters by the first of what they become, each group in the order of the index. */
+const KEPT_LETTERS = new Map(FOLDED_LETTERS.map(([plain]) => plain.charAt(0)).map((first) => [
+  first,
+  FOLDED_LETTERS.filter(([plain]) => plain.startsWith(first))
+    .flatMap(([plain, letters]) => [...letters].map((letter) => ({ plain, letter })))
+    .sort((a, b) => (a.letter < b.letter ? -1 : 1)),
+]));
+
+/**
+ * How a word without accents may be written in the index: "strasse" as "straße" too, when it holds a word
+ * that begins like that. With `mayGoOn` "stras" is "straß" as well.
+ */
+function writtenInIndex(db: Database, index: string, folded: string, mayGoOn: boolean): string[] {
+  db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS temp.${index}_words USING fts5vocab('main', '${index}', 'instance')`);
+  const next = db.query<{ term: string }, [string]>(`SELECT term FROM temp.${index}_words WHERE term >= ? LIMIT 1`);
+  const ways: string[] = [];
+  const follow = (begun: string, at: number): void => {
+    const rest = folded.slice(at, at + 3);
+    if (rest === '') {
+      ways.push(begun);
+      return;
+    }
+    // A long word that isn't in the index is not followed to its end
+    if (at > 0 && at % 16 === 0 && !next.get(begun)?.term.startsWith(begun)) return;
+    for (const { plain, letter } of KEPT_LETTERS.get(rest.charAt(0)) ?? []) {
+      if (!rest.startsWith(plain) && !(mayGoOn && rest.length < plain.length && plain.startsWith(rest))) continue;
+      const written = begun + letter;
+      const term = next.get(written)?.term;
+      // The words are in the order of their letters: none of the later letters goes on from here either
+      if (term === undefined || !term.startsWith(begun)) break;
+      if (term.startsWith(written)) follow(written, at + plain.length);
+    }
+    follow(begun + rest.charAt(0), at + 1);
+  };
+  follow('', 0);
+  return ways;
+}
+
+/**
+ * What the index is asked for the texts with a word, however its letters are written there, and unless
+ * `mayGoOn` is false for those with a word that only begins like it.
+ */
+export function matchOfWord(db: Database, index: string, word: string, mayGoOn = true): string {
+  const folded = foldSearchText(word);
+  const anyOf = (ways: readonly string[], isLast = true): string =>
+    [...new Set(ways)].map((way) => `"${way.replace(/"/g, '""')}"${mayGoOn && isLast ? '*' : ''}`).join(' OR ');
+  const partsOf = (text: string): readonly string[] => text.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const parts = partsOf(folded);
+  const written = parts.map((part, i) => writtenInIndex(db, index, part, mayGoOn && i === parts.length - 1));
+  if (parts.length === 1) return anyOf([partsOf(word.toLowerCase()).join(''), ...parts, ...written.flat()]);
+  const asTyped = anyOf([word.toLowerCase(), folded]);
+  if (written.every((ways) => ways.length === 1) || written.some((ways) => ways.length === 0)) return asTyped;
+  return `${asTyped} OR (${written.map((ways, i) => `(${anyOf(ways, i === written.length - 1)})`).join(' AND ')})`;
+}
+
 /** The rowids of the texts in which a word begins like this one. */
 export function rowsWithWord(db: Database, { table, index, text }: IndexedTexts, word: string): ReadonlySet<number> {
   // The index knows whole words of letters and digits: it has none for "++" and can't look inside
@@ -34,8 +97,7 @@ export function rowsWithWord(db: Database, { table, index, text }: IndexedTexts,
   }
   const folded = foldSearchText(word);
   // After a letter the word may go on; "c#" is looked up as the whole word "c"
-  const prefix = /[\p{L}\p{N}]$/u.test(word) ? '*' : '';
-  const match = [...new Set([word.toLowerCase(), folded])].map((one) => `"${one.replace(/"/g, '""')}"${prefix}`).join(' OR ');
+  const match = matchOfWord(db, index, word, /[\p{L}\p{N}]$/u.test(word));
   const found = db.query<{ r: number }, [string]>(`SELECT rowid AS r FROM ${index} WHERE ${index} MATCH ?`).all(match).map((row) => row.r);
   if (/^[\p{L}\p{N}]+$/u.test(word)) return new Set(found);
   // The index leaves symbols out, so the text itself has to show that they are there

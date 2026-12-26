@@ -36,7 +36,6 @@ import {
 import {
   acpSelection,
   DRIVER_IDS,
-  fileSizeText,
   PROGRAM_NAMES,
   type ApprovalRecord,
   type ApprovalAnswer,
@@ -63,6 +62,7 @@ import {
 } from '../lib/approval-hotkey-guard.ts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { useChatScroll } from '../lib/chat-scroll.ts';
+import { aboutToChange } from '../lib/click-place.ts';
 import {
   ClientStore,
   useBackgroundWorkLine,
@@ -90,7 +90,7 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
@@ -106,7 +106,7 @@ import {
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
   prepareFailedAssistantDisplay,
@@ -128,6 +128,7 @@ import {
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
 import { MessageRow } from './MessageRow.tsx';
+import { MessagesOnTheWay } from './MessagesOnTheWay.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
@@ -355,10 +356,9 @@ export function ChatView(props: {
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
-  const draft = useDraft(activeSessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId);
+  const draft = useDraft(activeSessionId, hostId, client, stateProp ? stateProp.serviceId : storeServiceId);
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
-  const isSending = draft.sending !== undefined && draft.sending.client === client;
-  const onTheWay = isSending ? draft.onTheWay : undefined;
+  const isSending = draft.sending.length > 0;
   useEffect(() => {
     if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
   }, [activeSessionId, isLoading, messages, queued]);
@@ -590,7 +590,7 @@ export function ChatView(props: {
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
   /** Shown in the empty box; one who types or attaches something has their own next message. */
-  const offeredText = !isTurnActive && !isNewChat && composer === '' && attachments.length === 0
+  const offeredText = !isTurnActive && !isNewChat && !isSending && composer === '' && attachments.length === 0
     && suggestion?.messageId !== dismissedSuggestion
     ? suggestion?.text
     : undefined;
@@ -1027,69 +1027,111 @@ export function ChatView(props: {
   };
 
   const handleSend = async (steer = false): Promise<void> => {
-    const raw = composer.trim();
-    if (!client || (!raw && attachments.length === 0)) return;
+    if (!client) return;
     // Taken before the session is made, so that a second Enter makes no second one.
-    const sending = draft.startSending(client);
-    if (!sending) return;
-    const reqClient = client;
-    const reqHostGen = hostGenRef.current;
-    const isCurrent = (): boolean =>
-      !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    let next = draft.startSending({ client, isSteer: steer && isTurnActive, mayBeCommand: !steer });
+    /** Where it goes, and all that is sent off meanwhile. */
+    let sid: string | undefined;
+    while (next) {
+      const sending = next;
+      sid = await sendOff(sending, client, sid, (done, failure) => {
+        aboutToChange();
+        next = endSending(sending, done, failure);
+      });
+    }
+  };
+  useEffect(() => {
+    const failure = draft.takeFailure();
+    if (failure !== undefined) onNotify(failure, 'error');
+  }, [draft.failure, draft.takeFailure, onNotify]);
+  const latestRef = useRef({ activeSessionId, connection, onSlashCommand });
+  latestRef.current = { activeSessionId, connection, onSlashCommand };
+
+  /** Sends one message to `to`, or to a new session. Gives back where it went. */
+  const sendOff = async (
+    sending: Sending,
+    reqClient: GoodVibesClient,
+    to: string | undefined,
+    onEnd: (done: 'message' | 'command' | undefined, failure?: string) => void,
+  ): Promise<string | undefined> => {
+    const { isSteer } = sending;
+    const raw = sending.text.trim();
+    const writtenIn = to ?? activeSessionId;
+    /** Nobody has gone to another chat or page since. */
+    const isHere = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && latestRef.current.activeSessionId === writtenIn;
+    let sid = to;
     let done: 'message' | 'command' | undefined;
+    let failure: string | undefined;
     try {
-      if (!steer && raw.startsWith('/')) {
+      if (sending.mayBeCommand && raw.startsWith('/')) {
         if (raw === '/model') {
           done = 'command';
-          setModelPickerOpen(true);
-          return;
+          if (isHere()) setModelPickerOpen(true);
+          return sid;
         }
         if (raw === '/export' || raw.startsWith('/export ')) {
           done = 'command';
           await handleExportSession(raw.includes('json') ? 'json' : 'markdown');
-          return;
+          return sid;
         }
-        if (await onSlashCommand(raw)) done = 'command';
-        if (done || !isCurrent()) return;
+        if (await (isHere() ? latestRef.current : { onSlashCommand }).onSlashCommand(raw)) done = 'command';
+        if (done || !isUnderWay(sending)) return sid;
         // An outside program has commands of its own, and answers itself when it does not know one.
-        const own = activeSessionId
-          ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined)
+        const own = writtenIn
+          ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: writtenIn }).catch(() => undefined)
           : undefined;
-        if (!isCurrent() || activeSessionIdRef.current !== activeSessionId) return;
         if (!own?.program) {
-          onNotify(`There is no command "${raw.split(/\s+/)[0]}". Ctrl+K finds every action.`, 'info');
-          return;
+          failure = `There is no command "${raw.split(/\s+/)[0]}". Ctrl+K finds every action.`;
+          return sid;
         }
       }
-      if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
-      const sid = await onEnsureSession();
-      if (!sid || !isCurrent()) return;
-      const isSteer = steer && isTurnActive;
+      if (latestRef.current.connection !== 'connected' && isHere()) onNotify('No connection. Your message goes out once it is back.', 'info');
+      if (!sid) {
+        sid = await onEnsureSession();
+        if (!sid) return sid;
+        settleSending(sending, sid, stateProp ? stateProp.serviceId : storeServiceId);
+      }
+      if (!isUnderWay(sending)) return sid;
       const files = sending.files.some((file) => file.content)
         ? await (await loadPart(() => import('../lib/large-files.ts'))).sendFilesOf(reqClient, sid, sending)
         : sending.files;
-      if (!files) return;
+      if (!files) return sid;
       const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
-      const there = sid !== activeSessionId ? { messages: [], queued: [] } : isLoading ? undefined : { messages, queued };
+      let there: Parameters<typeof keyOfSending>[3] | undefined;
+      if (to) {
+        // One went there before, so what this page showed then is out of date
+        const { messagesBySession, queuedBySession } = reqClient.getState();
+        there = { messages: messagesBySession[to] ?? [], queued: queuedBySession[to] ?? [] };
+      } else if (sid !== activeSessionId) {
+        there = { messages: [], queued: [] };
+      } else if (!isLoading) {
+        there = { messages, queued };
+      }
       try {
-        await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+        const sent = await callWithStepUp<{ readonly messageId?: string } | undefined>(isSteer ? 'turn.steer' : 'turn.send', {
           sessionId: sid,
           content,
           ...(files.length > 0 ? { attachments: files } : {}),
-        }, { idempotencyKey: there ? keyOfSending(sid, content, sending, there) : newIdempotencyKey() });
-        forgetUnanswered(sid);
+        }, { idempotencyKey: keyOfSending(sid, content, sending, there) });
+        noteAnswered(sid, sent?.messageId);
       } catch (err) {
-        const isRefused = isStepUpCancelledError(err) || (err instanceof GoodVibesRpcError && err.code !== undefined);
-        if (isRefused) forgetUnanswered(sid);
-        throw err;
+        // Nobody could be asked for the passkey once this page was left
+        const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
+        const isAnswered = reason === undefined || isPasskeyMissing(reason) || (reason instanceof GoodVibesRpcError && reason.code !== undefined);
+        if (isAnswered) forgetUnanswered(sid);
+        if (reason === undefined ? unmountedRef.current : isPasskeyMissing(reason)) failure = 'Your confirmation with the passkey is still needed. Send the message again.';
+        else if (reason !== undefined) throw reason;
+        return sid;
       }
       done = 'message';
-      if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
+      if (isSteer && isHere()) onNotify('Steered active turn', 'info');
     } catch (err) {
-      if (isCurrent()) notifyRpcErr(err);
+      failure = errMsg(err);
     } finally {
-      endSending(sending, done);
+      onEnd(done, failure);
     }
+    return sid;
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
@@ -2041,6 +2083,7 @@ export function ChatView(props: {
             <StopButton isStopping={isBeingStopped} title="Stop this work" onStop={stopSession} />
           </div>
         )}
+        {isSending && <MessagesOnTheWay sending={draft.sending} files={draft.onTheWay} />}
         <div className="gv-composer">
           {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
@@ -2097,22 +2140,12 @@ export function ChatView(props: {
                     type="button"
                     className="gv-icon-btn"
                     aria-label={`Remove ${att.name}`}
-                    // While the files are on their way, Stop is what ends it.
-                    disabled={onTheWay !== undefined}
                     onClick={() => removeAttachment(att)}
                   >
                     <X size={11} />
                   </button>
                 </span>
               ))}
-              {onTheWay && (
-                <span className="gv-pill gv-attach-chip">
-                  Sending {Math.floor((onTheWay.sentBytes / onTheWay.totalBytes) * 100)}% of {fileSizeText(onTheWay.totalBytes)}
-                  <button type="button" className="gv-icon-btn" aria-label="Stop sending the files" title="Stop. The message stays here." onClick={onTheWay.stop}>
-                    <Square size={11} />
-                  </button>
-                </span>
-              )}
             </div>
           )}
 
@@ -2417,7 +2450,7 @@ export function ChatView(props: {
                       type="button"
                       className="gv-btn"
                       style={{ padding: '4px 9px', fontSize: 12 }}
-                      disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                      disabled={!composer.trim() && attachments.length === 0}
                       title="Interrupt active turn and steer immediately (Ctrl+Enter)"
                       onClick={() => void handleSend(true)}
                     >
@@ -2431,7 +2464,7 @@ export function ChatView(props: {
                   className="gv-send-circle"
                   aria-label={isTurnActive ? 'Queue message' : 'Send message'}
                   title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                  disabled={isSending || (!composer.trim() && attachments.length === 0)}
+                  disabled={!composer.trim() && attachments.length === 0}
                   onClick={() => void handleSend(false)}
                 >
                   <ArrowUp size={16} />

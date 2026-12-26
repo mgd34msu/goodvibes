@@ -4,8 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import {
+  aboutDeletingWorkflow,
   clockTime,
   defineModule,
+  firstChars,
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
@@ -15,6 +17,7 @@ import {
   type ProjectResolver,
   type StartedFrom,
   type WorkflowRunView,
+  type WorkflowUse,
 } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
@@ -27,9 +30,11 @@ import {
   type WorkflowRemoteStepExecutor,
   type WorkflowStepPlacement,
 } from './placement.ts';
-import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import { isNamedIn, type WorkflowStarter } from './starters.ts';
+import { compileSafeRegex, Pace, type SafeRegex } from '@goodvibes/sandbox';
 
 export * from './placement.ts';
+export type { WorkflowStarter } from './starters.ts';
 
 export interface WorkflowCondition {
   readonly stepId: string;
@@ -124,6 +129,8 @@ export interface WorkflowRunRecord {
   /** Set in a list of runs while a step of this one waits for something on another machine: an answer, or its Stop. */
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly WorkflowPendingApproval[] | undefined;
+  /** What the workflow was called, once it is no longer in the list of them. */
+  readonly deletedWorkflow?: { readonly name: string; readonly steps: ReadonlyArray<Pick<WorkflowStepDef, 'id' | 'name'>> } | undefined;
 }
 
 export interface WorkflowStartResult {
@@ -476,6 +483,8 @@ function safeParseJsonValue<T>(raw: string | null | undefined, fallback: T): T {
 
 export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
+  /** The names of the deleted workflows, for whatever still wants to start one. */
+  private readonly deleted = new Map<string, string>();
   private readonly runDefinitions = new Map<string, WorkflowDefinition>();
   private readonly runs: WorkflowRunRecord[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
@@ -499,7 +508,7 @@ export class WorkflowEngine {
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
   /** Called with every run when it starts, waits, goes on or ends. */
   onRunStatus: ((run: Pick<WorkflowRunRecord, 'runId' | 'workflowId' | 'status'>) => void) | undefined;
-  /** Called when a workflow was added or changed. */
+  /** Called when a workflow was added, changed or deleted. */
   onListChanged: (() => void) | undefined;
   /** What was last told of each run that is not over. */
   private readonly toldStatus = new Map<string, string>();
@@ -600,6 +609,8 @@ export class WorkflowEngine {
           );
         }
       }
+      // GoodVibes may have ended in the middle of it.
+      if (this.deleted.size > 0) void this.deleteHistories().catch(() => {});
     }
   }
 
@@ -612,7 +623,8 @@ export class WorkflowEngine {
       if (this.defs.has(r.id)) continue;
       try {
         const steps = JSON.parse(r.steps_json) as WorkflowStepDef[];
-        if (Array.isArray(steps) && steps.length > 0) {
+        if (Array.isArray(steps) && steps.length === 0) this.deleted.set(r.id, r.name);
+        else if (Array.isArray(steps)) {
           sortWorkflowSteps(steps);
           const mc = r.max_concurrency ?? undefined;
           this.defs.set(r.id, {
@@ -669,6 +681,7 @@ export class WorkflowEngine {
       steps: structuredClone(def.steps),
     };
     this.defs.set(normalized.id, normalized);
+    this.deleted.delete(normalized.id);
     this.db?.query(
       'INSERT OR REPLACE INTO mod_workflows (id, name, description, project_id, max_concurrency, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(
@@ -688,6 +701,89 @@ export class WorkflowEngine {
     if (this.disposed) return [];
     this.loadFromDb();
     return [...this.defs.values()];
+  }
+
+  /**
+   * Deletes a workflow and its history. Runs that are not over go on with their own copy of the steps. Its name stays, so
+   * that whatever starts it later is told why there is no run.
+   */
+  async delete(id: string): Promise<boolean> {
+    if (this.disposed) throw new Error('WorkflowEngine is disposed');
+    this.loadFromDb();
+    const def = this.defs.get(id);
+    if (!def) return false;
+    this.db?.transaction((db: Database) => {
+      // One begun with a very early version has no copy yet.
+      db.query("UPDATE mod_workflow_runs SET definition_json = ? WHERE workflow_id = ? AND definition_json IS NULL AND status NOT IN ('completed', 'failed', 'cancelled')")
+        .run(JSON.stringify(def), id);
+      db.query("UPDATE mod_workflows SET steps_json = '[]', updated_at = ? WHERE id = ?").run(Date.now(), id);
+    })(this.db);
+    this.defs.delete(id);
+    this.deleted.set(id, def.name);
+    if (this.db) await this.deleteHistories();
+    else for (const run of this.runs.filter(({ workflowId, status }) => workflowId === id && isTerminalWorkflowRunStatus(status))) this.forgetRun(run.runId);
+    this.onListChanged?.();
+    return true;
+  }
+
+  /** Deletes the runs that were over when their workflow was deleted. A history can hold much text, so it goes run by run. */
+  private async deleteHistories(): Promise<void> {
+    const runs = this.db?.query<{ run_id: string }, []>(`
+      SELECT run_id FROM mod_workflow_runs JOIN mod_workflows ON id = workflow_id
+      WHERE steps_json = '[]' AND status IN ('completed', 'failed', 'cancelled') AND finished_at <= updated_at
+    `).all() ?? [];
+    const pace = new Pace();
+    for (const { run_id: runId } of runs) {
+      if (this.disposed) return;
+      this.db?.transaction(() => this.deleteRunRows(runId))();
+      this.forgetRun(runId);
+      if (pace.isDue()) await pace.rest();
+    }
+  }
+
+  private deleteRunRows(runId: string): void {
+    this.db?.query('DELETE FROM mod_workflow_step_checkpoints WHERE run_id = ?').run(runId);
+    this.db?.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(runId);
+    this.db?.query("DELETE FROM mod_workflow_runs WHERE run_id = ? AND status IN ('completed', 'failed', 'cancelled')").run(runId);
+  }
+
+  private forgetRun(runId: string): void {
+    const at = this.runs.findIndex((run) => run.runId === runId);
+    if (at >= 0) this.runs.splice(at, 1);
+    this.runDefinitions.delete(runId);
+    this.toldStatus.delete(runId);
+    this.stepWaits.delete(runId);
+  }
+
+  /** What still needs this workflow, with what else can start one: a name, and the text an agent or a shell gets from it. */
+  useOf(id: string, others: readonly WorkflowStarter[] = []): WorkflowUse {
+    this.loadFromDb();
+    const name = this.defs.get(id)?.name ?? id;
+    const namesIt = (text: string): boolean => isNamedIn(text, id) || isNamedIn(text, name);
+    const workflows = [...this.defs.values()].filter((def) => def.id !== id && def.steps.some((step) =>
+      (step.toolName === 'workflows_run' && step.toolInput?.['workflowId'] === id) || namesIt(step.prompt)));
+    const unfinished = this.db
+      ? this.db.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM mod_workflow_runs WHERE workflow_id = ? AND status NOT IN ('completed', 'failed', 'cancelled')").get(id)?.count
+      : this.runs.filter((run) => run.workflowId === id && !isTerminalWorkflowRunStatus(run.status)).length;
+    return {
+      unfinishedRuns: unfinished ?? 0,
+      namedIn: [
+        ...workflows.map((def) => ({ kind: 'workflow' as const, name: def.name })),
+        ...others.filter(({ text }) => namesIt(text)).map(({ kind, name: called }) => ({ kind, name: called })),
+      ],
+    };
+  }
+
+  private noWorkflow(id: string): Error {
+    const name = this.deleted.get(id);
+    return new Error(name === undefined ? `There is no workflow "${id}".` : `The workflow "${name}" was deleted.`);
+  }
+
+  /** For a run whose workflow is no longer in the list. */
+  private withDeletedWorkflow(run: WorkflowRunRecord): WorkflowRunRecord {
+    if (this.defs.has(run.workflowId)) return run;
+    const { name = this.deleted.get(run.workflowId), steps = [] } = this.resolveRunDefinitionBestEffort(run.runId, run.workflowId) ?? {};
+    return name === undefined ? run : { ...run, deletedWorkflow: { name, steps: steps.map((step) => ({ id: step.id, name: step.name })) } };
   }
 
   /** What the steps wrote can be many megabytes, and is read only where it is wanted. */
@@ -901,7 +997,8 @@ export class WorkflowEngine {
   /** `withOutput` false leaves out what the steps wrote, which can be long. */
   listRuns(workflowId?: string, limit = 50, offset = 0, withOutput = true): WorkflowRunRecord[] {
     if (this.disposed) return [];
-    const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => {
+    const withWaits = (record: WorkflowRunRecord): WorkflowRunRecord => {
+      const run = this.withDeletedWorkflow(record);
       const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
       return waitsOn && run.status !== 'waiting_approval' ? { ...run, waitsOn } : run;
     };
@@ -929,9 +1026,10 @@ export class WorkflowEngine {
         `SELECT ${RUN_COLUMNS} FROM mod_workflow_runs WHERE run_id = ?`,
       ).get(runId);
       if (!r) return null;
-      return this.hydrateRunRow(r);
+      return this.withDeletedWorkflow(this.hydrateRunRow(r));
     }
-    return this.runs.find((r) => r.runId === runId) ?? null;
+    const run = this.runs.find((r) => r.runId === runId);
+    return run ? this.withDeletedWorkflow(run) : null;
   }
 
   /** The session that started a run, if one did. */
@@ -1238,9 +1336,7 @@ export class WorkflowEngine {
             if (!this.activeRunPromises.has(p.run_id) && !this.activeControllers.has(p.run_id)) {
               this.runDefinitions.delete(p.run_id);
             }
-            this.db!.query('DELETE FROM mod_workflow_step_checkpoints WHERE run_id = ?').run(p.run_id);
-            this.db!.query('DELETE FROM mod_workflow_step_runs WHERE run_id = ?').run(p.run_id);
-            this.db!.query("DELETE FROM mod_workflow_runs WHERE run_id = ? AND status IN ('completed', 'failed', 'cancelled')").run(p.run_id);
+            this.deleteRunRows(p.run_id);
           }
         });
         tx();
@@ -1499,7 +1595,7 @@ export class WorkflowEngine {
     if (this.disposed) throw new Error('WorkflowEngine is disposed');
     this.loadFromDb();
     const liveDef = this.defs.get(workflowId);
-    if (!liveDef) throw new Error(`Unknown workflow: ${workflowId}`);
+    if (!liveDef) throw this.noWorkflow(workflowId);
     const frame = this.assertExecutionAllowed(liveDef.id, {
       callerSessionId: opts?.callerSessionId,
       parentRunId: opts?.parentRunId,
@@ -2124,7 +2220,7 @@ export class WorkflowEngine {
       throw new Error(`Workflow run "${input.runId}" is not waiting for approval (status: ${existing.status})`);
     }
     const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
-    if (!def) throw new Error(`Unknown workflow: ${existing.workflowId}`);
+    if (!def) throw this.noWorkflow(existing.workflowId);
     const ordered = sortWorkflowSteps(def.steps);
 
     const stepState = new Map<string, WorkflowStepResult>();
@@ -2279,7 +2375,7 @@ export class WorkflowEngine {
       selfRunId: existing.runId,
     });
     const def = this.resolveRunDefinition(existing.runId, existing.workflowId);
-    if (!def) throw new Error(`Unknown workflow: ${existing.workflowId}`);
+    if (!def) throw this.noWorkflow(existing.workflowId);
     const ordered = sortWorkflowSteps(def.steps);
 
     const stepState = new Map<string, WorkflowStepResult>();
@@ -2525,6 +2621,8 @@ export interface WorkflowsModuleOptions {
   readonly getTimeZone?: (() => string | undefined) | undefined;
   /** An agent gets to read what the steps of a run said. */
   readonly onRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
+  /** What can start a workflow besides the workflows themselves. */
+  readonly starters?: (() => readonly WorkflowStarter[]) | undefined;
 }
 
 /** Runs the agent gets at a time. */
@@ -2564,6 +2662,8 @@ export function createWorkflowsModule(
       description: 'SQLite-persisted resumable parallel DAG workflows with prompt/tool/approval steps, step checkpoints, conditional branching, file-conflict serialization, and per-step retries',
       capabilities: [
         'workflows.define',
+        'workflows.delete',
+        'workflows.usedBy',
         'workflows.list',
         'workflows.run',
         'workflows.start',
@@ -2621,6 +2721,20 @@ export function createWorkflowsModule(
         description: 'List defined workflows',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ workflows: assertActive().list() }),
+      });
+      ctx.registerRpc({
+        method: 'workflows.delete',
+        riskClass: 'admin',
+        description: 'Delete a workflow and the history of its runs; a run that is not over goes on',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ deleted: await assertActive().delete(p.id) }),
+      });
+      ctx.registerRpc({
+        method: 'workflows.usedBy',
+        riskClass: 'read',
+        description: 'What still needs a workflow: its runs that are not over, and what names it',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => assertActive().useOf(p.id, options?.starters?.()),
       });
       ctx.registerRpc({
         method: 'workflows.run',
@@ -2868,6 +2982,22 @@ export function createWorkflowsModule(
               : [`Runs ${offset + 1}-${last} of ${total}, newest first.${last < total ? ` The next ones: offset ${last}.` : ''} Times are in ${zone}.`, ...lines].join('\n'),
             detail: `${total} runs`,
           };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'workflows_delete',
+        description: 'Delete a workflow by its id, with the history of its runs. A run that is not over goes on.',
+        riskClass: 'admin',
+        inputSchema: z.object({ workflowId: z.string().min(1) }),
+        activityLabel: (i) => firstChars(`Deleting workflow ${(i as { workflowId?: string }).workflowId ?? ''}`, 120),
+        execute: async (i, toolCtx) => {
+          const active = assertActive();
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) return { output: 'Non-owner session cannot delete owner workflows.', isError: true };
+          const id = (i as { workflowId: string }).workflowId.trim();
+          const name = active.list().find((def) => def.id === id)?.name;
+          const use = active.useOf(id, options?.starters?.());
+          if (name === undefined || !await active.delete(id)) return { output: `There is no workflow "${id}".`, isError: true };
+          return { output: [`Deleted the workflow "${name}".`, ...aboutDeletingWorkflow(use)].join(' '), detail: id };
         },
       });
     },

@@ -138,6 +138,10 @@ export interface ProgramSetupJob {
   readonly message: string;
   /** It can be stopped without leaving half a program behind. */
   readonly canCancel: boolean;
+  /** For how long it runs, while it does. */
+  readonly runningMs?: number | undefined;
+  /** What the installer that runs has received over the network, on a system that tells. */
+  readonly receivedBytes?: number | undefined;
 }
 
 /** What `drivers.setup` answers for a program that GoodVibes can install or update. */

@@ -60,8 +60,8 @@
 }
 .gv-list-part { display: flex; flex-direction: column; gap: inherit; }
 .gv-list-part > * { flex: none; }
-.gv-long-list > .gv-nav-item { white-space: normal; }
-.gv-long-list > .gv-nav-item > .gv-pill { flex: none; }
+:is(.gv-long-list, .gv-list-part) > .gv-nav-item { white-space: normal; }
+:is(.gv-long-list, .gv-list-part) > .gv-nav-item > .gv-pill { flex: none; }
 
 .gv-kpi-grid {
   display: grid;

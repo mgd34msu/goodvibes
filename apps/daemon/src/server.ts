@@ -172,6 +172,7 @@ import { storedContextEdits } from './model-conversation.ts';
 import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
+import { oidcSecretPlace } from './oidc-routes.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
@@ -180,6 +181,7 @@ import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
+import { mcpKeyPlaces } from './mcp-keys.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
@@ -1233,6 +1235,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    if (!options.checkStartOnly) {
+      noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
+    }
     const driversBundle = createDaemonDrivers({
       programAccounts,
       options,

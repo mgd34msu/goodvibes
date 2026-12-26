@@ -165,8 +165,11 @@ export interface McpServerVariable {
 export interface McpServerSignIn {
   /** It has none, or one that no longer holds. */
   readonly needsSignIn?: boolean | undefined;
-  /** It has no key, or not the right one. With `needsSignIn` as well when either may be what it wants. */
-  readonly needsKey?: 'missing' | 'refused' | undefined;
+  /**
+   * It has no key, or not the right one: the server refused it, or it was saved for another address and is not sent to
+   * this one. With `needsSignIn` as well when either may be what it wants.
+   */
+  readonly needsKey?: 'missing' | 'refused' | 'elsewhere' | undefined;
   readonly key?: McpServerKey | undefined;
   readonly signedIn?: boolean | undefined;
   /** The one that runs, or the last one when that failed. */
@@ -196,6 +199,7 @@ export function mcpServerSignInLine(server: McpServerSignIn): string | undefined
   if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
   if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
   if (needsKey === 'refused') return `The key was refused.${needsSignIn ? ' You can sign in instead.' : ''}`;
+  if (needsKey === 'elsewhere') return 'The key was saved for another address. Enter it again.';
   if (needsKey) return needsSignIn ? 'Needs a sign-in or a key.' : 'Needs a key.';
   if (needsSignIn) return 'Needs a sign-in.';
   return signedIn ? 'Signed in.' : undefined;

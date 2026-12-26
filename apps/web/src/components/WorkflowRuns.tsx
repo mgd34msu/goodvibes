@@ -22,17 +22,27 @@ interface WorkflowRun {
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly PendingApproval[] | undefined;
   readonly results?: ReadonlyArray<{ readonly stepId: string; readonly status: string; readonly error?: string | undefined }> | undefined;
+  /** What a workflow that is no longer in the list was called. */
+  readonly deletedWorkflow?: Pick<ListedWorkflow, 'name' | 'steps'> | undefined;
+}
+
+interface ListedWorkflow {
+  readonly id: string;
+  readonly name: string;
+  readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string }>;
 }
 
 const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['running', 'waiting_approval', 'interrupted']);
 
-export function WorkflowRuns({ client, isConnected, workflows, fleet, started, onNotify }: {
+export function WorkflowRuns({ client, isConnected, workflows, fleet, started, listChanges, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
-  readonly workflows: ReadonlyArray<{ readonly id: string; readonly name: string; readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string }> }>;
+  readonly workflows: readonly ListedWorkflow[];
   readonly fleet: readonly FleetNodeRecord[];
   /** Another number whenever a run was started here. */
   readonly started: number;
+  /** Another number whenever a workflow was changed or deleted, here or elsewhere. */
+  readonly listChanges: number | undefined;
   readonly onNotify: Notify;
 }) {
   const [choices, setChoices] = useState<Readonly<Record<string, string>>>({});
@@ -42,7 +52,7 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
     setIsBusy(false);
   });
   const changes = fleet.filter(({ id }) => id.startsWith(WORKFLOW_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
-  const { list: runs, reading, load } = useListReading<WorkflowRun & { readonly id: string }>(client, isConnected, `${started} ${changes}`, async (call, { limit, offset }) => {
+  const { list: runs, reading, load } = useListReading<WorkflowRun & { readonly id: string }>(client, isConnected, `${started} ${listChanges} ${changes}`, async (call, { limit, offset }) => {
     const page = await call('workflows.runs', { limit, offset, withOutput: false }) as { runs: readonly WorkflowRun[]; total?: number };
     // A service up to 4.4.0 gives no total and always the newest
     return { items: offset > 0 && page.total === undefined ? [] : page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
@@ -65,13 +75,13 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, o
     {!reading?.isOff && <ReadingLine reading={reading} what="The runs" onLoad={() => void load()} />}
     <div className="gv-long-list">
       {runs.items.map((r) => {
-        const workflow = workflows.find(({ id }) => id === r.workflowId);
+        const workflow = workflows.find(({ id }) => id === r.workflowId) ?? r.deletedWorkflow;
         const stepName = (id: string): string => workflow?.steps.find((step) => step.id === id)?.name ?? id;
         return (
           <div key={r.runId} className="gv-card" data-row={r.runId} style={{ padding: 8, gap: 6, fontSize: 12 }}>
             <div className="gv-row-between">
               <span style={{ minWidth: 0 }}>
-                <strong>{workflow?.name ?? r.workflowId}</strong> · {new Date(r.startedAt).toLocaleString()} <span className="gv-muted">({r.runId.slice(0, 12)})</span>
+                <strong>{workflow?.name ?? r.workflowId}</strong>{r.deletedWorkflow && ' (deleted)'} · {new Date(r.startedAt).toLocaleString()} <span className="gv-muted">({r.runId.slice(0, 12)})</span>
               </span>
               <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                 <span className={`gv-pill ${r.status === 'waiting_approval' || r.waitsOn ? 'gv-pill-warn' : ''}`}>

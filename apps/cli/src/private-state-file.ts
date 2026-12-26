@@ -3,16 +3,19 @@ import {
   chmodSync,
   closeSync,
   constants,
+  createWriteStream,
   fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 /**
  * Ensure `dirPath` exists as a private (`0700`) real directory, refusing symlinks or
@@ -88,6 +91,24 @@ export function readRegularPrivateFile(filePath: string): string | null {
   }
 }
 
+const unfinishedPath = (filePath: string): string => `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+
+/**
+ * Writes the parts of a long text while other work goes on, under the name of an unfinished file in the same folder.
+ * Whoever has a use for it gives it its own name.
+ */
+export async function writePrivatePartsAside(filePath: string, parts: Iterable<string>, label: string): Promise<string> {
+  ensurePrivateStateDir(dirname(filePath), label);
+  const tmpPath = unfinishedPath(filePath);
+  try {
+    await pipeline(parts, createWriteStream(tmpPath, { mode: 0o600, flags: 'wx' }));
+    return tmpPath;
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
 /**
  * Atomically write UTF-8 text to a private (`0600`) state file after refusing symlinked
  * parent directories and symlink/directory target paths, cleaning up any temporary file on error.
@@ -95,7 +116,7 @@ export function readRegularPrivateFile(filePath: string): string | null {
 export function writePrivateTextAtomic(filePath: string, content: string, label: string): void {
   ensurePrivateStateDir(dirname(filePath), label);
   assertNotSymlinkOrDir(filePath, label);
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  const tmpPath = unfinishedPath(filePath);
   try {
     writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     try {

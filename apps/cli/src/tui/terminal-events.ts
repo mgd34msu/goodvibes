@@ -30,6 +30,7 @@ import {
   showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
+  typeInHosts,
 } from './modal-key-handlers.ts';
 import {
   filterBookmarks,
@@ -62,6 +63,7 @@ import { getActiveSlashCompletions } from './render-frame.ts';
 import { ClipboardSilentError, copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
   dropSentPrompt,
+  forgetDraft,
   formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -288,6 +290,7 @@ function sayItJustCame(tui: TuiSessionState, actions: TuiSessionActions, how: 'C
 }
 
 export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts?: InputOptions): void {
+  if (ev.kind === 'key' || ev.kind === 'paste' || ev.kind === 'mouse_down') tui.isUsed = true;
   if (ev.kind === 'mouse_down' && ev.button === 0) {
     if (!tui.onePress.admitsClick(`click:${ev.row}`)) return;
     const frame = tui.compositor.getLastFrame();
@@ -948,6 +951,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'channel') {
         typeInChannel(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'hosts') {
+        typeInHosts(actions, wm, singleLinePaste);
       } else if (wm.kind === 'pages') {
         wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {
@@ -1726,6 +1731,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
+    forgetDraft(tui, deletedId);
     return;
   }
 

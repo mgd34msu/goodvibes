@@ -58,6 +58,17 @@ Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manife
 
 ---
 
+## Other Computers (Hosts)
+
+**Hosts** in the menu of the terminal app (`Ctrl+K`, or `/hosts`) lists GoodVibes on your other computers. Choose one to go on there.
+
+- **Add one**: `Ctrl+N` takes its address, such as `https://my-server.tailnet.ts.net`, and a pairing code, which `goodvibes pair` shows on the other computer. From one computer to another, GoodVibes uses only addresses that begin with `https://` or `wss://`, also in the network at home. [Tailscale Serve or a tunnel](#remote-access-e2ee-noise-nk-relay--tunnels) gives a computer one. `goodvibes pair --origin <address>` there shows a link with that address, which works in place of both address and code; with a Cloudflare tunnel, `goodvibes pair` does so by itself. When the computer can only be reached over a relay, paste the text that begins with `gvrelay1.` as well.
+- **What it signs in with** is kept encrypted and goes only to the address it was given for. When the address changes, or the pairing was taken back on the other computer, choosing the host says so and asks for a new code. For a host with `tokenRef` `env:<NAME>` in `~/.goodvibes/v4/hosts.json` the key comes from that variable.
+- **Default**: `goodvibes` opens on that host. It works in the same folder when the host has it too, and goes on with the last chat there when it hasn't. While the host can't be reached, the app opens on this computer and says why. It moves over as soon as the host answers, unless you have typed, sent, opened or chosen something by then; in that case it says that the host can be reached now. `--ssh`, `--standalone`, `goodvibes run` and the other commands stay on this computer.
+- **Remove one**: `Ctrl+D`. That also takes back the pairing on the other computer if it can be reached.
+
+---
+
 ## Multi-Host Connection Pool (`@goodvibes/client-runtime`)
 
 `MultiEnvironmentConnectionPool` (`packages/client-runtime/src/pool.ts`) lets the WebUI, Desktop app, and CLI (`/hosts`) stay connected to multiple named GoodVibes daemons simultaneously:

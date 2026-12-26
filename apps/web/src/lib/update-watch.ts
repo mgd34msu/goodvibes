@@ -32,6 +32,11 @@ function addressOf(host: GoodVibesClient): string {
   return host.getActiveRoute()?.url ?? '';
 }
 
+/** Whether an update of this host was begun here and has not ended yet, as far as the page knows. */
+export function isUpdating(host: GoodVibesClient | null | undefined): boolean {
+  return begunAt !== null && (!host || ['', begunAt].includes(addressOf(host)));
+}
+
 /** Shows each state of an update and tells its end once, also when `onOverview` has nobody to show it to any more. */
 export async function followBegunUpdate(
   host: GoodVibesClient,

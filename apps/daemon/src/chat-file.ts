@@ -20,9 +20,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { parseLongJson } from '@goodvibes/driver-core';
-import { redactExportText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
-import { doInSteps, Pace, roomForGrowing } from '@goodvibes/sandbox';
-import { cleanMessageInSteps } from './clean-messages.ts';
+import { Pace, roomForGrowing } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
 import { FileOfChatSchema, HandoffFoldersSchema, Sha256Schema, type FileHere, type HandoffFolders } from './handoff-folders.ts';
 import { collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
@@ -149,16 +147,17 @@ export interface ChatToWrite {
   readonly warnings: readonly string[];
 }
 
-/** Writes the lines of a chat to `path`, where nothing is yet. `isWhole` puts its files into them. */
+/**
+ * Writes the lines of a chat to `path`, where nothing is yet. `isWhole` puts its files into them. The words are as they are
+ * here: the model needs them on the other computer too, with the names, addresses and passwords in them.
+ */
 export async function writeChat(
   daemon: DaemonContext,
   { sessions, folders, bundles, targetProjectId, warnings }: ChatToWrite,
-  ctx: ExportRedactionContext,
   path: string,
   { isWhole, signal }: { readonly isWhole: boolean; readonly signal?: AbortSignal | undefined },
 ): Promise<WrittenChat> {
   const { sink, dataDir } = daemon;
-  const clean = (text: string): string => redactExportText(text, ctx);
   const writer = new LineWriter(path);
   const head: ChatHead = {
     format: FORMAT,
@@ -166,9 +165,9 @@ export async function writeChat(
     ...(daemon.live.clusterService ? { sourceNodeId: daemon.live.clusterService.group.nodeId } : {}),
     sessions: sessions.map((session): ChatHead['sessions'][number] => ({
       // The same for the same chat, so that the file is the same as well and need not be sent again.
-      session: { ...movedRecord(daemon, session, ctx), status: 'idle', activeTurnId: null, updatedAt: session.createdAt },
+      session: { ...movedRecord(daemon, session), status: 'idle', activeTurnId: null, updatedAt: session.createdAt },
       ...(sink.isAgentSession(session.id) ? { isAgent: true } : {}),
-      contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id), ctx),
+      contextEdits: toHandoffContextEdits(daemon.pendingContextEdits.get(session.id)),
       security: collectSecurityStateForSession(daemon, session.id),
     })),
     folders,
@@ -200,25 +199,25 @@ export async function writeChat(
       if (!message) continue;
       if (message.turnId !== undefined) turnIds.add(message.turnId);
       for (const { callId, text } of outputsOf(daemon, message)) {
-        await entry({ kind: 'output', of: index, turnId: message.turnId!, callId, text: clean(text) });
+        await entry({ kind: 'output', of: index, turnId: message.turnId!, callId, text });
       }
       for (const { storedAs, name, sizeBytes } of message.attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
-      await entry({ kind: 'message', of: index, message: await doInSteps(cleanMessageInSteps(message, ctx)) });
+      await entry({ kind: 'message', of: index, message });
       if (index === 0) messageCount += 1;
     }
     for (const { id, branchId, leafMessageId, summary, createdAt } of sink.listBranchSummaries(sessionId)) {
-      await entry({ kind: 'branch', of: index, id, branchId, leafMessageId, summary: clean(summary), createdAt });
+      await entry({ kind: 'branch', of: index, id, branchId, leafMessageId, summary, createdAt });
     }
     for (const note of sink.listNotes(sessionId)) {
-      if (!note.id.startsWith(MOVE_NOTE)) await entry({ kind: 'note', of: index, note: { ...note, text: clean(note.text) } });
+      if (!note.id.startsWith(MOVE_NOTE)) await entry({ kind: 'note', of: index, note });
     }
     // What the program here goes on with by itself stays with it.
     for (const queued of sink.listQueued(sessionId)) {
       if (queued.ownTurn) continue;
       for (const { storedAs, name, sizeBytes } of queued.attachments ?? []) if (storedAs !== undefined) goesAlong(sessionId, storedAs, name, sizeBytes);
-      await entry({ kind: 'queued', of: index, queued: { ...queued, content: clean(queued.content) } });
+      await entry({ kind: 'queued', of: index, queued });
     }
-    for (const part of partsToMove(sink, sessionId, turnIds, clean)) {
+    for (const part of partsToMove(sink, sessionId, turnIds)) {
       for (const hash of filesOfPart(part)) goesAlong(sessionId, hash);
       await entry({ kind: 'model', of: index, part });
     }
@@ -244,13 +243,13 @@ export async function writeChat(
 export const isGone = (name: string, sizeBytes: number): string => `"${name}" (${fileSizeText(sizeBytes)}) is not there any more.`;
 
 /** Without the folders of this computer, which are said in `folders`. */
-export function movedRecord(daemon: DaemonContext, session: SessionRecord, ctx: ExportRedactionContext): SessionRecord {
+export function movedRecord(daemon: DaemonContext, session: SessionRecord): SessionRecord {
   const { worktreePath: _here, workspaceRoots: _all, ...rest } = session;
   const roots = daemon.sink.listSessionWorkspaces(session.id).map(({ worktreePath: _alsoHere, ...root }) => ({
     ...root,
     path: `[workspace]/${basename(root.path) || root.projectId || 'repo'}`,
   }));
-  return redactValue({ ...rest, ...(roots.length > 0 ? { workspaceRoots: roots } : {}) }, 'export', ctx) as SessionRecord;
+  return { ...rest, ...(roots.length > 0 ? { workspaceRoots: roots } : {}) };
 }
 
 function* outputsOf(daemon: DaemonContext, { sessionId, turnId, tools }: MessageRecord): Generator<{ readonly callId: string; readonly text: string }> {

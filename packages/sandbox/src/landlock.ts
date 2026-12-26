@@ -747,6 +747,7 @@ export function buildLandlockWrappedCommand(
     return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
   configs.push(config());
+  options.gitCommand?.setRights?.({ held, writable: rwSet });
   // A longer argument isn't possible. Without the folders of the person and of submodules a command that writes there gets an error.
   const configJson = configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? configs[0] ?? '';
   const launcherPath = options.launcherPath?.trim() || process.execPath;

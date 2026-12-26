@@ -4,6 +4,7 @@ import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from
 import { findSettings, hooksFindGit, putFirst, WITH_HOOKS } from './git-finds-settings.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
+import { STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
 import { openFolder, type HeldFolder } from './held-folder.ts';
 import { moveBetween } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
@@ -24,7 +25,8 @@ import { coreSetting, folderOfGitFolder } from './worktree-git.ts';
  * With Landlock alone no file can be made in the real folder either, because there are closed ones in it. There a Git that
  * changes something works in the second folder altogether (`GIT_DIR`), with copies of the files that aren't in a folder of
  * their own. GoodVibes gives it these when it says that it starts, and puts them back when it has ended (`git-files.ts`).
- * What it starts itself is told the real folder again (`outsideScript`).
+ * What it starts itself is told the real folder again (`outsideScript`). What it has to make or delete directly in the top
+ * folder of the repository, GoodVibes does for it (`git-steps.ts`).
  *
  * A Git that is called by its full path comes past all this. Where the text of the command names one, the shell gets a
  * function of that name. For any other, GoodVibes saves afterwards what it could not (see `git-reports.ts`). So that a
@@ -40,6 +42,8 @@ export interface GitCommand {
   readonly env: Readonly<Record<string, string>>;
   /** Where every Git says that it starts, if it does that at a socket. */
   readonly socket?: string | undefined;
+  /** With Landlock alone it has to know what the command may change. */
+  readonly setRights?: ((rights: LandlockRights) => void) | undefined;
   /** What it has pushed. All of it is there once the command has ended. */
   readonly pushes: readonly GitPush[];
 }
@@ -197,6 +201,11 @@ export class GitFolderCopy {
     return files;
   }
 
+  /** Whether a Git that was told this uses the folder. */
+  isFor(gitDir: string | undefined, commonDir: string | undefined): boolean {
+    return gitDir === this.folder || commonDir === this.folder || (gitDir !== undefined && dirname(gitDir) === join(this.folder, LINKED, 'worktrees'));
+  }
+
   /**
    * For a Git that starts, before it goes on: gives it the files. `gitDir` and `commonDir` are what it was told. False if it
    * has to wait. Undefined if it doesn't use this folder.
@@ -240,12 +249,12 @@ export class GitFolderCopy {
     if (this.files?.end(pid)) this.settings.look();
   }
 
-  /** The lines of the `git` for this one. */
-  toShell(settings: string): string {
+  /** The lines of the `git` for this one. `steps` are those of `GitSteps`. */
+  toShell(settings: string, steps: string): string {
     return `if [ "$gv_common" -ef ${quoted(this.real)} ]; then
   gv_copy=${quoted(this.folder)}
   gv_settings=${quoted(settings)}
-${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
+${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   gv_bare=${/^(?:true|yes|on|1)$/i.test(coreSetting(this.real, 'bare') ?? '') ? '1' : ''}
   gv_is_change "$@" || ${AS_CALLED}
 ` : ''}${this.told.map(([key, value]) => `  gv_tell ${quoted(key)} ${quoted(value)}\n`).join('')}fi`;
@@ -459,15 +468,16 @@ case $gv_name in
   '' | init | clone | help | submodule | sparse-checkout) ${AS_CALLED} ;;
   ${READS.join(' | ')}) gv_how=reads ;;
   config) case "$*" in *branch.*) gv_how=common ;; *) gv_how=reads ;; esac ;;
-  worktree) case " $* " in *' add '*) gv_how=common ;; *) ${AS_CALLED} ;; esac ;;
+  worktree) case " $* " in *' add '*) gv_how=common ;; *' remove '*) gv_how=real ;; *) ${AS_CALLED} ;; esac ;;
   remote) case " $* " in *' update '* | *' prune '*) ;; *) gv_how=reads ;; esac ;;
   stash) case " $* " in *' stash list '* | *' stash show '*) gv_how=reads ;; esac ;;
   reflog) case " $* " in *' expire '* | *' delete '* | *' drop '*) ;; *) gv_how=reads ;; esac ;;
   maintenance) case " $* " in *' run '*) ;; *) ${AS_CALLED} ;; esac ;;
 esac`;
 
-/** A hook of a Git that works in the second folder has to find what that one has done. */
+/** A hook of a Git that works in the second folder has to find what that one has done. What takes a worktree away is right in the real one. */
 const IS_CHANGE = `gv_is_change() {
+  [ "$gv_how" != real ] || return 1
   [ "$gv_how" != reads ] || { [ "\${GV_IN_COPY-}" = "$gv_copy" ] && [ -f "$gv_copy/HEAD" ]; }
 }`;
 
@@ -569,7 +579,7 @@ if [ -n "\${GV_TOLD-}" ]; then
   GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - GV_TOLD))
   [ "$GIT_CONFIG_COUNT" -gt 0 ] || unset GIT_CONFIG_COUNT
 fi
-unset GV_TOLD GIT_TRACE2_PARENT_NAME
+unset GV_TOLD GIT_TRACE2_PARENT_NAME ${STEPS_VARIABLE}
 ${putFirst(own)}`;
 
 /** Whether the branch that is checked out has no commit yet. `own` is the folder of the worktree, `common` the one of the repository. */
@@ -581,25 +591,28 @@ function isUnborn(own: string, common: string): boolean {
 }
 
 /** What a Git that was called like this changes there. */
-function useOf(words: readonly string[], own: string, common: string): GitUse {
-  const { name, args } = calledAs(words);
+function useOf({ name, args }: ReturnType<typeof calledAs>, own: string, common: string): GitUse {
   const isAll = name === 'branch'
     ? args.some((arg) => /^(?:-\w*m\w*|--move)$/i.test(arg))
     : name === 'pull' ? isUnborn(own, common) : !CHANGES_BRANCHES.has(name);
   return isAll ? 'all' : 'branches';
 }
 
-/** Gives each Git that changes something the files for it, and puts them back once it has ended. */
-export function watchGits(copies: readonly GitFolderCopy[]): GitWatcher {
+/**
+ * Gives each Git that changes something the files for it, and puts them back once it has ended. One that would stop halfway
+ * doesn't get them, and then it changes nothing.
+ */
+export function watchGits(copies: readonly GitFolderCopy[], steps: GitSteps): GitWatcher {
   return {
     begin: (pid, isLast) => {
       try {
         const read = (what: string): readonly string[] => readFileSync(`/proc/${pid}/${what}`, 'utf8').split('\0').slice(0, -1);
         const variables = read('environ');
         const valueOf = (name: string): string | undefined => variables.find((variable) => variable.startsWith(`${name}=`))?.slice(name.length + 1);
-        const [gitDir, commonDir, words] = [valueOf('GIT_DIR'), valueOf('GIT_COMMON_DIR'), read('cmdline')];
+        const [gitDir, commonDir, called] = [valueOf('GIT_DIR'), valueOf('GIT_COMMON_DIR'), calledAs(read('cmdline'))];
         for (const copy of copies) {
-          const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(words, own, copy.real), isLast);
+          if (copy.isFor(gitDir, commonDir) && !steps.mayGoOn(pid, called.name, valueOf(STEPS_VARIABLE) !== undefined, copy.real)) return true;
+          const mayGoOn = copy.letBegin(pid, gitDir, commonDir, (own) => useOf(called, own, copy.real), isLast);
           if (mayGoOn !== undefined) return mayGoOn;
         }
       } catch {
@@ -616,11 +629,12 @@ export function watchGits(copies: readonly GitFolderCopy[]): GitWatcher {
 /**
  * The `git` that stands before the real one. It starts no other program, except for one more process where it has to know
  * the real path of the folder it is in. `person` are the settings of the person, and `settings` the ones for each repository.
- * `find` are the lines for a Git without the variables of the command.
+ * `find` are the lines for a Git without the variables of the command. With `steps`, Landlock is alone.
  */
 function gitScript(
-  own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, isAlone: boolean, find: string,
+  own: string, dir: string, copies: readonly GitFolderCopy[], person: string, settings: readonly string[], vars: Readonly<Record<string, string>>, steps: GitSteps | null, find: string,
 ): string {
+  const isAlone = steps !== null;
   return `#!/bin/sh
 # Git, for a command of GoodVibes: the settings of its repositories are protected, and which remote branch belongs to a
 # branch is saved by way of a copy. Everything else about Git is as always.
@@ -747,7 +761,7 @@ gv_tell() {
   export "GIT_CONFIG_KEY_$gv_count=$1" "GIT_CONFIG_VALUE_$gv_count=$2" GIT_CONFIG_COUNT=$((gv_count + 1))${isAlone ? '\n  export GV_TOLD=$((${GV_TOLD:-0} + 1))' : ''}
 }
 gv_copy=
-${copies.map((copy, i) => copy.toShell(settings[i] ?? person)).join('\n')}
+${copies.map((copy, i) => copy.toShell(settings[i] ?? person, steps?.toShell() ?? '')).join('\n')}
 [ -n "$gv_copy" ] || ${AS_CALLED}
 export GIT_TRACE2_PARENT_NAME=${BY_NAME}
 case \${GIT_CONFIG_GLOBAL-} in ${quoted(person)} | ${quoted(join(own, WITH_HOOKS))}) export GIT_CONFIG_GLOBAL="$gv_settings" ;; esac
@@ -771,14 +785,15 @@ function settingsIn(real: string, gitSettings: string): string {
 const inCondition = (path: string): string => `"gitdir:${path.replace(/[*?[\\]/g, '\\$&').replace(/[\\"]/g, '\\$&')}`;
 
 /**
- * Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. Null if
- * the files of the repositories are needed for it (`GitFiles`), and no Git would wait for them.
+ * Writes the `git` for these repositories into `dir`. `gitSettings` are the settings of the person for the command. With
+ * `steps`, Landlock is alone. Then it is null if no Git would wait for the files of the repositories (`GitFiles`).
  */
-export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string): GitCommand | null {
+export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], reports: GitReports, gitSettings: string, steps: GitSteps | null): GitCommand | null {
   const folder = join(dir, GIT_COMMAND_FOLDER);
   const { env, writable, socket, isGated } = reports.begin();
-  const isAlone = copies.some(({ files }) => files);
+  const isAlone = steps !== null;
   if (isAlone && !isGated) return null;
+  steps?.begin(reports.stepsLibrary());
   mkdirSync(folder, { mode: 0o700 });
   const person = isAlone ? join(folder, 'person') : gitSettings;
   const included = `[include]\n\tpath = ${settingText(gitSettings)}\n`;
@@ -799,7 +814,7 @@ export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], r
     mkdirSync(dirname(join(folder, path)), { recursive: true, mode: 0o700 });
     writeFileSync(join(folder, path), content, { mode });
   }
-  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, isAlone, `${find}${hooks?.lines ?? ''}`), { mode: 0o700 });
+  writeFileSync(join(folder, 'git'), gitScript(folder, dir, copies, person, settings, env, steps, `${find}${hooks?.lines ?? ''}`), { mode: 0o700 });
   writeFileSync(join(folder, 'alone'), '[branch]\n\tautoSetupMerge = false\n', { mode: 0o600 });
   writeFileSync(join(folder, SETTINGS), [
     included,
@@ -807,10 +822,11 @@ export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], r
   ].join(''), { mode: 0o600 });
   return {
     folder,
-    readable: [folder, ...copies.map(({ hooks }) => hooks).filter((hooks) => existsSync(hooks))],
-    writable: [...copies.map((copy) => copy.folder), ...writable],
+    readable: [folder, ...copies.map(({ hooks }) => hooks).filter((hooks) => existsSync(hooks)), ...(steps?.library ? [steps.library] : [])],
+    writable: [...copies.map((copy) => copy.folder), ...writable, ...(steps ? [steps.folder] : [])],
     env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
     socket,
+    setRights: steps ? (rights) => steps.setRights(rights) : undefined,
     pushes: reports.pushes,
   };
 }

@@ -81,7 +81,7 @@ const FINDINGS: Readonly<Record<Finding, string>> = {
   'model-alias-shift': 'another version of the model answers',
 };
 
-const percent = (share: number): string => `${Math.round(share * 100)} %`;
+const percent = (share: number): string => `${Math.round(share * 100)}%`;
 
 /** As it stands after "in the last". */
 const hoursOf = (hours: number): string => (hours === 1 ? 'hour' : `${hours.toLocaleString()} hours`);
@@ -140,7 +140,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 10 }}>
       <strong>How well the decision model decides</strong>
-      <ReadingLine reading={readings['measured']} what="The results of measuring it" onLoad={() => readMeasured({ isByPerson: true })} />
+      <ReadingLine reading={readings['measured']} what="The last measurements" onLoad={() => readMeasured({ isByPerson: true })} />
       {measured && (
         <div style={SMALL}>
           {measured.target === null
@@ -158,7 +158,7 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
         <div style={SMALL}>
           {last.total === 0
             ? 'It was not asked for a decision yet.'
-            : `Of the last decisions, ${last.answered} were answered and ${last.failed} failed. Yourself you allowed ${last.ownerApproved}, refused ${last.ownerDenied} and decided ${last.ownerOverrides} otherwise than it did.`}
+            : `Of the last decisions, ${last.answered} were answered and ${last.failed} failed. You allowed ${last.ownerApproved} yourself, refused ${last.ownerDenied}, and decided ${last.ownerOverrides} differently than it did.`}
         </div>
       )}
       {!isMeasuringOff && (
@@ -179,7 +179,7 @@ function ResultTable({ results, changes }: { readonly results: Results; readonly
   if (rows.length === 0) return <div className="gv-muted" style={SMALL}>No decisions in the last 7 days.</div>;
   const remarks = (battery: string): string => [...new Set([
     ...changes.statistical.findings.filter((finding) => finding.battery === battery).map(({ kind }) => FINDINGS[kind]),
-    ...(changes.batteries.some((one) => one.battery === battery && one.changed) ? ['decides otherwise than the days before'] : []),
+    ...(changes.batteries.some((one) => one.battery === battery && one.changed) ? ['decides differently than on the days before'] : []),
   ])].join(', ');
   return (
     <div className="gv-long-list" style={{ maxHeight: 320 }}>
@@ -264,10 +264,10 @@ function VolumeLimit({ client, call, isConnected, volume, onSaved, onNotify }: {
       {others.map(({ name, match, maximum }) => (
         <div key={name} className="gv-muted" style={SMALL}>{name}{match ? ` (${match})` : ''}: at most {maximum.toLocaleString()}</div>
       ))}
-      <Field label="At most so many decisions" help="Leave it empty for no limit.">
+      <Field label="Most decisions allowed" help="Leave it empty for no limit.">
         <input className="gv-input" type="number" min={0} value={most ?? forAll?.maximum ?? ''} onChange={(event) => setMost(event.target.value)} />
       </Field>
-      <Field label="In so many hours">
+      <Field label="Within how many hours">
         <input className="gv-input" type="number" min={1} max={720} value={hours ?? windowMs / HOUR_MS} onChange={(event) => setHours(event.target.value)} />
       </Field>
       <button

@@ -1,10 +1,12 @@
 import {
-  closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, type FSWatcher,
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, watch, type FSWatcher,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
+import { startForAfterEnd } from './backends.ts';
 import { GIT_THAT_STAYS } from './git-files.ts';
 import { askGitIn, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
+import { writeStepsLibrary } from './git-steps.ts';
+import { makePipe } from './held-folder.ts';
 import { STEP_MS } from './pace.ts';
 import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
@@ -22,22 +24,27 @@ import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
  * GoodVibes hears that it starts at a socket, or, where a command may have none, by the file that it makes for its report.
  */
 export const REPORTS = 'reports';
+/** Leads to the pipe that every Git that starts now waits at. */
 const GATE = 'gate';
-/** What the folder of the named pipes is called, after the name of this process. */
+/** The folder with the named pipes of a command. */
+const PIPES = 'pipes';
+/** What the folder with the socket is called, after the name of this process. */
 export const GATES = 'gates';
 /** The address of a socket has no room for more on macOS. */
 const MAX_ADDRESS_BYTES = 103;
 
 /**
- * Lets every Git go on that waits when GoodVibes ends, however that happens. Gives back the locks of `git-files.ts` as soon
- * as no Git works any more in the folder that they are for.
+ * Lets every Git go on that waits when GoodVibes ends, however that happens, and reads what an old one says there (`OpenPipe`).
+ * Gives back the locks of `git-files.ts` as soon as no Git works any more in the folder that they are for.
  */
 const AFTER_END = `cat > /dev/null
-for gate in "$1"-*/${GATE}-[01]; do
-  if [ -p "$gate" ]; then
-    exec 3<> "$gate"
-    rm -f "$gate"
-    exec 3>&-
+for pipe in "$1"-*/${PIPES}/*; do
+  if [ -p "$pipe" ]; then
+    # Opening it for both waits for nobody, and neither does opening it once more after that.
+    exec 3<> "$pipe" 4< "$pipe" 3>&-
+    rm -f "$pipe"
+    cat <&4 > /dev/null &
+    exec 4<&-
   fi
 done
 rm -rf "$1-${GATES}" "$2"
@@ -431,6 +438,69 @@ function wishForNew(report: Report, place: Place, options: ReadonlyMap<string, s
   return undefined;
 }
 
+/** As much as a pipe can hold. */
+const said = Buffer.alloc(64 * 1024);
+
+/**
+ * The other end of a named pipe, once the Gits that wait there are let through. Git before 2.35 ends when it writes to a pipe
+ * that nobody reads from any more. So this stays open and is read, until it is known that they are newer, or have ended.
+ */
+class OpenPipe {
+  private isOld = false;
+  private seen = 0;
+
+  /** `expected`: how many Gits have started and said nothing yet. */
+  constructor(readonly path: string, private readonly fd: number, private readonly expected: number) {}
+
+  /** Null if there is no pipe any more. */
+  static open(path: string, expected: number): OpenPipe | null {
+    let fd: number | undefined;
+    try {
+      openIfPossible(path, 0o600);
+      fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      if (fstatSync(fd).isFIFO()) return new OpenPipe(path, fd, expected);
+    } catch {
+      // It is gone, so nobody waits at it.
+    }
+    if (fd !== undefined) closeSync(fd);
+    return null;
+  }
+
+  /** Reads what is there. Whether it was closed, because nobody needs it any more. */
+  closeIfOver(): boolean {
+    try {
+      const length = readSync(this.fd, said);
+      for (const [, version = ''] of said.toString('latin1', 0, length).matchAll(/"event":"version",[^\n]*"exe":"([^"\n]*)/g)) {
+        const [, major, minor] = /^(\d+)\.(\d+)/.exec(version) ?? [];
+        this.seen += 1;
+        if (!(Number(major) > 2 || (Number(major) === 2 && Number(minor) >= 35))) this.isOld = true;
+      }
+      if (length > 0 && (this.isOld || this.seen < this.expected || this.seen === 0)) return false;
+    } catch (err) {
+      // There is nothing at the moment.
+      if (codeOf(err) === 'EAGAIN' && (this.isOld || this.seen < this.expected || this.seen === 0)) return false;
+    }
+    closeSync(this.fd);
+    return true;
+  }
+}
+
+/** Those of commands that have ended: what they have left running can still use them. */
+const late = new Set<OpenPipe>();
+let lateTimer: ReturnType<typeof setInterval> | undefined;
+
+function closeLater(pipes: readonly OpenPipe[]): void {
+  for (const pipe of pipes) late.add(pipe);
+  if (late.size === 0 || lateTimer) return;
+  lateTimer = setInterval(() => {
+    for (const pipe of late) if (pipe.closeIfOver()) late.delete(pipe);
+    if (late.size > 0) return;
+    clearInterval(lateTimer);
+    lateTimer = undefined;
+  }, 500);
+  lateTimer.unref();
+}
+
 /** Where the Gits of all commands say that they start, for one data folder of GoodVibes. */
 class Entrance {
   readonly address: string;
@@ -438,14 +508,13 @@ class Entrance {
   private readonly starting = new Set<object>();
   private readonly active = new Set<GitReports>();
   private server: { stop: (closeActive?: boolean) => void } | undefined;
-  /** Named pipes for the next commands. Each stays open, so that nobody who came too late waits at one. */
-  private readonly free: { readonly path: string; readonly fd: number }[] = [];
-  private made = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private outlook: ReturnType<typeof setTimeout> | undefined;
   private isToCheck = false;
   /** How long it took last time to see whether a Git starts. A command can make any number of files there. */
   private searchMs = 0;
+  /** What the Gits of `git-steps.ts` load, once a command has needed it. */
+  private library: string | null | undefined;
 
   constructor(readonly folder: string) {
     mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -455,28 +524,9 @@ class Entrance {
     startForAfterEnd(['sh', '-c', AFTER_END, 'sh', folder.slice(0, -GATES.length - 1), place]);
   }
 
-  /** Puts named pipes in these places. */
-  addGates(paths: readonly string[]): void {
-    const missing = Math.max(0, paths.length - this.free.length);
-    const made = Array.from({ length: missing }, () => this.nextPath());
-    if (missing > 0 && runBackendSyncProbe(['mkfifo', '-m', '600', ...made], { stdout: 'ignore', stderr: 'ignore' }).exitCode !== 0) throw new Error('mkfifo failed');
-    for (const path of paths) {
-      const last = this.free.pop();
-      if (last) closeSync(last.fd);
-      renameSync(last?.path ?? made.pop() ?? '', path);
-    }
-  }
-
-  takeBack(gate: string, fd: number): void {
-    const path = this.nextPath();
-    renameSync(gate, path);
-    openIfPossible(path, 0o600);
-    this.free.push({ path, fd });
-  }
-
-  private nextPath(): string {
-    this.made += 1;
-    return join(this.folder, String(this.made));
+  stepsLibrary(): string | null {
+    if (this.library === undefined) this.library = writeStepsLibrary([...new Set([this.folder, dirname(this.address)])]);
+    return this.library;
   }
 
   enter(reports: GitReports): void {
@@ -516,7 +566,7 @@ class Entrance {
   private check(): void {
     if (this.isWaitedFor()) return this.letThrough(1);
     for (const each of this.active) {
-      each.closeGate();
+      each.closePipes();
       each.read();
     }
   }
@@ -549,8 +599,8 @@ class Entrance {
   }
 
   private goneOn(git: object): void {
-    if (!this.starting.delete(git) || this.isWaitedFor()) return;
-    for (const each of this.active) each.closeGate();
+    this.starting.delete(git);
+    for (const each of this.active) each.closePipes();
   }
 
   /** One that has just said that it starts may not have come to the gate yet. So it is looked again until it is through. */
@@ -583,16 +633,19 @@ export class GitReports {
   readonly folder: string;
   /** Those whose reports have been read. */
   readonly pushes: GitPush[] = [];
-  /** Leads to one of the two named pipes: `gate-0` or `gate-1`. */
   private readonly gate: string;
+  private readonly pipes: string;
   /** Without it, no Git waits: what one could not save is saved a little later. */
   private entrance: Entrance | undefined;
   /** The pipe that those who start now wait at. */
-  private now = 0;
-  /** Whether those at the other pipe have not been let through yet. */
-  private hasLeft = false;
-  /** The other end of the other pipe, for as long as they are let through. */
-  private open: number | null = null;
+  private now = '';
+  /** The one before it, while those who wait there have not been let through yet. */
+  private before: string | null = null;
+  /** Those that Gits have been let through at. */
+  private open: OpenPipe[] = [];
+  /** Those that nobody uses. */
+  private readonly free: string[] = [];
+  private made = 0;
   /** Reports that have been read and could not be deleted. */
   private readonly done = new Set<string>();
   private readonly notes = new Set<string>();
@@ -611,6 +664,7 @@ export class GitReports {
   constructor(private readonly dir: string, private readonly repositories: readonly GitSettingsCopy[], private readonly watcher?: GitWatcher | undefined) {
     this.folder = join(dir, REPORTS);
     this.gate = join(dir, GATE);
+    this.pipes = join(dir, PIPES);
     this.heardBy = watcher ? 'watching' : 'socket';
   }
 
@@ -623,23 +677,33 @@ export class GitReports {
     try {
       let entrance = entrances.get(place);
       if (!entrance || !existsSync(place)) entrances.set(place, entrance = new Entrance(place));
-      const pipes = [this.pipe(0), this.pipe(1)];
-      entrance.addGates(pipes);
-      symlinkSync(this.pipe(0), this.gate);
+      mkdirSync(this.pipes, { mode: 0o700 });
+      this.now = this.nextPipe();
+      symlinkSync(this.now, this.gate);
       if (this.heardBy === 'watching') this.watchFolder();
       entrance.enter(this);
       this.entrance = entrance;
       const socket = this.heardBy === 'socket' ? entrance.address : undefined;
       return {
-        env: { ...env, ...(socket ? { GIT_TRACE2_PERF: `af_unix:stream:${socket}` } : {}), GIT_TRACE2_EVENT: this.gate },
-        writable: [this.folder, this.gate, ...pipes],
+        env: {
+          ...env, ...(socket ? { GIT_TRACE2_PERF: `af_unix:stream:${socket}` } : {}),
+          // Nobody needs what it says at the pipe, so it is as little as Git can say.
+          GIT_TRACE2_EVENT: this.gate, GIT_TRACE2_EVENT_BRIEF: '1', GIT_TRACE2_EVENT_NESTING: '1',
+        },
+        writable: [this.folder, this.gate, this.pipes],
         socket,
         isGated: true,
       };
     } catch {
-      for (const path of [this.gate, this.pipe(0), this.pipe(1)]) rmSync(path, { force: true });
+      rmSync(this.gate, { force: true });
+      removeIfPossible(this.pipes);
       return { env, writable: [this.folder], isGated: false };
     }
+  }
+
+  /** For `GitSteps`. It lies where everything of GoodVibes goes that is of no use without it. */
+  stepsLibrary(): string | null {
+    return this.entrance?.stepsLibrary() ?? null;
   }
 
   private watchFolder(): void {
@@ -658,62 +722,72 @@ export class GitReports {
   /** Whether a Git has made the file for its report and has written nothing yet: it is on its way to the gate, or waits there. */
   hasOneThatStarts(): boolean {
     if (this.heardBy === 'socket') return false;
-    return (this.hasLeft && this.left.length > 0) || namesIn(this.folder).some((name) => {
+    return (this.before !== null && this.left.length > 0) || namesIn(this.folder).some((name) => {
       const st = this.done.has(name) || this.sizes.get(name) ? undefined : lstatSync(join(this.folder, name), { throwIfNoEntry: false });
       return st?.size === 0 && st.isFile() && isRunning(name);
     });
   }
 
-  private pipe(i: number): string {
-    return `${this.gate}-${i}`;
+  /** One that nobody uses. */
+  private nextPipe(): string {
+    const free = this.free.pop();
+    if (free !== undefined) return free;
+    // The command can do in that folder what it wants, and only its own Gits are the worse for it.
+    openIfPossible(this.pipes, OWNER);
+    const path = join(this.pipes, String(this.made += 1));
+    makePipe(path);
+    return path;
+  }
+
+  /** Sends everybody who starts from now on to another pipe. */
+  private sendToNext(): void {
+    this.before = this.now;
+    try {
+      const [pipe, next] = [this.nextPipe(), `${this.gate}.next`];
+      rmSync(next, { force: true });
+      symlinkSync(pipe, next);
+      renameSync(next, this.gate);
+      this.now = pipe;
+    } catch {
+      // Then they go to the same one, and may get past unseen.
+    }
   }
 
   /**
-   * Lets the Gits go on that are at the gate. Before their reports are read, everybody who comes later is sent to the other
+   * Lets the Gits go on that are at the gate. Before their reports are read, everybody who comes later is sent to another
    * pipe: a Git begins its report before it goes to the gate, so none of those at this one can get past unseen. `isForAll`:
    * also those whose report the command has deleted.
    */
   letThrough(isForAll = false): void {
     if (!this.entrance) return;
-    if (!this.hasLeft) {
+    if (this.before === null) {
       if (!isForAll && namesIn(this.folder).length === 0) return;
-      this.closeGate();
-      const next = `${this.gate}.next`;
-      rmSync(next, { force: true });
-      symlinkSync(this.pipe(1 - this.now), next);
-      renameSync(next, this.gate);
-      this.now = 1 - this.now;
-      this.hasLeft = true;
+      this.closePipes();
+      this.sendToNext();
       // From here on, what counts is what is there now.
       this.left = [];
     }
     this.read();
-    if (this.left.length > 0 || this.waiting.size > 0) return;
-    this.hasLeft = false;
-    this.open = this.openPipe(1 - this.now);
+    if (this.left.length > 0 || this.waiting.size > 0 || this.before === null) return;
+    const pipe = OpenPipe.open(this.before, [...this.sizes.values()].filter((size) => size === 0).length);
+    if (pipe) this.open.push(pipe);
+    this.before = null;
   }
 
-  /** Once they are through. Git would have to wait if a pipe that nobody reads from were full. */
-  closeGate(): void {
-    if (this.open !== null) closeSync(this.open);
-    this.open = null;
-  }
-
-  private openPipe(i: number): number | null {
-    try {
-      openIfPossible(this.pipe(i), 0o600);
-      return openSync(this.pipe(i), constants.O_RDONLY | constants.O_NONBLOCK);
-    } catch {
-      // It is gone, so nobody waits at it.
-      return null;
-    }
+  /** Closes those that nobody needs any more. */
+  closePipes(): void {
+    this.open = this.open.filter((pipe) => {
+      if (!pipe.closeIfOver()) return true;
+      this.free.push(pipe.path);
+      return false;
+    });
   }
 
   /** Every now and then: a Git that could not say that it starts would wait for ever. */
   look(): void {
     this.letThrough(true);
     this.read();
-    if (!this.entrance?.isWaitedFor()) this.closeGate();
+    this.closePipes();
   }
 
   /**
@@ -758,6 +832,7 @@ export class GitReports {
         // Nobody waits for this one any more once its report is gone.
         if (this.begun.delete(name)) this.watcher?.end(pidOf(name));
         report = readReport(name, text);
+        if (report?.command === 'worktree' && report.args[0] === 'add') for (const repository of this.repositories) repository.correctWorktrees();
         if (this.watcher && report && !report.isServed && /^error .*\.lock'.*Permission denied/m.test(text)) {
           this.notes.add(`Git can't change anything in the repository of ${report.worktree} when it is called by its full path. Call it as \`git\`.`);
         }
@@ -828,17 +903,13 @@ export class GitReports {
     this.entrance = undefined;
     if (entrance) {
       entrance.leave(this);
-      this.closeGate();
-      for (const i of [0, 1]) {
-        const fd = this.openPipe(i);
-        try {
-          if (fd !== null) entrance.takeBack(this.pipe(i), fd);
-        } catch {
-          if (fd !== null) closeSync(fd);
-        }
-      }
+      // Nobody comes any more once this is gone. Those who are there already are let through.
+      removeIfPossible(this.gate);
+      const last = [this.before, this.now].flatMap((path) => (path === null ? [] : [OpenPipe.open(path, 0)]));
+      closeLater([...this.open, ...last.filter((pipe) => pipe !== null)]);
+      this.open = [];
     }
-    for (const path of [this.folder, this.gate, `${this.gate}.next`, this.pipe(0), this.pipe(1)]) removeIfPossible(path);
+    for (const path of [this.folder, this.gate, `${this.gate}.next`, this.pipes]) removeIfPossible(path);
     return [...this.notes];
   }
 }

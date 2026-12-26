@@ -280,7 +280,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       const initialScreen = gridText(ctrl!);
       expect(initialScreen).toContain('Search skills');
       expect(initialScreen).toContain('Draft Ops');
-      expect(initialScreen).toContain('draft-ops, all projects');
+      expect(initialScreen).toContain('for all projects');
       expect(initialScreen).toContain('Status: draft, off');
       expect(initialScreen).toContain('Ctrl+T: turn on or off');
 

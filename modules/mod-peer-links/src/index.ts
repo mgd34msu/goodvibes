@@ -53,8 +53,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
-export const MAX_ACTIVE_PEER_LINKS = 256;
-export const MAX_TOTAL_PEER_LINKS = 1_000;
+/** Links that were ended are kept up to this many, the newest. */
+const ENDED_LINKS_KEPT = 1_000;
 const MAX_PEER_LABEL_LENGTH = 128;
 const MAX_PEER_URL_LENGTH = 2048;
 const MAX_PEER_ORIGIN_LENGTH = 256;
@@ -75,6 +75,7 @@ interface LinkToReach {
   readonly linkId: string;
   readonly allowInsecureHttp?: boolean | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** A call the linked computer did not answer, or refused. */
@@ -173,20 +174,16 @@ export class PeerLinkStore {
     });
   }
 
-  private pruneExcessRevokedRows(): void {
-    const totalRow = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get();
-    const total = totalRow?.count ?? 0;
-    if (total < MAX_TOTAL_PEER_LINKS) return;
-    const toRemove = total - MAX_TOTAL_PEER_LINKS + 1;
+  private dropOldestEnded(): void {
     this.db.query(`
       DELETE FROM mod_peer_links
       WHERE id IN (
         SELECT id FROM mod_peer_links
         WHERE enabled = 0 OR revoked_at IS NOT NULL
-        ORDER BY COALESCE(revoked_at, created_at) ASC, created_at ASC
-        LIMIT ?
+        ORDER BY COALESCE(revoked_at, created_at) DESC, created_at DESC
+        LIMIT -1 OFFSET ?
       )
-    `).run(toRemove);
+    `).run(ENDED_LINKS_KEPT);
   }
 
   createLink(input: {
@@ -211,17 +208,7 @@ export class PeerLinkStore {
     }
     const modeCeiling = intersectModeCeiling(input.hostCeiling, input.requestedCeiling);
 
-    const activeRow = this.db.query<{ count: number }, []>(
-      'SELECT COUNT(*) AS count FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL',
-    ).get();
-    if ((activeRow?.count ?? 0) >= MAX_ACTIVE_PEER_LINKS) {
-      throw new Error(`${MAX_ACTIVE_PEER_LINKS} computers are linked already. Remove one of them first.`);
-    }
-    this.pruneExcessRevokedRows();
-    const totalAfterPrune = this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_peer_links').get()?.count ?? 0;
-    if (totalAfterPrune >= MAX_TOTAL_PEER_LINKS) {
-      throw new Error(`${MAX_TOTAL_PEER_LINKS.toLocaleString('en-US')} linked computers are kept already. Remove one of them first.`);
-    }
+    this.dropOldestEnded();
 
     const id = `peer_${randomUUID().slice(0, 10)}`;
     const bearerToken = `gvpeer_${randomBytes(24).toString('base64url')}`;
@@ -246,23 +233,17 @@ export class PeerLinkStore {
     };
   }
 
-  listLinks(
-    limit = 200,
-    options?: { readonly includeRevoked?: boolean | undefined },
-  ): PeerLinkRecord[] {
-    const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
+  listLinks(options?: { readonly includeRevoked?: boolean | undefined }): PeerLinkRecord[] {
     const includeRevoked = options?.includeRevoked !== false;
     const sql = includeRevoked
       ? `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
          FROM mod_peer_links
-         ORDER BY (CASE WHEN enabled = 1 AND revoked_at IS NULL THEN 0 ELSE 1 END) ASC, created_at DESC
-         LIMIT ?`
+         ORDER BY (CASE WHEN enabled = 1 AND revoked_at IS NULL THEN 0 ELSE 1 END) ASC, created_at DESC`
       : `SELECT id, label, url, link_origin, mode_ceiling, enabled, created_at, revoked_at, allow_insecure_http
          FROM mod_peer_links
          WHERE enabled = 1 AND revoked_at IS NULL
-         ORDER BY created_at DESC
-         LIMIT ?`;
-    return this.db.query<PeerLinkRow, [number]>(sql).all(clamped).map(mapPeerLinkRow);
+         ORDER BY created_at DESC`;
+    return this.db.query<PeerLinkRow, []>(sql).all().map(mapPeerLinkRow);
   }
 
   verifyToken(
@@ -326,7 +307,10 @@ export class PeerLinkStore {
       throw new Error('This computer is no longer linked.');
     }
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
-    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', { dnsLookupFn: input.dnsLookupFn });
+    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', {
+      dnsLookupFn: input.dnsLookupFn,
+      signal: input.signal,
+    });
     if (dest.url.protocol === 'http:' && !allowInsecureHttp) {
       for (const addr of dest.addresses) {
         if (!isLoopbackHost(addr)) {
@@ -345,7 +329,6 @@ export class PeerLinkStore {
     readonly params?: unknown;
     readonly bearerToken: string;
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-    readonly signal?: AbortSignal | undefined;
   }): Promise<unknown> {
     const send = requestsToOther({ name: 'The linked computer', ...await this.placeOf(input), requestFn: input.requestFn });
     const { method, bearerToken: token, signal } = input;
@@ -416,7 +399,7 @@ export function createPeerLinksModule(
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
             throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
           }
-          return getStore().forwardRpc({ ...p, signal: call.signal });
+          return getStore().forwardRpc({ ...p, signal: call?.signal });
         },
       });
       ctx.registerRpc({
@@ -454,13 +437,8 @@ export function createPeerLinksModule(
         method: 'peers.listLinks',
         riskClass: 'admin',
         description: 'List peer daemon links (never returns bearer tokens or hashes)',
-        inputSchema: z.object({
-          limit: z.number().int().min(1).max(500).optional(),
-          includeRevoked: z.boolean().optional(),
-        }).optional(),
-        handler: async (p) => ({
-          links: getStore().listLinks(p?.limit, p?.includeRevoked !== undefined ? { includeRevoked: p.includeRevoked } : undefined),
-        }),
+        inputSchema: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+        handler: async (p) => ({ links: getStore().listLinks(p) }),
       });
       ctx.registerRpc({
         method: 'peers.verifyToken',

@@ -243,8 +243,8 @@ export function projectAskedOrFrom(
 
 /** An option of a model and what the user has set it to. */
 export const OptionValueSchema = z.object({
-  id: z.string().min(1).max(300),
-  value: z.union([z.string().max(300), z.boolean()]),
+  id: z.string().min(1),
+  value: z.union([z.string(), z.boolean()]),
 });
 
 const OPTION_NAME = { id: z.string().min(1), name: z.string(), description: z.string().optional() };

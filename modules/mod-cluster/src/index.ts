@@ -208,9 +208,8 @@ export class ClusterCoordinator {
       .run(draining ? 1 : 0, id).changes > 0;
   }
 
-  listNodes(staleAfterMs = 60_000, limit = 200): ClusterNodeRecord[] {
+  listNodes(staleAfterMs = 60_000): ClusterNodeRecord[] {
     const threshold = Math.max(1_000, Math.floor(Number.isFinite(staleAfterMs) ? staleAfterMs : 60_000));
-    const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
     const cutoff = this.nowFn() - threshold;
     return this.db.query<
       {
@@ -224,8 +223,8 @@ export class ClusterCoordinator {
         last_heartbeat_at: number;
         created_at: number;
       },
-      [number]
-    >('SELECT * FROM mod_cluster_nodes ORDER BY load_score ASC, last_heartbeat_at DESC, id ASC LIMIT ?').all(clamped).map((r) => ({
+      []
+    >('SELECT * FROM mod_cluster_nodes ORDER BY load_score ASC, last_heartbeat_at DESC, id ASC').all().map((r) => ({
       id: r.id,
       label: r.label,
       endpoint: r.endpoint,
@@ -297,7 +296,7 @@ export class ClusterCoordinator {
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
   }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
-    const withAddress = new Set(this.listNodes(undefined, 500).filter(({ endpoint }) => endpoint).map(({ id }) => id));
+    const withAddress = new Set(this.listNodes().filter(({ endpoint }) => endpoint).map(({ id }) => id));
     const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities, isNodeAwake: (id) => withAddress.has(id) });
     if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
     const dnsLookupFn = input.dnsLookupFn ?? this.dnsLookupFn;
@@ -305,7 +304,7 @@ export class ClusterCoordinator {
       const resolved = await resolveSafeServiceDestination(
         node.endpoint,
         `cluster node "${node.label}" endpoint`,
-        dnsLookupFn ? { dnsLookupFn } : undefined,
+        { ...(dnsLookupFn ? { dnsLookupFn } : {}), signal: input.signal },
       );
       if (resolved.url.protocol === 'http:') {
         const isPrivateTarget = resolved.addresses.length > 0
@@ -737,7 +736,7 @@ export class ClusterService {
     const entered = this.coordinator.registerNode(input);
     this.workers.sync(true);
     this.tellChanged();
-    const nodes = this.coordinator.listNodes(undefined, 500);
+    const nodes = this.coordinator.listNodes();
     return nodes.find(({ id }) => id === entered.id) ?? nodes.find(({ endpoint }) => endpoint === entered.endpoint) ?? entered;
   }
 
@@ -833,7 +832,7 @@ export class ClusterService {
     const { inGroup, groupName } = this.group.getStatus();
     const { droppedOversizedFrames: _, ...mesh } = this.getMeshStatus();
     const members = this.group.listMembers().map(({ nodeId, label, version, revoked }) => [nodeId, label, version, revoked]);
-    const workers = this.coordinator.listNodes(undefined, 500).map(({ id, label, draining }) => [id, label, draining].join('\n')).sort();
+    const workers = this.coordinator.listNodes().map(({ id, label, draining }) => [id, label, draining].join('\n')).sort();
     const shown = JSON.stringify([inGroup, groupName, members, workers, mesh]);
     if (shown === this.shown) return;
     this.shown = shown;
@@ -996,7 +995,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           requiredCapabilities: z.array(z.string()).optional(),
           bearerToken: z.string().trim().min(1),
         }).strict(),
-        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call.signal }),
+        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'cluster.registerNode',

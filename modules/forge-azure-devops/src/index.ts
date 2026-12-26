@@ -203,6 +203,7 @@ export class AzureDevOpsForgeService {
     if (this.fetchImpl === fetch || this.options?.dnsLookupFn) {
       return resolveSafeServiceDestination(safeBase, 'Azure DevOps API base', {
         ...(this.options?.dnsLookupFn ? { dnsLookupFn: this.options.dnsLookupFn } : {}),
+        signal: this.options?.stop,
       });
     }
     return { url: new URL(safeBase), addresses: [] };

@@ -7,7 +7,7 @@ import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy'
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl, assertSafePublicHttpsUrl, assertSafeServiceBaseUrl, isCloudMetadataHost, isRestrictedHost,
-  MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn,
+  MAX_LIST_PAGE_BYTES, pinnedHttpRequestAnyAddress, readBoundedJsonStrict, requestUntilSilent, resolveSafePublicDestination, resolveSafeServiceDestination, type DnsLookupFn, type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
@@ -29,11 +29,11 @@ import {
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { errorText, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { errorText, lookedUp, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
-import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
   extendedRoute, isExtendedChannelKind, noTokenSaved, ownToken, registerExtendedChannelRpcs, validateExtendedChannelTarget,
@@ -393,6 +393,26 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
   return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
+/** The ID of a Discord channel, which becomes a part of the address messages are sent to. */
+function discordChannelId(target: string): string {
+  const id = target.trim();
+  if (!/^\d{1,32}$/.test(id)) {
+    throw new Error('The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.');
+  }
+  return id;
+}
+
+/** The service of Home Assistant that shows a notification, as a part of its address. */
+function homeNotificationPath(target: string): string {
+  const name = target.trim();
+  if (name === 'persistent_notification' || name === 'persistent_notification.create') return 'persistent_notification/create';
+  const service = name.replace(/^notify\./, '');
+  if (!/^[a-z0-9_]+$/.test(service)) {
+    throw new Error('The name of a notification in Home Assistant has only small letters, digits and underscores, such as notify.mobile_app_my_phone.');
+  }
+  return `notify/${service}`;
+}
+
 function validateChannelTarget(kind: ChannelKind, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('Say which channel it is.');
@@ -405,12 +425,13 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (parts.length !== 2 || !phoneId || !sender) {
       throw new Error('Write the ID of your WhatsApp number, a colon and the phone number that may write to it, or * for any number.');
     }
-    return `${phoneId}:${sender}`;
+    return `${whatsAppNumberId(phoneId)}:${sender}`;
   }
   if (kind === 'homeassistant') {
     if (hasScheme) {
       throw new Error('Write the name of the notification in Home Assistant, such as persistent_notification or notify.mobile_app_my_phone, not an address.');
     }
+    homeNotificationPath(trimmed);
     return trimmed;
   }
   const looksLikeUrl = kind === 'webhook' || kind === 'ntfy' || hasScheme;
@@ -436,7 +457,7 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     }
     return parsed.toString();
   }
-  return trimmed;
+  return kind === 'discord' ? discordChannelId(trimmed) : trimmed;
 }
 
 export class ChannelManager implements MessageTaker {
@@ -1954,7 +1975,7 @@ export class ChannelManager implements MessageTaker {
     const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${TELEGRAM_PAGE}`;
     let resp: Response;
     try {
-      const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true }) : undefined;
+      const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true, signal: stopped }) : undefined;
       if (!isCurrent()) return undefined;
       resp = await requestUntilSilent('Telegram', (signal) => (dest
         ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', signal })
@@ -2918,7 +2939,7 @@ export class ChannelManager implements MessageTaker {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const dest = fetchImpl === fetch || this.options?.dnsLookupFn
-      ? await resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps })
+      ? await lookedUp(resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps, signal: stopped }), stopped)
       : { url: parsedUrl, addresses: [] as readonly string[] };
     const init = { method, headers: { ...headers }, ...(body !== undefined ? { body } : {}) };
     const isPinned = fetchImpl === fetch && dest.addresses.length > 0;
@@ -3131,10 +3152,7 @@ export class ChannelManager implements MessageTaker {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw noTokenSaved('Discord', 'DISCORD_BOT_TOKEN');
-        const safeChan = profile.target.trim();
-        if (!/^\d{1,32}$/.test(safeChan)) {
-          throw new Error('The ID of a Discord channel is a long number. Copy it in Discord with a right click on the channel.');
-        }
+        const safeChan = discordChannelId(profile.target);
         route = {
           service,
           limit: DISCORD_CHARS,
@@ -3272,35 +3290,28 @@ export class ChannelManager implements MessageTaker {
             'Home Assistant is not set up yet. Enter its address and token under Personal, Home Assistant.',
           );
         }
-        const haDest = fetchImpl === fetch || this.options?.dnsLookupFn
-          ? await resolveSafeServiceDestination(rawHaUrl, 'HOME_ASSISTANT_URL', { dnsLookupFn: this.options?.dnsLookupFn })
-          : { url: new URL(assertSafeServiceBaseUrl(rawHaUrl, 'HOME_ASSISTANT_URL')), addresses: [] as readonly string[] };
-        if (haDest.url.protocol === 'http:') {
-          const isPrivateTarget = haDest.addresses.length > 0
-            ? haDest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-            : isRestrictedHost(haDest.url.hostname) && !isCloudMetadataHost(haDest.url.hostname);
-          if (!isPrivateTarget) {
-            throw new Error(
-              `${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`,
-            );
+        const haBase = assertSafeServiceBaseUrl(rawHaUrl, 'HOME_ASSISTANT_URL');
+        const homeOf = async (stop: AbortSignal | undefined): Promise<ResolvedDestination> => {
+          const haDest = fetchImpl === fetch || this.options?.dnsLookupFn
+            ? await lookedUp(resolveSafeServiceDestination(haBase, 'HOME_ASSISTANT_URL', { dnsLookupFn: this.options?.dnsLookupFn, signal: stop }), stop)
+            : { url: new URL(haBase), addresses: [] };
+          if (haDest.url.protocol === 'http:') {
+            const isPrivateTarget = haDest.addresses.length > 0
+              ? haDest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
+              : isRestrictedHost(haDest.url.hostname) && !isCloudMetadataHost(haDest.url.hostname);
+            if (!isPrivateTarget) {
+              throw new Error(
+                `${haDest.url.hostname} is on the internet, so the address of Home Assistant has to begin with https://.`,
+              );
+            }
           }
-        }
-        const safeHaBase = `${haDest.url.origin}${haDest.url.pathname.replace(/\/$/, '')}`;
-        const target = profile.target.trim();
-        const isPersistent = target === 'persistent_notification' || target === 'persistent_notification.create';
-        const isPhone = target.replace(/^notify\./, '').startsWith('mobile_app_');
-        let endpoint: string;
-        if (isPersistent) {
-          endpoint = `${safeHaBase}/api/services/persistent_notification/create`;
-        } else {
-          const serviceName = target.replace(/^notify\./, '');
-          if (!/^[a-z0-9_]+$/.test(serviceName)) {
-            throw new Error('The name of a notification in Home Assistant has only small letters, digits and underscores, such as notify.mobile_app_my_phone.');
-          }
-          endpoint = `${safeHaBase}/api/services/notify/${serviceName}`;
-        }
+          return haDest;
+        };
+        const path = homeNotificationPath(profile.target);
+        const isPersistent = path.startsWith('persistent_notification/');
+        const isPhone = path.startsWith('notify/mobile_app_');
+        const endpoint = `${haBase}/api/services/${path}`;
         const headers = { authorization: `Bearer ${haToken}`, 'content-type': 'application/json' };
-        const isPinned = fetchImpl === fetch && haDest.addresses.length > 0;
         route = {
           service,
           ...(isPhone ? { limit: PHONE_BYTES, sizeOf: utf8Bytes } : {}),
@@ -3309,8 +3320,10 @@ export class ChannelManager implements MessageTaker {
           send: async (message, id, stop) => {
             const body = JSON.stringify(isPersistent ? { title: profile.label, message, notification_id: id } : { message, ...(isPhone ? { data: { tag: id } } : {}) });
             const init = { method: 'POST', headers, body };
+            const { addresses } = await homeOf(stop);
+            const isPinned = fetchImpl === fetch && addresses.length > 0;
             const resp = await requestUntilSilent(service, (signal) => (isPinned
-              ? pinnedHttpRequestAnyAddress(new URL(endpoint), haDest.addresses, { ...init, signal })
+              ? pinnedHttpRequestAnyAddress(new URL(endpoint), addresses, { ...init, signal })
               : fetchImpl(endpoint, { ...init, redirect: 'error', signal })), stop);
             if (isPinned && resp.status >= 300 && resp.status < 400) {
               await resp.body?.cancel().catch(() => {});
@@ -3546,7 +3559,7 @@ export function createChannelsModule(
           target: z.string().trim().min(1).max(2_048).optional(),
           enabled: z.boolean().optional(),
           projectId: z.string().trim().max(128).nullable().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).nullable().optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).nullable().optional(),
           quarantineNonOwner: z.boolean().optional(),
         }),
         handler: async (p) => {
@@ -3613,7 +3626,7 @@ export function createChannelsModule(
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
           quarantineNonOwner: z.boolean().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3715,7 +3728,7 @@ export function createChannelsModule(
           sessionId: z.string().trim().min(1).optional(),
           intervalMs: z.number().int().min(1000).max(300000).optional(),
           quarantineNonOwner: z.boolean().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3791,7 +3804,7 @@ export function createChannelsModule(
         inputSchema: z.object({
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3816,7 +3829,7 @@ export function createChannelsModule(
         inputSchema: z.object({
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);

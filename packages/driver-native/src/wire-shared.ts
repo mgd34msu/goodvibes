@@ -1245,6 +1245,7 @@ export async function fetchProviderOnce(
       const dest = await resolveSafeServiceDestination(url, options.label, {
         allowQuery: true,
         ...(options.dnsLookupFn ? { dnsLookupFn: options.dnsLookupFn } : {}),
+        signal: init.signal ?? undefined,
       });
       targetUrl = dest.url;
       addresses = dest.addresses;

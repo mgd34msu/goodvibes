@@ -57,30 +57,6 @@ const HTTP_TIMED_OUT = 'HTTP hook request timed out';
 
 const timeoutMsOf = (seconds: number): number => Math.min(MAX_TIMER_MS, Math.ceil(seconds * 1_000));
 
-async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    promise.catch(() => {});
-    throw (signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Aborted')));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      promise.catch(() => {});
-      reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason ?? 'Aborted')));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 const HOOK_STAGE_SCHEMA = z.enum([
   'pre-tool',
   'post-tool',
@@ -1069,13 +1045,13 @@ export class HookChainEngine {
           if (fetchImpl !== fetch && !context?.dnsLookupFn) {
             return { url: new URL(normalizedUrl), addresses: [] };
           }
-          const dnsPromise = rule.allowInternal === true
+          return rule.allowInternal === true
             ? resolveSafeServiceDestination(normalizedUrl, `Hook "${rule.name}" URL`, {
                 allowQuery: true,
                 ...(context?.dnsLookupFn ? { dnsLookupFn: context.dnsLookupFn } : {}),
+                signal,
               })
-            : resolveSafePublicDestination(normalizedUrl, context?.dnsLookupFn);
-          return raceWithAbortSignal(dnsPromise, signal);
+            : resolveSafePublicDestination(normalizedUrl, context?.dnsLookupFn, { signal });
         };
         const httpBody = JSON.stringify({
           stage,

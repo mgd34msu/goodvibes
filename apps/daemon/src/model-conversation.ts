@@ -349,20 +349,15 @@ export const MovedPartSchema = z.object({
 });
 export type MovedPart = z.infer<typeof MovedPartSchema>;
 
-/** One part after the other of what the model was given in these turns. The thinking stays here: it is signed, and `clean` could change it. */
-export function* partsToMove(sink: EventSink, sessionId: string, turnIds: ReadonlySet<string | undefined>, clean: (text: string) => string): Generator<MovedPart> {
+/** One part after the other of what the model was given in these turns. The thinking stays here: it is signed, which may count for the account here only. */
+export function* partsToMove(sink: EventSink, sessionId: string, turnIds: ReadonlySet<string | undefined>): Generator<MovedPart> {
   for (const [turnId, parts] of listModelMessageParts(sink.db, sessionId)) {
     if (!turnIds.has(turnId)) continue;
     for (const part of parts) {
       yield {
         turnId,
         ...(part.summaryId === undefined ? {} : { summaryId: part.summaryId }),
-        messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, content, written, toolCalls, ...rest }) => MovedMessageSchema.parse({
-          ...rest,
-          ...(content === undefined ? {} : { content: clean(content) }),
-          ...(written === undefined ? {} : { written: clean(written) }),
-          ...(toolCalls ? { toolCalls: toolCalls.map((call) => ({ ...call, arguments: clean(call.arguments) })) } : {}),
-        })),
+        messages: readPart(sink, { sessionId, turnId }, part).map(({ thinkingBlocks: _signed, ...message }) => MovedMessageSchema.parse(message)),
       };
     }
   }

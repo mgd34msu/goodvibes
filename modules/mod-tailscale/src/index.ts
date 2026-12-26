@@ -18,6 +18,15 @@ export interface TailscaleStatus {
   readonly peers: readonly TailscalePeer[];
 }
 
+/** Something on this computer that is open to the devices of the Tailscale network. */
+export interface TailscaleOpening {
+  readonly address: string;
+  /** What answers there: an address, a file or folder, or a text. */
+  readonly leadsTo: string;
+  /** Tailscale Funnel lets the whole internet in there. */
+  readonly isPublic: boolean;
+}
+
 export type TailscaleRunner = (args: readonly string[]) => Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -64,6 +73,48 @@ function parsePeer(rawId: string, node: Record<string, unknown>): TailscalePeer 
     online: Boolean(node['Online']),
     ...(os !== undefined ? { os } : {}),
   };
+}
+
+const fieldsOf = (value: unknown): Record<string, unknown> => (
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+);
+
+interface Served {
+  readonly opening: TailscaleOpening;
+  /** What Tailscale is told to end this one alone. */
+  readonly off: readonly string[];
+}
+
+/** What `tailscale serve status --json` lists. `host` is asked only for a bare port, which has no name beside it. */
+async function servedIn(config: Record<string, unknown>, host: () => Promise<string>): Promise<Served[]> {
+  const ports = fieldsOf(config['TCP']);
+  const funnel = fieldsOf(config['AllowFunnel']);
+  const pages = Object.entries(fieldsOf(config['Web'])).flatMap(([hostPort, site]) => {
+    const port = hostPort.slice(hostPort.lastIndexOf(':') + 1);
+    const scheme = fieldsOf(ports[port])['HTTP'] === true ? 'http' : 'https';
+    return Object.entries(fieldsOf(fieldsOf(site)['Handlers'])).map(([path, handler]): Served => {
+      const { Proxy: proxy, Path: file, Redirect: redirect, Text: text } = fieldsOf(handler);
+      const leadsTo = [proxy, file, redirect, text].find((one): one is string => typeof one === 'string' && one !== '') ?? '';
+      return {
+        opening: {
+          address: new URL(proxy ? path.replace(/\/?$/, '/') : path, `${scheme}://${hostPort}`).href,
+          leadsTo: redactLocalText(leadsTo),
+          isPublic: funnel[hostPort] === true,
+        },
+        off: ['serve', `--${scheme}=${port}`, `--set-path=${path}`, 'off'],
+      };
+    });
+  });
+  const forwards = Object.entries(ports).flatMap(([port, about]) => {
+    const { TCPForward: target, TerminateTLS: tls } = fieldsOf(about);
+    return typeof target === 'string' && target !== '' ? [{ port, target, flag: tls ? 'tls-terminated-tcp' : 'tcp' }] : [];
+  });
+  if (forwards.length === 0) return pages;
+  const name = await host();
+  return [...pages, ...forwards.map(({ port, target, flag }): Served => ({
+    opening: { address: `${name}:${port}`, leadsTo: redactLocalText(target), isPublic: funnel[`${name}:${port}`] === true },
+    off: ['serve', `--${flag}=${port}`, 'off'],
+  }))];
 }
 
 function findActiveFunnelTargetsForPort(raw: unknown, httpsPort: number): string[] {
@@ -261,10 +312,30 @@ export class TailscaleService {
     });
   }
 
-  async serveDisable(): Promise<{ readonly disabled: boolean }> {
+  private async served(): Promise<Served[]> {
+    const answer = await this.answerTo(['serve', 'status', '--json']);
+    let config: unknown;
+    try {
+      config = JSON.parse(answer);
+    } catch {
+      throw new Error(NOT_UNDERSTOOD);
+    }
+    return servedIn(fieldsOf(config), async () => {
+      const { Self: self } = fieldsOf(JSON.parse(await this.answerTo(['status', '--json', '--peers=false'])));
+      return parsePeer('self', fieldsOf(self)).dnsName;
+    });
+  }
+
+  async listServed(): Promise<TailscaleOpening[]> {
+    return (await this.served()).map(({ opening }) => opening);
+  }
+
+  /** Ends one of `listServed` and nothing else: other programs of the person may be open the same way. */
+  async serveDisable(address: string): Promise<{ readonly disabled: boolean }> {
     return this.enqueueServe(async () => {
-      await this.answerTo(['serve', 'reset']);
-      return { disabled: true };
+      const found = (await this.served()).find(({ opening }) => opening.address === address);
+      if (found) await this.answerTo(found.off);
+      return { disabled: found !== undefined };
     });
   }
 }
@@ -303,7 +374,7 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Inspect Tailscale tailnet peers and manage guided HTTPS tailscale serve endpoints',
-      capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveEnable', 'tailscale.serveDisable'],
+      capabilities: ['tailscale.status', 'tailscale.peers', 'tailscale.serveList', 'tailscale.serveEnable', 'tailscale.serveDisable'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -333,11 +404,18 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
         handler: async (p) => service.serveEnable(p),
       });
       ctx.registerRpc({
+        method: 'tailscale.serveList',
+        riskClass: 'read',
+        description: 'See what on this computer is open to the devices of the Tailscale network, and at which address',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ open: await service.listServed() }),
+      });
+      ctx.registerRpc({
         method: 'tailscale.serveDisable',
         riskClass: 'admin',
-        description: 'Reset tailscale serve configuration',
-        inputSchema: z.object({}).optional(),
-        handler: async () => service.serveDisable(),
+        description: 'Close one of the addresses tailscale.serveList gives to the devices of the Tailscale network',
+        inputSchema: z.object({ address: z.string().min(1) }),
+        handler: async ({ address }) => service.serveDisable(address),
       });
       ctx.registerTool?.({
         name: 'tailscale_status',

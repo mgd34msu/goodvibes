@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ensurePrivateStateDir, writePrivateJsonAtomic } from './private-state-file.ts';
-import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 /**
  * Durable headless `goodvibes run` intake recovery journal (`NativeConversationIntakeJournal`)
@@ -802,6 +801,7 @@ export class NativeConversationIntakeJournal {
 
   /** Compute actionable recovery status for `--intake-status` (never throws on corrupt/oversize journals). */
   inspectStatus(rawBinding: IntakeBinding): NativeIntakeStatusReport {
+    const forget = 'To forget it: goodvibes run --intake-cancel';
     let existing: NativeIntakeJournalRecord | undefined;
     try {
       existing = this.get(rawBinding);
@@ -809,24 +809,23 @@ export class NativeConversationIntakeJournal {
       return {
         status: 'invalid',
         nextStep: 'cancel',
-        message: `Headless intake journal is invalid or unreadable: ${err instanceof Error ? err.message : String(err)}`,
+        message: `What was kept of the runs that were cut off can't be read: ${err instanceof Error ? err.message : String(err)}\n${forget}`,
       };
     }
     if (!existing) {
       return {
         status: 'recorded',
         nextStep: 'inspect',
-        message: 'No pending or interrupted headless intake record for this workspace.',
+        message: 'No run was cut off in this folder.',
       };
     }
-    const safeRequestId = sanitizeDisplayText(existing.command.requestId);
     if (existing.state === 'captured') {
       return {
         status: 'pending',
         nextStep: 'retry',
         record: existing,
         notSent: true,
-        message: `Captured intake "${safeRequestId}" was never dispatched; run --intake-retry or --intake-cancel.`,
+        message: `A run was cut off before its message was sent. To send it: goodvibes run --intake-retry\n${forget}`,
       };
     }
     if (existing.state === 'processing' || (existing.state === 'turn' && !existing.settled)) {
@@ -835,23 +834,22 @@ export class NativeConversationIntakeJournal {
         nextStep: 'resume',
         record: existing,
         notSent: false,
-        message: `In-flight intake "${safeRequestId}" (${existing.state}) was interrupted; run --intake-resume or --intake-cancel.`,
+        message: `A run was cut off after its message was sent. To go on with it, or for the answer that came: goodvibes run --intake-resume\n${forget}`,
       };
     }
     if (existing.state === 'blocked' || existing.state === 'refused') {
-      const safeReason = existing.reason ? sanitizeDisplayText(existing.reason) : 'unspecified';
       return {
         status: 'invalid',
         nextStep: 'cancel',
         record: existing,
-        message: `Intake "${safeRequestId}" is ${existing.state} (${safeReason}); run --intake-cancel to clear.`,
+        message: `The message of a run was refused${existing.reason ? ` (${existing.reason})` : ''}.\n${forget}`,
       };
     }
     return {
       status: 'recorded',
       nextStep: 'inspect',
       record: existing,
-      message: `Intake "${safeRequestId}" is settled (${existing.state}).`,
+      message: 'The last run in this folder is done.',
     };
   }
 }

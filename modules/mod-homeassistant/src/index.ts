@@ -731,10 +731,11 @@ export class HomeAssistantClient {
     };
   }
 
-  private async resolveDestination(baseUrl: string): Promise<ResolvedDestination> {
+  private async resolveDestination(baseUrl: string, signal: AbortSignal): Promise<ResolvedDestination> {
     if (this.fetchImpl === fetch || this.dnsLookupFn) {
       return resolveSafeServiceDestination(baseUrl, 'Home Assistant URL', {
         ...(this.dnsLookupFn ? { dnsLookupFn: this.dnsLookupFn } : {}),
+        signal,
       });
     }
     return { url: new URL(baseUrl), addresses: [] };
@@ -767,7 +768,7 @@ export class HomeAssistantClient {
   ): Promise<Response> {
     const send = init.send ?? ((request) => requestUntilSilent('Home Assistant', request, signal));
     this.assertRequestActive(signal, gen);
-    const dest = await this.resolveDestination(baseUrl);
+    const dest = await this.resolveDestination(baseUrl, signal);
     this.assertRequestActive(signal, gen);
     if (dest.url.protocol === 'http:') {
       const isPrivateTarget = dest.addresses.length > 0

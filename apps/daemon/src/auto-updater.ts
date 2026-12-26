@@ -428,13 +428,14 @@ export class DaemonAutoUpdater {
 
   private async resolvePublicHttpsUrl(url: string): Promise<{ readonly url: URL; readonly addresses: readonly string[] }> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
+    const { signal } = this.stopAbortController;
     if (this.dnsLookupFn) {
-      return resolveSafePublicDestination(url, this.dnsLookupFn, { requireHttps: true });
+      return resolveSafePublicDestination(url, this.dnsLookupFn, { requireHttps: true, signal });
     }
     if (!usePinnedRealSocket) {
       return resolveSafePublicDestination(url, async () => [{ address: '93.184.216.34' }], { requireHttps: true });
     }
-    return resolveSafePublicDestination(url, undefined, { requireHttps: true });
+    return resolveSafePublicDestination(url, undefined, { requireHttps: true, signal });
   }
 
   /** `patience` ends the request in place of the usual time for an answer. */

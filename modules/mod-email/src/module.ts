@@ -54,6 +54,7 @@ export function createEmailModule(
       const storageNs = ctx.getStorageNamespace?.();
       storageNs?.registerOwnedTables([
         'mod_emails',
+        'mod_emails_fts',
         'mod_email_attachments',
         'mod_email_accounts',
         'mod_email_cursors',
@@ -131,18 +132,18 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.list',
         riskClass: 'admin',
-        description: 'List email messages by folder (taints session on exposure to received mail); previewChars gives only the start of each text',
+        description: 'List one page of the emails of a folder, the newest first, and how many there are in all (taints session on exposure to received mail). query: only those that hold every word of it in the sender, recipient, subject, file names or text; previewChars gives only the start of each text',
         inputSchema: z.object({
           folder: z.enum(EMAIL_FOLDERS).optional(),
-          limit: z.number().int().positive().max(200).optional(),
+          query: z.string().max(2_000).optional(),
+          limit: z.number().int().positive().max(1_000).optional(),
+          offset: z.number().int().nonnegative().optional(),
           previewChars: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.list', p?.sessionId);
-          const messages = getService().list(p?.folder, p?.limit ?? 50, sessionId);
-          const chars = p?.previewChars;
-          return { messages: chars === undefined ? messages : messages.map((m) => ({ ...m, body: m.body.slice(0, chars) })) };
+          return getService().page({ ...p, limit: p?.limit ?? 50, sessionId });
         },
       });
       ctx.registerRpc({

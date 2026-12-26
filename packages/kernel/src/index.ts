@@ -147,6 +147,7 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
+export { rowsWithWord, searchedWords, type IndexedTexts } from './word-index.ts';
 export {
   encodeWebSocketMessage,
   sweepStaleWebSocketOutboxes,

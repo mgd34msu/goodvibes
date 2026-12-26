@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ContainmentUnavailableError } from './backends.ts';
+import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -153,7 +154,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const ofUse = (process.env.PATH || "").split(":").filter(isOfUse).join(":");',
   'if (process.env.PATH && ofUse !== process.env.PATH) { process.env.PATH = ofUse; libc.setenv(Buffer.from("PATH\\0"), Buffer.from(ofUse + "\\0"), 1); }',
   'if (cfg.first) libc.setenv(Buffer.from("PATH\\0"), Buffer.from(cfg.first + ":" + (process.env.PATH || "") + "\\0"), 1);',
-  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
+  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), k.startsWith("GIT_TRACE2") ? 0 : 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
   'const argvBufs = cmd.map((s) => Buffer.from(String(s) + "\\0"));',
   'const argvPtrs = new BigUint64Array(argvBufs.length + 1);',
@@ -330,6 +331,7 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
+  for (const path of databaseSockets()) roSet.add(path);
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -586,7 +588,7 @@ export function buildLandlockWrappedCommand(
   if (options.ownHome) rwSet.add(options.ownHome);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
-  for (const path of options.gitCommand?.writable ?? []) rwSet.add(path);
+  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
   const config = (): string => JSON.stringify({
@@ -595,7 +597,7 @@ export function buildLandlockWrappedCommand(
     abi: options.abiVersion,
     filter: callsForLandlock(options.abiVersion)?.unanswered ?? '',
     tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...options.gitCommand?.env },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
   });
   const withoutOwnFolders = options.helper ? '' : config();
@@ -631,6 +633,7 @@ export function buildLandlockWrappedCommand(
     };
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
+      ['databases', DATABASE_SOCKETS],
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),

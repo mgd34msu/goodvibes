@@ -696,7 +696,7 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'mail') {
     const layer = buildMailModal(wm, { cols, rows, isLight, tokens });
-    return { kind: 'surface', title: 'Mail', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    return { kind: 'surface', title: 'Mail', query: wm.query, items: [], selectedIndex: wm.mails.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'usage') {
     const layer = buildUsageModal(wm, { cols, rows, isLight, tokens });

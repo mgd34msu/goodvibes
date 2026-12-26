@@ -312,6 +312,9 @@ function normalizeRsvpStatus(raw?: string): RsvpStatus {
 const MAX_RRULE_INTERVAL = 10_000;
 /** The most events the agent is given for one question. */
 const MAX_AGENT_EVENTS = 500;
+/** So much of the notes of all these events together, but at least the start of each. */
+const AGENT_NOTES_CHARS = 8_000;
+const MIN_AGENT_NOTE_CHARS = 80;
 const MAX_RRULE_LENGTH = 1_024;
 /** How many stored events are looked at in one go for whether their feed still has them. */
 const ROWS_AT_A_STRETCH = 200;
@@ -3028,6 +3031,11 @@ export class CalendarStore {
     const lines = [`Times are in ${zone}.`];
     const seriesIds = new Set<string>();
     const elsewhere = new Map<string, string | undefined>();
+    const notesOf = (ev: CalendarEventRecord): string => ev.notes?.replace(/\s+/g, ' ').trim() ?? '';
+    const withNotes = events.filter(notesOf).length;
+    const areNotesWhole = withNotes === 1 || events.reduce((sum, ev) => sum + notesOf(ev).length, 0) <= AGENT_NOTES_CHARS;
+    const notesRoom = areNotesWhole ? Number.POSITIVE_INFINITY : Math.max(MIN_AGENT_NOTE_CHARS, Math.floor(AGENT_NOTES_CHARS / withNotes));
+    let isNoteCut = false;
     for (const ev of events) {
       const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
       if (!elsewhere.has(source)) elsewhere.set(source, this.keptElsewhere(ev));
@@ -3041,8 +3049,12 @@ export class CalendarStore {
         id = `${seriesId}${mark}`;
       }
       const place = ev.location ? ` (${ev.location})` : '';
-      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]`);
+      const notes = notesOf(ev);
+      const shownNotes = notes.length > notesRoom ? `${notes.slice(0, notesRoom).trimEnd()}…` : notes;
+      isNoteCut ||= shownNotes !== notes;
+      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]${notes && ` Notes: ${shownNotes}`}`);
     }
+    if (isNoteCut) lines.push('Notes that end with "…" go on. Ask for the time of that one event to read them whole.');
     for (const seriesId of seriesIds) {
       const series = this.get(seriesId);
       if (series) lines.push(`Series ${seriesId}: "${series.title}", ${series.rrule ?? 'listed dates'}, first date ${describeWhen(series, zone)}`);
@@ -3567,7 +3579,7 @@ export function createCalendarModule(
           }
           const p = input as { fromIso: string; toIso: string };
           const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, sid);
-          const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. Ask for a shorter time to see the others.` : '';
+          const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. The next ones: fromIso ${evs.at(-1)!.startIso}.` : '';
           return {
             output: evs.length === 0 ? '(no events)' : `${active.listForAgent(evs)}${cutOff}`,
             detail: `${evs.length} events`,

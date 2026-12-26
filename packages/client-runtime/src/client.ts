@@ -7,7 +7,7 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { RPC_RESEND_WITHIN_MS } from '@goodvibes/contracts/rpc-parts';
+import { RPC_RESEND_WITHIN_MS, SOCKET_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
 import {
   checkProtocolCompatibility,
@@ -109,7 +109,8 @@ const CONNECTION_ANSWER_MS = 10_000;
 const SESSION_TIMEOUT_MS = 5 * 60_000;
 /** Calls that last as long as the files of a repository, a model or a download need. They end with their answer or their connection. */
 const OPEN_ENDED = /^(?:git\.|contracts\.|github\.(?:commit|push)$|plugins\.bundles\.install$|session\.(?:compact|delete|handoff|restoreCheckpoint|rewind)$)/;
-const DEFAULT_PART_CHARS = 150_000;
+/** How much of a session one answer brings when all of it is wanted, so that no session is too large to be sent. */
+const LARGEST_PART_CHARS = 16 * 1024 * 1024;
 
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
@@ -243,6 +244,9 @@ export class GoodVibesClient {
       handleFrame: (frame, rawByteLength) => this.handleFrame(frame, rawByteLength),
       sendFrame: (frame) => this.sendFrame(frame),
       triggerSnapshotResync: () => this.triggerSnapshotResync(),
+      skipEvent: (seq) => {
+        if (seq > this.transport.state.cursor) this.triggerSnapshotResync();
+      },
       scheduleMultiRouteReconnect: () => scheduleMultiRouteReconnect(this.transport),
       seekSocket: (stream) => { void seekSocket(this.transport, stream); },
     };
@@ -1208,9 +1212,10 @@ export class GoodVibesClient {
     return this.isDaemonHere() ? undefined : this.options.sessionPartChars;
   }
 
-  /** What a session is asked for with. A WebSocket brings large files along, every other connection brings them later. */
-  private filesLater(): { readonly filesLater?: true } {
-    return this.transport.activeTransport === 'ws' ? {} : { filesLater: true };
+  /** How much of the files of its messages a session is asked for with. The rest comes later, each file by itself. */
+  private filesAlong(): { readonly filesLater?: true; readonly filesUpTo?: number } {
+    if (this.options.showsFiles === undefined) return {};
+    return this.transport.activeTransport === 'ws' ? { filesUpTo: SOCKET_FILES_CHARS } : { filesLater: true };
   }
 
   /** The state with the contents of a session's large files, as far as they are here. */
@@ -1230,13 +1235,20 @@ export class GoodVibesClient {
 
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+    const detail = await this.loadNewestPart(sessionId);
+    if (this.partChars() !== undefined || !detail.olderMessages) return detail;
+    for (let hasMore = true; hasMore;) hasMore = await this.loadOlderMessages(sessionId);
+    const { olderMessages: _loaded, ...rest } = detail;
+    return { ...rest, messages: [...(getOwn(this.transport.state.messagesBySession, sessionId) ?? detail.messages)] };
+  }
+
+  private async loadNewestPart(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
     const epoch = this.sourceEpoch;
-    const maxChars = this.partChars();
     this.openedSessions.add(sessionId);
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
-      { sessionId, ...(maxChars !== undefined ? { maxChars } : {}), ...this.filesLater() },
+      { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, ...this.filesAlong() },
       { timeoutMs: SESSION_TIMEOUT_MS },
     );
     if (t.closed || this.sourceEpoch !== epoch) return detail;
@@ -1274,7 +1286,7 @@ export class GoodVibesClient {
     if (before === undefined || !getOwn(t.state.olderMessagesBySession, sessionId)) return false;
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
-      { sessionId, maxChars: this.options.sessionPartChars ?? DEFAULT_PART_CHARS, before, ...this.filesLater() },
+      { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, before, ...this.filesAlong() },
       { timeoutMs: SESSION_TIMEOUT_MS },
     );
     if (t.closed || this.sourceEpoch !== epoch) return false;

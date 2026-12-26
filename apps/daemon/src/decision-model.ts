@@ -1,0 +1,238 @@
+/** The decision model as it is set: where it is, its fallbacks, and the key each of them gets. */
+import {
+  isAtServerOf,
+  type DecisionModelInput,
+  type DecisionModelKey,
+  type DecisionModelSettings,
+  type DecisionTarget,
+  type DecisionTargetInput,
+} from '@goodvibes/contracts';
+import { DEFAULT_MODEL, HOSTED_BASE_URL } from '@goodvibes/judgment';
+import type { EventSink } from '@goodvibes/kernel';
+import { serverKeyPart } from '@goodvibes/policy';
+import { assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import type { EncryptedSecretsStore } from '@goodvibes/secrets';
+
+/** Which servers there is a key for. */
+export const DECISION_KEYS_SETTING = 'local.decision.keys';
+/** Names the one key had up to 4.4, as a variable or in the store. An earlier one counts more. */
+const FORMER_KEY_NAMES = ['GOODVIBES_DECISION_API_KEY', 'TYPESAFE_API_KEY'] as const;
+
+/** Where a key is read from. */
+export interface KeyPlace {
+  readonly name: string;
+  /** A variable of the environment, not the store. */
+  readonly isVariable: boolean;
+}
+
+interface VariableKey {
+  readonly servers: readonly string[];
+  /** The address that was a variable too: both belong together. */
+  readonly setWith?: string | undefined;
+}
+
+interface KnownKeys {
+  /** The servers a key was stored for. The name of a stored key may not say which one it is. */
+  readonly stored: readonly string[];
+  readonly variables: Readonly<Record<string, VariableKey>>;
+  /** When a key with a former name was stored that has been looked at. */
+  readonly seen: Readonly<Record<string, number>>;
+  /** Those of them that are stored by their server as well now. */
+  readonly copied: readonly string[];
+}
+
+type Stored = Readonly<Record<string, unknown>>;
+
+const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+const isRecord = (value: unknown): value is Stored => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isWebAddress = (typed: string): boolean => /^https?:\/\/[^/]/i.test(typed) && URL.canParse(typed);
+const variableOf = (name: string): string | undefined => process.env[name]?.trim() || undefined;
+const keyNameFor = (address: string): string => `decision.key:${serverKeyPart(address)}`;
+
+/** The fallbacks as they are stored, with the fields a setting written by hand may have. */
+export function storedFallbacks(sink: EventSink): readonly Stored[] {
+  const stored = sink.getSetting<unknown>('decision.fallbacks', []);
+  return Array.isArray(stored) ? stored.filter((one): one is Stored => isRecord(one) && textOf(one['baseUrl']) !== '') : [];
+}
+
+function usualTarget(): DecisionTarget {
+  return { address: variableOf('TYPESAFE_BASE_URL') ?? HOSTED_BASE_URL, model: variableOf('TYPESAFE_DEFAULT_MODEL') ?? DEFAULT_MODEL };
+}
+
+export class DecisionModel {
+  constructor(
+    private readonly sink: EventSink,
+    private readonly secrets: EncryptedSecretsStore,
+  ) {}
+
+  settings(): DecisionModelSettings {
+    const lowStakes = this.lowStakes();
+    const { stored, variables } = this.known();
+    const keys: readonly DecisionModelKey[] = [
+      ...stored.filter((address) => this.secrets.has(keyNameFor(address))).map((address) => ({ address })),
+      ...FORMER_KEY_NAMES.flatMap((variable) => (variableOf(variable) ? variables[variable]?.servers ?? [] : []).map((address) => ({ address, variable }))),
+    ];
+    return {
+      main: { address: this.text('decision.baseUrl'), model: this.text('decision.model') },
+      usual: usualTarget(),
+      hosted: HOSTED_BASE_URL,
+      fallbacks: storedFallbacks(this.sink).map((stored) => {
+        const keyName = textOf(stored['secretKey']);
+        return { address: textOf(stored['baseUrl']), model: textOf(stored['model']), ...(keyName ? { keyName } : {}) };
+      }),
+      ...(lowStakes.address ? { lowStakes } : {}),
+      keys,
+    };
+  }
+
+  /** Where the key for the server of an address is. */
+  keyFor(address: string): KeyPlace | undefined {
+    if (!isWebAddress(address)) return undefined;
+    const { stored, variables } = this.known();
+    const isForIt = (server: string): boolean => isAtServerOf(address, server);
+    const name = [address, ...stored.filter(isForIt)].map(keyNameFor).find((one) => this.secrets.has(one));
+    if (name !== undefined) return { name, isVariable: false };
+    const variable = FORMER_KEY_NAMES.find((one) => variableOf(one) && variables[one]?.servers.some(isForIt));
+    return variable && { name: variable, isVariable: true };
+  }
+
+  /**
+   * Up to 4.4 there was one key, with one of two names, for whichever address was set. It is for the servers it is
+   * sent to when it is seen first, also when somebody stores one by such a name later.
+   */
+  adoptKeys(): void {
+    const { main, usual, fallbacks, lowStakes } = this.settings();
+    const address = main.address || usual.address;
+    const asksHosted = [...fallbacks, ...(lowStakes ? [lowStakes] : [])]
+      .some((target) => target.keyName === undefined && isAtServerOf(target.address, HOSTED_BASE_URL));
+    const servers = [...new Set([address, ...(asksHosted ? [HOSTED_BASE_URL] : [])])].filter(isWebAddress);
+    if (servers.length === 0) return;
+
+    const storedAt = new Map(this.secrets.list().map(({ key, updatedAt }) => [key, updatedAt]));
+    const setWith = variableOf('TYPESAFE_BASE_URL');
+    const before = this.known();
+    let known = before;
+    let isFound = false;
+    for (const name of FORMER_KEY_NAMES) {
+      const isSet = variableOf(name) !== undefined;
+      const variable = known.variables[name];
+      if (isSet && (!variable || (setWith !== undefined && setWith !== variable.setWith))) {
+        known = { ...known, variables: { ...known.variables, [name]: { servers: variable && setWith ? [setWith] : servers, setWith } } };
+      }
+      const at = storedAt.get(name);
+      if (at !== undefined && at > (known.seen[name] ?? 0)) {
+        const value = isFound || isSet ? undefined : this.secrets.get(name);
+        if (value) {
+          for (const server of servers) this.put(server, value);
+          known = { ...known, stored: [...known.stored, ...servers], copied: [...known.copied.filter((one) => one !== name), name] };
+        }
+        known = { ...known, seen: { ...known.seen, [name]: at } };
+      }
+      isFound ||= isSet || at !== undefined;
+    }
+    if (known !== before) this.remember(known);
+  }
+
+  /** Call when the version before can't come back any more: it looks for its key under the former name. */
+  dropFormerKeys(): void {
+    const known = this.known();
+    if (known.copied.length === 0) return;
+    const isNamed = (name: string): boolean => this.text('embeddings.secretKey') === name
+      || storedFallbacks(this.sink).some((stored) => textOf(stored['secretKey']) === name);
+    const done = known.copied.filter((name) => !isNamed(name));
+    for (const name of done) this.secrets.delete(name);
+    this.remember({ ...known, copied: known.copied.filter((name) => !done.includes(name)) });
+  }
+
+  /** Stores the addresses with their keys in one step. Hands over the settings that changed. */
+  async save(input: DecisionModelInput): Promise<ReadonlyMap<string, unknown>> {
+    const { main, fallbacks, lowStakes } = input;
+    const targets = [...(main ? [main] : []), ...(fallbacks ?? []), ...(lowStakes ? [lowStakes] : [])];
+    for (const { address } of targets) if (address.trim()) await checkAddress(address.trim());
+    if (fallbacks?.some(({ address }) => !address.trim())) throw new Error('A fallback has no address.');
+
+    const changed = new Map<string, unknown>([
+      ...(main ? [['decision.baseUrl', main.address.trim()], ['decision.model', main.model.trim()]] as const : []),
+      ...(lowStakes ? [['decision.lowStakesBaseUrl', lowStakes.address.trim()], ['decision.lowStakesModel', lowStakes.model.trim()]] as const : []),
+      ...(fallbacks ? [['decision.fallbacks', this.fallbacksToStore(fallbacks)]] as const : []),
+    ]);
+    const given = new Map<string, { readonly address: string; readonly key: string | undefined }>();
+    for (const target of targets) {
+      if (target.key === undefined) continue;
+      const address = target.address.trim() || usualTarget().address;
+      const key = target.key?.trim() || undefined;
+      const other = given.get(keyNameFor(address));
+      if (other && other.key !== key) throw new Error(`Two different keys were typed for ${new URL(address).host}.`);
+      given.set(keyNameFor(address), { address, key });
+    }
+
+    const before = new Map<string, string | undefined>();
+    try {
+      let { stored } = this.known();
+      for (const { address, key } of given.values()) {
+        const names = [address, ...stored.filter((server) => isAtServerOf(address, server))].map(keyNameFor);
+        for (const name of new Set(names)) if (!before.has(name)) before.set(name, this.secrets.get(name));
+        stored = stored.filter((server) => !isAtServerOf(address, server));
+        for (const name of new Set(names)) if (this.secrets.has(name)) this.secrets.delete(name);
+        if (key === undefined) continue;
+        this.put(address, key);
+        stored = [...stored, address];
+      }
+      this.sink.db.transaction(() => {
+        for (const [setting, value] of changed) this.sink.setSetting(setting, value);
+        if (given.size > 0) this.remember({ ...this.known(), stored });
+      })();
+    } catch (error) {
+      for (const [name, value] of before) {
+        if (value !== undefined) this.secrets.set(name, value, 'daemon-needed');
+        else if (this.secrets.has(name)) this.secrets.delete(name);
+      }
+      throw error;
+    }
+    return changed;
+  }
+
+  /** What the form doesn't show of a fallback stays, as long as it is the same one. */
+  private fallbacksToStore(wanted: readonly DecisionTargetInput[]): readonly Stored[] {
+    const before = [...storedFallbacks(this.sink)];
+    return wanted.map(({ address, model, key }) => {
+      const at = before.findIndex((one) => textOf(one['baseUrl']) === address.trim());
+      const [same] = at < 0 ? [] : before.splice(at, 1);
+      const { secretKey, authentication, model: _, ...others }: Stored = same ?? {};
+      return {
+        ...others,
+        ...(key === undefined && secretKey !== undefined ? { secretKey } : {}),
+        ...(key === undefined && authentication !== undefined ? { authentication } : {}),
+        baseUrl: address.trim(),
+        ...(model.trim() ? { model: model.trim() } : {}),
+      };
+    });
+  }
+
+  private put(address: string, key: string): void {
+    this.secrets.set(`decision.key:${serverKeyPart(address)}`, key, 'daemon-needed');
+  }
+
+  private known(): KnownKeys {
+    const saved = this.sink.getSetting<unknown>(DECISION_KEYS_SETTING, null);
+    const { stored = [], variables = {}, seen = {}, copied = [] } = (isRecord(saved) ? saved : {}) as Partial<KnownKeys>;
+    return { stored, variables, seen, copied };
+  }
+
+  private remember({ stored, ...known }: KnownKeys): void {
+    this.sink.setSetting(DECISION_KEYS_SETTING, { ...known, stored: [...new Set(stored.map((address) => new URL(address).origin))] });
+  }
+
+  private lowStakes(): DecisionTarget {
+    return { address: this.text('decision.lowStakesBaseUrl'), model: this.text('decision.lowStakesModel') };
+  }
+
+  private text(setting: string): string {
+    return textOf(this.sink.getSetting<unknown>(setting, null));
+  }
+}
+
+async function checkAddress(address: string): Promise<void> {
+  if (!isWebAddress(address)) throw new Error(`"${address}" is not a web address. Example: http://localhost:8080`);
+  await assertSafeServiceBaseUrlResolved(address, 'the address of a decision model');
+}

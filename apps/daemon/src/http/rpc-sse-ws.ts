@@ -2,8 +2,10 @@ import { resolve } from 'node:path';
 import { compactWireIds } from '@goodvibes/client-runtime';
 import {
   EventDomainSchema,
+  eventWithFilesUpTo,
   getEventDomain,
   MAX_RPC_CALL_BYTES,
+  STREAM_FILES_CHARS,
   unrefTimer,
   type EventDomain,
   type EventEnvelope,
@@ -50,7 +52,6 @@ import {
   type WsData,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
-import { eventWithoutLargeFiles } from '../large-files.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { rpcParts, type RpcBody } from './rpc-parts.ts';
@@ -66,6 +67,8 @@ import { createBunWebsocketHandler } from './ws-handler.ts';
 
 /** What may wait for one reader of the event stream. */
 const SSE_QUEUE_BYTES = 4 * 1024 * 1024;
+/** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
+const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
 
 export interface RpcSseWsHandlers {
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
@@ -541,6 +544,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         transport: wsTransport,
         isRelayed: wsIsRelayed,
         ...(compactWire ? { compactWire: true } : {}),
+        loadsFilesLater: url.searchParams.get('files') === 'later',
         ...(allowedCorsOrigin ? { allowedOrigin: allowedCorsOrigin } : {}),
         boundPort: httpCtx.boundPort,
       };
@@ -581,6 +585,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const encodeSsePayload = (payload: unknown): string =>
         JSON.stringify(compactWire ? compactWireIds(payload) : payload);
       const filesLater = url.searchParams.get('files') === 'later';
+      // An app of GoodVibes up to 4.4.0
+      const isOlderClient = compactWire && !url.searchParams.has('files');
 
       const requestedSessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
       if (principal.sessionId && requestedSessionFilter && requestedSessionFilter !== principal.sessionId) {
@@ -718,8 +724,14 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               isRoomAllowedForSsePrincipal,
             );
             if (!sanitizedEnv) return false;
-            const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
-            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(filesLater ? eventWithoutLargeFiles(sanitizedEnv) : sanitizedEnv)}\n\n`);
+            const { seq } = sanitizedEnv;
+            const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(sanitizedEnv, STREAM_FILES_CHARS) : sanitizedEnv);
+            if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
+              // It starts over behind the event, and loads the conversation it shows anew
+              enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
+            } else {
+              enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+            }
             return !closed;
           };
 

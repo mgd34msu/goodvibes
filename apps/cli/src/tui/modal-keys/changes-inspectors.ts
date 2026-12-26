@@ -1,8 +1,8 @@
-import { commitAndWatch, commitDoneLine, commitRunLine, followCommit, splitCommitError } from '@goodvibes/client-runtime';
+import { commitAndWatch, commitDoneLine, commitRunLine, followCommit, splitCommitError, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
-import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
+import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
@@ -907,7 +907,7 @@ export function handleInspectorModalKey(
         setModalInFlight(wm, opKey, true);
         actions.closeModal(null);
         const restoreCwd = target.repoPath ?? folderOfSession(tui.client, targetSessionId, tui.cwd);
-        void tui.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
+        void tui.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
             actions.setTransientStatus([`Restored checkpoint ${target.id}`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));

@@ -84,6 +84,7 @@ import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
+import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -1045,6 +1046,9 @@ export function populateOptInCatalog(deps: {
       return mailNotices.arrived(notice);
     },
     onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onMailsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1195,6 +1199,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
+      registerDecisionModelRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1363,6 +1368,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                         safetyCheckpointId: safetyCheckpoint?.id,
                         safetyCheckpoint,
                         leftAlone: group.leftAlone,
+                        notRemoved: group.notRemoved,
                       };
                     };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;

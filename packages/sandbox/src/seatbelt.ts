@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -29,9 +30,15 @@ function escapeSbplString(value: string): string {
  * Sets the scene for a command, in its sandbox. A shell gives up at a program that it finds in a closed folder on `PATH`, and
  * doesn't go on to the next folder, so such folders are left out. Opening one is what tells: its rights say nothing here.
  */
-const SEATBELT_START = `export GIT_CONFIG_GLOBAL="$1"
-gv_git=$2 gv_programs=$3 gv_path= gv_less=
+const SEATBELT_START = `gv_git=$1 gv_programs=$2 gv_vars=$3 gv_path= gv_less=
 shift 3
+while [ "$gv_vars" -gt 0 ]; do
+  gv_name=\${1%%=*}
+  case $gv_name in GIT_TRACE2*) eval "gv_own=\\\${$gv_name+1}" ;; *) gv_own= ;; esac
+  [ "$gv_own" ] || export "$1"
+  shift
+  gv_vars=$((gv_vars - 1))
+done
 IFS=:
 set -f
 gv_opens() { { true < "$1"; } 2> /dev/null; }
@@ -52,11 +59,21 @@ export PATH
 exec "$@"`;
 
 /**
- * What stands before a command in its sandbox: its own Git settings (Git gives up when it can't open the person's), the
- * folder of its `git`, and the programs that are shown without the folder they lie in.
+ * What stands before a command in its sandbox: the variables for its Git, the folder of its `git`, and the programs that
+ * are shown without the folder they lie in.
  */
-export const seatbeltStart = (gitSettings: string, gitFolder: string | undefined, programs: readonly string[]): readonly string[] =>
-  ['/bin/sh', '-c', SEATBELT_START, 'sh', gitSettings, gitFolder ?? '', programs.join(':')];
+export const seatbeltStart = (gitVars: Readonly<Record<string, string>>, gitFolder: string | undefined, programs: readonly string[]): readonly string[] => {
+  const vars = Object.entries(gitVars).map(([name, value]) => `${name}=${value}`);
+  return ['/bin/sh', '-c', SEATBELT_START, 'sh', gitFolder ?? '', programs.join(':'), String(vars.length), ...vars];
+};
+
+/**
+ * The sockets below some folders, for programs on this computer. Through one of a program outside the sandbox another could
+ * be started there, so a command reaches only those in folders that it can write to, and databases. `(allow network*)`
+ * alone opens all of them.
+ */
+const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readonly string[] =>
+  folders.map((path) => `(${what} network-outbound (remote unix-socket (subpath "${path}")))\n(${what} network-bind (local unix-socket (subpath "${path}")))`);
 
 /**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
@@ -84,7 +101,7 @@ export function buildSeatbeltProfile(
     /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly gitIdentity?: string | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
-    readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable'> | null | undefined;
+    readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
     /** The home folder a program has for itself. It lies in GoodVibes' own folder as well. */
@@ -568,5 +585,13 @@ export function buildSeatbeltProfile(
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',
+    '(allow system-socket (socket-domain AF_UNIX))',
+    '(deny network-outbound (remote unix-socket))',
+    // Host names are looked up through the first one.
+    ...(isolateNetwork ? [] : [`(allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/private/var/run/syslog") (regex #"^${DATABASE_SOCKETS}$"))`]),
+    ...socketRules('allow', writableAllowRoots.map(escapeSbplString)),
+    ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets].map(escapeSbplString)),
+    ...socketRules('allow', ownWritable),
+    ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
   ].join('\n');
 }

@@ -39,6 +39,7 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './decision-model.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
@@ -53,6 +54,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './rpc-parts.ts';
+export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
@@ -322,6 +324,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('channels.updated') }),
   /** A purchase was opened, or something about one changed. A screen that shows the purchases loads them again. Not stored. */
   z.object({ type: z.literal('purchases.updated') }),
+  /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
+  z.object({ type: z.literal('mail.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -460,6 +464,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'contract.updated':
     case 'channels.updated':
     case 'purchases.updated':
+    case 'mail.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':
@@ -522,9 +527,12 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 }
 
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
+/** What a client may send in one message. */
 export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+/** What the service sends in one message at most. A browser holds little more than this in one text. */
+export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
 
-export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 export const WsChunkFrameSchema = z.object({
   type: z.literal('chunk'),

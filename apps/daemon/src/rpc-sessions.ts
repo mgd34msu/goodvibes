@@ -20,14 +20,15 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   sameValues,
+  STREAM_FILES_CHARS,
   THINKING_OPTION,
+  withFilesUpTo,
   withValue,
   type AttachmentRecord,
   type DriverId,
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
-  type QueuedMessageRecord,
   type SessionEvent,
   type SessionRecord,
   type ToolActivitySummary,
@@ -96,7 +97,6 @@ import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
-import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
@@ -663,15 +663,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      let workspaceRestored = false;
-      let leftAlone: readonly string[] = [];
-      if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
-        const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
-        if (restored) {
-          workspaceRestored = restored.workspaceRestored;
-          leftAlone = restored.leftAlone ?? [];
-        }
-      }
+      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
+        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
+        : undefined;
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
@@ -691,8 +685,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return {
         ok: true,
         removedMessages: removed,
-        workspaceRestored,
-        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+        workspaceRestored: false,
+        ...restored,
       };
     }),
   });
@@ -828,10 +822,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       before: z.string().min(1).optional(),
       /** Without the contents of large files, which `session.file` has. */
       filesLater: z.boolean().optional(),
+      /** The same, with a size of its own: how much of the files of each message comes along, in characters of base64. */
+      filesUpTo: z.number().int().nonnegative().optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
+      const room = p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity);
       const detail = await sink.getSessionDetailAsync(
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
@@ -842,7 +839,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return sanitizeSessionDetailForPrincipal(
         {
           ...detail,
-          ...(p.filesLater ? { messages: detail.messages.map(withoutLargeFiles), queued: detail.queued.map(withoutLargeFiles) } : {}),
+          messages: detail.messages.map((message) => withFilesUpTo(message, room)),
+          queued: detail.queued.map((item) => withFilesUpTo(item, room)),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           // Part of the settings, which these callers do not see.
@@ -1090,25 +1088,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       offerToPurchase(p.sessionId, p.content);
-      if (pausedFleetSessions.has(p.sessionId)) {
-        const now = Date.now();
-        const existingQueue = sink.listQueued(p.sessionId);
-        const item: QueuedMessageRecord = {
-          id: `q_${randomUUID().slice(0, 12)}`,
-          sessionId: p.sessionId,
-          content: effectiveContent,
-          position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
-          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
-          createdAt: now,
-        };
-        sink.enqueueQueuedMessage(item, p.attachments);
-        return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
-      }
-      fleet.clearSessionTerminated(p.sessionId);
-      return nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+      const paused = pausedFleetSessions.has(p.sessionId);
+      if (!paused) fleet.clearSessionTerminated(p.sessionId);
+      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
         attachments: p.attachments,
         explicitOwnerTurn: true,
       }));
+      return paused ? { ...sent, paused } : sent;
     }),
   });
 
@@ -1474,6 +1460,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
+          notRemoved: multiRes.notRemoved,
         };
       } else {
         const result = await restoreHiddenCheckpoint({

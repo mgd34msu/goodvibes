@@ -28,21 +28,22 @@ import {
   type ClientRoute,
 } from './routes.ts';
 import {
-  applyCompactParam,
   buildRelativeSsePath,
   computeReconnectDelayMs,
   decodeIncomingWirePayload,
   detachRelayTunnel,
   endOldStream,
+  eventSeqIn,
   reassembleIncomingWsMessage,
   resetChunkState,
   stopHeartbeat,
+  withWireParams,
   type ClientTransportContext,
 } from './ws-framing.ts';
 
 function buildWsUrl(ctx: ClientTransportContext): string {
   // Never embed bearer tokens in URL query strings (prevents leakage into logs/history/diagnostics)
-  return applyCompactParam(ctx.options.compact, ctx.resolveCurrentWsUrl());
+  return withWireParams(ctx.options, ctx.resolveCurrentWsUrl());
 }
 
 export function resolvePendingPongWaiters(ctx: ClientTransportContext, alive: boolean): void {
@@ -395,7 +396,7 @@ export async function dialWsRoute(
     throw new Error('WebSocket dial aborted');
   }
   const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
-  const targetUrl = applyCompactParam(ctx.options.compact, route.url);
+  const targetUrl = withWireParams(ctx.options, route.url);
   return new Promise<WebSocket>((resolve, reject) => {
     let settled = false;
     let ws: WebSocket;
@@ -509,7 +510,8 @@ export function adoptConnectedWebSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame
+      // A malformed, decompression-bomb, or excessively nested server frame
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
   ws.addEventListener('close', () => {
@@ -1147,7 +1149,8 @@ function attachSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame so WS message listener never throws uncaught
+      // A malformed, decompression-bomb, or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
 

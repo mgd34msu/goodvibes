@@ -125,6 +125,8 @@ export interface DaemonExecutionRuntime {
     readonly workspaceRestored: boolean;
     /** What the restore left alone because it is, or belongs to, another repository inside the project. */
     readonly leftAlone?: readonly string[] | undefined;
+    /** What stays since it can have been there at the checkpoint, which does not hold it. */
+    readonly notRemoved?: readonly string[] | undefined;
   }>;
   readonly cleanupSessionResources: (
     sessionId: string,
@@ -474,7 +476,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const restored = entries.length > 1 || groupCps.length > 1
       ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
       : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
-    return { workspaceRestored: true, leftAlone: restored.leftAlone };
+    return { workspaceRestored: true, leftAlone: restored.leftAlone, notRemoved: restored.notRemoved };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (

@@ -251,6 +251,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'daemon.update.status': 'ui',
   'decision.calibration': 'ui',
   'decision.drift': 'ui',
+  'decision.model.get': 'ui',
+  'decision.model.save': 'ui',
   'delegate.spawn': 'ui',
   'device.commandResult': 'ui',
   'drivers.accounts.change': 'ui',

@@ -1,4 +1,4 @@
-import { describeLeftAlone } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import type { CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -55,12 +55,7 @@ export interface SessionTreeResponse {
   readonly tree?: readonly SessionTreeNodeSummary[] | undefined;
 }
 
-/** What every call that puts files back answers about other repositories inside the project. */
-export interface RollbackAnswer {
-  readonly leftAlone?: readonly string[] | undefined;
-}
-
-export interface UndoRewindResult extends RollbackAnswer {
+export interface UndoRewindResult extends RestoreAnswer {
   readonly removedMessages: number;
   readonly workspaceRestored?: boolean | undefined;
   readonly restoredGroupId?: string | undefined;
@@ -128,8 +123,8 @@ export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): st
 }
 
 /** The line that names what a restore left alone, or nothing. */
-export function formatLeftAlone(res: RollbackAnswer | undefined): string {
-  const text = describeLeftAlone(res?.leftAlone);
+export function formatLeftAlone(res: RestoreAnswer | undefined): string {
+  const text = describeLeftAlone(res);
   return text ? `${sanitizeDisplayText(text)}.\n` : '';
 }
 

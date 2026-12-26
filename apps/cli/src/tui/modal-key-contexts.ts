@@ -115,7 +115,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'permissions.add-never-run', label: 'Add a command that never runs', defaultBindings: ['ctrl+n'] },
       { id: 'permissions.delete', label: 'Delete selected rule', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'permissions.close', label: 'Close Permissions', defaultBindings: ['escape'] },
-      { id: 'permissions.clear-draft', label: 'Empty the line that is typed in',defaultBindings: ['ctrl+u'], scope: 'draft' },
+      { id: 'permissions.clear-draft', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'], scope: 'draft' },
     ],
   },
   {
@@ -175,7 +175,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['ctrl+r'] },
       { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['ctrl+d'] },
       { id: 'plugins.trust', label: 'Set how far the selected plugin is trusted', defaultBindings: ['ctrl+t'] },
-      { id: 'plugins.open-panels', label: 'Open the pages of plugins',defaultBindings: ['ctrl+p'] },
+      { id: 'plugins.open-panels', label: 'Open the pages of plugins', defaultBindings: ['ctrl+p'] },
       { id: 'plugins.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
       { id: 'plugins.close', label: 'Close Plugins', defaultBindings: ['escape'] },
     ],
@@ -228,7 +228,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'drivers.select', label: 'Use the selected program', defaultBindings: ['enter'] },
       { id: 'drivers.accounts', label: 'Open the accounts and settings of the program', defaultBindings: ['a'] },
       { id: 'drivers.import', label: 'Import conversations', defaultBindings: ['o'] },
-      { id: 'drivers.close', label: 'Close Programs',defaultBindings: ['escape'] },
+      { id: 'drivers.close', label: 'Close Programs', defaultBindings: ['escape'] },
     ],
   },
   {

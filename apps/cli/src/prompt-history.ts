@@ -4,10 +4,13 @@
  */
 import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { constants, createReadStream, lstatSync, openSync, readdirSync, rmSync } from 'node:fs';
+import { constants, createReadStream, lstatSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
-import { assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from './private-state-file.ts';
+import {
+  assertNotSymlinkOrDir, ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivatePartsAside, writePrivateTextAtomic,
+} from './private-state-file.ts';
+import { countLineBreaks } from './tui/composer.ts';
 import type { PickerItem } from './tui/palette.ts';
 
 export const MAX_HISTORY_ENTRIES = 500;
@@ -20,24 +23,25 @@ const FILE_NAME = /^\d+-[0-9a-f]+\.txt$/;
 const MAX_LISTED_CHARS = 2_000;
 /** As much as Ctrl+R shows. */
 const BEGIN_CHARS = 1_000;
-/** Read at once, while keys are typed. */
-const READ_ASIDE_BYTES = 1024 * 1024;
+/** Read or written at once, while keys are typed. */
+const ASIDE_BYTES = 1024 * 1024;
+/** A character of the text takes at most this many bytes in a file. */
+const MAX_CHAR_BYTES = 3;
 /** A window's turn to write takes milliseconds. */
 const TRY_AGAIN_MS = 50;
 /** So a window that was stopped in the middle of its turn doesn't keep another one from closing. */
 const LAST_WAIT_MS = 5_000;
 
-function countLines(text: string): number {
-  let lines = 1;
-  for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) lines += 1;
-  return lines;
-}
-
 export class LongPrompt {
   constructor(private readonly path: string, readonly begin: string, readonly lines: number) {}
 
-  static of(path: string, text: string): LongPrompt {
-    return new LongPrompt(path, text.slice(0, BEGIN_CHARS), countLines(text));
+  static of(path: string, text: string, lines = countLineBreaks(text) + 1): LongPrompt {
+    return new LongPrompt(path, text.slice(0, BEGIN_CHARS), lines);
+  }
+
+  /** Whether it is certain, without reading it, that it has more characters. */
+  isLongerThan(chars: number): boolean {
+    return (lstatSync(this.path, { throwIfNoEntry: false })?.size ?? 0) > chars * MAX_CHAR_BYTES;
   }
 
   read(): string {
@@ -50,7 +54,7 @@ export class LongPrompt {
     const parts: string[] = [];
     try {
       const fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      for await (const part of createReadStream(this.path, { encoding: 'utf8', fd, highWaterMark: READ_ASIDE_BYTES })) {
+      for await (const part of createReadStream(this.path, { encoding: 'utf8', fd, highWaterMark: ASIDE_BYTES })) {
         parts.push(String(part).toLowerCase());
       }
       return parts.join('');
@@ -136,25 +140,64 @@ function inTurn<T>(dataDir: string, isLastTry: boolean, write: () => T): T | und
   }
 }
 
+/** A text on the disk that gets its name with its place in the list. Otherwise another window would take it for an old one. */
+interface TextAside {
+  readonly path: string;
+  readonly lines: number;
+}
+
+/** A prompt that is not in the list yet. */
+interface TypedPrompt {
+  readonly text: string;
+  aside?: TextAside | undefined;
+}
+
+const isLong = ({ text }: TypedPrompt): boolean => text.length > MAX_LISTED_CHARS;
+const newFile = (dataDir: string): string => join(dataDir, LONG_PROMPTS, `${Date.now()}-${randomBytes(6).toString('hex')}.txt`);
+
+/** Writes a long prompt while other work goes on: on a busy disk one of 20 MB would hold up the window for 0.2 s. */
+async function writeAside(dataDir: string, text: string): Promise<TextAside> {
+  let lines = 1;
+  const parts = function* (): Generator<string> {
+    for (let from = 0, to = 0; from < text.length; from = to) {
+      to = from + ASIDE_BYTES;
+      // A character of two halves stays whole.
+      if (/[\ud800-\udbff]/.test(text.charAt(to - 1))) to += 1;
+      const part = text.slice(from, to);
+      lines += countLineBreaks(part);
+      yield part;
+    }
+  };
+  const path = await writePrivatePartsAside(newFile(dataDir), parts(), LABEL);
+  return { path, lines };
+}
+
 /** Puts what was typed before what is there already, also from other windows. Returns it as it is stored. */
-function save(dataDir: string, typed: readonly string[], isLastTry: boolean): readonly EarlierPrompt[] | undefined {
+function save(dataDir: string, typed: readonly TypedPrompt[], isLastTry: boolean): readonly EarlierPrompt[] | undefined {
   const list = join(dataDir, LIST);
   ensurePrivateStateDir(dataDir, LABEL);
   assertNotSymlinkOrDir(list, LABEL);
   return inTurn(dataDir, isLastTry, () => {
-    const prompts = [...typed, ...promptsIn(dataDir)];
+    const prompts: (TypedPrompt | LongPrompt)[] = [
+      ...typed,
+      ...promptsIn(dataDir).map((prompt) => typeof prompt === 'string' ? { text: prompt } : prompt),
+    ];
     const written: LongPrompt[] = [];
     try {
       const stored = prompts.slice(0, MAX_HISTORY_ENTRIES).map((prompt) => {
-        if (typeof prompt !== 'string' || prompt.length <= MAX_LISTED_CHARS) return prompt;
-        const path = join(dataDir, LONG_PROMPTS, `${Date.now()}-${randomBytes(6).toString('hex')}.txt`);
-        const long = LongPrompt.of(path, prompt);
+        if (prompt instanceof LongPrompt) return prompt;
+        if (!isLong(prompt)) return prompt.text;
+        const path = newFile(dataDir);
+        const { text, aside } = prompt;
+        const long = LongPrompt.of(path, text, aside?.lines);
         written.push(long);
-        writePrivateTextAtomic(path, prompt, LABEL);
+        prompt.aside = undefined;
+        if (aside) renameSync(aside.path, path);
+        else writePrivateTextAtomic(path, text, LABEL);
         return long;
       });
       writePrivateJsonAtomic(list, `${JSON.stringify(stored, null, 2)}\n`, LABEL);
-      for (const prompt of prompts.slice(MAX_HISTORY_ENTRIES)) if (typeof prompt !== 'string') prompt.delete();
+      for (const prompt of prompts.slice(MAX_HISTORY_ENTRIES)) if (prompt instanceof LongPrompt) prompt.delete();
       return stored.slice(0, typed.length);
     } catch (err) {
       // They are written again at the next try.
@@ -166,12 +209,13 @@ function save(dataDir: string, typed: readonly string[], isLastTry: boolean): re
 
 /** `typed` has the newest first. Commands are stored without their secrets. */
 export function saveCliHistory(dataDir: string, typed: readonly string[], slashMap: ReadonlyMap<string, SlashCommandDef>): void {
-  save(dataDir, typed.map((line) => redactCommandLineForHistory(line, slashMap)).filter((line) => line.trim().length > 0), true);
+  save(dataDir, typed.map((line) => ({ text: redactCommandLineForHistory(line, slashMap) })).filter(({ text }) => text.trim().length > 0), true);
 }
 
 /** What is typed in one chat window. It is written down right after it was sent: one that is ended by force would write nothing. */
 export class TypedHistory {
-  private readonly unsaved: string[] = [];
+  private readonly unsaved: TypedPrompt[] = [];
+  private isWritingAside = false;
   private nextTry: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
@@ -184,23 +228,46 @@ export class TypedHistory {
   add(typed: string): void {
     const line = redactCommandLineForHistory(typed, this.slashMap);
     if (!line.trim()) return;
-    this.unsaved.unshift(line);
+    this.unsaved.unshift({ text: line });
     this.prompts.unshift(line);
     if (this.prompts.length > MAX_HISTORY_ENTRIES) this.prompts.length = MAX_HISTORY_ENTRIES;
-    setImmediate(() => this.save(false));
+    setImmediate(() => void this.saveSoon());
   }
 
-  save(isLastTry = true): void {
-    clearTimeout(this.nextTry);
-    if (this.unsaved.length === 0) return;
+  /** While keys are taken and the message goes out. The oldest comes first, and what is typed after a long one waits for it. */
+  private async saveSoon(): Promise<void> {
+    if (this.isWritingAside) return;
+    this.isWritingAside = true;
     try {
-      const stored = save(this.dataDir, this.unsaved, isLastTry);
+      for (;;) {
+        const next = this.unsaved.findLast((prompt) => isLong(prompt) && !prompt.aside);
+        this.save(false, next ? this.unsaved.indexOf(next) + 1 : 0);
+        if (!next) return;
+        const aside = await writeAside(this.dataDir, next.text);
+        if (this.unsaved.includes(next)) next.aside = aside;
+        // The window was closed in the meantime, and stored it itself.
+        else rmSync(aside.path, { force: true });
+      }
+    } catch {
+      // Tried again with the next one, and when the window closes.
+    } finally {
+      this.isWritingAside = false;
+    }
+  }
+
+  /** At once, without the `newest`. */
+  save(isLastTry = true, newest = 0): void {
+    clearTimeout(this.nextTry);
+    const ready = this.unsaved.slice(newest);
+    if (ready.length === 0) return;
+    try {
+      const stored = save(this.dataDir, ready, isLastTry);
       if (!stored) {
-        this.nextTry = setTimeout(() => this.save(false), TRY_AGAIN_MS);
+        this.nextTry = setTimeout(() => void this.saveSoon(), TRY_AGAIN_MS);
         return;
       }
-      this.prompts.splice(0, stored.length, ...stored);
-      this.unsaved.length = 0;
+      this.prompts.splice(newest, stored.length, ...stored);
+      this.unsaved.length = newest;
     } catch {
       // Tried again with the next one, and when the window closes.
     }

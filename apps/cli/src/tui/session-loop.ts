@@ -142,8 +142,11 @@ import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
   isTreeRunning,
+  keepAllUnsent,
   keepDraft,
   keepSessionView,
+  noteEntered,
+  noteUnsent,
   restoreSessionView,
   setReplyDetails,
   showEndedCommand,
@@ -218,6 +221,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     loadConversationTotal(tui, renderNow);
     endLeftSearch(tui);
     syncSpinner();
+    noteUnsent(tui);
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
@@ -2418,6 +2422,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       getSessionId: () => line.sessionId,
       setSessionId: (id) => {
         tui.lines.moveTo(line, id);
+        for (const { line: other, sessionId } of tui.entered) {
+          if (other.sessionId !== sessionId) noteEntered(tui, other, { sessionId: other.sessionId });
+        }
         screenHooks.setSessionId(id);
       },
       getModeOverride: () => (isOnScreen() ? tui.activeModeOverride : line.modeOverride),
@@ -2746,12 +2753,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   /** What happens when a message can't be sent. */
   const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
     return {
+      onQueued: () => noteEntered(tui, line, { isQueued: true }),
+      onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
+      onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
         if (!tui.closed) scheduleRender();
       },
       onFailed: (err) => {
         const { sessionId } = line;
+        // It is kept with what else is not sent.
+        if (tui.closed && tui.entered.some((message) => message.line === line)) return;
+        noteEntered(tui, line, undefined);
         if (draft) putBackDraft(sessionId, draft, sent);
         if (tui.closed) return;
         if (err instanceof SendingStoppedError) {
@@ -2768,6 +2781,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         renderNow();
       },
     };
+  };
+
+  /** Keeps a message from when it is entered until it is in its conversation. */
+  const followMessage = (line: EnteredLine, draft: ComposerDraft): void => {
+    tui.entered = [...tui.entered, { line, sessionId: line.sessionId, draft }];
+    noteUnsent(tui);
+  };
+  /** The line has ended, and what was no message after all is done with it. */
+  const endLine = (line: EnteredLine): void => {
+    if (tui.entered.some((message) => message.line === line && !message.isQueued)) noteEntered(tui, line, undefined);
   };
 
   /** A typed line answers the open question. */
@@ -2885,7 +2908,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // An outside program has commands of its own, and those go out as messages.
     const command = /^\/(\S+)/.exec(trimmed)?.[1]?.toLowerCase();
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
-    const messageHooks = messageHooksFor(line, isMessage || isShellCommand || command === 'steer' ? draft : undefined, sending?.sent);
+    const isSent = isMessage || command === 'steer';
+    const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
+    if (isSent) followMessage(line, draft ?? { text: trimmed, cursor: trimmed.length, pasteBlocks: [] });
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
       const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
@@ -2898,7 +2923,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ...(sending ? { onSend: sending.onSend } : {}),
         messageHooks,
       }, images), kindOf)
-      .catch(messageHooks.onFailed);
+      .then(() => endLine(line), messageHooks.onFailed);
   };
 
   const submitComposer = (): void => {
@@ -3215,6 +3240,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
   const onProcessExit = (): void => {
     restoreTtySync();
+    try {
+      noteUnsent(tui);
+      tui.live.flush();
+    } catch { /* what was written down before is there */ }
   };
 
   let unsubExternalStdin: (() => void) | undefined;
@@ -3296,7 +3325,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       typedHistory.add(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
-      const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
+      const draft: ComposerDraft = { text: promptText, cursor: promptText.length, pasteBlocks: [] };
+      const messageHooks = messageHooksFor(line, draft, sent);
+      const { onFailed } = messageHooks;
+      followMessage(line, draft);
       renderNow();
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
@@ -3318,8 +3350,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           }
           onSend(contentToSend);
           await sendMessage(tui.client, 'turn.send', { sessionId, content: contentToSend }, {
-            onSent: (messageId) => onSend(contentToSend, messageId),
-            onFailed,
+            ...messageHooks,
+            onSent: (messageId) => {
+              messageHooks.onSent?.(messageId);
+              onSend(contentToSend, messageId);
+            },
           });
         })
         .catch(onFailed);
@@ -3400,7 +3435,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('SIGCONT', onSigcont);
     process.off('exit', onProcessExit);
     tui.compositor.leave();
-    keepSessionView(tui);
+    const kept = keepAllUnsent(tui);
     typedHistory.save();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
@@ -3408,6 +3443,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
-    keepSessionView(tui);
+    keepAllUnsent(tui, kept);
   });
 }

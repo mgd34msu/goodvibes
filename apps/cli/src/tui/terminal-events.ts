@@ -63,6 +63,7 @@ import { getActiveSlashCompletions } from './render-frame.ts';
 import { ClipboardSilentError, copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
   dropSentPrompt,
+  forgetDraft,
   formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -1730,6 +1731,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
+    forgetDraft(tui, deletedId);
     return;
   }
 

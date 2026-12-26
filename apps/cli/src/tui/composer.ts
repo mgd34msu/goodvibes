@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { removeTreeSync, runInteractiveTtyCommand } from '@goodvibes/sandbox';
-import type { EarlierPrompt } from '../prompt-history.ts';
+import type { EarlierPrompt, LongPrompt } from '../prompt-history.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -65,6 +65,8 @@ export interface PasteBlock {
   readonly lineCount: number;
   /** A pasted image: its token stays in the text and the image is sent beside it. */
   readonly image?: AttachmentRecord | undefined;
+  /** A long prompt from before. Its text is read when somebody asks for `content`. */
+  readonly earlier?: LongPrompt | undefined;
 }
 
 export interface WrappedComposerView {
@@ -198,6 +200,8 @@ const tokenFor = (lines: number, id: number): string => `[Pasted ${lines} lines 
 const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image) #\d+\]/g;
 /** No token is as long as this. */
 const PASTE_TOKEN_REACH = 64;
+/** An empty line stands between messages that are put together. */
+const BETWEEN_DRAFTS = '\n\n';
 /** A longer text from before is shown as a token. */
 const MAX_SHOWN_CHARS = 20_000;
 
@@ -209,6 +213,12 @@ export interface ComposerDraft {
 
 const cleanText = (raw: string): string => stripAllAnsi(raw.replace(/\r\n?/g, '\n'));
 
+export function countLineBreaks(text: string): number {
+  let breaks = 0;
+  for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) breaks += 1;
+  return breaks;
+}
+
 /**
  * A paste or an earlier prompt as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text.
  * A long earlier prompt is read when it is sent.
@@ -216,10 +226,10 @@ const cleanText = (raw: string): string => stripAllAnsi(raw.replace(/\r\n?/g, '\
 export function foldPaste(raw: EarlierPrompt, id: number): { readonly shown: string; readonly block?: PasteBlock } {
   if (typeof raw !== 'string') {
     const token = tokenFor(raw.lines, id);
-    return { shown: token, block: { token, lineCount: raw.lines, get content() { return cleanText(raw.read()); } } };
+    return { shown: token, block: { token, lineCount: raw.lines, earlier: raw, get content() { return cleanText(raw.read()); } } };
   }
   const content = cleanText(raw);
-  const lineCount = content.split('\n').length;
+  const lineCount = countLineBreaks(content) + 1;
   if (lineCount < 4 && content.length < 400) return { shown: content };
   const token = tokenFor(lineCount, id);
   return { shown: token, block: { token, content, lineCount } };
@@ -238,6 +248,50 @@ export function foldDraft(text: string, images: readonly PasteBlock[]): Composer
     return folded;
   }).join('');
   return { text: shown, cursor: shown.length, pasteBlocks };
+}
+
+/** Several messages as one, each in a paragraph of its own. Of two pastes with the same number, the later one gets another. */
+export function joinDrafts(drafts: readonly ComposerDraft[]): ComposerDraft {
+  const [first, ...others] = drafts.filter(({ text }) => text.trim());
+  if (!first) return drafts.at(-1) ?? { text: '', cursor: 0, pasteBlocks: [] };
+  if (others.length === 0) return first;
+  const pasteBlocks = [...first.pasteBlocks];
+  const texts = others.map((draft) => {
+    const tokens = new Map<string, string>();
+    for (const block of draft.pasteBlocks) {
+      const isTaken = pasteBlocks.some((other) => pasteIdOf(other) === pasteIdOf(block));
+      const token = isTaken ? block.token.replace(/\d+(?=\]$)/, String(Math.max(...pasteBlocks.map(pasteIdOf)) + 1)) : block.token;
+      tokens.set(block.token, token);
+      pasteBlocks.push(isTaken ? { ...block, token, ...(block.image ? { content: token } : {}) } : block);
+    }
+    return draft.text.replace(PASTE_TOKENS, (token) => tokens.get(token) ?? token);
+  });
+  const text = [first.text, ...texts].join(BETWEEN_DRAFTS);
+  return { text, cursor: text.length, pasteBlocks };
+}
+
+/**
+ * A draft without `message`, whether that is all of it or was put together with others, or undefined when it isn't in
+ * there. `read` gives the message that a part of the text stands for.
+ */
+export function withoutMessage({ text, cursor, pasteBlocks }: ComposerDraft, message: string, read: (part: string) => string): ComposerDraft | undefined {
+  const breaks: number[] = [];
+  for (let at = text.indexOf(BETWEEN_DRAFTS); at >= 0; at = text.indexOf(BETWEEN_DRAFTS, at + 1)) breaks.push(at);
+  for (const from of [undefined, ...breaks]) {
+    const start = from === undefined ? 0 : from + BETWEEN_DRAFTS.length;
+    if (!read(text.slice(start)).startsWith(message)) continue;
+    const end = [...breaks, text.length].find((at) => at >= start && read(text.slice(start, at)) === message);
+    if (end === undefined) continue;
+    const before = text.slice(0, from ?? 0);
+    const left = [before, text.slice(end + BETWEEN_DRAFTS.length)].filter(Boolean).join(BETWEEN_DRAFTS);
+    const goes = text.length - left.length;
+    return {
+      text: left,
+      cursor: cursor <= before.length ? cursor : Math.max(before.length, cursor - goes),
+      pasteBlocks: pasteBlocks.filter(({ token }) => left.includes(token)),
+    };
+  }
+  return undefined;
 }
 
 /** The text with everything that was pasted, in place of the tokens. */
@@ -406,8 +460,8 @@ export class ComposerBuffer {
   }
 
   /** A paste as it is shown here, with a large one kept for its token. */
-  private fold(content: string): string {
-    const { shown, block } = foldPaste(content, this.nextPasteId);
+  private fold(text: EarlierPrompt): string {
+    const { shown, block } = foldPaste(text, this.nextPasteId);
     if (block) {
       this.nextPasteId += 1;
       this.pasteBlocks.set(block.token, block);
@@ -417,9 +471,13 @@ export class ComposerBuffer {
 
   /** An earlier text in place of what is there. One that is very long is shown as a paste is: the box is drawn anew with every key. */
   private take(earlier: EarlierPrompt): void {
-    const text = cleanText(typeof earlier === 'string' ? earlier : earlier.read());
-    const kept = [...this.pasteBlocks.values()].find((block) => block.content === text);
-    this.text = text.length <= MAX_SHOWN_CHARS ? text : kept?.token ?? this.fold(text);
+    const text = typeof earlier === 'string' || earlier.isLongerThan(MAX_SHOWN_CHARS) ? earlier : earlier.read();
+    if (typeof text === 'string' && text.length <= MAX_SHOWN_CHARS) {
+      this.text = cleanText(text);
+    } else {
+      const kept = [...this.pasteBlocks.values()].find((block) => block.earlier ? block.earlier === text : block.content === text);
+      this.text = kept?.token ?? this.fold(text);
+    }
     this.cursor = this.text.length;
   }
 

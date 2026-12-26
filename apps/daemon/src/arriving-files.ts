@@ -164,6 +164,10 @@ export interface FilePart {
 export async function readPiece(dataDir: string, sessionId: string, file: AttachmentRecord, offset: number): Promise<FilePart> {
   const path = file.storedAs === undefined ? undefined : seenFilePath(dataDir, sessionId, file.storedAs);
   if (path === undefined) throw new Error(`"${file.name}" is not here any more.`);
+  return readPieceAt(path, offset);
+}
+
+export async function readPieceAt(path: string, offset: number): Promise<FilePart> {
   const opened = await open(path, 'r');
   try {
     const { size } = await opened.stat();

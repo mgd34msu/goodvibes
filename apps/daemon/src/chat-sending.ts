@@ -13,7 +13,7 @@ import { StoppedError, type RpcCall } from '@goodvibes/contracts';
 import { removeTree, writeFileAtomic } from '@goodvibes/sandbox';
 import { commitsToCompare, MissingCommitsError, packHandoffRepository, type PackedHandoffRepository } from '@goodvibes/vcs-git';
 import { withKeyedLock } from './auth-principals.ts';
-import { MOVE_NOTE, writeChat, type WrittenChat } from './chat-file.ts';
+import { foldersToWrite, MOVE_NOTE, writeChat, type WrittenChat } from './chat-file.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
   containment,
@@ -22,7 +22,6 @@ import {
   lacksCommits,
   PreparedSchema,
   staysBehind,
-  withPacked,
   type FileHere,
   type FileOfChat,
   type Prepare,
@@ -278,15 +277,7 @@ export function createChatMoves(daemon: DaemonContext): ChatMoves {
     }
     const lines = join(folder, 'chat.jsonl');
     await rm(lines, { force: true });
-    const chat = await writeChat(daemon, {
-      sessions,
-      folders: withPacked(described, packed, Object.fromEntries([...bundles].map(
-        ([key, files]) => [key, { bundles: files.map(({ sha256, sizeBytes }) => ({ sha256, sizeBytes })) }],
-      ))),
-      bundles: [...bundles.values()].flat(),
-      targetProjectId,
-      warnings: [...described.warnings, ...[...packed.values()].flatMap(({ warnings }) => warnings)],
-    }, lines, { isWhole: false, signal });
+    const chat = await writeChat(daemon, { sessions, targetProjectId, ...foldersToWrite(described, packed, bundles) }, lines, { isWhole: false, signal });
     const left = await other.send([...chat.files, chat.file], { until: until?.(), onSending: (sending: Sending) => show(moving, sending) }).catch((err: unknown) => {
       // It was deleted in the chat in the meantime. The next round goes without it.
       if (err instanceof FileGoneError) return [chat.file];

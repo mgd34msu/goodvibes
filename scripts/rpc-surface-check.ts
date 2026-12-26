@@ -620,6 +620,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'secrets.has': 'admin',
   'secrets.list': 'ui',
   'secrets.set': 'ui',
+  'secrets.setAll': 'ui',
   'secretPrompt.cancel': 'ui',
   'secretPrompt.submit': 'ui',
   'session.addFile': 'ui',

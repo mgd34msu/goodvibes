@@ -86,10 +86,10 @@ export function attachmentsInImapMail(content: MailContent<ImapPart>): ReceivedA
   }));
 }
 
-/** Keep the list of what a mail has attached. Of a list that is known already only the places in the text change. */
+/** Keep the list of what a mail has attached, beside files that were added to it here. Of a list that is known already only the places in the text change. */
 export function keepReceivedAttachments(db: Database, emailId: string, attachments: readonly ReceivedAttachment[]): void {
   if (attachments.length === 0) return;
-  if (db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_email_attachments WHERE email_id = ? LIMIT 1').get(emailId)) {
+  if (db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_email_attachments WHERE email_id = ? AND remote_place IS NOT NULL LIMIT 1').get(emailId)) {
     // The same file can have got another link since.
     const place = db.query("UPDATE mod_email_attachments SET text_at = ? WHERE email_id = ? AND json_remove(remote_place, '$.link') = json_remove(?, '$.link')");
     for (const a of attachments) place.run(a.textAt ?? null, emailId, JSON.stringify(a.place));

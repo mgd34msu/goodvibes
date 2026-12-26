@@ -1300,6 +1300,7 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
       }));
     }),

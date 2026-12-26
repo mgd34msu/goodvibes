@@ -1,9 +1,9 @@
-import { closeSync, existsSync, fstatSync, lstatSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import type { FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -15,17 +15,14 @@ import {
   buildSanitizedEnv,
   carryOverNewFiles,
   ContainmentUnavailableError,
-  detectBubblewrapPath,
   endCommand,
   fetchSafePublicText,
   hasFinished,
   hasOsContainmentBackend,
-  isPathAtOrInside,
   JoinedOutput,
   listenForPushes,
   markForCommand,
   openFolder,
-  openInPlace,
   openOrMakeFolder,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
@@ -71,11 +68,11 @@ import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contrac
 import { isNoAccessError } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
 import { IGNORE_DIRS } from './file-walk.ts';
+import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, throughLink, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel } from './long-answer.ts';
 import { writeNewFile } from './new-file.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
-import { inspectSessionFile } from './session-files.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
@@ -100,6 +97,7 @@ export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-fil
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export type { FileOfConversation, SessionFiles } from './files-to-read.ts';
 export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
 export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
@@ -733,42 +731,16 @@ export function createBuiltinCoreTools(options?: {
     | { readonly ok: true; readonly bytes: Buffer; readonly identity: FileIdentity }
     | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
 
-  const throughLink = (label: string, action: string): string => `"${label}" traverses or targets a symbolic link; refusing to ${action} through symlinks.`;
-
-  /** Without the call to the system and the path it was made with. */
-  const notOpened = (label: string, err: unknown): string => `Unable to open "${label}": ${err instanceof Error ? err.message.replace(/, \w+ '[^]*'$/, '') : String(err)}`;
-
-  /** `at` is where the file was found. A command can have put a link there since, or a folder on the way. */
   const readRegularFileNoFollowBounded = (
     at: PlaceOfFile,
     maxBytes: number,
     label: string,
     actionLabel = 'read',
   ): BoundedNoFollowReadResult => {
-    let fd: number;
+    const opened = openRegularFile(at, label, actionLabel);
+    if (!opened.ok) return opened;
+    const { fd, stat: st } = opened;
     try {
-      fd = openInPlace(at.fullPath, at.realPath);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        return { ok: false, reason: 'missing', error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.` };
-      }
-      if (code === 'ELOOP') {
-        return { ok: false, reason: 'symlink', error: throughLink(label, actionLabel) };
-      }
-      if (code === 'EISDIR') {
-        return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
-      }
-      return { ok: false, reason: 'io', error: notOpened(label, err) };
-    }
-    try {
-      const st = fstatSync(fd);
-      if (st.isDirectory()) {
-        return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };
-      }
-      if (!st.isFile()) {
-        return { ok: false, reason: 'not-regular-file', error: `"${label}" is not a regular file.` };
-      }
       if (st.size > maxBytes) {
         return {
           ok: false,
@@ -927,26 +899,6 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  /**
-   * A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder.
-   * `folder`: the real path of a folder.
-   */
-  const inspectReadPath = (ctx: ToolExecutionContext, path: string): ReturnType<typeof inspectWorkspacePath> => {
-    const folder = sessionState.folderOf(ctx.sessionId);
-    if (folder) {
-      const tmp = join(folder, 'tmp');
-      const isInWorkspace = resolveWorkspaceRoots(ctx).allRoots.some((root) => isPathAtOrInside(path, root));
-      const isTmpItsOwn = !isInWorkspace && path.startsWith('/tmp/') && resolveToolContainment(ctx).useSandbox && detectBubblewrapPath() !== null;
-      const name = [tmp, temporaryPath(folder), '$TMPDIR', '${TMPDIR}', ...(isTmpItsOwn ? ['/tmp'] : [])].find((one) => path.startsWith(`${one}/`));
-      if (name !== undefined) {
-        const below = path.slice(name.length + 1);
-        const found = inspectSessionFile(tmp, below, path);
-        return found.ok || found.reason !== 'directory' ? found : { ...found, folder: join(realpathSync(tmp), below) };
-      }
-    }
-    return inspectWorkspacePath(ctx, path, { requireExisting: true, actionLabel: 'read' });
-  };
-
   const readTool: CoreToolDefinition<ReadInput> = {
     name: 'read',
     riskClass: 'read',
@@ -968,14 +920,14 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
         const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
-        if (!file) return { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        if (!file) return { ok: false, output: '', error: notAttached(input.path) };
         return 'file' in file
           ? showFile(input, largeFile(file, rangeOf(input), ctx.signal), ctx.signal)
           : readBytes(input, file.bytes, ctx.signal, file.text);
       }
       let inspected: ReturnType<typeof inspectReadPath>;
       try {
-        inspected = inspectReadPath(ctx, input.path);
+        inspected = inspectReadPath(ctx, input.path, sessionState.folderOf(ctx.sessionId));
         if (!inspected.ok && inspected.reason === 'directory' && inspected.folder !== undefined) {
           const entries = await namesInFolder(inspected.folder);
           const { start, column, end } = rangeOf(input);
@@ -2472,10 +2424,12 @@ export function createBuiltinCoreTools(options?: {
 
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
+  /** For the tools of modules that open files. */
+  sessionFiles: SessionFiles | undefined;
 
   /**
    * `projectOf` tells the folder of a session's project, for tools that belong to one, `folderOf` that of the session
-   * itself, where long answers are kept.
+   * itself, where long answers are kept and its commands have their `/tmp`.
    */
   constructor(
     private readonly projectOf?: (sessionId: string) => string | undefined,
@@ -2508,10 +2462,12 @@ export class ToolRegistry {
       inputSchema: reg.inputSchema,
       ...(reg.writesPath ? { writesPath: true } : {}),
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
-      describeActivity: (input) => {
+      describeActivity: (input, { sessionId, workspaceRoot } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
+        const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined
+          : findForTool({ sessionId, workspaceRoot, ...this.sessionFiles?.contextOf(sessionId) }, name, this.folderOf?.(sessionId), this.sessionFiles));
         return {
-          label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
+          label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
           ...(typeof path === 'string' ? { detail: path, targetPaths: [path] } : {}),
         };
       },
@@ -2522,6 +2478,7 @@ export class ToolRegistry {
           sessionId: ctx.sessionId,
           signal: ctx.signal,
           onProgress: ctx.onProgress,
+          openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
         });
         return {

@@ -212,7 +212,7 @@ function writeOn(tui: TuiSessionState, actions: TuiSessionActions, screen: MailM
     ...backToMails(tui, actions, screen, () => { screen.opened = undefined; }),
     id: draft.id,
     mail: draftToWrite(draft),
-    files: draft.attachments?.map(({ filename }) => filename),
+    draft,
   });
 }
 

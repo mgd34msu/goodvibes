@@ -103,7 +103,8 @@ import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
-  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
+  attachmentFilesDir, earlierMessages, fileOfConversation, readAttachment, removeAttachmentFiles, tidyAttachmentFiles, withAttachedFiles, withAttachedTexts,
+  withLongTexts,
 } from './attachment-files.ts';
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
@@ -1052,6 +1053,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const registerCoreTools = (): void => {
+    tools.sessionFiles = {
+      contextOf: (sessionId) => {
+        const roots = daemon.execution?.getSessionWorkspaceContext(sessionId);
+        return {
+          ...(roots ? { additionalWorkspaceRoots: roots.additionalWorkspaceRoots, readOnlyWorkspaceRoots: roots.readOnlyWorkspaceRoots } : {}),
+          isSandboxOff: isSandboxOff(),
+        };
+      },
+      attached: (sessionId, idAndName) => fileOfConversation(sink, dataDir, sessionId, idAndName),
+    };
     // Register built-in core tools with live secretResolver (+ async op:// warming for web_search) + bounded `delegate` & `delegate_wait` subagent tools
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),

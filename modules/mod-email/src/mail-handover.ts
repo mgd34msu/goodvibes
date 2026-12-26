@@ -1,7 +1,7 @@
 /** Hands a mail over to Gmail or Outlook, a large one in pieces. How large it may be is up to them. */
 import { fileSizeText, readableErrorBody, StoppedError } from '@goodvibes/contracts';
 import { Pace, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
-import { base64Of, sizeAsText, type ComposedMail, type OutgoingFile } from './mime.ts';
+import { base64Of, piecesOf, sizeAsText, type ComposedMail, type OutgoingFile } from './mime.ts';
 import { AnswerLostError, type MailRequestInit } from './pinned-transport.ts';
 
 /** How the sending of a mail can be stopped. */
@@ -19,22 +19,32 @@ export interface MailLine extends Sending {
   readonly askOpenly: (url: string, init: MailRequestInit) => Promise<Response>;
 }
 
-const bytesOf = (files: readonly OutgoingFile[]): number => files.reduce((sum, { bytes }) => sum + bytes.length, 0);
+type NamedSize = Pick<OutgoingFile, 'filename' | 'sizeBytes'>;
+
+const bytesOf = (files: readonly NamedSize[]): number => files.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);
 
 /** Throws when a mail is larger than `who` takes. `limit` is for the mail as it travels, with its files written as text. */
 export function assertFits(who: string, { files, sizeBytes }: ComposedMail, limit: number): void {
   if (sizeBytes <= limit) return;
-  const textBytes = sizeBytes - files.reduce((sum, { bytes }) => sum + sizeAsText(bytes.length), 0);
-  // 57 bytes of a file take 78 characters.
-  const forFiles = Math.floor((limit - textBytes) * (57 / 78));
+  const textBytes = sizeBytes - files.reduce((sum, file) => sum + sizeAsText(file.sizeBytes), 0);
+  const forFiles = roomForFiles(limit - textBytes);
   if (files.length > 0 && forFiles > 0) throw tooLarge(who, files, forFiles);
   throw new Error(`The text of this mail is ${fileSizeText(textBytes)}. ${who} takes mails of up to ${fileSizeText(limit)}.`);
 }
 
-function tooLarge(who: string, files: readonly OutgoingFile[], limit: number): Error {
+/** 57 bytes of a file take 78 characters of a mail. */
+const roomForFiles = (mailBytes: number): number => Math.floor(mailBytes * (57 / 78));
+
+/** Throws when a file alone is more than Gmail or Outlook take, so that it isn't brought here in vain. */
+export function assertFileFits(service: 'Gmail' | 'Outlook', file: NamedSize): void {
+  const limit = service === 'Gmail' ? roomForFiles(GMAIL_MAIL_BYTES) : OUTLOOK_FILE_BYTES;
+  if (file.sizeBytes > limit) throw tooLarge(service, [file], limit);
+}
+
+function tooLarge(who: string, files: readonly NamedSize[], limit: number): Error {
   const [file, ...others] = files;
   const what = file && others.length === 0
-    ? `"${file.filename}" is ${fileSizeText(file.bytes.length)}`
+    ? `"${file.filename}" is ${fileSizeText(file.sizeBytes)}`
     : `The files of this mail are ${fileSizeText(bytesOf(files))} together`;
   return new Error(`${what}. ${who} takes up to ${fileSizeText(limit)} of files in one mail.`);
 }
@@ -207,11 +217,11 @@ const OUTLOOK_WHOLE_BYTES = 3 * 1024 * 1024;
 /** The largest file that Microsoft Graph takes. */
 const OUTLOOK_FILE_BYTES = 150 * 1024 * 1024;
 
-const asAttachment = ({ filename, contentType, bytes }: OutgoingFile): object => ({
+const asAttachment = ({ filename, contentType, sizeBytes, read }: OutgoingFile): object => ({
   '@odata.type': '#microsoft.graph.fileAttachment',
   name: filename,
   contentType,
-  contentBytes: base64Of(bytes),
+  contentBytes: base64Of(read(0, sizeBytes)),
 });
 
 /** How large a mail may be in the organization of a mailbox, or undefined when Outlook does not say. */
@@ -237,8 +247,7 @@ export async function sendWithOutlook(line: MailLine, address: string | undefine
     if (!resp.ok) throw await refusal('Outlook', 'the mail', resp);
     return letGo(resp);
   }
-  const larger = files.find(({ bytes }) => bytes.length > OUTLOOK_FILE_BYTES);
-  if (larger) throw tooLarge('Outlook', [larger], OUTLOOK_FILE_BYTES);
+  for (const file of files) assertFileFits('Outlook', file);
   const limit = await largestMailOf(line, address);
   if (limit !== undefined && bytesOf(files) > limit) throw tooLarge('This mailbox', files, limit);
 
@@ -276,9 +285,8 @@ async function isDeleted(line: MailLine, draft: string): Promise<boolean> {
 }
 
 async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile): Promise<void> {
-  const { filename, contentType, bytes } = file;
+  const { filename, contentType, sizeBytes: total } = file;
   const what = `"${filename}"`;
-  const total = bytes.length;
   if (total < OUTLOOK_WHOLE_BYTES) {
     const resp = await line.ask(`${draft}/attachments`, post(asAttachment(file), line.signal));
     if (!resp.ok) throw await refusal('Outlook', what, resp);
@@ -296,7 +304,7 @@ async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile):
     url: uploadUrl,
     contentType: 'application/octet-stream',
     total,
-    source: slicesOf(bytes),
+    source: piecesOf(file, PIECE_BYTES),
     line,
     goesOnAt: async (resp, end) => {
       if (resp.status === 201) return undefined;
@@ -308,8 +316,4 @@ async function attachToDraft(line: MailLine, draft: string, file: OutgoingFile):
   });
   if (!last.ok) throw await refusal('Outlook', what, last);
   await letGo(last);
-}
-
-function* slicesOf(bytes: Uint8Array): Generator<Uint8Array> {
-  for (let at = 0; at < bytes.length; at += PIECE_BYTES) yield bytes.subarray(at, at + PIECE_BYTES);
 }

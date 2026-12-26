@@ -54,17 +54,19 @@ import {
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
 import { asSyncError, CalendarSyncError, refusedSync } from './sync-errors.ts';
 import { FIRST_CALENDAR, FROM_ENVIRONMENT, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
+import { expandRruleOccurrences, MAX_RRULE_LENGTH, startsOfSeries, type DatedEvent } from './recurrence.ts';
 import {
   isValidCalendarDate,
   isValidIanaTimeZone,
   parseIcsZonedDateTime,
-  stepZonedWallClock,
   utcToZonedWallClock,
   zonedWallClockToUtcMs,
+  zoneOffsetMs,
 } from './timezone.ts';
 
 export * from './accounts.ts';
 export * from './caldav.ts';
+export { expandRruleOccurrences } from './recurrence.ts';
 export * from './timezone.ts';
 
 export interface CalendarAttendee {
@@ -87,6 +89,8 @@ export interface CalendarEventRecord {
   readonly location?: string | undefined;
   readonly notes?: string | undefined;
   readonly rrule?: string | undefined;
+  /** The dates of the rule can't be worked out, so only the first date is known. */
+  readonly unreadRule?: boolean | undefined;
   readonly exdates?: readonly string[] | undefined;
   readonly rdates?: readonly string[] | undefined;
   readonly recurrenceId?: string | undefined;
@@ -142,9 +146,7 @@ function allDaySpan(startMs: number, endMs: number): { readonly startMs: number;
 
 /** What the clock in `timeZone` shows at a moment, written as if it were UTC: the form the dates of all-day events are in. */
 function clockAsUtcMs(ms: number, timeZone: string): number {
-  const wall = utcToZonedWallClock(ms, timeZone);
-  const clockMs = safeUtcDateMs(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second);
-  return Math.abs(clockMs - ms) <= 2 * DAY_MS ? clockMs : ms;
+  return Math.floor(ms / 1000) * 1000 + zoneOffsetMs(ms, timeZone);
 }
 
 /** The moment the clock in `timeZone` shows what `clockAsUtcMs` made of it. */
@@ -332,44 +334,19 @@ function normalizeRsvpStatus(raw?: string): RsvpStatus {
 }
 
 /** Parse VEVENT blocks from an RFC 5545 iCalendar (`.ics`) payload including TZID, EXDATE, RDATE, RECURRENCE-ID, ORGANIZER, and ATTENDEE. */
-const MAX_RRULE_INTERVAL = 10_000;
 /** The most events the agent is given for one question. */
 const MAX_AGENT_EVENTS = 500;
 /** So much of the notes of all these events together, but at least the start of each. */
 const AGENT_NOTES_CHARS = 8_000;
 const MIN_AGENT_NOTE_CHARS = 80;
-const MAX_RRULE_LENGTH = 1_024;
 /** How many stored events are looked at in one go for whether their feed still has them. */
 const ROWS_AT_A_STRETCH = 200;
 const MAX_GOOGLE_PAGES = 100;
 /** A year of a busy calendar, with every date of its series. */
 const MAX_RANGE_EVENTS = 5_000;
-const MAX_RRULE_BYDAY_SPECS = 64;
-const MAX_RRULE_BYYEARDAY_SPECS = 366;
-const MAX_RRULE_BYSETPOS_SPECS = 64;
-const MAX_RRULE_WORK_UNITS = 20_000;
-const MAX_RRULE_CONSECUTIVE_EMPTY_STEPS = 400;
+const CUT_RULE = '…';
 const MAX_SAFE_DATE_MS = 8_639_000_000_000_000;
 const MAX_ICAL_DURATION_MS = 1_000 * 366 * 86_400_000;
-
-function parseBoundedRruleInterval(rawInterval: string | undefined): number | null {
-  if (rawInterval === undefined) return 1;
-  const trimmed = rawInterval.trim();
-  if (!/^\d+$/.test(trimmed)) return null;
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_RRULE_INTERVAL) return null;
-  return parsed;
-}
-
-function hasValidRruleInterval(rrule: string): boolean {
-  for (const seg of rrule.toUpperCase().split(';')) {
-    const eq = seg.indexOf('=');
-    if (eq > 0 && seg.slice(0, eq).trim() === 'INTERVAL') {
-      return parseBoundedRruleInterval(seg.slice(eq + 1).trim()) !== null;
-    }
-  }
-  return true;
-}
 
 /**
  * Parse an RFC 5545 §3.3.6 DURATION (`P1D`, `PT1H30M`, `P2W`, `-PT15M`) into milliseconds.
@@ -469,6 +446,13 @@ export function parseIcsEvents(
   return lines.map(read).filter((ev): ev is ParsedIcsEvent => ev !== undefined);
 }
 
+/** A rule out of a file, as it is stored. One that is damaged or longer than any real one is cut, and the sign for that keeps it from being read. */
+function storedRule(rrule: string): string {
+  const rule = rrule.trim();
+  const [readable = ''] = rule.split(/[\r\n\0]/, 1);
+  return readable === rule && rule.length <= MAX_RRULE_LENGTH ? rule : `${readable.slice(0, 1_000)}${CUT_RULE}`;
+}
+
 /** Reads the unfolded lines of a calendar one after the other. The line that ends an event gives that event, if it can be read. */
 function createIcsEventReader(
   calendarId: string,
@@ -552,11 +536,10 @@ function createIcsEventReader(
         }
         if (!Number.isFinite(endMs) || Math.abs(endMs) > MAX_SAFE_DATE_MS || endMs < startMs) return undefined;
         const endIso = new Date(endMs).toISOString();
-        const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
         const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
         const formerIds = baseId && recurrenceRaw
-          ? times.formerRecurrenceIds(recurrenceRaw.value, recurrenceRaw.tzid)
+          ? times.formerRecurrenceIds(recurrenceRaw.value, recurrenceRaw.tzid, startParsed)
               .map((iso) => `${baseId}@${Date.parse(iso)}`)
               .filter((former) => former !== id)
           : [];
@@ -572,7 +555,7 @@ function createIcsEventReader(
           ...(startParsed.timeZone ? { timeZone: startParsed.timeZone } : {}),
           ...(location ? { location: unescapeIcs(location) } : {}),
           ...(description ? { notes: unescapeIcs(description) } : {}),
-          ...(safeRrule ? { rrule: safeRrule } : {}),
+          ...(rrule.trim() ? { rrule: storedRule(rrule) } : {}),
           ...(exdates.length > 0 ? { exdates } : {}),
           ...(rdates.length > 0 ? { rdates } : {}),
           ...(recurrenceId ? { recurrenceId } : {}),
@@ -608,7 +591,8 @@ function createIcsEventReader(
     else if (name === 'RRULE') rrule = val;
     // These are read at the end of the event: what they mean depends on its DTSTART, which may come after them.
     else if (name === 'EXDATE') exdatesRaw.push(...val.split(',').map((value) => ({ value, tzid: params['TZID'] })));
-    else if (name === 'RDATE') rdatesRaw.push(...val.split(',').map((value) => ({ value, tzid: params['TZID'] })));
+    // Also a stretch of time, whose start counts.
+    else if (name === 'RDATE') rdatesRaw.push(...val.split(',').map((date) => ({ value: date.split('/', 1)[0]!, tzid: params['TZID'] })));
     else if (name === 'RECURRENCE-ID') recurrenceRaw = { value: val, tzid: params['TZID'] };
     else if (name === 'ORGANIZER') {
       organizer = val.replace(/^mailto:/i, '').trim();
@@ -674,7 +658,7 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
     if (e.cancelled) out.push('STATUS:CANCELLED');
     if (e.location) out.push(foldIcsLine(`LOCATION:${esc(e.location)}`));
     if (e.notes) out.push(foldIcsLine(`DESCRIPTION:${esc(e.notes)}`));
-    if (e.rrule) out.push(foldIcsLine(`RRULE:${stripCtl(e.rrule)}`));
+    if (e.rrule && !e.rrule.endsWith(CUT_RULE)) out.push(foldIcsLine(`RRULE:${stripCtl(e.rrule)}`));
     const fmtListed = (isos: readonly string[]): string =>
       e.allDay ? `;VALUE=DATE:${isos.map((iso) => fmtDate(Date.parse(iso))).join(',')}` : `:${isos.map(fmtUtc).join(',')}`;
     if (e.exdates && e.exdates.length > 0) out.push(foldIcsLine(`EXDATE${fmtListed(e.exdates)}`));
@@ -694,8 +678,6 @@ export function exportEventsToIcs(events: readonly CalendarEventRecord[]): strin
   return out.join('\r\n');
 }
 
-const RRULE_DAYS: Readonly<Record<string, number>> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
-
 /**
  * Whether a series is certainly over at `fromMs`. That spares working out its dates: a calendar of some years holds thousands
  * of finished series. In doubt it says no.
@@ -706,459 +688,14 @@ function isSeriesOver(row: CalendarEventRow, fromMs: number): boolean {
   const until = /(?:^|;)UNTIL=(\d{4})(\d{2})(\d{2})(?:T(?:[01]\d|2[0-3])[0-5]\d[0-5]\dZ?)?(?:;|$)/.exec(row.rrule);
   if (until && isValidCalendarDate(Number(until[1]), Number(until[2]), Number(until[3]))) {
     // Two days: the date may be on the clock of any time zone, and the time of day comes on top.
-    return safeUtcDateMs(Number(until[1]), Number(until[2]) - 1, Number(until[3])) + 2 * DAY_MS + lastsMs < fromMs;
+    const untilMs = safeUtcDateMs(Number(until[1]), Number(until[2]) - 1, Number(until[3])) + 2 * DAY_MS;
+    return Math.max(row.start_ms, untilMs) + lastsMs < fromMs;
   }
   const simple = /^FREQ=(DAILY|WEEKLY)(?:;(?:INTERVAL=\d+|COUNT=\d+|WKST=[A-Z]{2}))*$/.exec(row.rrule);
   const count = Number(/;COUNT=(\d+)/.exec(row.rrule)?.[1] ?? 0);
   if (!simple || count < 1) return false;
   const interval = Number(/;INTERVAL=(\d+)/.exec(row.rrule)?.[1] ?? 1);
   return row.start_ms + (count + 1) * interval * (simple[1] === 'DAILY' ? DAY_MS : 7 * DAY_MS) + 2 * DAY_MS + lastsMs < fromMs;
-}
-
-/**
- * DST-aware RFC 5545 RRULE expander (`DAILY`, `WEEKLY`, `MONTHLY`, `YEARLY` with `INTERVAL`, `COUNT`,
- * `UNTIL`, `BYDAY`), honoring `event.timeZone`, `event.exdates`, `event.rdates`, and optional `overrideEpochs`.
- */
-export function expandRruleOccurrences(
-  event: CalendarEventRecord,
-  fromMs: number,
-  toMs: number,
-  maxOccurrences = 200,
-  overrideEpochs?: ReadonlySet<number>,
-): CalendarEventRecord[] {
-  const hasRdates = Boolean(event.rdates && event.rdates.length > 0);
-  if (!event.rrule && !hasRdates) return [];
-  const cap = Number.isFinite(maxOccurrences) ? Math.max(0, Math.floor(maxOccurrences)) : 200;
-  if (cap === 0) return [];
-
-  const baseStart = Date.parse(event.startIso);
-  const rawEnd = Date.parse(event.endIso);
-  if (!Number.isFinite(baseStart) || !Number.isFinite(rawEnd) || Math.abs(baseStart) > MAX_SAFE_DATE_MS) {
-    return [];
-  }
-  const durationMs = Math.max(0, rawEnd - baseStart);
-  if (!Number.isFinite(durationMs)) return [];
-  const excludedMs = new Set<number>();
-  for (const ex of event.exdates ?? []) {
-    const ms = Date.parse(ex);
-    if (!Number.isNaN(ms)) excludedMs.add(ms);
-  }
-  if (overrideEpochs) {
-    for (const ov of overrideEpochs) excludedMs.add(ov);
-  }
-
-  const results: CalendarEventRecord[] = [];
-  const seenStarts = new Set<number>();
-
-  if (!event.rrule) {
-    if (!Number.isNaN(baseStart) && !excludedMs.has(baseStart)) {
-      const seedEnd = baseStart + durationMs;
-      if (seedEnd >= fromMs && baseStart <= toMs && results.length < cap) {
-        seenStarts.add(baseStart);
-        results.push({
-          ...event,
-          id: event.id,
-          startIso: new Date(baseStart).toISOString(),
-          endIso: new Date(seedEnd).toISOString(),
-        });
-      }
-    }
-    const rdateEpochs = (event.rdates ?? [])
-      .map((iso) => Date.parse(iso))
-      .filter((ms) => !Number.isNaN(ms))
-      .sort((a, b) => a - b);
-    for (const ms of rdateEpochs) {
-      if (results.length >= cap) break;
-      if (excludedMs.has(ms) || seenStarts.has(ms)) continue;
-      const occEnd = ms + durationMs;
-      if (occEnd >= fromMs && ms <= toMs && results.length < cap) {
-        seenStarts.add(ms);
-        results.push({
-          ...event,
-          id: ms === baseStart ? event.id : `${event.id}#${ms}`,
-          startIso: new Date(ms).toISOString(),
-          endIso: new Date(occEnd).toISOString(),
-        });
-      }
-    }
-    return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
-  }
-
-  if (event.rrule.length > MAX_RRULE_LENGTH) return [];
-  const parts = new Map<string, string>();
-  for (const seg of event.rrule.toUpperCase().split(';')) {
-    const eq = seg.indexOf('=');
-    if (eq > 0) parts.set(seg.slice(0, eq).trim(), seg.slice(eq + 1).trim());
-  }
-  const freq = parts.get('FREQ');
-  if (!freq || !['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'].includes(freq)) return [];
-  const interval = parseBoundedRruleInterval(parts.get('INTERVAL'));
-  if (interval === null) return [];
-  const count = parts.has('COUNT') ? Math.max(1, Number.parseInt(parts.get('COUNT')!, 10) || 1) : Number.POSITIVE_INFINITY;
-  const untilRaw = parts.get('UNTIL');
-  let untilMs = toMs;
-  if (untilRaw) {
-    if (/^\d{8}$/.test(untilRaw)) {
-      // Date-only UNTIL=YYYYMMDD is inclusive of the entire day (23:59:59.999)
-      const y = Number.parseInt(untilRaw.slice(0, 4), 10);
-      const mo = Number.parseInt(untilRaw.slice(4, 6), 10);
-      const d = Number.parseInt(untilRaw.slice(6, 8), 10);
-      if (isValidCalendarDate(y, mo, d)) {
-        const tzUntil = event.timeZone && isValidIanaTimeZone(event.timeZone) ? event.timeZone : 'UTC';
-        const resolvedUntil = zonedWallClockToUtcMs({ year: y, month: mo, day: d, hour: 23, minute: 59, second: 59 }, tzUntil) + 999;
-        if (Number.isFinite(resolvedUntil)) untilMs = resolvedUntil;
-      }
-    } else {
-      const untilParsed = parseIcsZonedDateTime(untilRaw, event.timeZone);
-      if (untilParsed) {
-        const resolvedUntil = Date.parse(untilParsed.iso);
-        if (Number.isFinite(resolvedUntil)) untilMs = resolvedUntil;
-      }
-    }
-  }
-  const effectiveEndMs = Math.min(toMs, untilMs);
-  const wkst = RRULE_DAYS[parts.get('WKST') ?? 'MO'] ?? 1;
-  // H-18: Deduplicate and strictly cap BYDAY/BYMONTH/BYMONTHDAY/BYYEARDAY/BYSETPOS lists
-  const byDaySpecsRaw = parts.get('BYDAY')?.split(',').map((raw) => {
-    const m = /^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/.exec(raw.trim());
-    if (!m) return null;
-    const ord = m[1] ? Number.parseInt(m[1], 10) : undefined;
-    if (ord !== undefined && (ord === 0 || ord < -53 || ord > 53)) return null;
-    return { ord, dow: RRULE_DAYS[m[2]!]! };
-  }).filter((x): x is { ord: number | undefined; dow: number } => x !== null);
-  let byDaySpecs: Array<{ ord: number | undefined; dow: number }> | undefined;
-  if (byDaySpecsRaw && byDaySpecsRaw.length > 0) {
-    const seenByDay = new Set<string>();
-    byDaySpecs = [];
-    for (const spec of byDaySpecsRaw) {
-      const key = `${spec.ord ?? ''}:${spec.dow}`;
-      if (seenByDay.has(key)) continue;
-      seenByDay.add(key);
-      byDaySpecs.push(spec);
-      if (byDaySpecs.length >= MAX_RRULE_BYDAY_SPECS) break;
-    }
-  }
-  const parseUniqueIntList = (key: string, minVal: number, maxVal: number, maxItems: number): number[] | undefined => {
-    const raw = parts.get(key);
-    if (!raw) return undefined;
-    const seen = new Set<number>();
-    const out: number[] = [];
-    for (const part of raw.split(',')) {
-      const n = Number.parseInt(part.trim(), 10);
-      if (!Number.isInteger(n) || n === 0 || n < minVal || n > maxVal) continue;
-      if (seen.has(n)) continue;
-      seen.add(n);
-      out.push(n);
-      if (out.length >= maxItems) break;
-    }
-    return out.length > 0 ? out : undefined;
-  };
-  const byMonth = parseUniqueIntList('BYMONTH', 1, 12, 12);
-  const byMonthDay = parseUniqueIntList('BYMONTHDAY', -31, 31, 62);
-  const byYearDay = parseUniqueIntList('BYYEARDAY', -366, 366, MAX_RRULE_BYYEARDAY_SPECS);
-  const bySetPos = parseUniqueIntList('BYSETPOS', -366, 366, MAX_RRULE_BYSETPOS_SPECS);
-
-  const tz = event.timeZone && isValidIanaTimeZone(event.timeZone) ? event.timeZone : 'UTC';
-  const baseWall = utcToZonedWallClock(baseStart, tz);
-
-  let produced = 0;
-
-  let startStep = 0;
-  if (!Number.isFinite(count) && fromMs > baseStart + durationMs) {
-    const gapMs = fromMs - baseStart - durationMs;
-    if (freq === 'DAILY') startStep = Math.max(0, Math.floor(gapMs / (86_400_000 * interval)) - 1);
-    else if (freq === 'WEEKLY') startStep = Math.max(0, Math.floor(gapMs / (7 * 86_400_000 * interval)) - 1);
-    else if (freq === 'MONTHLY') startStep = Math.max(0, Math.floor(gapMs / (31 * 86_400_000 * interval)) - 1);
-    else if (freq === 'YEARLY') startStep = Math.max(0, Math.floor(gapMs / (366 * 86_400_000 * interval)) - 1);
-  }
-
-  if (!Number.isFinite(startStep) || startStep < 0) startStep = 0;
-
-  const isSafeEpoch = (ms: number): boolean => Number.isFinite(ms) && Math.abs(ms) <= MAX_SAFE_DATE_MS;
-
-  const resolveMonthDays = (year: number, month: number, specs: readonly number[]): number[] => {
-    const daysInMonth = new Date(safeUtcDateMs(year, month, 0)).getUTCDate();
-    const set = new Set<number>();
-    for (const d of specs) {
-      const resolved = d > 0 ? d : daysInMonth + 1 + d;
-      if (resolved >= 1 && resolved <= daysInMonth) set.add(resolved);
-    }
-    return [...set].sort((a, b) => a - b);
-  };
-
-  const resolveByDayInMonth = (
-    year: number,
-    month: number,
-    specs: readonly { readonly ord: number | undefined; readonly dow: number }[],
-  ): Set<number> => {
-    const daysInMonth = new Date(safeUtcDateMs(year, month, 0)).getUTCDate();
-    const firstDow = new Date(safeUtcDateMs(year, month - 1, 1, 12, 0, 0)).getUTCDay();
-    const matchedDays = new Set<number>();
-    for (const spec of specs) {
-      const matching: number[] = [];
-      const firstMatchDay = 1 + ((spec.dow - firstDow + 7) % 7);
-      for (let day = firstMatchDay; day <= daysInMonth; day += 7) {
-        matching.push(day);
-      }
-      if (spec.ord === undefined) {
-        for (const d of matching) matchedDays.add(d);
-      } else if (spec.ord > 0 && spec.ord <= matching.length) {
-        matchedDays.add(matching[spec.ord - 1]!);
-      } else if (spec.ord < 0 && Math.abs(spec.ord) <= matching.length) {
-        matchedDays.add(matching[matching.length + spec.ord]!);
-      }
-    }
-    return matchedDays;
-  };
-
-  // H-18: Enforce hard per-call CPU work budget AND consecutive-empty-step bailout (covers COUNT-disabled fast-forwarding).
-  let workUnits = 0;
-  let consecutiveEmptySteps = 0;
-  for (let step = startStep; step < startStep + 5_000 && produced < count && results.length < cap && workUnits < MAX_RRULE_WORK_UNITS; step += 1) {
-    workUnits += 1;
-    const anchorMs = stepZonedWallClock(baseWall, freq as 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY', step * interval, tz);
-    if (!isSafeEpoch(anchorMs)) break;
-    const periodPadMs = freq === 'DAILY' ? 0 : freq === 'WEEKLY' ? 7 * 86_400_000 : freq === 'MONTHLY' ? 31 * 86_400_000 : 366 * 86_400_000;
-    if (anchorMs - periodPadMs > effectiveEndMs) break;
-    const anchorWall = utcToZonedWallClock(anchorMs, tz);
-    let candidateMsList: number[] = [];
-
-    if (freq === 'YEARLY' && byYearDay && byYearDay.length > 0) {
-      const isLeap = (anchorWall.year % 4 === 0 && anchorWall.year % 100 !== 0) || anchorWall.year % 400 === 0;
-      const daysInYear = isLeap ? 366 : 365;
-      const jan1 = safeUtcDateMs(anchorWall.year, 0, 1, 12, 0, 0);
-      const days = [...new Set(byYearDay.map((d) => (d > 0 ? d : daysInYear + 1 + d)).filter((d) => d >= 1 && d <= daysInYear))].sort((a, b) => a - b);
-      const byMonthSet = byMonth && byMonth.length > 0 ? new Set(byMonth) : undefined;
-      const allowedDows = byDaySpecs && byDaySpecs.length > 0 ? new Set(byDaySpecs.map((s) => s.dow)) : undefined;
-      // Precompute resolved month days per month (at most 12 entries/year instead of O(|byYearDay| * |byMonthDay|))
-      const monthDaySets = byMonthDay && byMonthDay.length > 0 ? new Map<number, Set<number>>() : undefined;
-      for (const yd of days) {
-        workUnits += 1;
-        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
-        const d = new Date(jan1 + (yd - 1) * 86_400_000);
-        const mo = d.getUTCMonth() + 1;
-        const dayOfMonth = d.getUTCDate();
-        if (byMonthSet && !byMonthSet.has(mo)) continue;
-        if (monthDaySets) {
-          let allowed = monthDaySets.get(mo);
-          if (!allowed) {
-            allowed = new Set(resolveMonthDays(anchorWall.year, mo, byMonthDay!));
-            monthDaySets.set(mo, allowed);
-          }
-          if (!allowed.has(dayOfMonth)) continue;
-        }
-        if (allowedDows && !allowedDows.has(d.getUTCDay())) continue;
-        const occMs = zonedWallClockToUtcMs(
-          { year: d.getUTCFullYear(), month: mo, day: dayOfMonth, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
-          tz,
-        );
-        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
-      }
-    } else if (freq === 'YEARLY' && !byMonth && !byMonthDay && byDaySpecs && byDaySpecs.length > 0) {
-      const isLeap = (anchorWall.year % 4 === 0 && anchorWall.year % 100 !== 0) || anchorWall.year % 400 === 0;
-      const daysInYear = isLeap ? 366 : 365;
-      const jan1 = safeUtcDateMs(anchorWall.year, 0, 1, 12, 0, 0);
-      const jan1Dow = new Date(jan1).getUTCDay();
-      const matchedDayOffsets = new Set<number>();
-      for (const spec of byDaySpecs) {
-        const matching: number[] = [];
-        const firstOffset = (spec.dow - jan1Dow + 7) % 7;
-        for (let offset = firstOffset; offset < daysInYear; offset += 7) {
-          matching.push(offset);
-        }
-        if (spec.ord === undefined) {
-          for (const off of matching) matchedDayOffsets.add(off);
-        } else if (spec.ord > 0 && spec.ord <= matching.length) {
-          matchedDayOffsets.add(matching[spec.ord - 1]!);
-        } else if (spec.ord < 0 && Math.abs(spec.ord) <= matching.length) {
-          matchedDayOffsets.add(matching[matching.length + spec.ord]!);
-        }
-      }
-      for (const offset of [...matchedDayOffsets].sort((a, b) => a - b)) {
-        workUnits += 1;
-        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
-        const d = new Date(jan1 + offset * 86_400_000);
-        const occMs = zonedWallClockToUtcMs(
-          {
-            year: d.getUTCFullYear(),
-            month: d.getUTCMonth() + 1,
-            day: d.getUTCDate(),
-            hour: baseWall.hour,
-            minute: baseWall.minute,
-            second: baseWall.second,
-          },
-          tz,
-        );
-        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
-      }
-    } else if (freq === 'YEARLY' && (byMonth || byMonthDay || (byDaySpecs && byDaySpecs.length > 0))) {
-      const targetMonths = byMonth ?? [baseWall.month];
-      for (const mo of [...new Set(targetMonths)].sort((a, b) => a - b)) {
-        const daysInMonth = new Date(safeUtcDateMs(anchorWall.year, mo, 0)).getUTCDate();
-        let days: number[];
-        if (byMonthDay && byMonthDay.length > 0 && byDaySpecs && byDaySpecs.length > 0) {
-          const mdDays = resolveMonthDays(anchorWall.year, mo, byMonthDay);
-          const bdSet = resolveByDayInMonth(anchorWall.year, mo, byDaySpecs);
-          days = mdDays.filter((d) => bdSet.has(d));
-        } else if (byMonthDay && byMonthDay.length > 0) {
-          days = resolveMonthDays(anchorWall.year, mo, byMonthDay);
-        } else if (byDaySpecs && byDaySpecs.length > 0) {
-          days = [...resolveByDayInMonth(anchorWall.year, mo, byDaySpecs)].sort((a, b) => a - b);
-        } else {
-          days = [Math.min(baseWall.day, daysInMonth)];
-        }
-        for (const day of days) {
-          workUnits += 1;
-          if (workUnits >= MAX_RRULE_WORK_UNITS) break;
-          const occMs = zonedWallClockToUtcMs(
-            { year: anchorWall.year, month: mo, day, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
-            tz,
-          );
-          if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
-        }
-        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
-      }
-    } else if (freq === 'WEEKLY' && byDaySpecs && byDaySpecs.length > 0) {
-      const anchorDayUtc = new Date(safeUtcDateMs(anchorWall.year, anchorWall.month - 1, anchorWall.day, 12, 0, 0));
-      const weekStartOffset = -((anchorDayUtc.getUTCDay() - wkst + 7) % 7);
-      const uniqueDows = [...new Set(byDaySpecs.map((s) => s.dow))].sort((a, b) => ((a - wkst + 7) % 7) - ((b - wkst + 7) % 7));
-      for (const dow of uniqueDows) {
-        workUnits += 1;
-        const d = new Date(anchorDayUtc.getTime());
-        d.setUTCDate(d.getUTCDate() + weekStartOffset + ((dow - wkst + 7) % 7));
-        const occMs = zonedWallClockToUtcMs(
-          { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
-          tz,
-        );
-        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
-      }
-      if (byMonthDay && byMonthDay.length > 0) {
-        const mdCache = new Map<string, Set<number>>();
-        candidateMsList = candidateMsList.filter((ms) => {
-          const w = utcToZonedWallClock(ms, tz);
-          const key = `${w.year}-${w.month}`;
-          let allowed = mdCache.get(key);
-          if (!allowed) {
-            allowed = new Set(resolveMonthDays(w.year, w.month, byMonthDay));
-            mdCache.set(key, allowed);
-          }
-          return allowed.has(w.day);
-        });
-      }
-    } else if (freq === 'MONTHLY' && ((byMonthDay && byMonthDay.length > 0) || (byDaySpecs && byDaySpecs.length > 0))) {
-      let days: number[];
-      if (byMonthDay && byMonthDay.length > 0 && byDaySpecs && byDaySpecs.length > 0) {
-        const mdDays = resolveMonthDays(anchorWall.year, anchorWall.month, byMonthDay);
-        const bdSet = resolveByDayInMonth(anchorWall.year, anchorWall.month, byDaySpecs);
-        days = mdDays.filter((d) => bdSet.has(d));
-      } else if (byMonthDay && byMonthDay.length > 0) {
-        days = resolveMonthDays(anchorWall.year, anchorWall.month, byMonthDay);
-      } else {
-        days = [...resolveByDayInMonth(anchorWall.year, anchorWall.month, byDaySpecs!)].sort((a, b) => a - b);
-      }
-      for (const day of days) {
-        workUnits += 1;
-        if (workUnits >= MAX_RRULE_WORK_UNITS) break;
-        const occMs = zonedWallClockToUtcMs(
-          { year: anchorWall.year, month: anchorWall.month, day, hour: baseWall.hour, minute: baseWall.minute, second: baseWall.second },
-          tz,
-        );
-        if (isSafeEpoch(occMs)) candidateMsList.push(occMs);
-      }
-    } else {
-      candidateMsList.push(anchorMs);
-      if (byMonthDay && byMonthDay.length > 0) {
-        const mdCache = new Map<string, Set<number>>();
-        candidateMsList = candidateMsList.filter((ms) => {
-          const w = utcToZonedWallClock(ms, tz);
-          const key = `${w.year}-${w.month}`;
-          let allowed = mdCache.get(key);
-          if (!allowed) {
-            allowed = new Set(resolveMonthDays(w.year, w.month, byMonthDay));
-            mdCache.set(key, allowed);
-          }
-          return allowed.has(w.day);
-        });
-      }
-      if (byDaySpecs && byDaySpecs.length > 0) {
-        const allowedDows = new Set(byDaySpecs.map((s) => s.dow));
-        candidateMsList = candidateMsList.filter((ms) => {
-          const w = utcToZonedWallClock(ms, tz);
-          const dow = new Date(safeUtcDateMs(w.year, w.month - 1, w.day, 12, 0, 0)).getUTCDay();
-          return allowedDows.has(dow);
-        });
-      }
-    }
-
-    // Apply BYMONTH filter when combined with non-YEARLY frequencies
-    candidateMsList = candidateMsList.filter(isSafeEpoch);
-    if (byMonth && freq !== 'YEARLY') {
-      const monthSet = new Set(byMonth);
-      candidateMsList = candidateMsList.filter((ms) => monthSet.has(utcToZonedWallClock(ms, tz).month));
-    }
-
-    // Apply BYSETPOS slicing over the sorted period candidates
-    candidateMsList = [...new Set(candidateMsList)].sort((a, b) => a - b);
-    if (bySetPos && bySetPos.length > 0 && candidateMsList.length > 0) {
-      const selected: number[] = [];
-      for (const pos of bySetPos) {
-        const idx = pos > 0 ? pos - 1 : candidateMsList.length + pos;
-        if (idx >= 0 && idx < candidateMsList.length) {
-          selected.push(candidateMsList[idx]!);
-        }
-      }
-      candidateMsList = [...new Set(selected)].sort((a, b) => a - b);
-    }
-    candidateMsList = candidateMsList.filter((ms) => ms >= baseStart);
-
-    if (candidateMsList.length === 0) {
-      consecutiveEmptySteps += 1;
-      if (consecutiveEmptySteps >= MAX_RRULE_CONSECUTIVE_EMPTY_STEPS) break;
-    } else {
-      consecutiveEmptySteps = 0;
-    }
-
-    for (const occStart of candidateMsList) {
-      if (results.length >= cap) break;
-      if (occStart > effectiveEndMs) break;
-      produced += 1;
-      if (produced > count) break;
-      if (excludedMs.has(occStart) || seenStarts.has(occStart)) continue;
-      const occEnd = occStart + durationMs;
-      if (!isSafeEpoch(occEnd)) continue;
-      if (occEnd >= fromMs && occStart <= toMs) {
-        seenStarts.add(occStart);
-        results.push({
-          ...event,
-          id: step === 0 && occStart === baseStart ? event.id : `${event.id}#${occStart}`,
-          startIso: new Date(occStart).toISOString(),
-          endIso: new Date(occEnd).toISOString(),
-        });
-        if (results.length >= cap) break;
-      }
-    }
-    if (candidateMsList.length > 0 && candidateMsList[candidateMsList.length - 1]! > effectiveEndMs) break;
-  }
-
-  // Include explicit RDATE additions
-  for (const rdateIso of event.rdates ?? []) {
-    if (results.length >= cap) break;
-    const ms = Date.parse(rdateIso);
-    if (!isSafeEpoch(ms) || excludedMs.has(ms) || seenStarts.has(ms)) continue;
-    const occEnd = ms + durationMs;
-    if (!isSafeEpoch(occEnd)) continue;
-    if (occEnd >= fromMs && ms <= toMs && results.length < cap) {
-      seenStarts.add(ms);
-      results.push({
-        ...event,
-        id: `${event.id}#${ms}`,
-        startIso: new Date(ms).toISOString(),
-        endIso: new Date(occEnd).toISOString(),
-      });
-    }
-  }
-
-  return results.sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
 }
 
 /**
@@ -1701,9 +1238,6 @@ export class CalendarStore {
     if (rawRrule && rawRrule.length > MAX_RRULE_LENGTH) {
       throw new Error(`Calendar event rrule exceeds maximum allowed length (${MAX_RRULE_LENGTH} chars)`);
     }
-    if (rawRrule && !hasValidRruleInterval(rawRrule)) {
-      throw new Error(`Calendar event rrule INTERVAL must be an integer between 1 and ${MAX_RRULE_INTERVAL}`);
-    }
     const timeZone = !input.allDay && input.timeZone && isValidIanaTimeZone(input.timeZone) ? input.timeZone.trim() : undefined;
     const exdates = input.exdates && input.exdates.length > 0
       ? input.exdates.map((ex, i) => parseStrictIso(ex, `exdates[${i}]`).canonical)
@@ -2174,21 +1708,30 @@ export class CalendarStore {
     const read = createIcsEventReader(calendarId, undefined, times);
     const lines = unfoldedLines(pieces);
     const storedIds = new Set<string>();
+    const formerIds = new Set<string>();
     let imported = 0;
     await inSlices(() => {
       const next = lines.next();
-      if (next.done) return false;
+      if (next.done) {
+        // The same moved dates as an older version stored them, for a time it did not work out: without this they would show twice.
+        for (const id of formerIds) {
+          formerIds.delete(id);
+          if (storedIds.has(id)) continue;
+          this.remove(id, 'AND untrusted_external = 1');
+          return true;
+        }
+        return false;
+      }
       const inFile = read(next.value);
       const ev = inFile && subscriptionId ? this.withoutDeleted(inFile) : inFile;
       if (!ev) return true;
       if (ev.id) storedIds.add(ev.id);
       try {
         storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
-        // The same moved date as an older version stored it, for a time it did not work out: without this it would show twice.
-        for (const formerId of ev.formerIds ?? []) this.remove(formerId, 'AND untrusted_external = 1');
+        for (const formerId of ev.formerIds ?? []) formerIds.add(formerId);
         imported += 1;
       } catch {
-        // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
+        // Isolate malformed VEVENT (e.g. control characters/ownership collision)
         // so a single poison VEVENT never aborts importing the rest of the ICS feed.
       }
       return true;
@@ -3042,8 +2585,7 @@ export class CalendarStore {
     const series = this.get(id.slice(0, mark));
     if (!series) return null;
     const changed = new Set(this.changedDatesOf(series).map((ev) => Date.parse(ev.recurrenceId!)));
-    const fallsThen = expandRruleOccurrences(series, dateMs, dateMs, 200, changed).some((ev) => Date.parse(ev.startIso) === dateMs);
-    return fallsThen ? { stored: series, dateMs } : null;
+    return startsOfSeries(series, dateMs, dateMs, 1, changed).starts.length > 0 ? { stored: series, dateMs } : null;
   }
 
   private static isSeries(ev: CalendarEventRecord): boolean {
@@ -3082,7 +2624,9 @@ export class CalendarStore {
   private hasDateBesides(series: CalendarEventRecord, dateMs: number): boolean {
     const changed = this.changedDatesOf(series).map((ev) => Date.parse(ev.recurrenceId!)).filter((ms) => ms !== dateMs);
     if (changed.length > 0) return true;
-    return expandRruleOccurrences(series, Date.parse(series.startIso), MAX_SAFE_DATE_MS, 1, new Set([dateMs])).length > 0;
+    const { starts, isRuleUnread } = startsOfSeries(series, Date.parse(series.startIso), MAX_SAFE_DATE_MS, 1, new Set([dateMs]));
+    // The calendar it comes from can know more dates of a rule that can't be read here.
+    return starts.length > 0 || (isRuleUnread && series.accountId !== undefined);
   }
 
   /** Delete an event here only; a series goes with its changed dates. */
@@ -3262,7 +2806,8 @@ export class CalendarStore {
       const notes = notesOf(ev);
       const shownNotes = notes.length > notesRoom ? `${notes.slice(0, notesRoom).trimEnd()}…` : notes;
       isNoteCut ||= shownNotes !== notes;
-      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]${notes && ` Notes: ${shownNotes}`}`);
+      const unread = ev.unreadRule ? ` It repeats, but its other dates can't be worked out from its rule: ${ev.rrule}.` : '';
+      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]${unread}${notes && ` Notes: ${shownNotes}`}`);
     }
     if (isNoteCut) lines.push('Notes that end with "…" go on. Ask for the time of that one event to read them whole.');
     for (const seriesId of seriesIds) {
@@ -3315,6 +2860,7 @@ export class CalendarStore {
       ...(hasText(notes) ? { notes } : {}),
       ...(hasText(rrule) ? { rrule } : {}),
     };
+    if (changes.rrule !== undefined) assertGivesDates(next);
 
     if (dateMs !== undefined) {
       const { rrule: _rrule, exdates: _exdates, rdates: _rdates, etag: _etag, ...date } = next;
@@ -3377,7 +2923,7 @@ export class CalendarStore {
       ...(exdates ? { exdates: exdates.map(moveAlong) } : {}),
       ...(rdates ? { rdates: rdates.map(moveAlong) } : {}),
     };
-    const hasDateAt = (ms: number): boolean => expandRruleOccurrences({ ...moved, exdates: [] }, ms, ms, 200).some((ev) => Date.parse(ev.startIso) === ms);
+    const hasDateAt = (ms: number): boolean => startsOfSeries({ ...moved, exdates: [] }, ms, ms, 1).starts.length > 0;
     if (moved.rrule && (movedByMs !== 0 || moved.rrule !== stored.rrule) && !hasDateAt(Date.parse(moved.startIso))) {
       throw new CalendarChangeError(`The series repeats by the rule ${moved.rrule}, which has no date on its new first day.`, 'Pass the rrule that goes with it as well.');
     }
@@ -3439,6 +2985,13 @@ class CalendarChangeError extends Error {
   constructor(message: string, readonly advice: string) {
     super(message);
   }
+}
+
+/** Refuses a rule written here that gives no dates. One from another calendar is kept, and its event shown on its first date. */
+function assertGivesDates(event: DatedEvent): void {
+  const startMs = Date.parse(event.startIso);
+  if (!event.rrule || !startsOfSeries(event, startMs, startMs, 1).isRuleUnread) return;
+  throw new Error(`The rule "${event.rrule}" gives no dates. Write it the way calendars do, such as FREQ=WEEKLY;BYDAY=MO,WE.`);
 }
 
 const MIXED_TIMES = 'Give the start and the end both as dates (all day) or both as times.';
@@ -3572,6 +3125,7 @@ export function createCalendarModule(
         }),
         handler: async (p) => {
           assertOwnerSession('calendar.upsert');
+          assertGivesDates(p);
           const { attendees, ...rest } = p;
           return requireStore().upsert({
             ...rest,
@@ -3943,7 +3497,7 @@ export function createCalendarModule(
           if (!start || !end) throw new Error('A new event needs startIso and endIso. To change an existing one, pass its id.');
           // A repeating event stays at its time on the clock, also when the clocks change.
           const timeZone = p.timeZone ?? (p.rrule ? zone : undefined);
-          const ev = active.upsert({
+          const event = {
             title: p.title,
             startIso: new Date(start.ms).toISOString(),
             endIso: new Date(end.ms).toISOString(),
@@ -3952,7 +3506,9 @@ export function createCalendarModule(
             ...(p.location !== undefined ? { location: p.location } : {}),
             ...(p.notes !== undefined ? { notes: p.notes } : {}),
             ...(p.rrule !== undefined ? { rrule: p.rrule } : {}),
-          });
+          };
+          assertGivesDates(event);
+          const ev = active.upsert(event);
           return { output: `Scheduled ${ev.id}: ${ev.title} (${describeWhen(ev, zone)})`, detail: ev.id };
         },
       });

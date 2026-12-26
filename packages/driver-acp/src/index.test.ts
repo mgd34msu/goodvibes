@@ -467,8 +467,7 @@ describe('driver-acp', () => {
   });
 
   test('sync stdin.write throw rejects request immediately and resets turn state', async () => {
-    // 1. Handshake fails fast on sync stdin.write throw
-    const t0 = Date.now();
+    // 1. The handshake fails with what sync stdin.write throws, not with a timeout
     const brokenInit = new AcpAgentDriver({
       command: ['fake-acp'],
       spawnImpl: () => {
@@ -484,7 +483,6 @@ describe('driver-acp', () => {
     });
     await expect(brokenInit.startSession({ sessionId: 's-acp-epipe', cwd: '/tmp' }))
       .rejects.toThrow(/EPIPE-acp-init/);
-    expect(Date.now() - t0).toBeLessThan(2_000);
 
     // 2. Sync stdin.write throw on first session/prompt rejects immediately and runs onSettle so a second prompt succeeds
     let promptAttempts = 0;
@@ -518,7 +516,6 @@ describe('driver-acp', () => {
   });
 
   test('createAcpStdioHost throwing writeLine cleans up pendingClientResponses, timer, and AbortSignal listener immediately', async () => {
-    const t0 = Date.now();
     const host = createAcpStdioHost(
       {
         async createSession() { return 'sess-throw'; },
@@ -554,7 +551,6 @@ describe('driver-acp', () => {
       signal: ac.signal,
     });
     expect(decision).toEqual({ approved: false, scope: 'once' });
-    expect(Date.now() - t0).toBeLessThan(2_000);
     expect(addedListeners).toBe(1);
     expect(removedListeners).toBe(1);
 

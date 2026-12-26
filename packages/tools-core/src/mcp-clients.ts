@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { endWholeProgram, markedLaunch } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
@@ -12,9 +13,11 @@ import {
   IncomingMessage,
   pinnedHttpRequestAnyAddress,
   removeTreeSync,
+  resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
   SseFrameParser,
+  startIn,
   temporaryPath,
   wasConnectionLost,
   wrapContainedCommand,
@@ -215,6 +218,8 @@ function refuseTooLarge(serverId: string, pending: ReadonlyMap<number, PendingRp
 export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
 /** Of what a program wrote on its error output before it ended, in characters. */
 const MAX_SAID_AT_END = 2_000;
+/** How long a stopped program has to end by itself before it is killed. */
+const STOP_GRACE_MS = 500;
 
 const CLIENT_INFO = { name: 'GoodVibes', version: GOODVIBES_VERSION } as const;
 
@@ -1020,8 +1025,8 @@ async function cancelResponseBody(resp: Response | undefined): Promise<void> {
 export class McpStdioPluginClient extends McpClientBase {
   protected readonly riskClass = 'exec';
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
-  private mcpTmpDir?: string | undefined;
-  private sandboxedWithBwrap = false;
+  /** Ends the running program with everything it started, and tidies up when nothing of it is left. */
+  private endProgram: () => Promise<void> = async () => {};
   private teardownPromise?: Promise<void> | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
@@ -1029,49 +1034,8 @@ export class McpStdioPluginClient extends McpClientBase {
   private queuedServerRequests = 0;
   private lastErrorOutput = '';
 
-  private killProcessGroup(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, sig: NodeJS.Signals): void {
-    signalCommand(proc, sig, this.sandboxedWithBwrap);
-  }
-
-  private beginProcTeardown(
-    proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>,
-    tmpDirToClean: string | undefined,
-  ): Promise<void> {
-    const run = (async (): Promise<void> => {
-      const signalChild = (sig: NodeJS.Signals): void => {
-        this.killProcessGroup(proc, sig);
-      };
-      try { proc.stdin.end(); } catch { /* ignore */ }
-      signalChild('SIGTERM');
-      let exited = false;
-      const exitPromise = proc.exited.then(() => {
-        exited = true;
-      });
-      let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((resolve) => {
-          sigkillTimer = setTimeout(resolve, 500);
-          unrefTimer(sigkillTimer);
-        }),
-      ]);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
-      if (!exited) {
-        signalChild('SIGKILL');
-        let postKillTimer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          exitPromise,
-          new Promise<void>((resolve) => {
-            postKillTimer = setTimeout(resolve, 500);
-            unrefTimer(postKillTimer);
-          }),
-        ]);
-        if (postKillTimer) clearTimeout(postKillTimer);
-      }
-      if (tmpDirToClean) {
-        try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
-      }
-    })();
+  private beginProcTeardown(): Promise<void> {
+    const run = this.endProgram();
     this.teardownPromise = run;
     void run.finally(() => {
       if (this.teardownPromise === run) {
@@ -1100,6 +1064,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
+    const cwd = resolvePathThroughSymlinks(resolve(this.config.cwd));
     const { sessionFolder } = this.config;
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
@@ -1112,7 +1077,8 @@ export class McpStdioPluginClient extends McpClientBase {
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
     try {
       const wrapped = wrapContainedCommand([bin, ...args], {
-        cwd: this.config.cwd,
+        cwd,
+        isCheckedCwd: true,
         useBubblewrap: this.config.useBubblewrap ?? true,
         boundary: this.config.boundary,
         isolateNetwork: this.config.isolateNetwork,
@@ -1121,15 +1087,16 @@ export class McpStdioPluginClient extends McpClientBase {
         isDetached: true,
       });
       release = wrapped.release;
+      const { sandboxedWithBwrap } = wrapped;
       // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
-      if (wrapped.sandboxedWithBwrap) removeTmpDir();
+      if (sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
-      const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
-      this.sandboxedWithBwrap = wrapped.sandboxedWithBwrap;
-      proc = Bun.spawn([...wrapped.cmd], {
-        cwd: this.config.cwd,
+      const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
+      const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
+      proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
+        cwd,
         env: {
-          ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
+          ...env,
           // Bun can be what puts it in the sandbox. The server itself doesn't get this.
           ...(wrapped.sandboxBackend === 'landlock' ? { BUN_BE_BUN: '1' } : {}),
         },
@@ -1137,25 +1104,19 @@ export class McpStdioPluginClient extends McpClientBase {
         stdout: 'pipe',
         stderr: 'pipe',
         detached: true,
-      });
+      }));
+      const { pid, exited } = proc;
+      this.endProgram = async () => {
+        try { proc.stdin.end(); } catch { /* ignore */ }
+        await endWholeProgram({ id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) }, STOP_GRACE_MS);
+        // Only now is nothing left that uses these.
+        for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
+        removeTmpDir();
+      };
     } catch (err) {
       release?.();
       removeTmpDir();
       throw err;
-    }
-    if (release) {
-      const putFilesInPlace = release;
-      void proc.exited.finally(() => {
-        for (const note of putFilesInPlace()) console.warn(`[goodvibes:sandbox] ${note}`);
-      });
-    }
-    if (mcpTmpDir) {
-      const madeForIt = mcpTmpDir;
-      this.mcpTmpDir = madeForIt;
-      void proc.exited.finally(() => {
-        if (this.mcpTmpDir === madeForIt) this.mcpTmpDir = undefined;
-        removeTmpDir();
-      });
     }
     this.proc = proc;
     void this.drainStderr(proc.stderr);
@@ -1280,14 +1241,12 @@ export class McpStdioPluginClient extends McpClientBase {
       await reader.cancel().catch(() => {});
       reader.releaseLock();
       if (this.proc === proc) {
-        const tmpDirToClean = this.mcpTmpDir;
         this.proc = undefined;
-        this.mcpTmpDir = undefined;
         const unanswered = [...this.pending.values()];
         this.pending.clear();
         const reason = this.whyItEnded(proc);
         // Ensure a child that closes stdout without exiting is terminated and never detached from stop()
-        this.teardownPromise = reason.then(() => this.beginProcTeardown(proc, tmpDirToClean));
+        this.teardownPromise = reason.then(() => this.beginProcTeardown());
         const why = await reason;
         for (const p of unanswered) {
           p.reject(new Error(`MCP plugin "${this.config.id}" disconnected: ${why}`));
@@ -1336,24 +1295,13 @@ export class McpStdioPluginClient extends McpClientBase {
 
   async stop(): Promise<void> {
     this.closed = true;
-    const proc = this.proc;
-    const tmpDirToClean = this.mcpTmpDir;
+    const isRunning = this.proc !== undefined;
     this.proc = undefined;
-    this.mcpTmpDir = undefined;
     for (const p of this.pending.values()) {
       p.reject(new Error(`MCP plugin "${this.config.id}" stopped`));
     }
     this.pending.clear();
-    if (proc) {
-      await this.beginProcTeardown(proc, tmpDirToClean);
-    } else if (this.teardownPromise) {
-      await this.teardownPromise;
-      if (tmpDirToClean) {
-        try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
-      }
-    } else if (tmpDirToClean) {
-      try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
-    }
+    await (isRunning ? this.beginProcTeardown() : this.teardownPromise);
   }
 }
 

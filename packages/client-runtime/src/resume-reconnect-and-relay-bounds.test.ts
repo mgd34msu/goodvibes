@@ -291,7 +291,7 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
     const resumeP = client.resume({ resumeReplacementAfterMs: 10, timer: resumeTimer });
     await flushMicrotasks();
     resumeTimer.fireAll();
-    await expect(resumeP).rejects.toThrow(/SSE connection failed \(503\)/);
+    await expect(resumeP).rejects.toThrow('GoodVibes can\'t be reached at the moment');
 
     // Must be re-armed in 'reconnecting', NOT permanently 'disconnected'
     expect(client.getState().connection).toBe('reconnecting');
@@ -599,7 +599,7 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
     healthShouldFail = true;
     const resumeTimer = new FakeResumeTimer();
     const resumeP = client.resume({ resumeReplacementAfterMs: 10, timer: resumeTimer });
-    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+    await expect(resumeP).rejects.toThrow("GoodVibes can't be reached at the moment");
     expect(sseAborted).toBe(true);
     expect(client.getState().connection).toBe('reconnecting');
 
@@ -645,7 +645,7 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
     expect(firstWs.closeCalls.length).toBe(0);
     // Fire remaining 350ms existingProbeTimeoutMs deadline -> hanging probe is aborted and socket closed
     resumeTimer.fireAll();
-    await expect(resumeP).rejects.toThrow(/All resume connection probes and replacement routes failed/i);
+    await expect(resumeP).rejects.toThrow("GoodVibes can't be reached at the moment");
     expect(firstWs.closeCalls.length).toBeGreaterThanOrEqual(1);
     expect(client.getState().connection).toBe('reconnecting');
     client.disconnect();

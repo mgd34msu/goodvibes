@@ -512,7 +512,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(await openDesktopPreviewWindow('http://127.0.0.1:5173', 'Vite')).toBe(false);
     expect(await closeDesktopPreviewWindow()).toBe(false);
     expect(await captureDesktopScreenshot('region')).toBeNull();
-    expect(await transcribeDesktopSpeech(10)).toBeNull();
+    expect(await transcribeDesktopSpeech()).toBeNull();
     expect(await revealInFileManager('src/index.ts', '/repo')).toBe(false);
     expect(await openWorkspaceFile('src/index.ts', '/repo')).toBe(false);
 
@@ -535,6 +535,8 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
             available: true,
             text: 'open pull requests',
             backend: 'whisper-cli',
+            endedBecause: 'The microphone is gone',
+            kept: '1700000000000',
           };
         }
         if (cmd === 'reveal_in_file_manager' || cmd === 'open_workspace_file') {
@@ -564,11 +566,13 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
       height: 200,
       bytes: 1024,
     });
-    const speech = await transcribeDesktopSpeech(12);
+    const speech = await transcribeDesktopSpeech('de-DE');
     expect(speech).toEqual({
       available: true,
       text: 'open pull requests',
       backend: 'whisper-cli',
+      endedBecause: 'The microphone is gone',
+      kept: '1700000000000',
     });
 
     // Workspace-contained file reveal & open
@@ -581,7 +585,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
       { cmd: 'open_preview_window', args: { url: 'http://127.0.0.1:5173/app', title: 'Vite Dev' } },
       { cmd: 'close_preview_window', args: undefined },
       { cmd: 'capture_desktop_screenshot', args: { mode: 'region' } },
-      { cmd: 'transcribe_desktop_speech', args: { timeoutSecs: 12 } },
+      { cmd: 'transcribe_desktop_speech', args: { language: 'de-DE' } },
       { cmd: 'reveal_in_file_manager', args: { path: 'src/index.ts', workspaceRoot: '/home/dev/repo' } },
       { cmd: 'open_workspace_file', args: { path: 'src/index.ts', workspaceRoot: '/home/dev/repo' } },
     ]);

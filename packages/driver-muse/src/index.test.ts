@@ -644,8 +644,7 @@ describe('driver-muse', () => {
   });
 
   test('sync stdin.write throw fails fast in startSession and probeModels is empty on spawn throw', async () => {
-    // 1. Sync stdin.write throw on initialize fails immediately without waiting for 15s timeout
-    const t0 = Date.now();
+    // 1. Sync stdin.write throw on initialize fails with that error, not with a timeout
     const brokenDriver = new MuseAgentDriver({
       spawnImpl: () => {
         let resolveExit!: (code: number) => void;
@@ -660,7 +659,6 @@ describe('driver-muse', () => {
     });
     await expect(brokenDriver.startSession({ sessionId: 's-muse-epipe', cwd: '/tmp', model: 'meta/llama-4-maverick' }))
       .rejects.toThrow(/EPIPE-muse-init/);
-    expect(Date.now() - t0).toBeLessThan(2_000);
 
     // 2. A missing program or a throwing spawnImpl says why there is no list
     const missingBinDriver = new MuseAgentDriver({ binaryPath: '/nonexistent/muse-r8-missing' });

@@ -3,8 +3,8 @@
  * the person does brings up that question; a reading that starts by itself says that it waits for a press.
  */
 import { useEffect, useRef, useState } from 'react';
-import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { errMsg, isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
+import { whyNotLoaded, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
 import {
   askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
 } from './step-up-rpc.ts';
@@ -34,7 +34,7 @@ export const isRead = (reading: Reading | undefined): boolean => reading?.isShow
 export function readingAfter(before: Reading | undefined, err: unknown, isChanged: boolean): Reading {
   const isShown = before?.isShown === true;
   if (isStepUpCancelledError(err)) return { isShown, waits: 'closed' };
-  if (!isStepUpRequiredError(err)) return { isShown, problem: errMsg(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
+  if (!isStepUpRequiredError(err)) return { isShown, problem: whyNotLoaded(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
   if (!isShown) return before?.waits ? before : { isShown, waits: 'unread' };
   return { isShown, waits: isChanged || before?.waits === 'changed' ? 'changed' : 'unsure' };
 }

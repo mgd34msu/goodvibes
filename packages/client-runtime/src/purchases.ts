@@ -1,4 +1,5 @@
 /** What the agent buys, as the apps show it and what a person can do about it there. */
+import { whyNotLoaded } from './not-reached.ts';
 
 export interface Purchase {
   readonly id: string;
@@ -63,7 +64,7 @@ export class PurchaseList {
       page = await this.ask({ limit: this.missing, ...(this.through ? { through: this.through } : {}) });
     } catch (err) {
       if (reading !== this.reading) return;
-      this.problem = err instanceof Error ? err.message : String(err);
+      this.problem = whyNotLoaded(err);
       this.onChange();
       return;
     }

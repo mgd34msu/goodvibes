@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -84,7 +84,7 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRe
     const here = projectFolder(tui);
     return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
   } catch (err) {
-    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+    return { problem: `The MCP servers could not be loaded: ${whyNotLoaded(err)}` };
   }
 }
 
@@ -322,7 +322,7 @@ export interface ResourceInspectorList {
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
   const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
-    problem = err instanceof Error ? err.message : String(err);
+    problem = whyNotLoaded(err);
     return value;
   });
   return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };

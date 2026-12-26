@@ -265,6 +265,18 @@ describe('3-way passkey step-up scope (off | relay | all-remote)', () => {
     );
     expect(relayCloudflareAllowed.status).toBe(200);
 
+    // The sound of a dictation comes in many calls and asks for nothing, its text does. That of another device is no part of it
+    await callRpc(daemon.url, ownerAuth, 'modules.setEnabled', { moduleId: 'mod-voice', enabled: true });
+    const relayedStatus = async (method: string, params: Record<string, unknown>): Promise<number> => (
+      (await callRpc(daemon.url, { ...deviceAuth, 'x-goodvibes-relayed': '1' }, method, params)).status
+    );
+    const sound = { part: 0, offset: 0, mimeType: 'audio/webm', dataBase64: 'AAAA', durationMs: 250 };
+    expect(await relayedStatus('voice.recordings.add', { recordingId: 'dictation-1', ...sound })).toBe(200);
+    expect(await relayedStatus('voice.transcribe', { recordingId: 'dictation-1' })).toBe(428);
+    expect(await relayedStatus('voice.recordings.discard', { recordingId: 'dictation-1' })).toBe(200);
+    expect((await callRpc(daemon.url, ownerAuth, 'voice.recordings.add', { recordingId: 'dictation-2', ...sound })).status).toBe(200);
+    expect(await relayedStatus('voice.recordings.discard', { recordingId: 'dictation-2' })).toBe(428);
+
     // --- 3. scope: 'all-remote' ---
     daemon.sink.setSetting('remote.stepUpScope', 'all-remote');
 

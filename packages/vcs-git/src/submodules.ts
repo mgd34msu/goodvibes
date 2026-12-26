@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync,readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
-import { folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
+import { copyIndex, folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {
   createTempCheckpointIndexDir,
@@ -86,7 +86,7 @@ async function findChangesNotShown(top: string, entries: readonly string[], c: V
   const dir = createTempCheckpointIndexDir(top);
   try {
     const copy: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(dir, 'index') }, extraRwBinds: [dir] };
-    copyFileSync(join(gitDir, 'index'), join(dir, 'index'));
+    await copyIndex(join(gitDir, 'index'), join(dir, 'index'));
     await updateIndex(top, ['--no-assume-unchanged'], marked, copy);
     await updateIndex(top, ['--no-skip-worktree'], marked, copy);
     const isMarked = new Set(marked);

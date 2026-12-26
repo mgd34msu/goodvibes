@@ -15,7 +15,7 @@ export interface WallClockParts {
 
 const MAX_FORMATTER_CACHE_SIZE = 128;
 const MAX_SAFE_DATE_MS = 8_639_000_000_000_000;
-const MAX_SAFE_MONTH_OFFSET = 200_000 * 12;
+const DAY_MS = 86_400_000;
 // M-16: Require valid IANA zone names (reject raw numeric/colon-bearing offset strings like "+05:30"
 // that would emit unquoted colons in `DTSTART;TZID=+05:30:...` and break ICS round-trips).
 const SAFE_IANA_TZ_NAME_RE = /^[A-Za-z][A-Za-z0-9_+-]{0,63}(?:\/[A-Za-z0-9_+-]{1,64}){0,4}$/;
@@ -128,6 +128,23 @@ function formatWallClock(utcMs: number, timeZone: string): WallClockParts {
   };
 }
 
+/** How far the clock of a zone is ahead of UTC at a moment. The years before the first are told apart by no clock and count as UTC. */
+export function zoneOffsetMs(utcMs: number, timeZone: string): number {
+  if (timeZone === 'UTC') return 0;
+  if (utcMs >= WHOLE_MINUTES_SINCE && utcMs <= MAX_SAFE_DATE_MS) return offsetAtMinute(Math.floor(utcMs / 60_000), timeZone);
+  const wall = formatWallClock(utcMs, timeZone);
+  const offsetMs = safeUtcMs(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second) - Math.floor(utcMs / 1000) * 1000;
+  return Math.abs(offsetMs) <= 2 * DAY_MS ? offsetMs : 0;
+}
+
+/** The second time a clock shows what it shows at `utcMs`, when it is set back within a day after it. */
+export function sameClockAgain(utcMs: number, timeZone: string): number | undefined {
+  const before = zoneOffsetMs(utcMs, timeZone);
+  const after = zoneOffsetMs((Math.floor(utcMs / DAY_MS) + 2) * DAY_MS, timeZone);
+  const again = utcMs + before - after;
+  return before > after && zoneOffsetMs(again, timeZone) === after ? again : undefined;
+}
+
 /**
  * Convert a local wall-clock date/time in an IANA `timeZone` to exact UTC epoch milliseconds.
  * Iteratively refines offset so DST transition days resolve accurately without third-party tzlibs.
@@ -155,7 +172,11 @@ export function zonedWallClockToUtcMs(parts: WallClockParts, timeZone: string): 
     );
     if (!Number.isFinite(observedAsUtc)) return Number.NaN;
     const diff = targetUtcGuess - observedAsUtc;
-    if (diff === 0) break;
+    if (diff === 0) {
+      // A time the clock shows twice is the first of the two.
+      const earlier = targetUtcGuess - zoneOffsetMs((Math.floor(guess / DAY_MS) - 1) * DAY_MS, timeZone);
+      return earlier < guess && earlier + zoneOffsetMs(earlier, timeZone) === targetUtcGuess ? earlier : guess;
+    }
     const next = guess + diff;
     if (!Number.isFinite(next) || Math.abs(next) > MAX_SAFE_DATE_MS) {
       return Number.NaN;
@@ -216,55 +237,4 @@ export function parseIcsZonedDateTime(raw: string, tzid?: string): { readonly is
     return { iso: `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T00:00:00Z`, dateOnly: true };
   }
   return null;
-}
-
-/**
- * Advance a wall-clock date by days/months/years while keeping local hour/minute/second fixed in `timeZone`.
- */
-export function stepZonedWallClock(
-  base: WallClockParts,
-  unit: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'YEARLY',
-  delta: number,
-  timeZone: string,
-): number {
-  if (!Number.isFinite(delta)) return Number.NaN;
-  let targetYear = base.year;
-  let targetMonth = base.month;
-  let targetDay = base.day;
-
-  if (unit === 'DAILY' || unit === 'WEEKLY') {
-    const baseNoonMs = safeUtcMs(base.year, base.month - 1, base.day, 12, 0, 0);
-    const stepDays = unit === 'WEEKLY' ? delta * 7 : delta;
-    const targetMs = baseNoonMs + stepDays * 86_400_000;
-    if (!Number.isFinite(targetMs) || Math.abs(targetMs) > MAX_SAFE_DATE_MS) {
-      return Number.NaN;
-    }
-    const probe = new Date(targetMs);
-    targetYear = probe.getUTCFullYear();
-    targetMonth = probe.getUTCMonth() + 1;
-    targetDay = probe.getUTCDate();
-  } else if (unit === 'MONTHLY' || unit === 'YEARLY') {
-    const totalMonths = (base.year * 12 + (base.month - 1)) + (unit === 'YEARLY' ? delta * 12 : delta);
-    if (!Number.isFinite(totalMonths) || Math.abs(totalMonths) > MAX_SAFE_MONTH_OFFSET) {
-      return Number.NaN;
-    }
-    targetYear = Math.floor(totalMonths / 12);
-    targetMonth = ((totalMonths % 12) + 12) % 12 + 1;
-    // Clamp month-end days safely (e.g. Jan 31 + 1 month -> Feb 28/29, never March 3)
-    const daysInTargetMonth = new Date(safeUtcMs(targetYear, targetMonth, 0)).getUTCDate();
-    if (!Number.isFinite(daysInTargetMonth)) return Number.NaN;
-    targetDay = Math.min(base.day, daysInTargetMonth);
-  }
-
-  return zonedWallClockToUtcMs(
-    {
-      year: targetYear,
-      month: targetMonth,
-      day: targetDay,
-      hour: base.hour,
-      minute: base.minute,
-      second: base.second,
-    },
-    timeZone,
-  );
 }

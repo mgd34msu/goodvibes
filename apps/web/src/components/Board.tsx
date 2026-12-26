@@ -2,14 +2,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus } from 'lucide-react';
 import {
-  addBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard,
+  addBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotLoaded,
   type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
   BOARD_COLUMN_NAMES, BOARD_COLUMNS, BOARD_SOURCES, cardTakenLine, heldBackLine, incomingCardLine,
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -54,7 +54,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
       setOff(false);
     }, (err: unknown) => {
       if (!isNewer()) return;
-      setProblem(errMsg(err));
+      setProblem(whyNotLoaded(err));
       setOff(isRpcNotFound(err));
     });
   };

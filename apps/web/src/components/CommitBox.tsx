@@ -21,10 +21,10 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const commits = folderCommits(client, cwd);
-  const { state, isCommitting, run, outcome, refusedMessage } = useSyncExternalStore(commits.subscribe, commits.read);
+  const { state, isCommitting, run, outcome, wasFollowed, refusedMessage } = useSyncExternalStore(commits.subscribe, commits.read);
   const isShown = useRef(true);
-  const latest = useRef({ message, onMessage, onChanged, refusedMessage });
-  latest.current = { message, onMessage, onChanged, refusedMessage };
+  const latest = useRef({ message, onMessage, onChanged });
+  latest.current = { message, onMessage, onChanged };
 
   useEffect(() => {
     isShown.current = true;
@@ -33,10 +33,10 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
 
   useEffect(() => { if (trustChanges > 0) void commits.load(); }, [commits, trustChanges]);
 
-  // The commit was refused while the panel was closed.
+  // The commit was refused while the panel was closed, or after the page was loaded anew.
   useEffect(() => {
-    if (!latest.current.message && latest.current.refusedMessage) latest.current.onMessage(latest.current.refusedMessage);
-  }, [commits]);
+    if (!latest.current.message && refusedMessage) latest.current.onMessage(refusedMessage);
+  }, [commits, refusedMessage]);
 
   const wasCommitting = useRef(isCommitting);
   useEffect(() => {
@@ -54,7 +54,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
       return;
     }
     onMessage((now) => (now.trim() === text ? '' : now));
-    onNotify(commitDoneLine(stageAll ? 'Staged all & committed' : 'Committed staged changes', ended.result), ended.result.afterwards ? 'info' : 'success');
+    onNotify(commitDoneLine(ended.result), ended.result.afterwards ? 'info' : 'success');
   };
 
   const hooksNote = state ? commitHooksLine(state) : '';
@@ -88,7 +88,7 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
           )}
         </div>
       )}
-      {outcome && <CommitReport outcome={outcome} onDismiss={commits.dismiss} />}
+      {outcome && <CommitReport outcome={outcome} wasFollowed={wasFollowed} onDismiss={commits.dismiss} />}
       {state && hooksNote && (
         <div className="gv-row-between gv-commit-note">
           <span className="gv-muted">{hooksNote}</span>
@@ -101,16 +101,21 @@ export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAl
   );
 }
 
-function CommitReport({ outcome, onDismiss }: { readonly outcome: CommitOutcome; readonly onDismiss: () => void }) {
+function CommitReport({ outcome, wasFollowed, onDismiss }: {
+  readonly outcome: CommitOutcome;
+  readonly wasFollowed: boolean;
+  readonly onDismiss: () => void;
+}) {
   const isRefused = 'error' in outcome;
   const { head, output } = isRefused
     ? splitCommitError(outcome.error)
-    : { head: outcome.result.afterwards ?? '', output: outcome.result.hookOutput ?? '' };
+    : { head: wasFollowed ? commitDoneLine(outcome.result) : outcome.result.afterwards ?? '', output: outcome.result.hookOutput ?? '' };
   if (!head && !output) return null;
+  const isBad = isRefused || outcome.result.afterwards !== undefined;
   return (
     <div className="gv-commit-report">
       <div className="gv-row-between">
-        <strong role={isRefused ? 'alert' : undefined} className={head ? 'gv-text-danger' : undefined}>{head || 'The hooks printed:'}</strong>
+        <strong role={isRefused ? 'alert' : wasFollowed ? 'status' : undefined} className={isBad ? 'gv-text-danger' : undefined}>{head || 'The hooks printed:'}</strong>
         <button type="button" className="gv-icon-btn" aria-label="Dismiss" onClick={onDismiss}><X size={13} /></button>
       </div>
       {output && <pre className="gv-commit-output" tabIndex={0}>{output}</pre>}

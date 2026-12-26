@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, type SafeRegex } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, compileSafeRegex, openInPlace, resolvePathThroughSymlinks, runStatements, type SafeRegex } from '@goodvibes/sandbox';
 import { codeSearchRerankBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import type { CoreToolDefinition } from '../index.ts';
 import {
@@ -443,10 +443,11 @@ export class CodeIndexStore {
         for (const file of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) rmSync(file, { force: true });
         db = new Database(this.dbPath, { create: true });
       }
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('PRAGMA journal_mode = WAL;');
       this.vectorBackend = loadSqliteVecOrFallback(db);
 
-      db.exec(`
+      runStatements(db, `
         CREATE TABLE IF NOT EXISTS code_chunks (
           rowid INTEGER PRIMARY KEY AUTOINCREMENT,
           chunk_id TEXT NOT NULL UNIQUE,

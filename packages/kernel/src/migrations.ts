@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { runStatements } from '@goodvibes/sandbox';
 import { rejoinLostBranches } from './lost-parents.ts';
 
 const SAFE_SQLITE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -193,17 +194,8 @@ function validateMigrationSpecs(migrations: readonly SchemaMigrationSpec[]): rea
   return migrations;
 }
 
-function execSqlStatements(db: Database, sqlOrList: readonly string[] | string | undefined): void {
-  if (sqlOrList === undefined) return;
-  if (typeof sqlOrList === 'string') {
-    const trimmed = sqlOrList.trim();
-    if (trimmed.length > 0) db.exec(trimmed);
-    return;
-  }
-  for (const stmt of sqlOrList) {
-    const trimmed = stmt.trim();
-    if (trimmed.length > 0) db.exec(trimmed);
-  }
+function execSqlStatements(db: Database, sqlOrList: readonly string[] | string = []): void {
+  for (const sql of typeof sqlOrList === 'string' ? [sqlOrList] : sqlOrList) runStatements(db, sql);
 }
 
 function assertForeignKeysIntact(db: Database): void {
@@ -244,8 +236,8 @@ export function rebuildTableSafely(db: Database, opts: RebuildTableSafelyOptions
   const runSteps = (): void => {
     execSqlStatements(db, opts.dropTriggersSql);
     db.exec(`DROP TABLE IF EXISTS "${opts.tempTableName}"`);
-    db.exec(opts.createTempSql);
-    db.exec(opts.copySql);
+    runStatements(db, opts.createTempSql);
+    runStatements(db, opts.copySql);
     db.exec(`DROP TABLE "${opts.tableName}"`);
     db.exec(`ALTER TABLE "${opts.tempTableName}" RENAME TO "${opts.tableName}"`);
     execSqlStatements(db, opts.recreateIndexesSql);
@@ -321,6 +313,12 @@ const migratedListeners = new WeakMap<Database, (migrated: SchemaMigrated) => vo
 /** Has `listener` run each time a namespace has its tables up to date, before whoever owns them reads them. */
 export function onSchemaMigrated(db: Database, listener: (migrated: SchemaMigrated) => void): void {
   migratedListeners.set(db, listener);
+}
+
+/** Its error, which says itself that it came from this update. */
+function failedUpdate(namespace: string, spec: SchemaMigrationSpec, err: unknown): unknown {
+  if (err instanceof Error) err.message = `The database update ${namespace} ${spec.version} (${spec.name}) failed: ${err.message}`;
+  return err;
 }
 
 export function runSchemaMigrations(
@@ -441,7 +439,7 @@ export function runSchemaMigrations(
         } catch {
           // outer tx will handle rollback
         }
-        throw err;
+        throw failedUpdate(namespace, spec, err);
       }
       continue;
     }
@@ -454,8 +452,8 @@ export function runSchemaMigrations(
       db.exec('PRAGMA foreign_keys = OFF;');
     }
     try {
-      db.exec('BEGIN IMMEDIATE;');
       try {
+        db.exec('BEGIN IMMEDIATE;');
         spec.up(db);
         if (shouldToggleFk) {
           assertForeignKeysIntact(db);
@@ -469,9 +467,9 @@ export function runSchemaMigrations(
         try {
           db.exec('ROLLBACK;');
         } catch {
-          // ignore rollback error
+          // SQLite may have ended it by itself.
         }
-        throw err;
+        throw failedUpdate(namespace, spec, err);
       }
     } finally {
       if (shouldToggleFk && prevFk) {
@@ -665,7 +663,7 @@ function ensureColumn(db: Database, table: string, column: string, columnDef: st
 }
 
 function applyCoreV1Baseline(db: Database): void {
-  db.exec(CORE_V1_DDL);
+  runStatements(db, CORE_V1_DDL);
   // Idempotent additive column upgrades for legacy v4 and import-v3 populated databases.
   ensureColumn(db, 'permission_rules', 'command_prefix', 'TEXT');
   ensureColumn(db, 'permission_rules', 'path_prefix', 'TEXT');
@@ -771,7 +769,7 @@ const CORE_V2_EXECUTION_DEPTH_DDL = `
 `;
 
 function applyCoreV2ExecutionDepth(db: Database): void {
-  db.exec(CORE_V2_EXECUTION_DEPTH_DDL);
+  runStatements(db, CORE_V2_EXECUTION_DEPTH_DDL);
   ensureColumn(db, 'checkpoints', 'group_id', 'TEXT');
   ensureColumn(db, 'checkpoints', 'repo_path', 'TEXT');
   ensureColumn(db, 'checkpoints', 'project_id', 'TEXT');
@@ -810,7 +808,7 @@ const CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL = `
 `;
 
 function applyCoreV4ExternalProtocolRuns(db: Database): void {
-  db.exec(CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL);
+  runStatements(db, CORE_V4_EXTERNAL_PROTOCOL_RUNS_DDL);
 }
 
 const CORE_V5_PLUGIN_KV_STORAGE_DDL = `
@@ -826,7 +824,7 @@ const CORE_V5_PLUGIN_KV_STORAGE_DDL = `
 `;
 
 function applyCoreV5PluginKvStorage(db: Database): void {
-  db.exec(CORE_V5_PLUGIN_KV_STORAGE_DDL);
+  runStatements(db, CORE_V5_PLUGIN_KV_STORAGE_DDL);
 }
 
 const CORE_V6_TRUSTED_WORKSPACES_DDL = `
@@ -840,7 +838,7 @@ const CORE_V6_TRUSTED_WORKSPACES_DDL = `
 `;
 
 function applyCoreV6TrustedWorkspaces(db: Database): void {
-  db.exec(CORE_V6_TRUSTED_WORKSPACES_DDL);
+  runStatements(db, CORE_V6_TRUSTED_WORKSPACES_DDL);
 }
 
 /** What tool calls gave back (zstd-compressed text), apart from the messages so those stay small. */
@@ -1023,7 +1021,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_model_conversation',
     checksumSource: `${CORE_V13_MODEL_CONVERSATION_DDL}\n-- additive:messages(is_steered)\n-- data:messages(parent_id,branch_id),sessions(active_leaf_id)`,
     up(db) {
-      db.exec(CORE_V13_MODEL_CONVERSATION_DDL);
+      runStatements(db, CORE_V13_MODEL_CONVERSATION_DDL);
       ensureColumn(db, 'messages', 'is_steered', 'INTEGER');
       placeMessagesOnTheirBranch(db);
     },
@@ -1059,7 +1057,7 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `-- additive:sessions(is_agent)\n${CORE_V17_AGENT_SESSIONS_SQL}`,
     up(db) {
       ensureColumn(db, 'sessions', 'is_agent', 'INTEGER');
-      db.exec(CORE_V17_AGENT_SESSIONS_SQL);
+      runStatements(db, CORE_V17_AGENT_SESSIONS_SQL);
     },
   },
   {

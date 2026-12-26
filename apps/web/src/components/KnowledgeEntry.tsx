@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { whyNotLoaded, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
 
 interface WholeEntry {
@@ -23,8 +22,9 @@ interface WholeEntry {
 }
 
 /** A knowledge entry to its end: the text, its other names, the entries it is linked to, and where it comes from. */
-export function KnowledgeEntry({ client, id, changes, onOpen }: {
+export function KnowledgeEntry({ client, isConnected, id, changes, onOpen }: {
   readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
   readonly id: string;
   /** Counts up whenever entries changed; what is shown is read again then. */
   readonly changes: number;
@@ -33,14 +33,14 @@ export function KnowledgeEntry({ client, id, changes, onOpen }: {
   const [shown, setShown] = useState<{ readonly entry?: WholeEntry | null | undefined; readonly error?: string | undefined }>({});
 
   useEffect(() => {
-    if (!client) return undefined;
+    if (!client || !isConnected) return undefined;
     let isWanted = true;
     client.call<WholeEntry | null>('knowledge.getNode', { id }).then(
       (entry) => { if (isWanted) setShown({ entry }); },
-      (err: unknown) => { if (isWanted) setShown({ error: errMsg(err) }); },
+      (err: unknown) => { if (isWanted) setShown({ error: whyNotLoaded(err) }); },
     );
     return () => { isWanted = false; };
-  }, [client, id, changes]);
+  }, [client, isConnected, id, changes]);
 
   const { entry, error } = shown;
   if (error !== undefined) return <div className="gv-banner-warn" role="alert">This entry could not be loaded: {error}</div>;

@@ -32,7 +32,8 @@ export * from './mail-writing.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 export * from './waiting-calls.ts';
-export { LostAnswerError, StoppedCallError, type WaitingCall } from './answered-call.ts';
+export { StoppedCallError, type WaitingCall } from './answered-call.ts';
+export * from './not-reached.ts';
 
 export {
   applyEnvelope,

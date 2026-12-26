@@ -239,7 +239,9 @@ export class GitLabForgeService {
           throw new SignInNeededError(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
         }
       }
-      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      // Entered as in a browser, the address is without the part for programs.
+      const folder = dest.url.pathname.replace(/\/$/, '');
+      const baseUrl = `${dest.url.origin}${/\/api\/v\d+$/.test(folder) ? folder : `${folder}/api/v4`}`;
       const targetUrl = new URL(`${baseUrl}${path}`);
       const headers: Record<string, string> = {
         'private-token': token,

@@ -202,7 +202,8 @@ export class ForgejoService {
           throw new SignInNeededError(notEncrypted('FORGEJO_TOKEN', dest.url.hostname));
         }
       }
-      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+      // The part for programs stands in the paths below, and may have been entered with the address too.
+      const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/(?:\/api\/v1)?\/?$/, '')}`;
       const targetUrl = new URL(`${baseUrl}${path}`);
       const headers: Record<string, string> = {
         authorization: `token ${token}`,

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import {
   firstChars,
   PURCHASE_TOOL,
+  shortTitle,
   unrefTimer,
   type EventEnvelope,
   type ProjectRecord,
@@ -47,7 +48,14 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
+/** What a notification says. */
+const PUSH_TITLE_CHARS = 120;
+const PUSH_BODY_CHARS = 180;
+/** How much of a text is read for that. */
+const PUSH_READ_CHARS = 4_000;
+
 export interface DaemonChannelBridge {
+  /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
   readonly dispatchScopedPush: (input: {
     readonly title: string;
     readonly body: string;
@@ -278,24 +286,28 @@ export function createDaemonChannelBridge(deps: {
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
-    const safeTitle = redactExportText(input.title, exportCtx);
-    const safeBody = redactExportText(input.body, exportCtx);
-    const safeData = input.data
-      ? (redactValue(input.data, 'export', exportCtx) as Readonly<Record<string, unknown>>)
-      : undefined;
+    const { data } = input;
+    const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
     const authorizedDevices = remote.listDevices(500, { includeRevoked: false }).filter((d) => {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });
     const sent = await Promise.all(
-      authorizedDevices.map((d) =>
-        remote.dispatchPush({
+      authorizedDevices.map((d) => {
+        // One with all rights sees the same in the app, too.
+        const hasAllRights = d.scopes.includes('admin');
+        const shown = (text: string, maxChars: number): string => {
+          const start = firstChars(text.trim(), PUSH_READ_CHARS);
+          return shortTitle(hasAllRights ? start : redactExportText(start, exportCtx), maxChars);
+        };
+        const sentData = hasAllRights ? data : safeData;
+        return remote.dispatchPush({
           deviceId: d.id,
-          title: safeTitle,
-          body: safeBody,
-          ...(safeData ? { data: safeData } : {}),
-        }).then((r) => r.sent, () => 0),
-      ),
+          title: shown(input.title, PUSH_TITLE_CHARS),
+          body: shown(input.body, PUSH_BODY_CHARS),
+          ...(sentData ? { data: sentData } : {}),
+        }).then((r) => r.sent, () => 0);
+      }),
     );
     return sent.reduce((sum, n) => sum + n, 0);
   };
@@ -329,7 +341,7 @@ export function createDaemonChannelBridge(deps: {
     const push = (body: string): void => {
       dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
-        body: firstChars(body, 180),
+        body,
         requiredAnyScopes: ['admin', 'session:read'],
       });
     };
@@ -1296,13 +1308,9 @@ export function createDaemonChannelBridge(deps: {
             requiredAnyScopes: ['admin'],
           });
         } else if (ev.type === 'turn.failed') {
-          const exportCtx = buildDefaultExportRedactionContext({
-            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-          });
-          const safeError = redactExportText(ev.error.trim(), exportCtx).trim();
           dispatchScopedPush({
             title: 'GoodVibes turn failed',
-            body: firstChars(safeError, 140) || 'Turn failed',
+            body: ev.error.trim() || 'Turn failed',
             data: {
               kind: 'failure',
               sessionId: ev.sessionId,
@@ -1317,13 +1325,9 @@ export function createDaemonChannelBridge(deps: {
 
   const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
     if (!live.remoteAccessService) return;
-    const exportCtx = buildDefaultExportRedactionContext({
-      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-    });
-    const safeContent = redactExportText(content, exportCtx).trim();
     dispatchScopedPush({
       title: 'GoodVibes turn completed',
-      body: firstChars(safeContent, 140) || 'Completed',
+      body: content.trim() || 'Completed',
       data: { kind: 'completion', sessionId, turnId },
       requiredAnyScopes: ['admin', 'session:read'],
     });

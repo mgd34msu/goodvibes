@@ -3,7 +3,6 @@ import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
-  firstChars,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
   type GoodVibesModule,
@@ -1055,7 +1054,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
         title: 'Memory consolidation completed',
-        body: firstChars(formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`, 180),
+        body: formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`,
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1085,12 +1084,12 @@ export function populateOptInCatalog(deps: {
       const title = due.length === 1
         ? `Upcoming occasion: ${first.title}`
         : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
-      const body = firstChars(due
+      const body = due
         .slice(0, 3)
         .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
-        .join('; '), 180);
+        .join('; ');
       channelBridge.dispatchScopedPush({
-        title: firstChars(title, 120),
+        title,
         body,
         data: {
           kind: 'occasion-due',
@@ -1120,7 +1119,7 @@ export function populateOptInCatalog(deps: {
           .join('; ');
         channelBridge.dispatchScopedPush({
           title: `Judgment volume budget exceeded (${alert.breaches.length})`,
-          body: firstChars(detail || 'Judgment volume budget exceeded', 180),
+          body: detail || 'Judgment volume budget exceeded',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
@@ -1132,7 +1131,7 @@ export function populateOptInCatalog(deps: {
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'Judgment volume monitor unavailable',
-          body: firstChars(alert.reason, 180),
+          body: alert.reason,
           requiredAnyScopes: ['admin'],
         });
       } else {

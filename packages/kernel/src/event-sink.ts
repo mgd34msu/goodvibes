@@ -2429,6 +2429,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
+  /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
+  replySoFar(messageId: string): MessageRecord | undefined {
+    const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
+    if (!row) return undefined;
+    const reply = treeDurable.rowToMessageWithTree(row);
+    const waiting = (kind: StreamingDeltaKind): string => this.deltaCoalescer.waiting(reply.sessionId, reply.turnId ?? '', reply.id, kind);
+    const thinking = (reply.thinking ?? '') + waiting('turn.thinking_delta');
+    return { ...reply, content: reply.content + waiting('turn.delta'), ...(thinking ? { thinking } : {}) };
+  }
+
   /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
   findAttachment(sessionId: string, idOrName: string): AttachmentRecord | undefined {
     let at: string | undefined = sessionId;

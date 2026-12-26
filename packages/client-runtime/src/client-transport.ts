@@ -28,6 +28,7 @@ import {
   getRouteKey,
   type ClientRoute,
 } from './routes.ts';
+import { shareSubprotocols } from './share-sign-in.ts';
 import {
   buildRelativeSsePath,
   computeReconnectDelayMs,
@@ -406,6 +407,7 @@ export async function dialWsRoute(
     let settled = false;
     let ws: WebSocket;
     try {
+      protocols ??= shareSubprotocols(ctx.options, deriveHttpBaseUrl(route.url, route.httpBaseUrl));
       ws = routeToken && !hasBrowserWindow()
         ? createWebSocketWithHeaders(WsCtor, targetUrl, { Authorization: `Bearer ${routeToken}` })
         : protocols && protocols.length > 0
@@ -1018,6 +1020,7 @@ function attachSocket(
   let ws: WebSocket;
   try {
     const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
+    protocols ??= shareSubprotocols(ctx.options, ctx.resolveCurrentHttpBaseUrl());
     ws = routeToken && !hasBrowserWindow()
       ? createWebSocketWithHeaders(WsCtor, buildWsUrl(ctx), { Authorization: `Bearer ${routeToken}` })
       : protocols && protocols.length > 0

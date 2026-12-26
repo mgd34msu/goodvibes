@@ -20,6 +20,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import type { ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { countOf } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
@@ -29,6 +30,7 @@ import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
 
 export type AutomationSubTab =
@@ -54,6 +56,27 @@ const AUTO_MOD: Record<AutomationSubTab, string> = {
   forgejo: 'forge-forgejo',
   linear: 'tracker-linear',
   jira: 'tracker-jira',
+};
+
+const WHEN_OFF: Record<AutomationSubTab, string> = {
+  workflows: 'Workflows are switched off.',
+  schedules: 'Schedules are switched off.',
+  triggers: 'Triggers are switched off.',
+  watchers: 'Watched files are switched off.',
+  ci: 'Watching GitHub checks is switched off.',
+  hooks: 'Your own hooks are switched off.',
+  gitlab: 'GitLab is switched off.',
+  forgejo: 'Forgejo is switched off.',
+  linear: 'Linear is switched off.',
+  jira: 'Jira is switched off.',
+};
+
+/** What a trigger can wait for. */
+const TRIGGER_EVENTS: Readonly<Record<string, string>> = {
+  'turn.completed': 'When an answer is finished',
+  'turn.failed': 'When an answer fails',
+  'approval.requested': 'When GoodVibes needs a decision from you',
+  'checkpoint.created': 'When a checkpoint is made',
 };
 
 interface MergeRequestRow {
@@ -146,6 +169,12 @@ function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCh
   if (status !== undefined && status !== 'pending') return status;
   if (!checks) return 'pending';
   return checks.length === 0 ? 'no checks yet' : 'not finished';
+}
+
+/** Whether a step may run here instead of on another machine: not when it always runs here, or never does. */
+function canFallBack(step: WorkflowDraftStep): boolean {
+  if (step.placementAffinity) return step.placementAffinity === 'prefer-remote';
+  return Boolean(step.placementNodeId.trim() || step.placementCapabilitiesText.trim());
 }
 
 function createDraftStep(index: number): WorkflowDraftStep {
@@ -411,20 +440,6 @@ export function AutomationView(props: {
     };
   }, [tab, state.connection, client]);
 
-  const enableMod = async (modId: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    try {
-      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Enabled ${modId}`, 'success');
-      await loadTab();
-    } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    }
-  };
-
   const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
     const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
     return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
@@ -449,7 +464,7 @@ export function AutomationView(props: {
           ['schedules', 'Schedules', Clock],
           ['triggers', 'Triggers', Zap],
           ['watchers', 'Watchers', Eye],
-          ['ci', 'CI Watch', Activity],
+          ['ci', 'GitHub Checks', Activity],
           ['hooks', 'Hooks', Webhook],
           ['gitlab', 'GitLab', GitMerge],
           ['forgejo', 'Forgejo', GitPullRequest],
@@ -465,14 +480,17 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {disabledMod ? (
-        <div className="gv-card">
-          <strong>Module <code>{disabledMod}</code> is disabled.</strong>
-          <p className="gv-muted">Enable it live to activate its UI, RPCs, and agent tools.</p>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod(disabledMod)}>
-            Enable {disabledMod}
-          </button>
-        </div>
+      {client && disabledMod ? (
+        <SwitchedOff
+          key={disabledMod}
+          client={client}
+          call={(method, params) => client.call(method, params)}
+          moduleId={disabledMod}
+          onOn={() => void loadTab()}
+          onError={notifyRpcErr}
+        >
+          {WHEN_OFF[tab]}
+        </SwitchedOff>
       ) : (
         <>
           {tab === 'watchers' && (
@@ -493,7 +511,7 @@ export function AutomationView(props: {
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Define DAG Workflow</strong>
+                  <strong>New Workflow</strong>
                   <button
                     type="button"
                     className="gv-btn"
@@ -503,10 +521,13 @@ export function AutomationView(props: {
                   </button>
                 </div>
                 <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="Workflow ID (e.g. release-check)" value={wfId} onChange={(e) => setWfId(e.target.value)} />
-                  <input className="gv-input" style={{ width: 96 }} type="number" min={1} max={16} aria-label="Max concurrency" placeholder="Conc." value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
+                  <label className="gv-row gv-muted" style={{ fontSize: 12 }}>
+                    Steps at the same time
+                    <input className="gv-input" style={{ width: 64 }} type="number" min={1} max={16} value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
+                  </label>
                 </div>
-                <input className="gv-input" placeholder="Display name" value={wfName} onChange={(e) => setWfName(e.target.value)} />
+                <input className="gv-input" aria-label="Title of the workflow" placeholder="Title" value={wfName} onChange={(e) => setWfName(e.target.value)} />
                 {wfSteps.map((step, idx) => {
                   const otherStepIds = wfSteps
                     .filter((_, i) => i !== idx)
@@ -558,9 +579,9 @@ export function AutomationView(props: {
                           value={step.kind}
                           onChange={(e) => updateStep({ kind: e.target.value as WorkflowDraftStep['kind'] })}
                         >
-                          <option value="prompt">prompt</option>
-                          <option value="tool">tool</option>
-                          <option value="approval">approval</option>
+                          <option value="prompt">The agent works on it</option>
+                          <option value="tool">A tool runs</option>
+                          <option value="approval">You decide</option>
                         </select>
                       </div>
                       <textarea
@@ -569,10 +590,10 @@ export function AutomationView(props: {
                         aria-label={`Step ${idx + 1} prompt`}
                         placeholder={
                           step.kind === 'approval'
-                            ? 'Approval gate message shown to reviewer...'
+                            ? 'What you are asked before the workflow goes on'
                             : step.kind === 'tool'
-                              ? 'Step description / prompt...'
-                              : `Step ${idx + 1} prompt...`
+                              ? 'What the step does'
+                              : 'What the agent should do'
                         }
                         value={step.prompt}
                         onChange={(e) => updateStep({ prompt: e.target.value })}
@@ -583,7 +604,7 @@ export function AutomationView(props: {
                             className="gv-input gv-mono"
                             style={{ flex: 1 }}
                             aria-label={`Step ${idx + 1} tool name`}
-                            placeholder="Tool name (e.g. exec or read_file)"
+                            placeholder="Name of the tool, such as exec"
                             value={step.toolName}
                             onChange={(e) => updateStep({ toolName: e.target.value })}
                           />
@@ -591,7 +612,7 @@ export function AutomationView(props: {
                             className="gv-input gv-mono"
                             style={{ flex: 1 }}
                             aria-label={`Step ${idx + 1} tool input JSON`}
-                            placeholder='Tool input JSON (e.g. {"cmd":"bun test"})'
+                            placeholder='What it gets, as JSON, such as {"cmd":"bun test"}'
                             value={step.toolInputJson}
                             onChange={(e) => updateStep({ toolInputJson: e.target.value })}
                           />
@@ -601,14 +622,14 @@ export function AutomationView(props: {
                         <input
                           className="gv-input"
                           aria-label={`Step ${idx + 1} approval choices`}
-                          placeholder="Optional choices (comma-separated, e.g. deploy, hold)"
+                          placeholder="What you can choose from, such as deploy, hold (optional)"
                           value={step.choicesText}
                           onChange={(e) => updateStep({ choicesText: e.target.value })}
                         />
                       )}
                       {otherStepIds.length > 0 && (
                         <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                          <span className="gv-muted">Depends on:</span>
+                          <span className="gv-muted">Starts after:</span>
                           {otherStepIds.map((depId) => {
                             const checked = step.dependsOn.includes(depId);
                             return (
@@ -634,39 +655,41 @@ export function AutomationView(props: {
                         <input
                           className="gv-input gv-mono"
                           style={{ flex: 1, minWidth: 120 }}
-                          aria-label={`Step ${idx + 1} target node ID`}
-                          placeholder="Cluster node ID (optional)"
+                          aria-label={`Machine of step ${idx + 1}`}
+                          placeholder="ID of the machine it runs on (optional)"
                           value={step.placementNodeId}
                           onChange={(e) => updateStep({ placementNodeId: e.target.value })}
                         />
                         <input
                           className="gv-input"
                           style={{ flex: 1, minWidth: 150 }}
-                          aria-label={`Step ${idx + 1} required capabilities`}
-                          placeholder="Capabilities (comma-separated)"
+                          aria-label={`What the machine of step ${idx + 1} needs`}
+                          placeholder="What the machine needs, such as gpu"
                           value={step.placementCapabilitiesText}
                           onChange={(e) => updateStep({ placementCapabilitiesText: e.target.value })}
                         />
                         <select
-                          aria-label={`Step ${idx + 1} placement affinity`}
+                          aria-label={`Where step ${idx + 1} runs`}
                           className="gv-select"
                           value={step.placementAffinity}
                           onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
                         >
-                          <option value="">Affinity (auto)</option>
-                          <option value="prefer-remote">prefer-remote</option>
-                          <option value="require-remote">require-remote</option>
-                          <option value="local">local</option>
+                          <option value="">Runs here, unless a machine is named</option>
+                          <option value="prefer-remote">Runs on another machine if it can</option>
+                          <option value="require-remote">Runs only on another machine</option>
+                          <option value="local">Runs here</option>
                         </select>
-                        <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
-                          <input
-                            type="checkbox"
-                            aria-label={`Step ${idx + 1} fallback local`}
-                            checked={step.placementFallbackLocal}
-                            onChange={(e) => updateStep({ placementFallbackLocal: e.target.checked })}
-                          />
-                          <span>Fallback local</span>
-                        </label>
+                        {canFallBack(step) && (
+                          <label className="gv-row" style={{ gap: 4, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Step ${idx + 1} runs here if no such machine is free`}
+                              checked={step.placementFallbackLocal}
+                              onChange={(e) => updateStep({ placementFallbackLocal: e.target.checked })}
+                            />
+                            <span>Runs here if no such machine is free</span>
+                          </label>
+                        )}
                       </div>
                     </div>
                   );
@@ -688,12 +711,12 @@ export function AutomationView(props: {
                         try {
                           const raw: unknown = JSON.parse(s.toolInputJson.trim());
                           if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-                            onNotify(`Step "${s.id}" tool input must be a JSON object`, 'error');
+                            onNotify(`What the tool of step "${s.id}" gets has to be a JSON object`, 'error');
                             return;
                           }
                           parsedToolInput = raw as Record<string, unknown>;
                         } catch {
-                          onNotify(`Step "${s.id}" tool input is not valid JSON`, 'error');
+                          onNotify(`What the tool of step "${s.id}" gets is not valid JSON`, 'error');
                           return;
                         }
                       }
@@ -706,17 +729,18 @@ export function AutomationView(props: {
                         .split(',')
                         .map((cap) => cap.trim())
                         .filter((cap) => cap.length > 0);
+                      const staysAway = canFallBack(s) && !s.placementFallbackLocal;
                       const hasPlacement =
                         placementNodeId.length > 0
                         || placementCaps.length > 0
                         || s.placementAffinity !== ''
-                        || !s.placementFallbackLocal;
+                        || staysAway;
                       const placement = hasPlacement
                         ? {
                             ...(placementNodeId ? { nodeId: placementNodeId } : {}),
                             ...(placementCaps.length > 0 ? { requiredCapabilities: placementCaps } : {}),
                             ...(s.placementAffinity ? { affinity: s.placementAffinity } : {}),
-                            ...(!s.placementFallbackLocal ? { fallbackLocal: false } : {}),
+                            ...(staysAway ? { fallbackLocal: false } : {}),
                           }
                         : undefined;
                       builtSteps.push({
@@ -747,7 +771,7 @@ export function AutomationView(props: {
                         setWfName('');
                         setWfSteps([createDraftStep(1)]);
                         await loadTab();
-                        onNotify(`Saved DAG workflow (${builtSteps.length} step${builtSteps.length === 1 ? '' : 's'})`, 'success');
+                        onNotify(`Saved the workflow (${builtSteps.length} step${builtSteps.length === 1 ? '' : 's'})`, 'success');
                       },
                     );
                   }}
@@ -757,7 +781,7 @@ export function AutomationView(props: {
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Workflows ({workflows.length})</strong>
+                  <strong>Workflows{countOf(workflows.length)}</strong>
                   <button type="button" className="gv-btn" onClick={() => { void loadTab('workflows'); setStartedRuns((n) => n + 1); }}>
                     <RefreshCw size={12} /> Refresh
                   </button>
@@ -813,22 +837,19 @@ export function AutomationView(props: {
             <div className="gv-dest-stack">
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Create Event Trigger Rule</strong>
-                <input className="gv-input" placeholder="Rule name" value={trName} onChange={(e) => setTrName(e.target.value)} />
-                <select className="gv-select" value={trEvent} onChange={(e) => setTrEvent(e.target.value)}>
-                  <option value="turn.completed">turn.completed</option>
-                  <option value="turn.failed">turn.failed</option>
-                  <option value="approval.requested">approval.requested</option>
-                  <option value="checkpoint.created">checkpoint.created</option>
+                <strong>New Trigger</strong>
+                <input className="gv-input" aria-label="Name of the trigger" placeholder="Name" value={trName} onChange={(e) => setTrName(e.target.value)} />
+                <select className="gv-select" aria-label="What it waits for" value={trEvent} onChange={(e) => setTrEvent(e.target.value)}>
+                  {Object.entries(TRIGGER_EVENTS).map(([id, words]) => <option key={id} value={id}>{words}</option>)}
                 </select>
-                <input className="gv-input" placeholder="Optional payload substring match..." value={trContains} onChange={(e) => setTrContains(e.target.value)} />
+                <input className="gv-input" aria-label="Words that have to occur" placeholder="Only if these words occur (optional)" value={trContains} onChange={(e) => setTrContains(e.target.value)} />
                 {triggerGrants.length > 0 && (
                   <select className="gv-select" aria-label="What the trigger does" value={trGrant?.id ?? ''} onChange={(e) => setTrGrantId(e.target.value)}>
                     <option value="">Send a prompt</option>
                     {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}: {commandLine(g)}</option>)}
                   </select>
                 )}
-                {!trGrant && <textarea className="gv-input" rows={2} placeholder="Action prompt when triggered..." value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
+                {!trGrant && <textarea className="gv-input" rows={2} aria-label="What the agent should do then" placeholder="What the agent should do then" value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -846,25 +867,25 @@ export function AutomationView(props: {
                     async () => {
                       setTrName(''); setTrContains(''); setTrPrompt(''); setTrGrantId('');
                       await loadTab();
-                      onNotify('Created event trigger', 'success');
+                      onNotify('Added the trigger', 'success');
                     },
                   )}
                 >
-                  Create Trigger
+                  Add Trigger
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Active Triggers ({triggers.length})</strong>
+                <strong>Triggers{countOf(triggers.length)}</strong>
                 {triggers.map((t) => {
                   const grant = t.grantId ? triggerGrants.find((g) => g.id === t.grantId) : undefined;
                   const isRunnable = grant !== undefined && grant.digest === t.grantDigest;
                   return (
                   <div key={t.id} className="gv-row-between">
                     <div style={{ minWidth: 0 }}>
-                      <strong>{t.name}</strong> · <code>{t.eventType}</code>
+                      <strong>{t.name}</strong> · {TRIGGER_EVENTS[t.eventType] ?? t.eventType}
                       <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>
-                        {!t.grantId ? t.actionPrompt : isRunnable ? <>Runs <code>{commandLine(grant)}</code></> : `Runs nothing: the command of ${t.grantId} was ${grant ? 'changed' : 'revoked'}.`}
+                        {!t.grantId ? t.actionPrompt : isRunnable ? <>Runs <code>{commandLine(grant)}</code></> : `Runs nothing: the command ${t.grantId} was ${grant ? 'changed' : 'taken back'}.`}
                       </div>
                       {(triggerGrants.length > 0 || t.grantId) && (
                         <select
@@ -895,8 +916,8 @@ export function AutomationView(props: {
                       className="gv-icon-btn"
                       aria-label={`Delete trigger ${t.name}`}
                       onClick={() => setConfirmAction({
-                        title: 'Delete Event Trigger?',
-                        message: `Permanently delete event trigger "${t.name}" (${t.eventType})?`,
+                        title: 'Delete Trigger?',
+                        message: `Permanently delete the trigger "${t.name}"?`,
                         confirmLabel: 'Delete Trigger',
                         danger: true,
                         run: () => runGuardedMutation((c) => c.call('triggers.delete', { id: t.id }), () => loadTab()),
@@ -911,20 +932,20 @@ export function AutomationView(props: {
             </div>
             <div className="gv-dest-grid" data-testid="trigger-grants-panel">
               <div className="gv-card">
-                <strong>Register Trigger Action Grant</strong>
-                <div className="gv-muted" style={{ fontSize: 11 }}>
-                  Owner-confirmed immutable command grants allow event triggers to execute pinned commands without model improvisation.
+                <strong>New Command for Triggers</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>
+                  A trigger can run a command instead of asking the agent. It runs exactly what you enter here.
                 </div>
                 <div className="gv-row">
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant ID" placeholder="Grant ID (e.g. lint-check)" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Trigger grant confirmed by" placeholder="Confirmed by (owner)" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} aria-label="Your name" placeholder="Your name" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
                 </div>
-                <input className="gv-input" aria-label="Trigger grant description" placeholder="Description (e.g. Run repository linter)" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
+                <input className="gv-input" aria-label="What the command does" placeholder="What it does" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
                 <div className="gv-row">
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant command" placeholder="Command binary (e.g. bun)" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Trigger grant args" placeholder="Args (space-separated, optional)" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Program" placeholder="Program, such as bun" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="What the program is given" placeholder="What it is given, such as run lint (optional)" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
                 </div>
-                <input className="gv-input gv-mono" aria-label="Trigger grant working directory" placeholder="Working directory (optional, else the trigger's project)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
+                <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder it runs in (optional, else the trigger's project)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -943,23 +964,23 @@ export function AutomationView(props: {
                       async () => {
                         setGrantId(''); setGrantDesc(''); setGrantCmd(''); setGrantArgs(''); setGrantCwd('');
                         await loadTab('triggers');
-                        onNotify('Registered trigger action grant', 'success');
+                        onNotify('Added the command', 'success');
                       },
                     );
                   }}
                 >
-                  Register Grant
+                  Add Command
                 </button>
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Action Grants ({triggerGrants.length})</strong>
+                  <strong>Commands for Triggers{countOf(triggerGrants.length)}</strong>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('triggers')}>
                     <RefreshCw size={12} /> Refresh
                   </button>
                 </div>
                 {triggerGrants.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No trigger action grants registered yet.</div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>There are no commands yet.</div>
                 ) : (
                   triggerGrants.map((g) => (
                     <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
@@ -968,26 +989,26 @@ export function AutomationView(props: {
                         <div className="gv-muted">{g.description} (confirmed by {g.confirmedBy})</div>
                       </div>
                       {g.revokedAt ? (
-                        <span className="gv-pill">revoked</span>
+                        <span className="gv-pill">taken back</span>
                       ) : (
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmAction({
-                            title: 'Revoke Trigger Action Grant?',
-                            message: `Revoke action grant "${g.id}" (${g.command})? Triggers bound to this grant will no longer execute it.`,
-                            confirmLabel: 'Revoke Grant',
+                            title: 'Take Back the Command?',
+                            message: `Triggers that run "${g.id}" (${commandLine(g)}) will run nothing then.`,
+                            confirmLabel: 'Take Back',
                             danger: true,
                             run: () => runGuardedMutation(
                               (c) => c.call('triggers.grants.revoke', { id: g.id }),
                               async () => {
                                 await loadTab('triggers');
-                                onNotify(`Revoked trigger grant ${g.id}`, 'info');
+                                onNotify(`Took back the command ${g.id}`, 'info');
                               },
                             ),
                           })}
                         >
-                          Revoke
+                          Take Back
                         </button>
                       )}
                     </div>
@@ -1001,9 +1022,9 @@ export function AutomationView(props: {
           {tab === 'watchers' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Register File Watcher</strong>
-                <input className="gv-input" placeholder="Relative path (e.g. package.json)" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
-                <input className="gv-input" placeholder="Label (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
+                <strong>Watch a File or Folder</strong>
+                <input className="gv-input" aria-label="Path in the project" placeholder="Path in the project, such as package.json" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
+                <input className="gv-input" aria-label="Name of what is watched" placeholder="Name (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
                 <div className="gv-row">
                   <button
                     type="button"
@@ -1019,11 +1040,11 @@ export function AutomationView(props: {
                       async () => {
                         setWatcherPath(''); setWatcherLabel('');
                         await loadTab();
-                        onNotify('Registered file watcher', 'success');
+                        onNotify('Watching it now', 'success');
                       },
                     )}
                   >
-                    Watch Path
+                    Watch
                   </button>
                   <button
                     type="button"
@@ -1049,12 +1070,12 @@ export function AutomationView(props: {
                     )}
                     disabled={busyAction !== null}
                   >
-                    <RefreshCw size={12} /> Poll Now
+                    <RefreshCw size={12} /> Look Now
                   </button>
                 </div>
               </div>
               <div className="gv-card">
-                <strong>Watched Paths ({watchers.length})</strong>
+                <strong>Watched{countOf(watchers.length)}</strong>
                 {watchers.map((w) => {
                   const isPaused = w.state === 'paused' || w.state === 'stopped';
                   const statusLabel = w.state ?? 'running';
@@ -1112,9 +1133,9 @@ export function AutomationView(props: {
                           className="gv-icon-btn"
                           aria-label={`Remove watcher ${w.path}`}
                           onClick={() => setConfirmAction({
-                            title: 'Remove File Watcher?',
+                            title: 'Stop Watching?',
                             message: `Stop watching "${w.path}"${w.label ? ` (${w.label})` : ''}?`,
-                            confirmLabel: 'Remove Watcher',
+                            confirmLabel: 'Stop Watching',
                             danger: true,
                             run: () => runGuardedMutation((c) => c.call('watchers.remove', { id: w.id }), () => loadTab('watchers')),
                           })}
@@ -1143,10 +1164,10 @@ export function AutomationView(props: {
           {tab === 'ci' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Watch GitHub CI Checks</strong>
-                <input className="gv-input" placeholder="Owner" value={ciOwner} onChange={(e) => setCiOwner(e.target.value)} />
-                <input className="gv-input" placeholder="Repo" value={ciRepo} onChange={(e) => setCiRepo(e.target.value)} />
-                <input className="gv-input" placeholder="Ref (branch/SHA)" value={ciRef} onChange={(e) => setCiRef(e.target.value)} />
+                <strong>Watch GitHub Checks</strong>
+                <input className="gv-input" aria-label="Owner of the repository" placeholder="Owner of the repository" value={ciOwner} onChange={(e) => setCiOwner(e.target.value)} />
+                <input className="gv-input" aria-label="Repository" placeholder="Repository" value={ciRepo} onChange={(e) => setCiRepo(e.target.value)} />
+                <input className="gv-input" aria-label="Branch or commit" placeholder="Branch or commit" value={ciRef} onChange={(e) => setCiRef(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1156,15 +1177,15 @@ export function AutomationView(props: {
                     async () => {
                       setCiOwner(''); setCiRepo('');
                       await loadTab();
-                      onNotify('Added CI watch target', 'success');
+                      onNotify('Watching the checks now', 'success');
                     },
                   )}
                 >
-                  Add CI Watch
+                  Watch
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Watched Refs ({ciTargets.filter((t) => !t.retiredAt).length})</strong>
+                <strong>Watched{countOf(ciTargets.filter((t) => !t.retiredAt).length)}</strong>
                 <div className="gv-long-list">
                 {ciWatchRows(ciTargets).map((t) => (
                   <div key={t.id} className="gv-row-between" style={{ gap: 8 }}>
@@ -1222,9 +1243,9 @@ export function AutomationView(props: {
                         className="gv-icon-btn"
                         aria-label={`Remove CI watch ${t.owner}/${t.repo}`}
                         onClick={() => setConfirmAction({
-                          title: 'Remove CI Watch Target?',
-                          message: `Stop watching GitHub CI checks for ${t.owner}/${t.repo} @ ${t.ref}?`,
-                          confirmLabel: 'Remove Watch',
+                          title: 'Stop Watching?',
+                          message: `Stop watching the GitHub checks of ${t.owner}/${t.repo} @ ${t.ref}?`,
+                          confirmLabel: 'Stop Watching',
                           danger: true,
                           run: () => runGuardedMutation((c) => c.call('ci.watch.remove', { id: t.id }), () => loadTab()),
                         })}
@@ -1251,12 +1272,12 @@ export function AutomationView(props: {
           {tab === 'gitlab' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>GitLab Merge Requests</strong>
+                <strong>New Merge Request</strong>
                 <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="group/project" value={glPath} onChange={(e) => setGlPath(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} placeholder="Project, such as group/project" value={glPath} onChange={(e) => setGlPath(e.target.value)} />
                   <button type="button" className="gv-btn" onClick={() => void loadTab()}>Load</button>
                 </div>
-                <input className="gv-input" placeholder="MR Title" value={glTitle} onChange={(e) => setGlTitle(e.target.value)} />
+                <input className="gv-input" placeholder="Title" value={glTitle} onChange={(e) => setGlTitle(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input" placeholder="Source branch" value={glSource} onChange={(e) => setGlSource(e.target.value)} />
                   <input className="gv-input" placeholder="Target branch" value={glTarget} onChange={(e) => setGlTarget(e.target.value)} />
@@ -1275,16 +1296,16 @@ export function AutomationView(props: {
                     async () => {
                       setGlTitle(''); setGlSource('');
                       await loadTab();
-                      onNotify('Created GitLab MR', 'success');
+                      onNotify('Created the merge request', 'success');
                     },
                     'gitlab.mrs.create',
                   )}
                 >
-                  {busyAction === 'gitlab.mrs.create' ? 'Creating…' : 'Create MR'}
+                  {busyAction === 'gitlab.mrs.create' ? 'Creating…' : 'Create Merge Request'}
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Merge Requests ({forgeListCount(glMrs)})</strong>
+                <strong>Merge Requests{glMrs.isLoaded && ` (${forgeListCount(glMrs)})`}</strong>
                 <ForgeListRows list={glMrs} noun="merge requests">
                   {(mr) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(mr.webUrl)}>
@@ -1299,17 +1320,17 @@ export function AutomationView(props: {
 
           {tab === 'forgejo' && (
             <div className="gv-card">
-              <strong>Forgejo / Gitea Pull Requests</strong>
+              <strong>Pull Requests on Forgejo or Gitea</strong>
               <div className="gv-row">
                 <input className="gv-input" placeholder="Owner" value={fjOwner} onChange={(e) => setFjOwner(e.target.value)} />
-                <input className="gv-input" placeholder="Repo" value={fjRepo} onChange={(e) => setFjRepo(e.target.value)} />
+                <input className="gv-input" placeholder="Repository" value={fjRepo} onChange={(e) => setFjRepo(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={!fjOwner.trim() || !fjRepo.trim()}
                   onClick={() => void loadForgejoPrs()}
                 >
-                  Load PRs
+                  Show
                 </button>
               </div>
               <ForgeListRows list={fjPrs} noun="pull requests">
@@ -1326,19 +1347,19 @@ export function AutomationView(props: {
           {tab === 'linear' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Linear Issue Tracker</strong>
+                <strong>Issues on Linear</strong>
                 <div className="gv-row">
-                  <input className="gv-input" placeholder="Team Key (optional, e.g. ENG)" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)} />
+                  <input className="gv-input" placeholder="Only of a team, such as ENG" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)} />
                   <button
                     type="button"
                     className="gv-btn"
                     onClick={() => void loadLinearIssues()}
                   >
-                    Load Issues
+                    Show
                   </button>
                 </div>
-                <input className="gv-input" placeholder="Team ID (for create)" value={linTeamId} onChange={(e) => setLinTeamId(e.target.value)} />
-                <input className="gv-input" placeholder="New issue title" value={linTitle} onChange={(e) => setLinTitle(e.target.value)} />
+                <input className="gv-input" placeholder="ID of the team for the new issue" value={linTeamId} onChange={(e) => setLinTeamId(e.target.value)} />
+                <input className="gv-input" placeholder="Title of the new issue" value={linTitle} onChange={(e) => setLinTitle(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1357,7 +1378,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues ({forgeListCount(linIssues)})</strong>
+                <strong>Issues{linIssues.isLoaded && ` (${forgeListCount(linIssues)})`}</strong>
                 <ForgeListRows list={linIssues} noun="issues">
                   {(iss) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(iss.url)}>
@@ -1373,9 +1394,9 @@ export function AutomationView(props: {
           {tab === 'jira' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Jira Issues</strong>
+                <strong>Issues on Jira</strong>
                 <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="JQL query" value={jiraJql} onChange={(e) => setJiraJql(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} aria-label="Search in Jira's own language (JQL)" placeholder="Search in JQL" value={jiraJql} onChange={(e) => setJiraJql(e.target.value)} />
                   <button
                     type="button"
                     className="gv-btn"
@@ -1384,8 +1405,8 @@ export function AutomationView(props: {
                     Search
                   </button>
                 </div>
-                <input className="gv-input" placeholder="Project key (e.g. ENG)" value={jiraProj} onChange={(e) => setJiraProj(e.target.value)} />
-                <input className="gv-input" placeholder="Summary" value={jiraSummary} onChange={(e) => setJiraSummary(e.target.value)} />
+                <input className="gv-input" placeholder="Project, such as ENG" value={jiraProj} onChange={(e) => setJiraProj(e.target.value)} />
+                <input className="gv-input" placeholder="Title of the new issue" value={jiraSummary} onChange={(e) => setJiraSummary(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1404,7 +1425,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues ({forgeListCount(jiraIssues)})</strong>
+                <strong>Issues{jiraIssues.isLoaded && ` (${forgeListCount(jiraIssues)})`}</strong>
                 <ForgeListRows list={jiraIssues} noun="issues">
                   {(iss) => (
                     <div className="gv-row-between">

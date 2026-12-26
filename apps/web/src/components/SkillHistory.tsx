@@ -41,7 +41,7 @@ export function SkillHistory({ client, skillId, project, name, isDbBacked, onRol
     void run((c) => c.call('skills.rollback', { entryId, actor: 'webui' }), async () => {
       await onRolledBack();
       load({ isChanged: true });
-      onNotify(`Rolled back skill ${name} (${entryId})`, 'success');
+      onNotify(`"${name}" is again what it was before that change`, 'success');
     });
   };
 
@@ -68,8 +68,8 @@ export function SkillHistory({ client, skillId, project, name, isDbBacked, onRol
                 </div>
               </div>
               {(isDbBacked || change.sourceTier === 'db') && change.action !== 'pre-rollback' && (
-                <button type="button" className="gv-btn" aria-label={`Rollback skill ${name} to entry ${change.entryId}`} onClick={() => setGoingBackTo(change)}>
-                  Rollback
+                <button type="button" className="gv-btn" aria-label={`Go back to before change ${change.seq} of ${name}`} onClick={() => setGoingBackTo(change)}>
+                  Go Back
                 </button>
               )}
             </div>
@@ -79,9 +79,9 @@ export function SkillHistory({ client, skillId, project, name, isDbBacked, onRol
       )}
       <ConfirmDialog
         open={goingBackTo !== undefined}
-        title="Rollback Skill?"
+        title="Go Back to Before This Change?"
         message={goingBackTo ? `"${name}" becomes what it was before change #${goingBackTo.seq} (${goingBackTo.action}). It is a draft then, until it is approved.` : ''}
-        confirmLabel="Rollback"
+        confirmLabel="Go Back"
         danger
         onCancel={() => setGoingBackTo(undefined)}
         onConfirm={() => {

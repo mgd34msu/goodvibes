@@ -1,5 +1,5 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, writeSync,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, renameSync, unlinkSync, writeSync,
   type Dirent,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
@@ -535,5 +535,29 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
     folder.sync();
   } catch {
     // Unsupported on some platforms/filesystems
+  }
+}
+
+const UNFINISHED = /\.tmp\.(\d+)\.[0-9a-f]{12}$/;
+
+function isGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/** Deletes what is left in a folder of files that somebody was writing when they were ended by force. This process may not be writing there. */
+export function removeUnfinishedFiles(folder: string): void {
+  for (const name of readdirSync(folder)) {
+    const pid = Number(UNFINISHED.exec(name)?.[1]);
+    if (!pid || (pid !== process.pid && !isGone(pid))) continue;
+    try {
+      unlinkSync(join(folder, name));
+    } catch {
+      // The next start tries again.
+    }
   }
 }

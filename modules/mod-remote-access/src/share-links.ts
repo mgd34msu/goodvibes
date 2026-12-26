@@ -43,6 +43,15 @@ const MOD_SHARE_LINKS_V1_INDEXES = `
     ON mod_share_links(expires_at);
 `;
 
+/** The browsers a link has let in. Each stays in until the link ends, also when the service is started again. */
+const MOD_SHARE_LINKS_V2_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_share_link_sign_ins (
+    cookie_hash TEXT PRIMARY KEY,
+    share_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
+`;
+
 const MOD_SHARE_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -51,6 +60,14 @@ const MOD_SHARE_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       db.exec(MOD_SHARE_LINKS_V1_DDL);
       runStatements(db, MOD_SHARE_LINKS_V1_INDEXES);
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_share_links_v2_sign_ins',
+    checksumSource: MOD_SHARE_LINKS_V2_DDL,
+    up(db: Database): void {
+      db.exec(MOD_SHARE_LINKS_V2_DDL);
     },
   },
 ];
@@ -408,5 +425,12 @@ export class ShareLinkStore {
     return this.db.query(
       'UPDATE mod_share_links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
     ).run(this.nowFn(), trimmed).changes > 0;
+  }
+
+  /** Lets the browser with this cookie in again after a restart. */
+  keepSignIn(cookie: string, shareId: string, expiresAt: number): void {
+    this.db.query('DELETE FROM mod_share_link_sign_ins WHERE expires_at <= ?').run(this.nowFn());
+    this.db.query('INSERT INTO mod_share_link_sign_ins (cookie_hash, share_id, expires_at) VALUES (?, ?, ?)')
+      .run(sha256Hex(cookie), shareId, expiresAt);
   }
 }

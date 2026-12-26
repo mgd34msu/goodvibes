@@ -21,6 +21,7 @@ import type {
   JobControlFrame,
   JobDeltaFrame,
   JobHeartbeatFrame,
+  JobLeaseRecord,
   JobResultFrame,
 } from '@goodvibes/mod-cluster';
 import { leftOff } from './after-restart.ts';
@@ -33,6 +34,8 @@ import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
+/** With fewer characters no link breaks off five times while the result is sent. */
+const LONG_RESULT_CHARS = 100_000;
 const RESTARTED = 'GoodVibes was restarted there while it worked on this.';
 const FROM_BACKUP = 'GoodVibes was set up there again from a backup that was made while it worked on this. It may be done in part or in full, so it was not run again.';
 
@@ -102,8 +105,25 @@ export class JobsHere {
       for (const job of [...this.jobs.values()]) if (job.isCutOff && !this.isPaused(job)) this.finish(job, false, undefined, FROM_BACKUP);
     });
     link.leases.endWorkerJobs(me, RESTARTED, [...this.jobs.keys()]);
+    link.leases.bringBackGivenUp(me, (sessionId, job) => this.longResultIn(sessionId, job));
     link.leases.forgetResultsFor((nodeId) => link.svc.group.isMemberRevoked(nodeId));
     if (this.daemon.cutOffWork.hasStarted) this.goOn();
+  }
+
+  /** What a job that was over by then has written in its session here, when that is long. */
+  private longResultIn(sessionId: string, { sessionId: waitsForIt, updatedAt: finishedAt }: JobLeaseRecord): unknown {
+    const { sink, exposure } = this.daemon;
+    const written = sink.db.query<{ chars: number | null }, [string]>(
+      "SELECT SUM(LENGTH(content)) AS chars FROM messages WHERE session_id = ? AND role = 'assistant'",
+    ).get(sessionId)?.chars ?? 0;
+    if (written < LONG_RESULT_CHARS) return undefined;
+    const replies = sink.listMessages(sessionId)
+      .filter((message) => message.role === 'assistant' && message.createdAt <= finishedAt && message.content)
+      .map((message) => message.content);
+    return {
+      output: waitsForIt.startsWith('workflow:') ? replies.at(-1) : replies.join(BETWEEN_REPLIES),
+      exposed: exposure.isExposed(sessionId),
+    };
   }
 
   /** Goes on with what a restart cut off, once GoodVibes has started. */

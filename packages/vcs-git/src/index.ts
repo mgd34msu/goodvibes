@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -786,8 +786,8 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
       return { counts: new Map(), countError: err instanceof Error ? err.message : String(err) };
     }
   };
-  const [branchRes, headRes, listed, folderText, { counts, countError }] = await Promise.all([
-    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'], c),
+  const [branch, headRes, listed, folderText, { counts, countError }] = await Promise.all([
+    readBranch(cwd, c),
     git(cwd, ['rev-parse', 'HEAD'], c),
     readStatus(),
     folderInRepository(cwd, c),
@@ -818,10 +818,8 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     totalDeletions += deletions;
     files.push({ path: nameText(name), ...(oldPath ? { oldPath } : {}), indexStatus, worktreeStatus, additions, deletions });
   }
-  // Before the first commit only the name of the branch is there.
-  const branchName = branchRes.ok ? branchRes : await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
   return {
-    branch: branchName.ok ? branchName.stdout.trim() : 'detached',
+    branch: branch ?? (headRes.ok ? 'HEAD' : 'detached'),
     headSha: headRes.ok ? headRes.stdout.trim() : '',
     dirty: files.length > 0,
     files,
@@ -931,9 +929,9 @@ export async function inspectWorktreeSafety(
 
   if (wtExists) {
     const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
-    const [unsaved, symBranchRes, wtHeadRes, notInStatus] = await Promise.all([
+    const [unsaved, branch, wtHeadRes, notInStatus] = await Promise.all([
       listChangedFiles(safeWorktreePath, UNSAVED_FILES, c).catch(asError),
-      git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
+      readBranch(safeWorktreePath, c),
       git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
       findWorkNotInStatus(safeWorktreePath, c).catch(asError),
     ]);
@@ -951,9 +949,7 @@ export async function inspectWorktreeSafety(
       };
     }
     dirtyFilesCount = unsaved.length;
-    if (symBranchRes.ok && symBranchRes.stdout.trim()) {
-      effectiveBranch = symBranchRes.stdout.trim();
-    }
+    effectiveBranch = branch ?? effectiveBranch;
     if (!wtHeadRes.ok || !wtHeadRes.stdout.trim()) {
       return {
         worktreePath: safeWorktreePath,
@@ -1104,14 +1100,18 @@ export async function listGitBranches(cwd: string, containment?: VcsContainmentO
   };
 }
 
-const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^-]{1,200}$/;
-
+/** A branch, a tag, or a commit, or one before them such as `main~2`. */
 function assertSafeGitRef(ref: string, label: string): string {
   const trimmed = assertSafeGitArg(ref, label);
-  if (!SAFE_GIT_REF_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('@{')) {
-    throw new Error(`Invalid git ${label}: "${ref}"`);
-  }
+  const name = trimmed.replace(/[~^][~^\d]*$/, '');
+  if (name !== 'HEAD' && name !== '@' && !isBranchName(name)) throw new Error(`Invalid git ${label}: "${ref}"`);
   return trimmed;
+}
+
+/** The branch of the folder, if it is on one. Git's own short name for it begins with `heads/` when a tag is named the same. */
+async function readBranch(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
+  const res = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
+  return res.ok ? res.stdout.trim().replace(/^refs\/heads\//, '') || undefined : undefined;
 }
 
 const DIFF_ARGS = [
@@ -1684,7 +1684,13 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${safeBranch}^{commit}`], c);
+  // By its short name, Git would take a tag that is named the same.
+  let toMerge = `refs/heads/${safeBranch}`;
+  let branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
+  if (!branchCheckRes.ok) {
+    toMerge = safeBranch;
+    branchCheckRes = await git(safeRepoRoot, ['rev-parse', '--verify', `${toMerge}^{commit}`], c);
+  }
   if (!branchCheckRes.ok) {
     return {
       ok: false,
@@ -1693,12 +1699,8 @@ export async function mergeWorktreeBranch(
     };
   }
 
-  const currentBranchRes = await git(safeRepoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c);
-  const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim() : '';
-  const branchMergeOptOverride: string[] =
-    currentBranch.length > 0 && !/[=\0\r\n]/.test(currentBranch)
-      ? ['-c', `branch.${currentBranch}.mergeOptions=`]
-      : [];
+  const currentBranch = await readBranch(safeRepoRoot, c);
+  const branchMergeOptOverride: string[] = currentBranch && !currentBranch.includes('=') ? ['-c', `branch.${currentBranch}.mergeOptions=`] : [];
 
   const identityEnv = await resolveFallbackCommitIdentityEnv(safeRepoRoot, c);
   const execOpts: GitExecOptions = { ...c, ...(identityEnv ? { env: identityEnv } : {}) };
@@ -1714,7 +1716,7 @@ export async function mergeWorktreeBranch(
   };
 
   if (strategy === 'ff-only') {
-    const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', safeBranch], execOpts);
+    const res = await git(safeRepoRoot, [...branchMergeOptOverride, 'merge', '--no-gpg-sign', '--ff-only', toMerge], execOpts);
     if (res.ok) {
       const headAfter = await git(safeRepoRoot, ['rev-parse', 'HEAD'], c);
       return { ok: true, mergedCommit: headAfter.stdout.trim() };
@@ -1725,8 +1727,8 @@ export async function mergeWorktreeBranch(
   if (strategy === 'merge') {
     const customMsg = opts?.commitMessage?.trim();
     const mergeArgs = customMsg
-      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, safeBranch]
-      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', safeBranch];
+      ? [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '-m', customMsg, toMerge]
+      : [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--commit', '--no-squash', '--no-edit', toMerge];
     const res = await git(safeRepoRoot, mergeArgs, execOpts);
     if (res.ok) {
       const lingeringMergeHead = await git(safeRepoRoot, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
@@ -1745,7 +1747,7 @@ export async function mergeWorktreeBranch(
   }
 
   // strategy === 'squash'
-  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', safeBranch], execOpts);
+  const squashRes = await git(safeRepoRoot, [...branchMergeOptOverride, '-c', 'merge.ff=true', 'merge', '--no-gpg-sign', '--squash', toMerge], execOpts);
   if (!squashRes.ok) return giveUp((squashRes.stderr || squashRes.stdout).trim() || `Squash merge of "${safeBranch}" failed`);
 
   const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c);

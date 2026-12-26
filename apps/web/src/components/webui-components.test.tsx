@@ -181,7 +181,6 @@ describe('component parity & defect regression proofs', () => {
         client={null}
         enabled={true}
         content="Normal response without any memories."
-        onNotify={noop}
       />,
     );
     expect(emptyHtml).toBe('');
@@ -200,10 +199,9 @@ describe('component parity & defect regression proofs', () => {
         enabled={true}
         explicitMemoryIds={['mem_alpha', 'mem_beta']}
         content="Response using injected context."
-        onNotify={noop}
       />,
     );
-    expect(populatedHtml).toContain('Memory provenance (2 records)');
+    expect(populatedHtml).toContain('Used 2 memories');
   });
 
   test('AttemptComparison supports live mod-contracts ContractAttemptRecord fields (unifiedDiff, verificationStatus) and guards failed winners', () => {
@@ -494,7 +492,7 @@ describe('component parity & defect regression proofs', () => {
     expect(clampPacketBudgetTokens('99999')).toBe(32000);
     expect(clampPacketBudgetTokens('')).toBe(2000);
 
-    const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} refreshNonce={0} onNotify={noop} />);
+    const mapHtml = renderToStaticMarkup(<KnowledgeMap client={null} isConnected={false} refreshNonce={0} onNotify={noop} />);
     expect(mapHtml).toContain('Knowledge Map (0 entries');
     expect(mapHtml).toContain('Raw JSON');
 

@@ -788,23 +788,24 @@ describe('R424-B4 Owner Controls Wiring', () => {
         await flushMicrotasks();
       });
 
-      // Switch to Occasions tab
       await act(async () => {
-        findButtonByText(doc.body, 'Occasions').click();
+        findButtonByText(doc.body, 'Dates').click();
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain("Alex's Birthday");
 
       // Open inline edit and submit occasions.edit
       await act(async () => {
-        findByAriaLabel(doc.body, "Edit occasion Alex's Birthday").click();
+        findByAriaLabel(doc.body, "Edit Alex's Birthday").click();
         await flushMicrotasks();
       });
-      await act(async () => {
-        fireChange(findByAriaLabel(doc.body, 'Edit occasion title'), "Alex's Milestone Birthday");
-        fireChange(findByAriaLabel(doc.body, 'Edit occasion month'), '5');
-        fireChange(findByAriaLabel(doc.body, 'Edit occasion day'), '14');
-        fireChange(findByAriaLabel(doc.body, 'Edit occasion notes'), 'Likes espresso');
+      for (const [field, value] of [
+        ["Name of Alex's Birthday", "Alex's Milestone Birthday"],
+        ["Month of Alex's Birthday", '5'],
+        ["Day of Alex's Birthday", '14'],
+        ["Notes on Alex's Birthday", 'Likes espresso'],
+      ] as const) await act(async () => {
+        fireChange(findByAriaLabel(doc.body, field), value);
         await flushMicrotasks();
       });
       await act(async () => {
@@ -826,7 +827,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Open Gifts panel -> loads occasions.gifts.list
       await act(async () => {
-        findByAriaLabel(doc.body, "Gifts for occasion Alex's Milestone Birthday").click();
+        findByAriaLabel(doc.body, "Gifts for Alex's Milestone Birthday").click();
         await flushMicrotasks();
       });
       const listGiftsCall = client.calls.find((c) => c.method === 'occasions.gifts.list');
@@ -834,11 +835,13 @@ describe('R424-B4 Owner Controls Wiring', () => {
       expect(doc.body.textContent).toContain('Pour-over kettle');
 
       // Record a new gift -> calls occasions.gifts.add and refreshes gifts list
-      await act(async () => {
-        fireChange(findByAriaLabel(doc.body, 'Gift year'), '2026');
-        fireChange(findByAriaLabel(doc.body, 'Gift item'), 'Burr grinder');
-        fireChange(findByAriaLabel(doc.body, 'Gift price USD'), '149.5');
-        fireChange(findByAriaLabel(doc.body, 'Gift notes'), 'Matte black');
+      for (const [field, value] of [
+        ['Year of the gift', '2026'],
+        ['Gift', 'Burr grinder'],
+        ['Price of the gift in dollars', '149.5'],
+        ['Notes on the gift', 'Matte black'],
+      ] as const) await act(async () => {
+        fireChange(findByAriaLabel(doc.body, field), value);
         await flushMicrotasks();
       });
       await act(async () => {
@@ -1071,7 +1074,7 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Click Rollback -> confirm dialog -> calls skills.rollback and refreshes
       await act(async () => {
-        findByAriaLabel(doc.body, 'Rollback skill Release Checklist to entry sled_002').click();
+        findByAriaLabel(doc.body, 'Go back to before change 2 of Release Checklist').click();
         await flushMicrotasks();
       });
       const rollbackDialog = doc.body.querySelector('[role="alertdialog"]');

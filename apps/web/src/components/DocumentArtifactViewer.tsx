@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
 import { fileSizeText } from '@goodvibes/contracts';
 import type { OfficeKind } from '@goodvibes/documents';
@@ -10,6 +10,7 @@ import {
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';
 import { SheetTable } from './SheetTable.tsx';
 

@@ -1,9 +1,10 @@
 /** The form for a calendar event, a new one or one that is changed. */
 import { useId, useState, type RefObject } from 'react';
 import {
-  addEvent, changeEvent, draftProblem, eventDraft, eventRepeats, withStart, type CalendarEvent, type EventDraft, type GoodVibesClient,
+  addEvent, changeEvent, draftProblem, eventDraft, eventRepeats, repeatProblem, withStart, type CalendarEvent, type EventDraft, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { WARNING } from './FormField.tsx';
 
 export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel }: {
   readonly client: GoodVibesClient | null;
@@ -95,6 +96,7 @@ export function EventForm({ client, event, unsaved, onNotify, onSaved, onCancel 
           <option value="series">Change the whole series</option>
         </select>
       )}
+      {event && repeatProblem(event) && <div style={{ ...WARNING, overflowWrap: 'anywhere' }}>{repeatProblem(event)}</div>}
       {problem && draft.title.trim() && <div className="gv-muted" style={{ fontSize: 12 }} role="status">{problem}.</div>}
       <div className="gv-row-wrap">
         <button type="button" className="gv-btn gv-btn-accent" disabled={problem !== undefined || isSaving} onClick={() => void save()}>

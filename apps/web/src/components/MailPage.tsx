@@ -220,7 +220,7 @@ export function MailPage(props: {
   const loadSetup = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => load('setup', async (from, isNewest) => {
     const [accounts, { expectations }] = await Promise.all([
       loadMailAccounts(from),
-      from.call<{ expectations: MailExpectation[] }>('email.expectations.list', {}),
+      from.call<{ expectations: MailExpectation[] }>('email.expectations.list', { includeMatched: true }),
     ]);
     if (!isNewest()) return false;
     setSetup({ accounts, expectations });

@@ -1,7 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
 import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';

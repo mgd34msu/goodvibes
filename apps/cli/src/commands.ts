@@ -36,6 +36,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toBranchName,
   toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -177,6 +178,8 @@ export type WorkspaceModalKind =
   | 'hosts'
   | 'mail'
   | 'calendar'
+  | 'dates'
+  | 'home'
   | 'purchases'
   | 'usage'
   | 'help'
@@ -1450,7 +1453,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'create' && args[1]) {
-          const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
+          const safe = toBranchName(args[1]);
           await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
@@ -1677,7 +1680,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'knowledge',
       category: 'modules',
-      summary: 'Search, save, or delete knowledge graph nodes',
+      summary: 'Search, save or delete what GoodVibes knows',
       usage: '/knowledge [search <q>|save <title> :: <body>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['search', 'save', 'delete'] : []),
       async run(args, ctx) {
@@ -1688,12 +1691,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
           if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
           const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
-          ctx.write(`Saved knowledge node ${sanitizeDisplayText(n.id)}.\n`);
+          ctx.write(`Saved the entry ${sanitizeDisplayText(n.id)}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
-          ctx.write(`Deleted knowledge node ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`Deleted the entry ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         const query = args[0] === 'search' ? args.slice(1).join(' ').trim() : args.join(' ').trim();
@@ -1702,7 +1705,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
-        if (nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
+        if (nodes.length === 0) { ctx.write('No entries found.\n'); return; }
         for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
       },
     }),
@@ -1869,7 +1872,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'workflows',
       category: 'modules',
-      summary: 'List or run multi-step DAG workflows',
+      summary: 'List or run workflows of several steps',
       usage: '/workflows [list|run <id> [--wait]|runs]',
       complete: (a) => (a.length <= 1 ? ['list', 'run', 'runs'] : a[0] === 'run' && a.length === 3 ? ['--wait'] : []),
       async run(args, ctx) {

@@ -537,12 +537,13 @@ describe('mod-homeassistant', () => {
       publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
     });
 
-    expect(rpcRisks.size).toBe(6);
+    expect(rpcRisks.size).toBe(7);
     for (const [method, risk] of rpcRisks) {
       expect(risk, `${method} must require admin`).toBe('admin');
     }
 
     await expect(rpcs.get('ha.states')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
+    await expect(rpcs.get('ha.rooms')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
     await expect(rpcs.get('ha.getState')!({ entityId: 'lock.front_door', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
     await expect(rpcs.get('ha.listServices')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
     await expect(rpcs.get('ha.callService')!({ domain: 'lock', service: 'unlock', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);

@@ -1,28 +1,28 @@
-/** Files of any size for the agent's tool for reading: some lines of a text, some pages of a PDF, a picture made smaller. */
+/** Files of any size on this computer for the agent's tool for reading, and some lines of a text in one. */
 import { closeSync, fstatSync, readFile, readSync } from 'node:fs';
-import { freemem } from 'node:os';
-import { fileSizeText, fileText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
-import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
-import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
+import { fileText } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/picture-types';
 import { openInPlace } from '@goodvibes/sandbox';
 import { readableFileText } from './file-text.ts';
-import type { ReadImage, ToolRunOutput } from './index.ts';
 import { sliceUtf16SafeStart } from './sensitive-files.ts';
-import { textPieces } from './text-lines.ts';
+import { HEAD_BYTES, type FileToShow } from './shown-file.ts';
+import { MAX_READ_OUTPUT_CHARS, textPieces, type LineRange } from './text-lines.ts';
 
-const HEAD_BYTES = 64 * 1024;
+/** So much of a file is looked at to tell a text from other files. */
+const TOLD_BY_BYTES = 64 * 1024;
 const LINE_FEED = 0x0a;
-/** What every model reads that reads pictures; for a model with a smaller limit it is made smaller still. */
-const SMALLER_PICTURE = { alsoTakes: ['image/webp', 'image/gif'], maxSide: 8_000, maxBytes: 5 * 1024 * 1024 } as const;
 
 function headOf(fd: number, length: number): Buffer {
   const bytes = Buffer.alloc(length);
   return bytes.subarray(0, readSync(fd, bytes, 0, length, 0));
 }
 
-const wholeOf = (fd: number): Promise<Buffer> => new Promise((done, failed) => {
-  readFile(fd, (err, bytes) => (err ? failed(err) : done(bytes)));
-});
+function wholeOf(path: string): Promise<Buffer> {
+  const fd = openInPlace(path);
+  return new Promise<Buffer>((done, failed) => {
+    readFile(fd, (err, bytes) => (err ? failed(err) : done(bytes)));
+  }).finally(() => closeSync(fd));
+}
 
 export interface TextPart {
   /** The lines from `first` to `last`. */
@@ -81,7 +81,7 @@ export async function readTextPart(path: string, { first = 1, column = 1, last =
   const fd = openInPlace(path);
   try {
     const { size: sizeBytes, dev, ino, mtimeMs } = fstatSync(fd);
-    if (!isText(headOf(fd, HEAD_BYTES), sizeBytes)) return undefined;
+    if (!isText(headOf(fd, TOLD_BY_BYTES), sizeBytes)) return undefined;
     const key = `${dev} ${ino} ${sizeBytes} ${mtimeMs}`;
     const counted = lineCounts.get(key);
     const lines: string[] = [];
@@ -129,32 +129,14 @@ export async function readTextPart(path: string, { first = 1, column = 1, last =
   }
 }
 
-/** The first bytes of an opened file, which say what it is. */
-const beginningOf = (fd: number): { readonly head: Buffer; readonly sizeBytes: number } => ({ head: headOf(fd, 1024), sizeBytes: fstatSync(fd).size });
-
 /** The first bytes of the file at this real path, which say what it is. */
-export function beginningOfFile(path: string): ReturnType<typeof beginningOf> {
+export function beginningOfFile(path: string): { readonly head: Buffer; readonly sizeBytes: number } {
   const fd = openInPlace(path);
   try {
-    return beginningOf(fd);
+    return { head: headOf(fd, HEAD_BYTES), sizeBytes: fstatSync(fd).size };
   } finally {
     closeSync(fd);
   }
-}
-
-/** Pages of a PDF as one of their own, no larger than one result can be. */
-async function pagesOf(bytes: Uint8Array, first: number, last: number, signal: AbortSignal | undefined): Promise<{ readonly last: number; readonly dataBase64: string }> {
-  for (let end = last; ; end = first + Math.floor((end - first) / 2)) {
-    const part = await cutPdf(bytes, first, end, signal);
-    if (part.length <= MAX_ATTACHMENT_BYTES) return { last: end, dataBase64: Buffer.from(part).toString('base64') };
-    if (end === first) throw new Error(`Page ${first} alone has ${fileSizeText(part.length)}, which is more than a model can take.`);
-  }
-}
-
-export interface LargeFileInput {
-  /** What the agent calls the file. */
-  readonly path: string;
-  readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
 }
 
 export interface LargeFilePlace {
@@ -164,52 +146,11 @@ export interface LargeFilePlace {
   readonly forCommands?: string | undefined;
 }
 
-const MOST_PAGES = 100;
-/** Opening a picture or a PDF takes about this many times the size of its file. */
-const IN_MEMORY = 4;
-
-export const noteOnPlace = ({ forCommands }: LargeFilePlace): readonly string[] => (forCommands === undefined ? [] : [`Commands find the file at "${forCommands}".`]);
-
-/** A file that `readTextPart` finds no text in. */
-export async function readLargeFile(input: LargeFileInput, at: LargeFilePlace, signal?: AbortSignal): Promise<ToolRunOutput> {
-  const { path } = input;
-  const place = noteOnPlace(at);
-  const fd = openInPlace(at.file);
-  try {
-    const { head, sizeBytes } = beginningOf(fd);
-    const size = fileSizeText(sizeBytes);
-    const isPdf = head.includes('%PDF-');
-    if (!isPdf && mediaTypeOf(head) === undefined) {
-      return { ok: false, output: '', error: [`"${path}" (${size}) holds no text that can be read. Use commands for it.`, ...place].join(' ') };
-    }
-    if (sizeBytes * IN_MEMORY > freemem()) throw new Error('There is not enough free memory to open it.');
-    const bytes = await wholeOf(fd);
-    if (!isPdf) {
-      const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
-      return {
-        ok: true,
-        output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...place].join(' '),
-        images: pictures.map((picture): ReadImage => ({ mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64'), path })),
-        summary: `${path} (${size})`,
-      };
-    }
-    const partOf = await countPdfPages(bytes, signal);
-    const first = input.pages?.first ?? 1;
-    if (first > partOf) return { ok: false, output: '', error: `"${path}" has only ${partOf} ${partOf === 1 ? 'page' : 'pages'}.` };
-    const wanted = Math.min(input.pages?.last ?? partOf, partOf, first + MOST_PAGES - 1);
-    const { last, dataBase64 } = await pagesOf(bytes, first, wanted, signal);
-    const which = first === last ? `Page ${first}` : `Pages ${first}-${last}`;
-    const others = last < partOf ? [`Read it again with pages like "${last + 1}-${Math.min(partOf, last + 20)}" for others.`] : [];
-    return {
-      ok: true,
-      output: [`${which} of ${partOf} of the PDF "${path}" (${size}) came along.`, ...others, ...place].join(' '),
-      images: [{ mimeType: 'application/pdf', dataBase64, path, pages: { first, last }, partOf }],
-      summary: `${path} (pages ${first}-${last} of ${partOf})`,
-    };
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    return { ok: false, output: '', error: [`"${path}" can't be shown. ${err instanceof Error ? err.message : String(err)}`, ...place].join(' ') };
-  } finally {
-    closeSync(fd);
-  }
-}
+/** A file of any size on this computer. */
+export const largeFile = ({ file, forCommands }: LargeFilePlace, { start, column, end }: LineRange, signal?: AbortSignal): FileToShow => ({
+  ...beginningOfFile(file),
+  fitsWhole: false,
+  whole: () => wholeOf(file),
+  lines: () => readTextPart(file, { first: start, column, last: end, maxChars: MAX_READ_OUTPUT_CHARS }, signal),
+  forCommands,
+});

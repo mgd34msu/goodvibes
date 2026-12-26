@@ -2,6 +2,7 @@ import { GoodVibesClient } from './client.ts';
 import type { ConnectionState } from './state-reducer.ts';
 import type {
   ActiveClientTransport,
+  ClientAccess,
   GoodVibesClientOptions,
   GoodVibesResumeOptions,
 } from './ws-framing.ts';
@@ -438,6 +439,22 @@ export class MultiEnvironmentConnectionPool {
     this.entries.set(envId, entry);
     this.emitSnapshot();
     return client;
+  }
+
+  /** Goes on with an environment whose service has another key or address now. Its client stays, with all it holds. */
+  async goOnWith(envId: string, access: ClientAccess): Promise<void> {
+    this.assertNotDisposed();
+    const entry = this.entries.get(envId);
+    if (!entry) return;
+    entry.token = access.token || undefined;
+    entry.tokenCleared = !access.token;
+    entry.hasConnectedOrAttempted = true;
+    entry.suspendedForPower = false;
+    const connecting = entry.client.goOnWith(access);
+    entry.routes = [...this.routeSelector.getRoutes(envId)];
+    entry.lastBoundEndpoints = computeRouteEndpointIdentityKeys(entry.routes, entry.relay);
+    this.emitSnapshot();
+    await connecting;
   }
 
   removeEnvironment(envId: string): boolean {

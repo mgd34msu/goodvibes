@@ -1153,7 +1153,7 @@ export async function handleExtendedSubcommand(input: {
         stdin,
         out,
         errOut,
-        prompt: `Delete knowledge node "${sanitizeDisplayText(subArgs[1])}"?`,
+        prompt: `Delete the entry "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
       printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.deleteNode', { id: subArgs[1] }, { autoEnable: false }));

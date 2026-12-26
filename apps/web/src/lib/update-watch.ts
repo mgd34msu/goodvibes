@@ -6,6 +6,7 @@ import { followUpdate, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { useEffect } from 'react';
 import { appOnDisk, restartDesktopApp } from './desktop-app.ts';
+import { checkForPwaUpdate } from './pwa.ts';
 import { errMsg } from './rpc-helpers.ts';
 import {
   safeGetLocalStorage,
@@ -62,9 +63,11 @@ export async function tellEnd({ job, desktopApp }: UpdateOverview, notify: Notif
   if (job.status === 'done' && desktopApp !== undefined) {
     const app = await appOnDisk().catch(() => null);
     if (app?.isAnother && app.place === desktopApp) {
+      // The button that starts it again, for when that can't be done now.
+      void checkForPwaUpdate().catch(() => {});
       try {
         safeSetLocalStorage(ENDED_KEY, job.message);
-        return await restartDesktopApp();
+        return await restartDesktopApp((why) => notify?.(why, 'info'));
       } catch (err) {
         safeRemoveLocalStorage(ENDED_KEY);
         notify?.(errMsg(err), 'error');

@@ -15,6 +15,8 @@ export interface CalendarEvent extends EventDates {
   readonly cancelled?: boolean | undefined;
   readonly rrule?: string | undefined;
   readonly rdates?: readonly string[] | undefined;
+  /** No dates could be worked out from the rule, so the event is listed on its first date only. */
+  readonly unreadRule?: boolean | undefined;
   readonly recurrenceId?: string | undefined;
   readonly seriesUid?: string | undefined;
   readonly location?: string | undefined;
@@ -82,6 +84,11 @@ export function eventDaysInMonth(ev: EventDates, year: number, month: number): n
 /** Whether an event is one date of several. */
 export function eventRepeats({ rrule, rdates, recurrenceId, seriesUid }: CalendarEvent): boolean {
   return Boolean(rrule || rdates?.length || recurrenceId || seriesUid);
+}
+
+/** What an event says of its repetition when only its first date is known. */
+export function repeatProblem({ unreadRule, rrule = '' }: CalendarEvent): string | undefined {
+  return unreadRule ? `It repeats, but its other dates can't be worked out from its rule: ${rrule}` : undefined;
 }
 
 /** What an invitation is answered with, and what each answer is called. */

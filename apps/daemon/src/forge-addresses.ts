@@ -16,6 +16,12 @@ export function forgeAddresses(secrets: Keys): ForgeAddresses {
   };
 }
 
+/** The server that a stored token is for. Its address can be stored as a reference such as `op://…`. */
+export function serverOfToken(secrets: Pick<EncryptedSecretsStore, 'resolveRef' | 'savedFor'>, key: string): string | undefined {
+  const isFor = secrets.savedFor(key);
+  return isFor && !/^https?:/i.test(isFor) ? secrets.resolveRef(isFor, {}) ?? isFor : isFor;
+}
+
 /** The repository of a folder at the server that the calls of a forge go to. A key is never sent to where a remote leads. */
 export function createRepositoryFinder(secrets: Keys, c: VcsContainmentOptions): RepositoryFinder {
   return async <F extends ForgeId>(forge: F, folder: string): Promise<RepositoryNames[F] | undefined> => {

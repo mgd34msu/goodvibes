@@ -24,7 +24,9 @@ import {
   loadProgramSetups,
   nameOfProgram,
   newIdempotencyKey,
+  parseContractCriteria,
   readUpdate,
+  setupJobLine,
   versionLine,
   withNewestVersion,
   type ProgramRpcCall,
@@ -74,6 +76,7 @@ import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { confirmDestructiveCliAction, deleteStoredKey, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { truncateDisplay } from './tui/width.ts';
 
 export interface DoctorDbDiagnostics {
   readonly source: 'daemon' | 'offline-readonly' | 'absent';
@@ -514,6 +517,46 @@ export async function handleDoctorCommand(input: {
   return 0;
 }
 
+/** Where the line can't be written over, the same step is written again after so long, with how far it is. */
+const SAY_AGAIN_MS = 30_000;
+
+/** Installs or updates a program and says how far that is. The first Ctrl+C stops it, the second only this command. */
+async function followSetupInTerminal(
+  call: ProgramRpcCall,
+  action: 'install' | 'update',
+  { driverId }: ProgramSetup,
+  out: ((s: string) => void) | undefined,
+  isTty = process.stdout.isTTY,
+): Promise<ProgramSetup | undefined> {
+  let said = '';
+  let saidAt = 0;
+  const onStop = (): void => {
+    void call('drivers.cancelInstall', { driverId }).then((answer) => {
+      if ((answer as { readonly cancelled: boolean }).cancelled) return;
+      out?.(`${isTty ? '\r\x1b[K' : ''}It goes on: stopped now it could leave half a program behind.\n`);
+    }).catch(() => {});
+  };
+  process.once('SIGINT', onStop);
+  try {
+    return await followProgramSetup(call, await beginProgramSetup(call, action, driverId), ({ job }) => {
+      if (!out || !job) return;
+      const isOver = job.status !== 'running';
+      if (isTty) {
+        // One row, or the next line would leave a part of it standing
+        const room = (process.stdout.columns || 80) - setupJobLine({ ...job, message: '' }).length - 1;
+        const message = isOver ? job.message : truncateDisplay(sanitizeDisplayText(job.message), room);
+        out(`\r\x1b[K${sanitizeDisplayText(setupJobLine({ ...job, message }))}${isOver ? '\n' : ''}`);
+      } else if (isOver || job.message !== said || performance.now() - saidAt >= SAY_AGAIN_MS) {
+        out(`${sanitizeDisplayText(job.message === said ? setupJobLine(job) : job.message)}\n`);
+        said = job.message;
+        saidAt = performance.now();
+      }
+    });
+  } finally {
+    process.off('SIGINT', onStop);
+  }
+}
+
 export type DaemonManagementResult =
   | { readonly kind: 'handled'; readonly exitCode: number }
   | { readonly kind: 'resume-tui'; readonly resumeSessionId: string }
@@ -638,12 +681,7 @@ export async function handleDaemonManagementCommand(input: {
         const names = programs.map(({ driverId }) => driverId).join('|');
         return emitUsageError(`Usage: goodvibes drivers ${sub} <${names}>`, parsed.output, out, errOut);
       }
-      let said = '';
-      const ended = await followProgramSetup(call, await beginProgramSetup(call, sub, known.driverId), ({ job }) => {
-        if (parsed.output === 'json' || !job || job.message === said) return;
-        said = job.message;
-        out(`${sanitizeDisplayText(said)}\n`);
-      });
+      const ended = await followSetupInTerminal(call, sub, known, parsed.output === 'json' ? undefined : out, options.isTty);
       if (parsed.output === 'json') out(`${JSON.stringify(ended, null, 2)}\n`);
       return ended?.job?.status === 'done' ? 0 : 1;
     }
@@ -881,7 +919,8 @@ export async function handleDaemonManagementCommand(input: {
       }
       await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
       const proj = await projectToStartIn(client, cwd);
-      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal: parsed.subArgs.slice(2).join(' ') });
+      const goal = parsed.subArgs.slice(2).join(' ');
+      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) });
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
@@ -1028,9 +1067,9 @@ export async function handleDaemonManagementCommand(input: {
       out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
     } else {
       if (loopbackWarning) {
-        errOut(`${loopbackWarning}\n`);
+        errOut(`${loopbackWarning}\n\n`);
       }
-      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n${loopbackWarning ? `\n${loopbackWarning}\n` : ''}\n${stripAllAnsi(qr.ascii)}\n`);
+      out(`Pairing code: ${sanitizeDisplayText(qr.code)} (works once, until ${new Date(qr.expiresAt).toLocaleTimeString()})\nAddress: ${sanitizeDisplayText(qr.url)}\n\n${stripAllAnsi(qr.ascii)}\n`);
     }
     return 0;
   }

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { onSchemaMigrated, runSchemaMigrations, runStatements, type SchemaMigrated } from '@goodvibes/kernel';
-import { freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { isDiskFull, syncDirectoryBestEffort, whyDiskFull } from '@goodvibes/sandbox';
 import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
 import type { KnownDatabase } from './known-databases.ts';
 
@@ -398,10 +398,9 @@ export function makeReadable(database: KnownDatabase, laterVersion: string): Put
 }
 
 /** Two copies of the older database, and what comes into the first of them. */
-function missingRoom(dbPath: string, basePath: string): string {
-  const folder = dirname(dbPath);
+function missingRoom(err: unknown, dbPath: string, basePath: string): string {
   const [size, older] = [statSync(dbPath).size, statSync(basePath).size];
-  return `there is not enough space on the disk: that needs ${sizeText(older + Math.max(older, size))} in ${folder}, and ${sizeText(freeSpaceIn(folder) ?? 0)} are free`;
+  return whyDiskFull(err, dirname(dbPath), older + Math.max(older, size));
 }
 
 /** Where nothing can be taken over now, a list of it takes little space, and the next version can do it then. */
@@ -431,7 +430,7 @@ function exchange(database: KnownDatabase, basePath: string, version: string): P
     isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath, database.giveBack);
   } catch (err) {
     for (const file of [older, copy]) remove(file);
-    problem = isDiskFull(err) ? missingRoom(dbPath, basePath) : err instanceof Error ? err.message : String(err);
+    problem = isDiskFull(err) ? missingRoom(err, dbPath, basePath) : err instanceof Error ? err.message : String(err);
     isListed = listChanges(database, basePath, copy);
     try {
       // Takes no space, and nothing reads it by its other name from then on.

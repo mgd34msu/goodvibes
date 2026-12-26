@@ -23,10 +23,12 @@ import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/noti
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
+import { askToDeleteWorkflow } from '../workflow-screen.ts';
 import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
@@ -264,6 +266,13 @@ export function switchChangesScope(
   void refreshChanges(tui, actions, wm);
 }
 
+function shortenChat(tui: TuiSessionState, actions: TuiSessionActions): void {
+  actions.closeModal(null);
+  void actions.executeSlashLine('/compact').catch((err) => {
+    if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
+
 export function handleContextModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -288,10 +297,7 @@ export function handleContextModalKey(
     wm.scrollBack = Math.max(0, Math.min(maxScrollBack, wm.scrollBack) - step);
     actions.renderNow();
   } else if (ev.char === 'c') {
-    actions.closeModal(null);
-    void actions.executeSlashLine('/compact').catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
-    });
+    shortenChat(tui, actions);
   } else if (ev.char === 'q') {
     actions.closeModal(null);
   }
@@ -311,12 +317,12 @@ export function handleCompactionModalKey(
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + listStep(ev));
+    wm.selectedIndex = Math.min(wm.entries.length, wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
     if (!snap) {
-      actions.setTransientStatus('This chat was not shortened yet, so there is nothing to bring back.');
+      shortenChat(tui, actions);
       return;
     }
     const opKey = `compaction:restore:${snap.snapshotId}`;
@@ -720,8 +726,10 @@ export function handleInspectorModalKey(
     return;
   }
   if ((selected?.isNew || selected?.isRunning) && (nav === 'choose' || ev.name === 'return')) {
+    clearModalConfirm(wm);
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
-    else openSchedule(tui, actions, wm);
+    else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
+    else openNewEntry(tui, actions, wm);
     return;
   }
   const focused = selected?.isSearch || selected?.isNew || selected?.isRunning ? undefined : selected;
@@ -850,6 +858,8 @@ export function handleInspectorModalKey(
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
+    } else if (focused.template) {
+      fillInTemplate(tui, actions, wm, focused.template);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;
@@ -939,6 +949,10 @@ export function handleInspectorModalKey(
     }
     if (wm.resourceKind === 'worktrees') {
       void removeWorktree(tui, actions, wm, focused);
+      return;
+    }
+    if (wm.resourceKind === 'workflows') {
+      askToDeleteWorkflow(tui, actions, wm, focused);
       return;
     }
     const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);

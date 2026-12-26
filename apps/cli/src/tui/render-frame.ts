@@ -883,8 +883,8 @@ function drawFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     troubles: [
-      ...(trouble ? [`${trouble} Change it in /settings, "Accounts of Other Programs".`] : []),
-      ...(st.failedModules?.length ? [`See /modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
+      ...(trouble ? [`${trouble} Change it in the menu (ctrl+k) under Accounts of Other Programs.`] : []),
+      ...(st.failedModules?.length ? [`More in the menu (ctrl+k) under Modules. ${st.failedModules.map(failedModuleText).join(' ')}`] : []),
     ],
     ...(waiting ? { waiting: { text: waiting.text, key: waiting.stops?.key } } : {}),
     modal: s.modal,

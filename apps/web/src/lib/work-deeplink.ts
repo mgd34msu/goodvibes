@@ -69,20 +69,3 @@ export function parseWorkApprovalParams(params: URLSearchParams): {
   }
   return {};
 }
-
-export function parseContractCriteria(goal: string, rawCriteria?: string): string[] {
-  const parseLines = (text: string): string[] =>
-    text
-      .split(/\r?\n/)
-      .map((line) => line.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, '').trim())
-      .filter((line) => line.length > 0);
-
-  if (rawCriteria) {
-    const explicit = parseLines(rawCriteria);
-    if (explicit.length > 0) return explicit;
-  }
-  const fromGoal = parseLines(goal);
-  if (fromGoal.length > 0) return fromGoal;
-  const trimmedGoal = goal.trim();
-  return trimmedGoal ? [trimmedGoal] : [];
-}

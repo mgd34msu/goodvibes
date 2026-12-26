@@ -10,7 +10,9 @@ export interface MailAccount {
   readonly provider: keyof typeof MAIL_PROVIDERS;
   readonly emailAddress: string;
   readonly imapHost?: string | undefined;
+  readonly imapPort?: number | undefined;
   readonly smtpHost?: string | undefined;
+  readonly smtpPort?: number | undefined;
   /** Why it is not read at the moment. */
   readonly problem?: string | undefined;
 }
@@ -38,30 +40,57 @@ export const EMPTY_MAIL_ACCOUNT: MailAccountDraft = {
   label: '', provider: 'imap-smtp', address: '', imapHost: '', smtpHost: '', password: '', tokens: NO_TOKENS,
 };
 
+const USUAL_IMAP_PORT = 993;
+const USUAL_SMTP_PORT = 587;
+export const IMAP_SERVER_HELP = `A port other than ${USUAL_IMAP_PORT} goes after it, as in imap.example.com:1993.`;
+export const SMTP_SERVER_HELP = `A port other than ${USUAL_SMTP_PORT} goes after it, as in smtp.example.com:465.`;
+
+/** A server the way a person types it: with its port where that isn't the usual one. */
+const typedServer = (host: string | undefined, port: number | undefined, usualPort: number): string => (
+  host && port !== undefined && port !== usualPort ? `${host}:${port}` : host ?? ''
+);
+
+function readServer(typed: string, usualPort: number): { readonly host: string; readonly port: number } {
+  const withPort = /^(.*):\s*(\d+)$/.exec(typed.trim());
+  return withPort?.[1] === undefined ? { host: typed.trim(), port: usualPort } : { host: withPort[1].trim(), port: Number(withPort[2]) };
+}
+
+const isPort = (port: number): boolean => port >= 1 && port <= 65_535;
+
 /** Signing in again to a mailbox that is connected: only the secrets are missing. */
-export const mailAccountAgain = ({ label, provider, emailAddress, imapHost = '', smtpHost = '' }: MailAccount): MailAccountDraft => ({
-  ...EMPTY_MAIL_ACCOUNT, label, provider, address: emailAddress, imapHost, smtpHost,
+export const mailAccountAgain = ({ label, provider, emailAddress, imapHost, imapPort, smtpHost, smtpPort }: MailAccount): MailAccountDraft => ({
+  ...EMPTY_MAIL_ACCOUNT,
+  label,
+  provider,
+  address: emailAddress,
+  imapHost: typedServer(imapHost, imapPort, USUAL_IMAP_PORT),
+  smtpHost: typedServer(smtpHost, smtpPort, USUAL_SMTP_PORT),
 });
 
 /** What keeps a mailbox from being connected. */
-export function mailAccountProblem({ label, provider, address, imapHost, password, tokens }: MailAccountDraft): string | undefined {
+export function mailAccountProblem({ label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): string | undefined {
   if (!label.trim()) return 'Enter a name for it';
   if (!address.trim()) return 'Enter your email address there';
   if (provider !== 'imap-smtp') return tokensProblem(tokens);
-  if (!imapHost.trim()) return 'Enter the address of the IMAP server';
+  const imap = readServer(imapHost, USUAL_IMAP_PORT);
+  if (!imap.host) return 'Enter the address of the IMAP server';
+  if (!isPort(imap.port)) return 'The port of the IMAP server is a number from 1 to 65535';
+  if (!isPort(readServer(smtpHost, USUAL_SMTP_PORT).port)) return 'The port of the SMTP server is a number from 1 to 65535';
   return password.trim() ? undefined : 'Enter the password';
 }
 
 export async function connectMailbox(client: GoodVibesClient, { label, provider, address, imapHost, smtpHost, password, tokens }: MailAccountDraft): Promise<void> {
-  const isImap = provider === 'imap-smtp';
+  const imap = readServer(imapHost, USUAL_IMAP_PORT);
+  const smtp = readServer(smtpHost, USUAL_SMTP_PORT);
   await client.call('email.accounts.register', {
     label: label.trim(),
     provider,
     emailAddress: address.trim(),
-    ...(isImap
+    ...(provider === 'imap-smtp'
       ? {
-          imapHost: imapHost.trim(),
-          ...(smtpHost.trim() ? { smtpHost: smtpHost.trim() } : {}),
+          imapHost: imap.host,
+          imapPort: imap.port,
+          ...(smtp.host ? { smtpHost: smtp.host, smtpPort: smtp.port } : {}),
           credentials: { username: address.trim(), password: password.trim() },
         }
       : signInWith(provider, tokens)),

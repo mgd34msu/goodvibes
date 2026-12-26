@@ -24,6 +24,7 @@ import {
   START_AGAIN,
   startArgs,
   startDaemon,
+  startWhenThereIsRoom,
   stripInheritedSupervisorEnv,
   untilDataMayBeReadable,
   type DaemonOptions,
@@ -881,7 +882,10 @@ export async function handleDaemonOrWebCommand(input: {
     const { webDistDir: _ignoredExplicitWebDist, autoUpdate: _ignoredAutoUpdate, ...restStandaloneOpts } = standaloneDaemonOptions ?? {};
     if (parsed.command === 'web' && parsed.openBrowser) keepLauncher();
     try {
-      running = await startDaemonFn({
+      const startService = (serviceOptions: DaemonOptions): Promise<RunningDaemon> => (
+        parsed.standalone ? startDaemonFn(serviceOptions) : startWhenThereIsRoom(serviceOptions, startDaemonFn)
+      );
+      running = await startService({
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,

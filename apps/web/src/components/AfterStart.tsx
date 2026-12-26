@@ -7,6 +7,7 @@ import { useBegunCommits } from '../lib/folder-commits.ts';
 import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { NewVersion } from './NewVersion.tsx';
+import { RefusedEntries } from './RefusedEntries.tsx';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
 function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
@@ -62,6 +63,7 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
     <>
       <Ending store={store} />
       <WaitingCalls store={store} onNotify={onNotify} />
+      <RefusedEntries />
       <NewVersion store={store} isConnected={isConnected} />
     </>
   );

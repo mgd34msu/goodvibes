@@ -7,6 +7,7 @@ import { useSyncExternalStore } from 'react';
 import { openDialog } from './modal-portal.ts';
 import { messageField } from './notice-place.ts';
 import { fieldsBefore, holds, isField, isOpen, keepWith, lastActedAt, noteField, pageBefore, PLACE_KEY, stateOf, wasOpen, type Field } from './page-place.ts';
+import { refusedEntries, type RefusedEntry } from './refused-entry.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
 import { isSecret, labelOf } from './typed-field.ts';
 
@@ -43,6 +44,7 @@ interface KeptPlace {
   readonly open?: Readonly<Record<string, unknown>>;
   readonly filled?: readonly FilledField[];
   readonly scrolled?: readonly ScrolledBox[];
+  readonly refused?: readonly RefusedEntry[];
 }
 
 export interface NotBack {
@@ -119,6 +121,7 @@ function keepPlace(): void {
     // With what wasn't back on the page from the one before
     open: Object.fromEntries([...wasOpen, ...[...isOpen].map(([name, ask]) => [name, ask()] as const)]),
     filled: [...waiting, ...filled],
+    refused: refusedEntries(),
     scrolled: boxes.filter((box) => box.scrollTop > 0).flatMap((box): ScrolledBox[] => {
       const top = box.getBoundingClientRect().top;
       const rows = rowsOf(box);

@@ -93,7 +93,7 @@ export function forgetPlace(): void {
 /** The page can't be drawn, perhaps because of what was open on it. The next one begins without that. */
 export function forgetOpen(): void {
   const kept = read();
-  if (kept) safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: kept['filled'] }));
+  if (kept) safeSetSessionStorage(PLACE_KEY, JSON.stringify({ filled: kept['filled'], refused: kept['refused'] }));
 }
 
 export const holds = new Map<symbol, () => boolean>();

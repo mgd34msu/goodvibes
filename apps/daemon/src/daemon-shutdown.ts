@@ -38,6 +38,8 @@ const MODULES_END_WITHIN_MS = 60_000;
 /** Whoever waits for less than this needs no explanation. */
 const SAY_AFTER_MS = 1_000;
 
+const CLOSE_EVERY_MS = 100;
+
 /** Before GoodVibes ends, another machine takes over its chats. */
 export interface ChatsHandover {
   /** The machines that may take them, by name. */
@@ -117,6 +119,22 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     pluginHost: undefined,
     execution: undefined,
   };
+}
+
+/**
+ * Takes no new connections any more, and closes each open one as soon as nothing is answered on it. Once Bun has stopped
+ * listening, its own `stop(true)` leaves them open. This process can stay for a while after its service has ended, until the
+ * next version runs, and whoever asked again on such a connection would get this service instead of that one.
+ */
+function endServer(server: ReturnType<typeof Bun.serve<WsData>>): void {
+  const close = (): void => { server.closeIdleConnections(); };
+  const again = setInterval(close, CLOSE_EVERY_MS);
+  again.unref();
+  void server.stop(false).then(() => {
+    clearInterval(again);
+    close();
+  });
+  close();
 }
 
 export function createDaemonStopper(deps: {
@@ -271,7 +289,7 @@ export function createDaemonStopper(deps: {
       }
       activePreviewTunnels.clear();
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
-      try { server.stop(false); } catch { /* ignore */ }
+      try { endServer(server); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
       const shutdownAt = clockNow();
       for (const pending of [...pendingPhoneCommands.values()]) {

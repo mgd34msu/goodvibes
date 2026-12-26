@@ -3,7 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import { KnowledgeGraphStore } from './index.ts';
 
 describe('mod-knowledge', () => {
-  test('upserts revisioned nodes, links relations, searches, and cascades edge deletion', () => {
+  test('upserts revisioned nodes, links relations, searches, and cascades edge deletion', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
@@ -18,13 +18,13 @@ describe('mod-knowledge', () => {
       db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)').run('ke_old', n1.id, n2.id, 'feeds-into', 1);
       expect(store.withConnections([n2])[0]!.links.map(({ relation }) => relation)).toEqual(['feeds_into']);
       expect(store.getNode(n1.id)?.edges.length).toBe(1);
-      expect(store.search('outbox', 'eng')[0]?.id).toBe(n1.id);
-      const graph = store.getGraph({ limit: 10 });
+      expect((await store.hybridSearch('outbox', { space: 'eng', mode: 'lexical' }))[0]?.node.id).toBe(n1.id);
+      const graph = await store.getGraph({ limit: 10 });
       expect(graph.nodes.length).toBe(2);
       expect(graph.edges.length).toBe(1);
 
       const n3 = store.upsertNode({ space: 'eng', title: 'Huge Note', body: 'x'.repeat(2000) });
-      const packet = store.buildPacket({ task: '', budgetTokens: 200 });
+      const packet = await store.buildPacket({ task: '', budgetTokens: 200 });
       expect(packet.totalCandidates).toBe(3);
       expect(packet.truncated).toBe(true);
       expect(packet.droppedCount).toBeGreaterThanOrEqual(1);

@@ -3,10 +3,31 @@
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { storedIn } from './kept-drafts.ts';
 import { NOTICES_ID } from './modal-portal.ts';
-import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
+import {
+  safeGetLocalStorage,
+  safeGetSessionStorage,
+  safeRemoveLocalStorage,
+  safeRemoveSessionStorage,
+  safeSetLocalStorage,
+  safeSetSessionStorage,
+} from './safe-browser.ts';
+
+declare global {
+  interface Window {
+    /** Which of the windows this is that the desktop app was started again with. The main one is the first and has no number. */
+    goodvibesWindow?: number;
+  }
+}
 
 export const PLACE_KEY = 'gv_page_place';
+/** What a window of the desktop app leaves to the one that takes its place when the app is started again. */
+const leftFor = (nth: number | string): string => `${PLACE_KEY}:${nth}`;
+
+const mine = leftFor(globalThis.window?.goodvibesWindow ?? 0);
+const left = safeGetLocalStorage(mine);
+if (left !== null && safeSetSessionStorage(PLACE_KEY, left)) safeRemoveLocalStorage(mine);
 
 function read(): Readonly<Record<string, unknown>> | undefined {
   try {
@@ -65,6 +86,7 @@ export const keepPage = (): void => keeper.keep();
 export function forgetPlace(): void {
   wasOpen.clear();
   safeRemoveSessionStorage(PLACE_KEY);
+  for (const nth of storedIn(leftFor(''))) safeRemoveLocalStorage(leftFor(nth));
   keeper.forget();
 }
 
@@ -116,6 +138,12 @@ export const lastActedAt = (): number => actedAt;
 
 /** Notes what is typed and that something is done. To be called once, before anything is drawn. */
 export function watchTyping(): void {
+  // The desktop app ends and starts again. What belongs to one page ends with it, so it is left where the next app finds it.
+  window.addEventListener('goodvibes:app-ends', (event) => {
+    keepPage();
+    const kept = safeGetSessionStorage(PLACE_KEY);
+    if (kept !== null) safeSetLocalStorage(leftFor((event as CustomEvent<number>).detail), kept);
+  });
   document.addEventListener('focusin', ({ target }) => {
     if (isField(target)) noteField(target, stateOf(target));
   }, true);

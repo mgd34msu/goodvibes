@@ -475,20 +475,22 @@ export function WorkView(props: {
               </button>
 
               <div className="gv-section-label">Contracts ({contracts.length}{hasAllContracts ? '' : '+'})</div>
-              {contracts.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
-                  onClick={() => setSelectedContractId(c.id)}
-                >
-                  <span>{c.title}</span>
-                  <span className="gv-pill">{c.status}</span>
-                </button>
-              ))}
+              <div className="gv-list-part">
+                {contracts.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    onClick={() => setSelectedContractId(c.id)}
+                  >
+                    <span style={{ overflowWrap: 'anywhere' }}>{c.title}</span>
+                    <span className="gv-pill">{c.status}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="gv-card">
+            <div className="gv-card gv-attempts">
               <div className="gv-row-between">
                 <strong>Tasks and Attempts</strong>
                 {selectedContractId && (
@@ -695,6 +697,7 @@ export function WorkView(props: {
                     key={selectedContractId}
                     client={client}
                     contractId={selectedContractId}
+                    status={selectedContract?.status}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);

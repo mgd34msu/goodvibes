@@ -110,7 +110,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
 
     expect(skillsCmd.complete?.([''])).toEqual(['list', 'discover', 'read', 'approve', 'reject', 'enable', 'disable']);
 
-    // list displays [reviewState, enabled|disabled]
+    // list displays [reviewState, on|off]
     const outList: string[] = [];
     await skillsCmd.run(['list'], makeSlashCtx(client, outList));
     const listText = outList.join('');
@@ -170,11 +170,11 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       return { code, stdout: stdout.join(''), stderr: stderr.join('') };
     };
 
-    // Text list shows [reviewState, enabled|disabled]
+    // Text list shows [reviewState, on|off]
     const listText = await runCli(['list'], 'text');
     expect(listText.code).toBe(0);
-    expect(listText.stdout).toContain('ws-lint [approved, enabled]');
-    expect(listText.stdout).toContain('db-quarantined [rejected, disabled]');
+    expect(listText.stdout).toContain('ws-lint [approved, on]');
+    expect(listText.stdout).toContain('db-quarantined [rejected, off]');
 
     // JSON list preserves full structured output
     const listJson = await runCli(['list'], 'json');

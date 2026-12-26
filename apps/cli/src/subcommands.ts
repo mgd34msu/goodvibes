@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
   deletedKeyNote,
@@ -14,9 +15,10 @@ import {
   type DeletedKey,
   type DriverId,
   type FleetNodeRecord,
-  type ListedSchedule,
+  type ListedHook,
   type PermissionMode,
   type ProjectRecord,
+  type ScheduleList,
   type WorkflowUse,
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
@@ -38,6 +40,44 @@ import {
 import { LinesTogether, takeTerminalLine } from './cli/pasted-lines.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import {
+  changedLine,
+  changedSkillLine,
+  channelLines,
+  checkLines,
+  endedRunLines,
+  foundSkillsLine,
+  hookLines,
+  knowledgeLines,
+  machineForTaskLine,
+  machineLines,
+  memoryLines,
+  pageLines,
+  scheduleLines,
+  sentLine,
+  skillLines,
+  sshHostLines,
+  startedRunLine,
+  tailscaleDeviceLines,
+  tailscaleLine,
+  watchedChecksLines,
+  withProject,
+  workflowLines,
+  workflowRunLines,
+  type ChangedSkill,
+  type EndedStep,
+  type ListedChannel,
+  type ListedMachine,
+  type ListedMemory,
+  type ListedRun,
+  type ListedSkill,
+  type ListedSshHost,
+  type ListedWorkflow,
+  type OpenPage,
+  type ReadCheck,
+  type TailscaleDevice,
+  type WatchedChecks,
+} from './list-lines.ts';
 import { renewedEntry } from './renewed-entry.ts';
 import type { ServiceRequest } from './service-control.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -62,6 +102,7 @@ const TERMINAL_WORKFLOW_RUN_STATUSES: ReadonlySet<string> = new Set([
 export interface WorkflowRunWaitResult {
   readonly runId: string;
   readonly status: string;
+  readonly results?: readonly EndedStep[] | undefined;
   readonly [key: string]: unknown;
 }
 
@@ -553,21 +594,12 @@ async function startFromFolder<T>(
 }
 
 /** Adds the name of the project to each row of a list that says which project it belongs to. */
-async function withProjectNames(
-  client: GoodVibesClient,
-  listed: Readonly<Record<string, unknown>>,
-  key: string,
-): Promise<Readonly<Record<string, unknown>>> {
-  const rows = listed[key];
-  if (!Array.isArray(rows) || rows.length === 0) return listed;
+async function withProjectNames<T extends { readonly projectId?: string | undefined }>(
+  client: GoodVibesClient, rows: readonly T[],
+): Promise<Array<T & { readonly project?: string | undefined }>> {
+  if (rows.length === 0) return [];
   const { projects } = await client.call<{ projects: readonly ProjectRecord[] }>('shell.snapshot', {});
-  return {
-    ...listed,
-    [key]: rows.map((row: { readonly projectId?: string }) => {
-      const name = projects.find((p) => p.id === row.projectId)?.name;
-      return name === undefined ? row : { ...row, project: name };
-    }),
-  };
+  return withProject(rows, projects);
 }
 
 /**
@@ -590,6 +622,8 @@ export async function handleExtendedSubcommand(input: {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly isTty?: boolean | undefined;
+  /** The output goes to a terminal, not into a file or another program. */
+  readonly isReadByPerson?: boolean | undefined;
   readonly accessible?: boolean | undefined;
   readonly noColor?: boolean | undefined;
   readonly pickerImpl?: typeof runInteractivePicker | undefined;
@@ -604,6 +638,12 @@ export async function handleExtendedSubcommand(input: {
   const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, yes, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
+  };
+  const isInWords = output === 'text' && input.isReadByPerson === true;
+  /** On a terminal a person reads `inWords`. A file, another program and --json get the value itself. */
+  const show = <T>(val: T, inWords: (val: T) => string): void => {
+    if (isInWords) out(inWords(val));
+    else printVal(val);
   };
 
   if (command === 'setup') {
@@ -1134,7 +1174,10 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || !subArgs[2]) {
         return emitUsageError('Usage: goodvibes memory save <title> <content>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.save', { title: subArgs[1], content: subArgs.slice(2).join(' ') }));
+      show(
+        await ensureModuleRpc<{ readonly id: string }>(client, 'mod-memory', 'memory.save', { title: subArgs[1], content: subArgs.slice(2).join(' ') }),
+        ({ id }) => changedLine('memory', id, true, 'saved'),
+      );
       return 0;
     }
     if (act === 'delete') {
@@ -1151,7 +1194,11 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Delete the memory "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.delete', { id: subArgs[1] }, { autoEnable: false }));
+      const id = subArgs[1];
+      show(
+        await ensureModuleRpc<{ readonly deleted?: boolean }>(client, 'mod-memory', 'memory.delete', { id }, { autoEnable: false }),
+        ({ deleted }) => changedLine('memory', id, deleted, 'deleted'),
+      );
       return 0;
     }
     if (act === 'search') {
@@ -1159,27 +1206,29 @@ export async function handleExtendedSubcommand(input: {
         return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
       }
       const found = await readWholeList(async (offset) => {
-        const page = await ensureModuleRpc<{ hits: Array<{ record: { id: string } }>; total?: number }>(
+        const page = await ensureModuleRpc<{ hits: Array<{ record: ListedMemory }>; total?: number }>(
           client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' '), limit: 100, offset }, { autoEnable: false },
         );
         // A daemon up to 4.4.0 gives no total, and only the first ones
         return { items: page.hits.map((hit) => ({ id: hit.record.id, hit })), total: page.total ?? 0 };
       });
-      printVal({ memories: found.map(({ hit }) => hit.record), hits: found.map(({ hit }) => hit), total: found.length });
+      show(
+        { memories: found.map(({ hit }) => hit.record), hits: found.map(({ hit }) => hit), total: found.length },
+        ({ memories }) => memoryLines(memories, true),
+      );
       return 0;
     }
     if (act !== 'list') {
       return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
-    printVal({
-      memories: await readWholeList(async (offset) => {
-        const page = await ensureModuleRpc<{ memories: Array<{ id: string }>; total?: number }>(
-          client, 'mod-memory', 'memory.list', { limit: 500, offset }, { autoEnable: false },
-        );
-        // A daemon up to 4.4.0 gives no total, and always the first 500
-        return { items: page.memories, total: page.total ?? 0 };
-      }),
+    const memories = await readWholeList(async (offset) => {
+      const page = await ensureModuleRpc<{ memories: ListedMemory[]; total?: number }>(
+        client, 'mod-memory', 'memory.list', { limit: 500, offset }, { autoEnable: false },
+      );
+      // A daemon up to 4.4.0 gives no total, and always the first 500
+      return { items: page.memories, total: page.total ?? 0 };
     });
+    show({ memories }, () => memoryLines(memories, false));
     return 0;
   }
 
@@ -1189,7 +1238,10 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || !subArgs[2]) {
         return emitUsageError('Usage: goodvibes knowledge save <title> <body>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.upsertNode', { title: subArgs[1], body: subArgs.slice(2).join(' ') }));
+      show(
+        await ensureModuleRpc<{ readonly id: string }>(client, 'mod-knowledge', 'knowledge.upsertNode', { title: subArgs[1], body: subArgs.slice(2).join(' ') }),
+        ({ id }) => changedLine('entry', id, true, 'saved'),
+      );
       return 0;
     }
     if (act === 'delete') {
@@ -1206,29 +1258,41 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Delete the entry "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.deleteNode', { id: subArgs[1] }, { autoEnable: false }));
+      const id = subArgs[1];
+      show(
+        await ensureModuleRpc<{ readonly deleted?: boolean }>(client, 'mod-knowledge', 'knowledge.deleteNode', { id }, { autoEnable: false }),
+        ({ deleted }) => changedLine('entry', id, deleted, 'deleted'),
+      );
       return 0;
     }
     if (act !== 'search' && act !== 'list') {
       return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
     }
     const q = act === 'search' ? subArgs.slice(1).join(' ').trim() : '';
-    const found = await readKnowledge((method, params) => ensureModuleRpc(client, 'mod-knowledge', method, params, { autoEnable: false }), q);
-    printVal(q ? found : { nodes: found.nodes });
+    const found = await readKnowledge(
+      (method, params) => ensureModuleRpc(client, 'mod-knowledge', method, params, { autoEnable: false }), q, isInWords ? 0 : undefined,
+    );
+    show(q ? found : { nodes: found.nodes }, ({ nodes }) => knowledgeLines(nodes, q !== ''));
     return 0;
   }
 
   if (command === 'skills') {
     const act = subArgs[0];
     if (act === 'discover') {
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly skills: readonly unknown[] }>(client, 'mod-skills', 'skills.discover', { projectRoot: cwd }, { autoEnable: false }),
+        ({ skills }) => foundSkillsLine(skills),
+      );
       return 0;
     }
     if (act === 'read') {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes skills read <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1], project: cwd, allowUnapproved: true }, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly content: string }>(client, 'mod-skills', 'skills.read', { id: subArgs[1], project: cwd, allowUnapproved: true }, { autoEnable: false }),
+        ({ content }) => `${stripAllAnsi(content).trimEnd()}\n`,
+      );
       return 0;
     }
     if (act === 'approve' || act === 'reject' || act === 'enable' || act === 'disable') {
@@ -1243,7 +1307,7 @@ export async function handleExtendedSubcommand(input: {
             : act === 'enable'
               ? { id: subArgs[1], enabled: true }
               : { id: subArgs[1], enabled: false };
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.governance', { ...patch, project: cwd }, { autoEnable: false }));
+      show(await ensureModuleRpc<ChangedSkill>(client, 'mod-skills', 'skills.governance', { ...patch, project: cwd }, { autoEnable: false }), changedSkillLine);
       return 0;
     }
     if (act !== undefined && act !== 'list') {
@@ -1254,25 +1318,10 @@ export async function handleExtendedSubcommand(input: {
         errOut,
       );
     }
-    const res = await ensureModuleRpc<{
-      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
-    }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
-    if (output === 'json' || output === 'stream-json') {
-      printVal(res);
-    } else {
-      const list = Array.isArray(res?.skills) ? res.skills : [];
-      if (list.length === 0) {
-        out('There are no skills yet. `goodvibes skills discover` looks for them.\n');
-      } else {
-        for (const s of list) {
-          const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
-          const en = s.enabled === false ? 'disabled' : 'enabled';
-          const where = s.project ? 'this project' : 'all projects';
-          out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
-          if (s.problem) out(`    ${sanitizeDisplayText(s.problem)}\n`);
-        }
-      }
-    }
+    const listed = await ensureModuleRpc<{ readonly skills: readonly ListedSkill[] }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
+    // Always lines without --json, into a file too, as before
+    if (output === 'text') out(skillLines(listed.skills, 'goodvibes skills discover'));
+    else printVal(listed);
     return 0;
   }
 
@@ -1292,13 +1341,20 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Remove the hook "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.remove', { id: subArgs[1] }, { autoEnable: false }));
+      const id = subArgs[1];
+      show(
+        await ensureModuleRpc<{ readonly removed?: boolean }>(client, 'mod-hooks', 'hooks.remove', { id }, { autoEnable: false }),
+        ({ removed }) => changedLine('hook', id, removed, 'removed'),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown hooks subcommand "${act}". Usage: goodvibes hooks [list|remove <id>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-hooks', 'hooks.list', {}, { autoEnable: false }));
+    show(
+      await ensureModuleRpc<{ readonly rules: readonly ListedHook[] }>(client, 'mod-hooks', 'hooks.list', {}, { autoEnable: false }),
+      ({ rules }) => hookLines(rules),
+    );
     return 0;
   }
 
@@ -1318,26 +1374,31 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Delete the schedule "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.delete', { id: subArgs[1] }, { autoEnable: false }));
+      const id = subArgs[1];
+      show(
+        await ensureModuleRpc<{ readonly deleted?: boolean }>(client, 'mod-schedules', 'schedules.delete', { id }, { autoEnable: false }),
+        ({ deleted }) => changedLine('schedule', id, deleted, 'deleted'),
+      );
       return 0;
     }
     if (act === 'toggle') {
       if (!subArgs[1] || (subArgs[2] !== 'on' && subArgs[2] !== 'off')) {
         return emitUsageError('Usage: goodvibes schedules toggle <id> <on|off>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-schedules', 'schedules.toggle', { id: subArgs[1], enabled: subArgs[2] === 'on' }, { autoEnable: false }));
+      const id = subArgs[1];
+      const enabled = subArgs[2] === 'on';
+      show(
+        await ensureModuleRpc<{ readonly ok?: boolean }>(client, 'mod-schedules', 'schedules.toggle', { id, enabled }, { autoEnable: false }),
+        ({ ok }) => changedLine('schedule', id, ok, enabled ? 'switched on' : 'switched off'),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    const listed = await ensureModuleRpc<{ readonly schedules: readonly ListedSchedule[]; readonly defaultTimeZone?: string }>(
-      client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false },
-    );
-    printVal(await withProjectNames(client, {
-      ...listed,
-      schedules: listed.schedules.map((s) => ({ ...s, when: scheduleTimeText(s, listed.defaultTimeZone) })),
-    }, 'schedules'));
+    const listed = await ensureModuleRpc<ScheduleList>(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false });
+    const schedules = await withProjectNames(client, listed.schedules.map((s) => ({ ...s, when: scheduleTimeText(s, listed.defaultTimeZone) })));
+    show({ ...listed, schedules }, scheduleLines);
     return 0;
   }
 
@@ -1376,19 +1437,19 @@ export async function handleExtendedSubcommand(input: {
       if (!workflowId) {
         return emitUsageError('Usage: goodvibes workflows run <workflowId> [--wait [--timeout <dur>]]', output, out, errOut);
       }
-      const started = await startFromFolder<{ readonly runId?: string; readonly status?: string; readonly [k: string]: unknown }>(
+      const started = await startFromFolder<{ readonly runId: string; readonly status: string }>(
         client,
         'mod-workflows',
         'workflows.start',
         { workflowId },
         cwd,
       );
-      if (!waitMode || !started?.runId) {
-        printVal(started);
+      if (!waitMode) {
+        show(started, ({ runId }) => startedRunLine(runId, 'goodvibes workflows runs'));
         return 0;
       }
       const run = await waitForWorkflowRunCompletion(client, started.runId, started, { timeoutMs });
-      printVal(run);
+      show(run, endedRunLines);
       if (run.status === 'completed') return 0;
       if (run.status === 'failed') return 1;
       if (run.status === 'cancelled') return 130;
@@ -1397,12 +1458,12 @@ export async function handleExtendedSubcommand(input: {
     }
     if (act === 'runs') {
       const runs = await readWholeList(async (offset) => {
-        const page = await ensureModuleRpc<{ readonly runs: ReadonlyArray<{ readonly runId: string }>; readonly total?: number }>(
-          client, 'mod-workflows', 'workflows.runs', { limit: 100, offset }, { autoEnable: false },
+        const page = await ensureModuleRpc<{ readonly runs: readonly ListedRun[]; readonly total?: number }>(
+          client, 'mod-workflows', 'workflows.runs', { limit: 100, offset, ...(isInWords ? { withOutput: false } : {}) }, { autoEnable: false },
         );
         return { items: page.runs.map((run) => ({ id: run.runId, run })), total: page.total ?? page.runs.length };
       });
-      printVal({ runs: runs.map(({ run }) => run) });
+      show({ runs: runs.map(({ run }) => run) }, (all) => workflowRunLines(all.runs));
       return 0;
     }
     if (act === 'delete') {
@@ -1421,13 +1482,19 @@ export async function handleExtendedSubcommand(input: {
         prompt: sanitizeDisplayText([`Delete the workflow "${id}"?`, ...aboutDeletingWorkflow(use)].join(' ')),
       });
       if (!confirmed) return 2;
-      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.delete', { id }, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly deleted?: boolean }>(client, 'mod-workflows', 'workflows.delete', { id }, { autoEnable: false }),
+        ({ deleted }) => changedLine('workflow', id, deleted, 'deleted'),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown workflows subcommand "${act}". Usage: goodvibes workflows [list|run <workflowId> [--wait]|runs|delete <workflowId>]`, output, out, errOut);
     }
-    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false }), 'workflows'));
+    const listed = await ensureModuleRpc<{ readonly workflows: ReadonlyArray<ListedWorkflow & { readonly projectId?: string }> }>(
+      client, 'mod-workflows', 'workflows.list', {}, { autoEnable: false },
+    );
+    show({ ...listed, workflows: await withProjectNames(client, listed.workflows) }, ({ workflows }) => workflowLines(workflows));
     return 0;
   }
 
@@ -1437,30 +1504,37 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes channels send <channelId> <text>', output, out, errOut);
       }
+      const channelId = subArgs[1];
       const sent = await ensureModuleRpc<{ readonly delivered?: boolean; readonly error?: string }>(
-        client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') },
+        client, 'mod-channels', 'channels.send', { channelId, text: subArgs.slice(2).join(' ') },
       );
       if (sent.delivered === false) throw new Error(sent.error ?? 'It was not delivered.');
-      printVal(sent);
+      show(sent, () => sentLine(channelId));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown channels subcommand "${act}". Usage: goodvibes channels [list|send <channelId> <text>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.listProfiles', {}, { autoEnable: false }));
+    show(
+      await ensureModuleRpc<{ readonly profiles: readonly ListedChannel[] }>(client, 'mod-channels', 'channels.listProfiles', {}, { autoEnable: false }),
+      ({ profiles }) => channelLines(profiles),
+    );
     return 0;
   }
 
   if (command === 'tailscale') {
     const act = subArgs[0];
     if (act === 'peers') {
-      printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.peers', {}, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly peers: readonly TailscaleDevice[] }>(client, 'mod-tailscale', 'tailscale.peers', {}, { autoEnable: false }),
+        ({ peers }) => tailscaleDeviceLines(peers),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'status') {
       return emitUsageError(`Unknown tailscale subcommand "${act}". Usage: goodvibes tailscale [status|peers]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-tailscale', 'tailscale.status', {}, { autoEnable: false }));
+    show(await ensureModuleRpc<TailscaleState>(client, 'mod-tailscale', 'tailscale.status', {}, { autoEnable: false }), tailscaleLine);
     return 0;
   }
 
@@ -1486,20 +1560,31 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list', {}, { autoEnable: false }));
+    show(
+      await ensureModuleRpc<{ readonly hosts: readonly ListedSshHost[] }>(client, 'mod-ssh', 'ssh.hosts.list', {}, { autoEnable: false }),
+      ({ hosts }) => sshHostLines(hosts),
+    );
     return 0;
   }
 
   if (command === 'cluster') {
     const act = subArgs[0];
     if (act === 'route') {
-      printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly node: { readonly label: string } | null }>(
+          client, 'mod-cluster', 'cluster.routeJob', { requiredCapabilities: subArgs.slice(1) }, { autoEnable: false },
+        ),
+        ({ node }) => machineForTaskLine(node),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list' && act !== 'nodes') {
       return emitUsageError(`Unknown cluster subcommand "${act}". Usage: goodvibes cluster [list|route [capabilities...]]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-cluster', 'cluster.listNodes', {}, { autoEnable: false }));
+    show(
+      await ensureModuleRpc<{ readonly nodes: readonly ListedMachine[] }>(client, 'mod-cluster', 'cluster.listNodes', {}, { autoEnable: false }),
+      ({ nodes }) => machineLines(nodes),
+    );
     return 0;
   }
 
@@ -1509,20 +1594,27 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes browser open <url>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.open', { url: subArgs[1] }));
+      show(await ensureModuleRpc<OpenPage>(client, 'mod-browser', 'browser.open', { url: subArgs[1] }), (page) => pageLines([page]));
       return 0;
     }
     if (act === 'close') {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes browser close <pageId>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.close', { pageId: subArgs[1] }, { autoEnable: false }));
+      const pageId = subArgs[1];
+      show(
+        await ensureModuleRpc<{ readonly closed?: boolean }>(client, 'mod-browser', 'browser.close', { pageId }, { autoEnable: false }),
+        ({ closed }) => changedLine('page', pageId, closed, 'closed'),
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown browser subcommand "${act}". Usage: goodvibes browser [list|open <url>|close <pageId>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-browser', 'browser.list', {}, { autoEnable: false }));
+    show(
+      await ensureModuleRpc<{ readonly pages: readonly OpenPage[] }>(client, 'mod-browser', 'browser.list', {}, { autoEnable: false }),
+      ({ pages }) => pageLines(pages),
+    );
     return 0;
   }
 
@@ -1532,20 +1624,31 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || !subArgs[2] || !subArgs[3]) {
         return emitUsageError('Usage: goodvibes ci add <owner> <repo> <ref>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } }));
+      show(
+        await ensureModuleRpc<WatchedChecks>(client, 'mod-ci-watch', 'ci.watch.add', { owner: subArgs[1], repo: subArgs[2], ref: subArgs[3], from: { cwd } }),
+        (added) => watchedChecksLines([added]),
+      );
       return 0;
     }
     if (act === 'check') {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes ci check <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false }));
+      show(
+        await ensureModuleRpc<{ readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }>(
+          client, 'mod-ci-watch', 'ci.watch.check', { id: subArgs[1] }, { autoEnable: false },
+        ),
+        checkLines,
+      );
       return 0;
     }
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown ci subcommand "${act}". Usage: goodvibes ci [list|add <owner> <repo> <ref>|check <id>]`, output, out, errOut);
     }
-    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false }), 'targets'));
+    const listed = await ensureModuleRpc<{ readonly targets: ReadonlyArray<WatchedChecks & { readonly projectId?: string }> }>(
+      client, 'mod-ci-watch', 'ci.watch.list', {}, { autoEnable: false },
+    );
+    show({ ...listed, targets: await withProjectNames(client, listed.targets) }, ({ targets }) => watchedChecksLines(targets));
     return 0;
   }
 

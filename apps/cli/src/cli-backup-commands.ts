@@ -305,7 +305,7 @@ function progressLine(write: ((text: string) => void) | undefined): { readonly s
       if (!write || (shown === step && now - shownAt < PROGRESS_EVERY_MS)) return;
       shown = step;
       shownAt = now;
-      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))} % of ${sizeText(all)}` : undefined;
+      const share = all ? `: ${Math.min(100, Math.floor(((done ?? 0) / all) * 100))}% of ${sizeText(all)}` : undefined;
       write(`\r\x1b[K${step}${share ?? (done === undefined ? '…' : `: ${sizeText(done)}`)}`);
     },
     end: () => {

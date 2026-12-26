@@ -98,7 +98,8 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     });
     expect(code1).toBe(0);
     expect(client.calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'nightly', from: { cwd: '/tmp/repo' } } });
-    expect(out1).toContain('run_async_1');
+    // Not on a terminal: a script goes on reading JSON without --json
+    expect(JSON.parse(out1)).toEqual({ runId: 'run_async_1', workflowId: 'nightly', status: 'running' });
 
     // Explicit `--wait`: `goodvibes workflows run nightly --wait` -> workflows.start + workflows.runDetail polling (never blocking workflows.run!)
     const parsedWait = parseCliArgs(['workflows', 'run', 'nightly', '--wait']);

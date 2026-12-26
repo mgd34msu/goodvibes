@@ -264,7 +264,7 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
           stabilityWindowMs: 60_000,
           now: advanceNow,
         });
-        expect(coord.checkAndApplyRollbackOnly().rolledBack).toBe(false);
+        expect((await coord.checkAndApplyRollbackOnly()).rolledBack).toBe(false);
         coord.recordBootAttempt();
         const cancelTimer = coord.scheduleHealthyBootCommit();
         // Before stability window completes, failedStartTimestamps retains all prior rapid crash attempts
@@ -284,7 +284,7 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
         stabilityWindowMs: 60_000,
         now: advanceNow,
       });
-      const rollbackResult = boot4.checkAndApplyRollbackOnly();
+      const rollbackResult = await boot4.checkAndApplyRollbackOnly();
       expect(rollbackResult.rolledBack).toBe(true);
       if (rollbackResult.rolledBack) {
         expect(rollbackResult.rejectedVersion).toBe('4.3.0');

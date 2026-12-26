@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, Camera, KeyRound, Keyboard, Play, Search, ShieldCheck, X } from 'lucide-react';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { noteNewPlace } from '../lib/one-press.ts';
@@ -37,6 +37,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { useServiceStart } from '../lib/service-start.ts';
 import { isSharePage } from '../lib/share-page.ts';
+import { isUpdating } from '../lib/update-watch.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
 import { encodeWebAuthnStepUpAssertion, mintStepUpChallenge, whyPasskey } from '../lib/step-up-answer.ts';
 import {
@@ -61,6 +62,9 @@ export {
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
 );
+
+/** How often it is asked how the service on this computer is, while there is no connection to it. */
+const LOOK_AT_SERVICE_MS = 1_000;
 
 const DesktopAppUpdate = lazy(() =>
   import('./DesktopAppUpdate.tsx').then((m) => ({ default: m.DesktopAppUpdate })),
@@ -548,7 +552,6 @@ export function ConnectionGate(props: {
   const setAsideIn = bootDiagnostics?.setAsideIn;
   const [startingDaemon, setStartingDaemon] = useState(false);
   const [restartingDaemon, setRestartingDaemon] = useState(false);
-  const [refreshingDiagnostics, setRefreshingDiagnostics] = useState(false);
   const userConnectGenRef = useRef(0);
   const localBootPollGenRef = useRef(0);
   const onReconnectRef = useRef(props.onReconnect);
@@ -679,17 +682,6 @@ export function ConnectionGate(props: {
     }
   }, [props.connection, props.blockedExternalNotice, effectiveStepUpPrompt, hasPendingPair]);
 
-  const refreshBootDiagnostics = useCallback(async (): Promise<void> => {
-    if (!isTauriDesktop()) return;
-    setRefreshingDiagnostics(true);
-    try {
-      const diag = await getDaemonBootDiagnostics();
-      if (mountedRef.current && diag) setBootDiagnostics(diag);
-    } finally {
-      if (mountedRef.current) setRefreshingDiagnostics(false);
-    }
-  }, []);
-
   const reconnectDiscoveredLocal = useCallback(async (fallbackUrl?: string | null): Promise<void> => {
     const discovered = await discoverLocalDaemon();
     if (!mountedRef.current) return;
@@ -703,9 +695,15 @@ export function ConnectionGate(props: {
   useEffect(() => {
     if (!isDesktop || props.connection === 'connected') return undefined;
     let cancelled = false;
+    let next: ReturnType<typeof setTimeout> | undefined;
+    // How the start goes on is told only of one that this app has begun itself.
     const syncDiagnostics = (): void => {
       void getDaemonBootDiagnostics().then((diag) => {
-        if (!cancelled && mountedRef.current && diag) setBootDiagnostics(diag);
+        if (cancelled) return;
+        // Once the service it waited for runs, the page is connected in the next moment.
+        if (diag) setBootDiagnostics((prev) => (diag.daemonAlive && prev && !prev.daemonAlive && prev.waiting ? { ...diag, waiting: prev.waiting } : diag));
+        clearTimeout(next);
+        next = setTimeout(syncDiagnostics, LOOK_AT_SERVICE_MS);
       });
     };
     syncDiagnostics();
@@ -719,9 +717,7 @@ export function ConnectionGate(props: {
       onWaiting: (waiting) => {
         if (cancelled || !mountedRef.current) return;
         setBootDiagnostics((prev) => ({ logPath: prev?.logPath ?? '', lastError: null, tailLines: prev?.tailLines ?? [], daemonAlive: false, waiting }));
-        void getDaemonBootDiagnostics().then((diag) => {
-          if (!cancelled && mountedRef.current && diag?.setAsideIn) setBootDiagnostics((prev) => (prev?.waiting === diag.waiting ? diag : prev));
-        });
+        syncDiagnostics();
       },
       onReady: (ev) => {
         if (cancelled || !mountedRef.current) return;
@@ -729,7 +725,7 @@ export function ConnectionGate(props: {
         if (!hasPendingPair && !props.blockedExternalNotice) void reconnectDiscoveredLocal(ev.wsUrl || ev.url);
       },
     });
-    return () => { cancelled = true; unsub(); };
+    return () => { cancelled = true; clearTimeout(next); unsub(); };
   }, [hasPendingPair, isDesktop, props.blockedExternalNotice, props.connection, props.lastError, reconnectDiscoveredLocal]);
 
   const runDaemon = useCallback(async (command: 'start_local_daemon' | 'restart_local_daemon'): Promise<void> => {
@@ -744,12 +740,12 @@ export function ConnectionGate(props: {
     if (localBootPollGenRef.current !== pollGen) return;
     if (!res) {
       setBootStatus('The service could not be started. Its log below says why.');
-      return refreshBootDiagnostics();
+      return;
     }
     setBootDiagnostics(res);
     setBootStatus(res.message);
     if (res.ok) await reconnectDiscoveredLocal(res.wsUrl ?? res.url);
-  }, [reconnectDiscoveredLocal, refreshBootDiagnostics]);
+  }, [reconnectDiscoveredLocal]);
 
   const route = props.client?.getActiveRoute?.();
   const isOwnService = !route || (route.kind !== 'relay' && URL.canParse(route.url) && new URL(route.url).host === globalThis.location?.host);
@@ -848,14 +844,16 @@ export function ConnectionGate(props: {
   const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
   const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
-  const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && !waiting && (
+  const isUpdated = isUpdating(props.client);
+  const showDesktopBootRecovery = isDesktop && bootDiagnostics !== null && props.connection !== 'connected' && !waiting && (
     props.connection === 'disconnected'
     || props.connection === 'reconnecting'
     || Boolean(props.lastError)
-    || Boolean(bootDiagnostics?.lastError)
-    || (bootDiagnostics !== null && !bootDiagnostics.daemonAlive)
+    || Boolean(bootDiagnostics.lastError)
+    || !bootDiagnostics.daemonAlive
   );
-  const recoveryError = bootDiagnostics?.lastError ?? props.lastError;
+  // The line above says it already when nothing more is known.
+  const recoveryError = bootDiagnostics?.lastError ?? (props.lastError === NOT_REACHED ? undefined : props.lastError);
   const recoveryTailLines = bootDiagnostics?.tailLines ?? [];
 
   return (
@@ -966,7 +964,9 @@ export function ConnectionGate(props: {
               ? <> — connect locally, or sign in with the code that “goodvibes pair” shows in a terminal</>
               : props.lastError && props.lastError !== NOT_REACHED
                 ? ` — ${props.lastError}`
-                : ''}
+                : isUpdated && props.lastError
+                  ? ' — it is installing the update and starts again after that'
+                  : ''}
           {bootStatus ? ` · ${bootStatus}` : ''}
         </span>
         <div className="gv-row-wrap">
@@ -1166,9 +1166,6 @@ export function ConnectionGate(props: {
               )}
             </div>
             <div className="gv-row" style={{ gap: 6 }}>
-              <button type="button" className="gv-btn" disabled={refreshingDiagnostics || startingDaemon || restartingDaemon} onClick={() => void refreshBootDiagnostics()}>
-                <RefreshCw size={12} /> {refreshingDiagnostics ? 'Loading…' : 'Load the Log Again'}
-              </button>
               {bootDiagnostics?.daemonAlive ? (
                 <button type="button" className="gv-btn gv-btn-accent" disabled={startingDaemon || restartingDaemon} onClick={() => void runDaemon('restart_local_daemon')}>
                   <Play size={13} /> {restartingDaemon ? 'Restarting…' : 'Restart the Service'}
@@ -1180,7 +1177,7 @@ export function ConnectionGate(props: {
               )}
             </div>
           </div>
-          {recoveryError && recoveryError !== NOT_REACHED && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
+          {recoveryError && <div role="alert" style={{ fontSize: 12 }}><strong>Last error:</strong> {recoveryError}</div>}
           {bootDiagnostics?.logPath && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>Log: {bootDiagnostics.logPath}</div>}
           {recoveryTailLines.length > 0 ? (
             <pre className="gv-mono" data-testid="desktop-boot-log-tail" style={{ margin: 0, padding: '8px 10px', maxHeight: 150, overflow: 'auto', fontSize: 11, lineHeight: 1.45, borderRadius: 6, background: 'rgba(0, 0, 0, 0.25)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
@@ -1190,7 +1187,7 @@ export function ConnectionGate(props: {
             <div className="gv-muted" style={{ fontSize: 12 }}>The log is empty.</div>
           )}
           {/* A newer version may be what starts here, such as when the data was used by one already. */}
-          <Suspense fallback={null}><DesktopAppUpdate /></Suspense>
+          {!isUpdated && <Suspense fallback={null}><DesktopAppUpdate /></Suspense>}
         </section>
       )}
       {scannerOpen && (

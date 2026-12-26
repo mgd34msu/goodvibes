@@ -57,14 +57,40 @@ function endBy(signal: NodeJS.Signals, dataDir: string): void {
   process.kill(process.pid, signal);
 }
 
+/**
+ * Does work that can take any time. The signal comes when the program is asked to end meanwhile, which it does after the work:
+ * what that waits with, such as a program that shows a window, must not stay behind.
+ */
+async function endAfter<T>(dataDir: string, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ending = new AbortController();
+  const done = work(ending.signal);
+  const endWithIt = (signal: NodeJS.Signals): void => {
+    ending.abort();
+    const endNow = (): void => {
+      for (const one of SIGNALS) process.off(one, endWithIt);
+      endBy(signal, dataDir);
+    };
+    done.then(endNow, endNow);
+  };
+  for (const signal of SIGNALS) process.on(signal, endWithIt);
+  try {
+    return await done;
+  } finally {
+    // Nothing is to follow while it ends.
+    if (ending.signal.aborted) await new Promise(() => {});
+    for (const signal of SIGNALS) process.off(signal, endWithIt);
+  }
+}
+
 /** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. */
 async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<void> {
   if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why) => {
+    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why, work) => {
       console.warn(`[goodvibes-daemon] ${why}`);
       lock.noteService('waiting', why);
+      return endAfter(dataDir, work);
     });
     lock.noteService('starting');
   } catch (err) {
@@ -155,30 +181,19 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
   }
 
   const mayWait: ServiceStart['mayWait'] = async (work) => {
-    const ending = new AbortController();
     let isWaiting = false;
-    const done = work(ending.signal, () => {
-      if (isWaiting || !isNoted) return;
-      isWaiting = true;
-      isUp();
-      drop();
-    });
-    // What it waits with, such as a program that shows a window, must not stay behind.
-    const endWithIt = (signal: NodeJS.Signals): void => {
-      ending.abort();
-      const endNow = (): void => {
-        for (const one of SIGNALS) process.off(one, endWithIt);
-        endBy(signal, dataDir);
-      };
-      done.then(endNow, endNow);
-    };
-    for (const signal of SIGNALS) process.on(signal, endWithIt);
     try {
-      return await done;
+      return await endAfter(dataDir, (signal) => work(signal, () => {
+        if (isWaiting || !isNoted) return;
+        isWaiting = true;
+        isUp();
+        drop();
+      }));
     } finally {
-      if (!ending.signal.aborted) {
-        for (const signal of SIGNALS) process.off(signal, endWithIt);
-        if (isWaiting) begin();
+      if (isWaiting) {
+        // While it goes back to another version, that one is noted.
+        if (isSameVersion(readLifecycle(file, GOODVIBES_VERSION).version, GOODVIBES_VERSION)) begin();
+        else thread = watch();
       }
     }
   };

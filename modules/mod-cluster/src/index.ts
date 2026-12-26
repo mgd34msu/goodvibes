@@ -531,7 +531,7 @@ export class ClusterService {
         this.emitHeartbeatNow();
         // The computer may have changed its network.
         this.cards.tell(this.ownAddresses());
-      },Math.max(100, Math.floor(intervalMs)));
+      }, Math.max(100, Math.floor(intervalMs)));
       unrefTimer(this.heartbeatTimer);
     }
   }

@@ -960,6 +960,8 @@ export function buildDriversModal(input: {
   readonly selectedIndex: number;
   readonly statusNotice?: string | undefined;
   readonly isNotLoaded?: boolean | undefined;
+  /** This connection may choose a program for the chat, and nothing more. */
+  readonly isLimited?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -987,9 +989,9 @@ export function buildDriversModal(input: {
     hints: [
       ['↑↓', 'move'],
       ['⏎', 'use it'],
-      ...(focused && focused.id !== 'native' ? [['a', 'accounts and settings'] satisfies KitHint] : []),
+      ...(focused && focused.id !== 'native' && !input.isLimited ? [['a', 'accounts and settings'] satisfies KitHint] : []),
       ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
-      ...(focused && keepsConversations(focused) ? [['o', 'import conversations'] as const] : []),
+      ...(focused && keepsConversations(focused) && !input.isLimited ? [['o', 'import conversations'] as const] : []),
       ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),

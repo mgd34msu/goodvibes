@@ -7,8 +7,10 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
+import { hasSettings, type Rights } from '../lib/rights.ts';
 
 export interface AppAccountMenuProps {
+  readonly rights?: Rights;
   readonly activeProjectName: string | undefined;
   readonly connection: ClientRuntimeState['connection'];
   readonly approvalsCount: number;
@@ -33,6 +35,7 @@ const CONNECTION_WORDS: Readonly<Record<ClientRuntimeState['connection'], string
 
 export function AppAccountMenu(props: AppAccountMenuProps) {
   const {
+    rights,
     activeProjectName,
     connection,
     approvalsCount,
@@ -65,17 +68,19 @@ export function AppAccountMenu(props: AppAccountMenuProps) {
         <span className="gv-row"><Settings size={14} /> Settings</span>
         <kbd className="gv-kbd">Ctrl ,</kbd>
       </button>
-      <button
-        type="button"
-        className="gv-nav-item"
-        role="menuitem"
-        onClick={() => {
-          onClose();
-          onOpenSettingsTab('remote');
-        }}
-      >
-        <span className="gv-row"><Smartphone size={14} /> Devices and pairing</span>
-      </button>
+      {hasSettings(rights, 'remote') && (
+        <button
+          type="button"
+          className="gv-nav-item"
+          role="menuitem"
+          onClick={() => {
+            onClose();
+            onOpenSettingsTab('remote');
+          }}
+        >
+          <span className="gv-row"><Smartphone size={14} /> Devices and pairing</span>
+        </button>
+      )}
       <button
         type="button"
         className="gv-nav-item"

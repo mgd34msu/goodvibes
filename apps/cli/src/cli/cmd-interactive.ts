@@ -1,4 +1,4 @@
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
@@ -34,6 +34,7 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import type { OpenHost } from '../host-connection.ts';
+import { hasCommand } from '../limited-rights.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
@@ -509,8 +510,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     if (trimmed.startsWith('/')) {
       const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
       const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
+      const { rights } = activeClient.getState();
+      if (cmd && rights && !hasCommand(rights, cmd.name)) {
+        hooks.out(`${limitedLine(rights)}\n`);
+        return;
+      }
       if (!cmd) {
-        const handledByPlugin = cmdName && !parsed.sshTarget
+        const handledByPlugin = cmdName && !parsed.sshTarget && !rights
           ? await tryInvokePluginSlashCommand({
               client: activeClient,
               cmdName,
@@ -574,7 +580,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   if (options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY)) getReadyForClosedTerminal();
 
   if (opensFullScreen({ options, parsed })) {
-    const initialPluginRes = parsed.sshTarget
+    const initialPluginRes = parsed.sshTarget || activeClient.getState().rights
       ? null
       : await activeClient
           .call<{

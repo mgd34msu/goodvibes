@@ -315,12 +315,16 @@ export interface ResourceInspectorList {
   readonly emptyMessage: string;
   readonly primaryHint?: string | undefined;
   readonly deleteHint?: string | undefined;
+  readonly isOnlyShown?: boolean | undefined;
   readonly items: ResourceInspectorItem[];
   /** What asks for the items after these. `showContracts` reads them. */
   readonly nextCursor?: string | undefined;
   /** Why it could not be loaded. */
   readonly problem?: string | undefined;
 }
+
+/** Stands beside the worktree that can't be removed. */
+export const MAIN_WORKTREE = 'main folder';
 
 export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
   let problem: string | undefined;
@@ -337,6 +341,7 @@ async function readResourceInspector(
   /** What a list goes on with when it could not be loaded. */
   otherwise: <T>(value: T) => (err: unknown) => T,
 ): Promise<ResourceInspectorList> {
+  const mayChange = tui.client.getState().rights === undefined;
   switch (resourceKind) {
     case 'memory': {
       const list = await readWholeList(async (offset) => {
@@ -578,14 +583,17 @@ async function readResourceInspector(
       return {
         title: 'Git Worktrees',
         emptyMessage,
-        deleteHint: 'remove',
+        ...(mayChange ? { deleteHint: 'remove' } : { isOnlyShown: true }),
         items: list.map((w) => ({
           id: w.path,
           label: w.branch,
           desc: w.path,
-          ...(w.isMain ? { right: 'main folder' } : {}),
+          ...(w.isMain ? { right: MAIN_WORKTREE } : {}),
           status: 'ok' as const,
-          detailLines: [w.isMain ? 'This is the main folder of the project.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
+          detailLines: [
+            w.isMain ? 'This is the main folder of the project.' : `Folder: ${w.path}`,
+            ...(mayChange && !w.isMain ? ['Press Ctrl+D to see what is only in it, and to remove it.'] : []),
+          ],
         })),
       };
     }
@@ -603,7 +611,7 @@ async function readResourceInspector(
       return {
         title: 'Checkpoints',
         emptyMessage: 'This chat has no checkpoints yet. In a Git repository GoodVibes keeps one with every message you send.',
-        primaryHint: 'go back to it',
+        ...(mayChange ? { primaryHint: 'go back to it' } : {}),
         items: cps.map((cp) => ({
           id: cp.id,
           label: cp.label || cp.id,
@@ -612,7 +620,8 @@ async function readResourceInspector(
           status: 'ok' as const,
           detailLines: [
             ...(cp.repoPath ? [`Folder: ${cp.repoPath}`] : []),
-            `Commit: ${cp.commitSha}`, `ID: ${cp.id}`, '', 'Press Enter to put the files back as they were then.',
+            `Commit: ${cp.commitSha}`, `ID: ${cp.id}`,
+            ...(mayChange ? ['', 'Press Enter to put the files back as they were then.'] : []),
           ],
         })),
       };

@@ -5,15 +5,10 @@ import {
   stripDangerousSandboxedHtml,
 } from '@goodvibes/client-runtime/sandbox-html';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { redactExportText } from '@goodvibes/redaction';
 import { requestHeld } from '@goodvibes/sandbox';
 import {
-  buildDefaultExportRedactionContext,
-  getPrincipalRedactionContext,
-  isPeerPrincipal,
+  authorizePrincipalRpc,
   isRelayedHttpRequest,
-  isRestrictedDevicePrincipal,
-  isSessionScopedPrincipal,
   relayStepUpVerifiedStorage,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
@@ -387,36 +382,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       return withPanelHtmlSandbox(badRelayCode);
     }
 
-    const principal = authRes.principal;
-    if (isPeerPrincipal(principal) || isSessionScopedPrincipal(principal) || principal.kind === 'guest') {
-      return withPanelHtmlSandbox(
-        Response.json(
-          { ok: false, code: 'FORBIDDEN', message: 'Guest, peer-link, and single-session principals cannot access plugin panel HTML.' },
-          { status: 403 },
-        ),
-      );
-    }
-    if (principal.kind === 'user' && (principal.role !== 'admin' || principal.workspaceIds !== undefined)) {
-      return withPanelHtmlSandbox(
-        Response.json(
-          { ok: false, code: 'FORBIDDEN', message: `User role "${principal.role}" cannot access plugin panel HTML.` },
-          { status: 403 },
-        ),
-      );
-    }
-    if (principal.kind === 'device') {
-      const hasReadScope =
-        principal.scopes.includes('admin')
-        || principal.scopes.includes('session:read')
-        || principal.scopes.includes('*');
-      if (!hasReadScope) {
-        return withPanelHtmlSandbox(
-          Response.json(
-            { ok: false, code: 'FORBIDDEN', message: 'Paired device lacks "session:read" scope required for plugin panel HTML.' },
-            { status: 403 },
-          ),
-        );
-      }
+    const decision = authorizePrincipalRpc(authRes.principal, 'plugins.renderPanel');
+    if (!decision.ok) {
+      return withPanelHtmlSandbox(Response.json({ ok: false, code: 'FORBIDDEN', message: decision.message }, { status: 403 }));
     }
 
     const prefix = '/api/plugins/panel-html/';
@@ -457,12 +425,6 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const textFor = (text: string): string => isRestrictedDevicePrincipal(principal)
-      ? redactExportText(text, getPrincipalRedactionContext(principal, buildDefaultExportRedactionContext({
-          profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-        })))
-      : text;
-
     const part = url.searchParams.get('part');
     if (part === 'style-sheet') {
       const styleSheet = daemon.pluginHost.panelStyleSheet(pluginId);
@@ -487,7 +449,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: textFor(err instanceof Error ? err.message : String(err)) },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: err instanceof Error ? err.message : String(err) },
           { status: 500 },
         ),
       );
@@ -505,7 +467,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let hardenedHtml: string;
     try {
-      hardenedHtml = stripDangerousSandboxedHtml(textFor(page.html), part === 'page' ? {} : { styleSheet: page.styleSheet });
+      hardenedHtml = stripDangerousSandboxedHtml(page.html, part === 'page' ? {} : { styleSheet: page.styleSheet });
     } catch (err) {
       if (err instanceof SandboxedHtmlTooLargeError) {
         return withPanelHtmlSandbox(

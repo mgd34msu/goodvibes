@@ -939,6 +939,8 @@ export interface CompositorHeaderState {
   readonly model?: string | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel?: AutonomyLevel | undefined;
+  /** This connection may not change the autonomy level. */
+  readonly isLimited?: boolean | undefined;
   readonly gitBranch?: string | undefined;
   readonly gitDirty?: boolean | undefined;
   readonly activeFleetCount: number;
@@ -1728,7 +1730,7 @@ export function buildScreenFrame(
 
   const leftParts: string[] = [
     renderAutonomySlider(state.header.autonomyLevel),
-    renderKeycapPill('shift+tab', tokens, colorOn),
+    ...(state.header.isLimited ? [] : [renderKeycapPill('shift+tab', tokens, colorOn)]),
   ];
   if (state.header.pendingApprovals > 0) {
     leftParts.push(`${fg(tokens.error, { bold: true })}! ${state.header.pendingApprovals} approval${state.header.pendingApprovals === 1 ? '' : 's'}${rst}`);
@@ -2226,7 +2228,7 @@ export function buildScreenFrame(
     const endCol = Math.max(startCol, getDisplayWidth(plainStatus.slice(0, endCharEnd)) - 1);
     footerTargets.push({ id, row: statusRowIdx, startCol, endCol });
   };
-  addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
+  if (!state.header.isLimited) addFooterRange('autonomy', 'Autonomy:', 'shift+tab');
   if (safeBranch) {
     const fullBranch = `branch ${safeBranch}${state.header.gitDirty ? ', changed' : ''}`;
     addFooterRange('changes', fullBranch);

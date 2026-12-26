@@ -21,6 +21,7 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
+import { WithFullRights } from '../lib/rights.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -94,9 +95,11 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           <span className="gv-tool-label">{tool.label}</span>
         </div>
         {client && store && sessionId && onNotify && (
-          <Suspense fallback={null}>
-            <ProgramServerActions client={client} store={store} sessionId={sessionId} server={tool.server} onNotify={onNotify} />
-          </Suspense>
+          <WithFullRights>
+            <Suspense fallback={null}>
+              <ProgramServerActions client={client} store={store} sessionId={sessionId} server={tool.server} onNotify={onNotify} />
+            </Suspense>
+          </WithFullRights>
         )}
       </div>
     );
@@ -127,24 +130,26 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
         </div>
       )}
       {hasPage && turnId && (
-        <div className="gv-tool-detail">
-          <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} disabled={page === 'closing'} onClick={() => setPage(page === 'open' ? 'closing' : 'open')}>
-            <AppWindow size={12} /> {page === 'closed' ? 'Show the page' : 'Hide the page'}
-          </button>
-          {page !== 'closed' && (
-            <Suspense fallback={<div className="gv-muted">Loading the page…</div>}>
-              <McpAppFrame
-                client={client ?? null}
-                page={tool.page}
-                sessionId={sessionId}
-                call={{ turnId, callId: tool.callId, status: tool.status }}
-                httpBaseUrl={resolveClientHttpBaseUrl(client)}
-                isClosing={page === 'closing'}
-                onClosed={hidePage}
-              />
-            </Suspense>
-          )}
-        </div>
+        <WithFullRights>
+          <div className="gv-tool-detail">
+            <button type="button" className="gv-btn" style={{ alignSelf: 'flex-start' }} disabled={page === 'closing'} onClick={() => setPage(page === 'open' ? 'closing' : 'open')}>
+              <AppWindow size={12} /> {page === 'closed' ? 'Show the page' : 'Hide the page'}
+            </button>
+            {page !== 'closed' && (
+              <Suspense fallback={<div className="gv-muted">Loading the page…</div>}>
+                <McpAppFrame
+                  client={client ?? null}
+                  page={tool.page}
+                  sessionId={sessionId}
+                  call={{ turnId, callId: tool.callId, status: tool.status }}
+                  httpBaseUrl={resolveClientHttpBaseUrl(client)}
+                  isClosing={page === 'closing'}
+                  onClosed={hidePage}
+                />
+              </Suspense>
+            )}
+          </div>
+        </WithFullRights>
       )}
     </div>
   );

@@ -38,6 +38,7 @@ type StoreListener = () => void;
 function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState): boolean {
   return (
     prev.connection !== next.connection
+    || prev.rights !== next.rights
     || prev.lastError !== next.lastError
     || prev.permissionMode !== next.permissionMode
     || prev.autonomyLevel !== next.autonomyLevel

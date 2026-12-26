@@ -3,6 +3,7 @@ import { Check, ChevronRight, Clock, Cpu, Pin, Search, Sparkles, X } from 'lucid
 import { detailsNotice, listNotices, rankModels, rankProviders, whyNotLoaded, type GoodVibesClient, type ModelLists } from '@goodvibes/client-runtime';
 import { REASONING_EFFORTS, type ReasoningEffort } from '@goodvibes/contracts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -102,7 +103,7 @@ export function ModelPicker(props: {
   readonly currentModel: string;
   readonly reasoningEffort: ReasoningEffort;
   readonly onSelectModel: (model: string) => void;
-  readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  readonly onChangeReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
   readonly onSignIn?: (() => void) | undefined;
 }) {
   const { open, onClose, client, currentModel, reasoningEffort, onSelectModel, onChangeReasoningEffort, onSignIn } = props;
@@ -119,6 +120,8 @@ export function ModelPicker(props: {
   const [problem, setProblem] = useState<string | undefined>();
   const [pinnedModels, setPinnedModels] = useState<string[]>(() => loadStoredModelList(PINNED_MODELS_STORAGE_KEY));
   const [recentModels, setRecentModels] = useState<string[]>(() => loadStoredModelList(RECENT_MODELS_STORAGE_KEY));
+  /** Asking the providers anew is for a connection that may do everything. */
+  const canRefresh = mayDoEverything(useRights());
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
@@ -219,7 +222,7 @@ export function ModelPicker(props: {
         );
         setSelectedProviderId(ranked[0]?.id ?? null);
       }
-      if (!catRes || catRes.stale) {
+      if (canRefresh && (!catRes || catRes.stale)) {
         setIsReading(true);
         void reqClient.call<CatalogAnswer>('models.refresh', { force: false }, { isShown: true })
           .then(
@@ -236,7 +239,7 @@ export function ModelPicker(props: {
       setDiscovering(false);
       setIsReading(false);
     };
-  }, [open, client, currentModel]);
+  }, [open, client, currentModel, canRefresh]);
 
   const q = search.trim().toLowerCase();
 
@@ -482,7 +485,7 @@ export function ModelPicker(props: {
               <span className="gv-truncate">
                 {q ? `2. Matching Models (${visibleModels.length})` : `2. Model${activeProvider ? ` — ${resolveProviderDisplayName(activeProvider)}` : ''}`}
               </span>
-              {activeProvider && client && (
+              {activeProvider && client && canRefresh && (
                 <button
                   type="button"
                   className="gv-btn"
@@ -590,7 +593,7 @@ export function ModelPicker(props: {
                   {activeProvider?.accountModelsOnly && activeProvider.configured && (
                     discovering || isReading
                       ? `Asking ${resolveProviderDisplayName(activeProvider)} for the models of your account...`
-                      : `${resolveProviderDisplayName(activeProvider)} gave no list of models. Use Refresh Live Models to ask again.`
+                      : `${resolveProviderDisplayName(activeProvider)} gave no list of models.${canRefresh ? ' Use Refresh Live Models to ask again.' : ''}`
                   )}
                 </div>
               )}
@@ -617,24 +620,26 @@ export function ModelPicker(props: {
         </div>
 
         {/* Step 3: Reasoning Effort */}
-        <div className="gv-model-picker-footer">
-          <div className="gv-row">
-            <Sparkles size={14} />
-            <strong>3. Reasoning Effort:</strong>
+        {onChangeReasoningEffort && (
+          <div className="gv-model-picker-footer">
+            <div className="gv-row">
+              <Sparkles size={14} />
+              <strong>3. Reasoning Effort:</strong>
+            </div>
+            <div className="gv-row-wrap">
+              {REASONING_EFFORTS.map((eff) => (
+                <button
+                  key={eff}
+                  type="button"
+                  className={`gv-btn ${reasoningEffort === eff ? 'gv-btn-accent' : ''}`}
+                  onClick={() => onChangeReasoningEffort(eff)}
+                >
+                  {eff}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="gv-row-wrap">
-            {REASONING_EFFORTS.map((eff) => (
-              <button
-                key={eff}
-                type="button"
-                className={`gv-btn ${reasoningEffort === eff ? 'gv-btn-accent' : ''}`}
-                onClick={() => onChangeReasoningEffort(eff)}
-              >
-                {eff}
-              </button>
-            ))}
-          </div>
-        </div>
+        )}
       </div>
     </div>
   );

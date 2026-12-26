@@ -447,10 +447,18 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 // Shell Snapshot & WebSocket Wire Frames
 // ---------------------------------------------------------------------------
 
+/**
+ * What a connection may do that may not do everything: use the chats, or as an admin of some projects also answer for the
+ * agents there, change their files and stop them. The apps show nothing else to it.
+ */
+export const LimitedRightsSchema = z.enum(['chats', 'projects']);
+export type LimitedRights = z.infer<typeof LimitedRightsSchema>;
+
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
   /** Tells this service from another one that has the same chats, such as one made of its backup. */
   serviceId: z.string().optional(),
+  rights: LimitedRightsSchema.optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,

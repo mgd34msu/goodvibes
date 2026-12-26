@@ -4,6 +4,7 @@ import {
   chooseProgramModel,
   groupProgramModels,
   lastProgramModels,
+  limitedLine,
   loadProgramModels,
   modelOptionsView,
   unlistedProgramModel,
@@ -18,14 +19,16 @@ import {
   REASONING_EFFORTS,
   THINKING_OPTION,
   type AutonomyLevel,
+  type LimitedRights,
   type ProgramModels,
   type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { keepChoice } from './limited-rights.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import type { PickerItem } from './tui/palette.ts';
 
-type Client = Pick<GoodVibesClient, 'call'>;
+type Client = Pick<GoodVibesClient, 'call' | 'getState'>;
 type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'>;
 
 /** So long who wants to choose sees nothing, before it is said why. */
@@ -65,6 +68,7 @@ export function programModelItems(
   session: AnsweredSession,
   list: ProgramModels | undefined,
   isAsking: boolean,
+  rights: LimitedRights | undefined,
   loadError?: string,
 ): PickerItem[] {
   const name = programTitle(program);
@@ -74,7 +78,7 @@ export function programModelItems(
   const problem = loadError ?? list?.problem?.message;
   const inUse = (isInUse: boolean): string => (isInUse ? ' ✓' : '');
   return [
-    ...(list?.problem?.canSignIn ? [{ id: SIGN_IN_ITEM, label: `Sign in to ${name}`, category: name, detail: sanitizeDisplayText(problem ?? '') }] : []),
+    ...(list?.problem?.canSignIn && rights === undefined ? [{ id: SIGN_IN_ITEM, label: `Sign in to ${name}`, category: name, detail: sanitizeDisplayText(problem ?? '') }] : []),
     ...(options
       ? [{
           id: OPTIONS_ITEM,
@@ -123,7 +127,7 @@ export async function setSessionModel(client: Client, session: AnsweredSession, 
   const program = programOf(session);
   if (!program) {
     await client.call('session.update', { sessionId: session.id, model: model ?? null });
-    await client.call('settings.set', { key: 'model.default', value: model ?? null });
+    await keepChoice(client, 'model.default', model ?? null);
     return undefined;
   }
   // `acp:gemini-cli/gemini-3-pro` typed by hand names the agent too.
@@ -137,6 +141,7 @@ export async function setSessionModel(client: Client, session: AnsweredSession, 
     session.id,
     { ...program, ...(named.acpAgentId ? { acpAgentId: named.acpAgentId } : {}) },
     named.model,
+    client.getState().rights === undefined,
   );
   return notice && sanitizeDisplayText(notice);
 }
@@ -244,7 +249,11 @@ export async function pickModelOptions(ui: {
 
 /** The thinking levels to choose from in a session, the one in use marked. */
 export async function effortItems(client: Client, session: AnsweredSession): Promise<PickerItem[]> {
-  if (!programOf(session)) return REASONING_EFFORTS.map((level) => ({ id: level, label: level, category: 'Effort' }));
+  if (!programOf(session)) {
+    const { rights } = client.getState();
+    if (rights) throw new Error(`${limitedLine(rights)} How much GoodVibes' own agent thinks is a setting for all of them.`);
+    return REASONING_EFFORTS.map((level) => ({ id: level, label: level, category: 'Effort' }));
+  }
   const group = (await loadSessionOptions(client, session))?.groups.find(({ id }) => id === THINKING_OPTION);
   if (group?.blocked) throw new Error(group.blocked);
   return (group?.rows ?? []).map((row) => ({

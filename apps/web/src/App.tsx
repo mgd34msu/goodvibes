@@ -25,8 +25,9 @@ import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
+import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isMobileViewport, safeGetLocalStorage,safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
@@ -269,7 +270,7 @@ export function App() {
   const [activeEnvId, setActiveEnvId] = useState<string>('default');
   const [hostEpoch, setHostEpoch] = useState<number>(1);
   const [activeClientState, setActiveClientState] = useState<GoodVibesClient | null>(null);
-  const [destination, setDestination] = useState<Destination>(readHashDestination);
+  const [wantedDestination, setDestination] = useState<Destination>(readHashDestination);
   const [placesInitialTab, setPlacesInitialTab] = useState<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>(() => {
     const rawHash = typeof window !== 'undefined' ? window.location.hash : '';
     return normalizeDeepLinkPath(rawHash).split('?')[0] === 'phone' ? { tab: 'phone', seq: 1 } : undefined;
@@ -567,6 +568,9 @@ export function App() {
 
   // Granular slices: App never subscribes to `messagesBySession`, `thinkingByMessage`, `ptyOutputById`, or numeric `cursor`
   const connection = useConnectionState(clientStore);
+  const rights = useClientStore(clientStore, (state) => state.rights);
+  const isEverythingHere = mayDoEverything(rights);
+  const destination = hasDestination(rights, wantedDestination) ? wantedDestination : 'chat';
   const lastError = useLastError(clientStore);
   const sessions = useSessionList(clientStore);
   const projects = useProjectList(clientStore);
@@ -696,6 +700,17 @@ export function App() {
       }
     }
   }, []);
+
+  // A link or the page before led to something that isn't there on this connection
+  useEffect(() => {
+    if (destination === wantedDestination) return;
+    setDestination(destination);
+    try {
+      window.history.replaceState(null, '', `#/${destination}`);
+    } catch {
+      // Restricted history API
+    }
+  }, [destination, wantedDestination]);
 
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((v) => {
@@ -989,7 +1004,7 @@ export function App() {
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
     const projectPath = activeProject?.path?.trim();
-    if (connection !== 'connected' || !activeClient || !projectPath) {
+    if (connection !== 'connected' || !activeClient || !projectPath || !isEverythingHere) {
       setWorkspaceTrustPrompt(null);
       return undefined;
     }
@@ -1019,7 +1034,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths]);
+  }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths, isEverythingHere]);
 
   const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
     if (!clientRef.current) return;
@@ -1190,6 +1205,14 @@ export function App() {
     });
   }, [handlePermissionModeChange, permissionMode]);
 
+  const handleReasoningEffortChange = useCallback((effort: ReasoningEffort): void => {
+    setReasoningEffort(effort);
+    const reqEpoch = hostEpochRef.current;
+    void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: effort }).catch((err) => {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+    });
+  }, [callWithStepUp, notify]);
+
   const selectSession = useCallback((id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => {
     if (opts?.freshlyCreated) {
       recentlyCreatedSessionRef.current = { id, hostEpoch: hostEpochRef.current };
@@ -1201,6 +1224,7 @@ export function App() {
     const { executeAppSlashCommand } = await loadPart(() => import('./app/commands-and-palette.ts'));
     return executeAppSlashCommand(raw, {
       client: clientRef.current,
+      rights,
       callRpc: callWithStepUp,
       activeSessionId,
       activeCwd,
@@ -1214,7 +1238,7 @@ export function App() {
       requestPermissionModeChange,
       notify,
     });
-  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, selectSession]);
+  }, [activeCwd, activeSessionId, callWithStepUp, ensureSession, handleNewChat, navigate, notify, openInspector, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights, selectSession]);
 
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
@@ -1306,6 +1330,7 @@ export function App() {
   }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
+    rights,
     activeSessionId,
     forkCurrentSession: () => {
       if (!activeSessionId) return;
@@ -1333,7 +1358,7 @@ export function App() {
     openSettingsTab,
     openShortcuts: () => setShortcutsOpen(true),
     notify,
-  }), [activeSessionId, callWithStepUp, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, toggleInspector]);
+  }), [activeSessionId, callWithStepUp, handleNewChat, handleSelectTheme, navigate, notify, openInspector, openPhoneNode, openSettingsTab, requestAutonomyChange, requestPermissionModeChange, rights, toggleInspector]);
 
   const handleAddProject = useCallback(async (): Promise<void> => {
     if (!newProjectPath.trim() || !clientRef.current) return;
@@ -1547,7 +1572,7 @@ export function App() {
   return (
     <ErrorBoundary>
       <ClientStoreContext.Provider value={clientStore}>
-      <OpenImport.Provider value={openImport}>
+      <OpenImport.Provider value={isEverythingHere ? openImport : undefined}>
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
         {((isNarrowViewport && sidebarOpen) || inspectorOpen) && (
           <button
@@ -1564,6 +1589,7 @@ export function App() {
           <AppSidebar
             sidebarOpen={sidebarOpen}
             isNarrowViewport={isNarrowViewport}
+            rights={rights}
             destination={destination}
             connection={connection}
             approvalsCount={approvals.length}
@@ -1627,6 +1653,7 @@ export function App() {
         <main className="gv-main">
           <AppTopbar
             hostMountKey={hostMountKey}
+            rights={rights}
             destination={destination}
             activeSession={activeSession}
             activeProject={activeProject}
@@ -1746,13 +1773,7 @@ export function App() {
                 activeProjectName={activeProject?.name}
                 activeCwd={activeCwd}
                 reasoningEffort={reasoningEffort}
-                onChangeReasoningEffort={(eff) => {
-                  setReasoningEffort(eff);
-                  const reqEpoch = hostEpochRef.current;
-                  void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
-                    if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                  });
-                }}
+                onChangeReasoningEffort={isEverythingHere ? handleReasoningEffortChange : undefined}
                 onSlashCommand={handleSlashCommand}
                 onNotify={notify}
                 onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
@@ -1915,13 +1936,7 @@ export function App() {
                 onChangeTheme={handleSelectTheme}
                 onChangeDensity={setDensity}
                 onChangeReducedMotion={setReducedMotion}
-                onChangeReasoningEffort={(eff) => {
-                  setReasoningEffort(eff);
-                  const reqEpoch = hostEpochRef.current;
-                  void callWithStepUp('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => {
-                    if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                  });
-                }}
+                onChangeReasoningEffort={handleReasoningEffortChange}
                 onNotify={notify}
                 onOpenPhoneNode={openPhoneNode}
                 onSignOut={handleSignOut}
@@ -1980,8 +1995,9 @@ export function App() {
                 if (hostEpochRef.current !== reqEpoch) return;
                 if (activeSessionId === targetId) setActiveSessionId(undefined);
                 const outcome = formatSessionDeleteOutcome(res);
-                notify(CHAT_DELETED, 'info');
-                if (outcome.preserved) {
+                const isAskable = outcome.preserved && isEverythingHere;
+                notify(outcome.preserved && !isAskable ? outcome.message : CHAT_DELETED, 'info');
+                if (isAskable) {
                   setPreservedWorktreeConfirm({
                     sessionId: targetId,
                     warning: outcome.message,

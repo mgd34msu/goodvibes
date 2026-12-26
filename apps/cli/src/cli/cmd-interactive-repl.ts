@@ -4,6 +4,7 @@ import {
   approvalChoices,
   approvedText,
   isUnknownMethod,
+  limitedLine,
   nameOfProgram,
   scopeText,
   SECRET_WANTED,
@@ -57,6 +58,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { hasMenuRow, hasScreen, keepChoice } from '../limited-rights.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
@@ -685,6 +687,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       commands,
       slashMap,
       getApprovals: () => activeClient.getState().approvals,
+      getRights: () => activeClient.getState().rights,
     });
 
     const isTyped = !options.stdin && process.stdin.isTTY;
@@ -1019,7 +1022,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, isStarting, loadError),
+        items: programModelItems(program, answered, list, isStarting, activeClient.getState().rights, loadError),
         placeholder: 'Search the models',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -1062,6 +1065,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       kind: WorkspaceModalKind,
       opts?: WorkspaceModalOptions,
     ): Promise<void> => {
+      const { rights } = activeClient.getState();
+      // The settings are changed by their keys here, and there are none of those to change on such a connection.
+      if (rights && (!hasScreen(rights, kind) || kind === 'settings')) {
+        writeInline(`${limitedLine(rights)}\n`);
+        return;
+      }
       if (kind === 'context') {
         const known = activeClient.getState().messagesBySession[state.activeSessionId];
         const msgs = known ?? (await activeClient.loadSessionDetail(state.activeSessionId)).messages;
@@ -1412,7 +1421,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             category: c.category,
             detail: c.summary,
           })),
-        ];
+        ].filter(({ id }) => hasMenuRow(activeClient.getState().rights, id, activeSession().driverId === 'native'));
         writeInline('\n');
         const picked = await invokePicker({
           title: 'Search and Actions',
@@ -1514,7 +1523,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (dPicked) {
             await activeClient.call('session.update', { sessionId: state.activeSessionId, driverId: dPicked.id as DriverId });
             let notKept = '';
-            await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch((err: unknown) => {
+            await keepChoice(activeClient, 'drivers.default', dPicked.id).catch((err: unknown) => {
               notKept = failedLine('Only in this chat: it could not be saved for new ones', err);
             });
             printStatus();
@@ -1639,7 +1648,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (tPicked) {
             state.themeId = tPicked.id;
             let notKept = '';
-            await activeClient.call('settings.set', { key: 'display.theme', value: tPicked.id }).catch((err: unknown) => {
+            await keepChoice(activeClient, 'display.theme', tPicked.id).catch((err: unknown) => {
               notKept = failedLine('Only until you close this window: it could not be saved', err);
             });
             printStatus();
@@ -1754,6 +1763,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const onePress = new OnePress();
     /** Shift+Tab: the next level of autonomy. */
     const cycleAutonomy = (): void => {
+      const { rights } = activeClient.getState();
+      if (rights) {
+        writeInline(`\n${limitedLine(rights)}\n`);
+        safePrompt();
+        return;
+      }
       const curIdx = AUTONOMY_LEVELS.indexOf(getInlineAutonomyLevel());
       const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
       if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {

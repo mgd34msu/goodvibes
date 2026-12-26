@@ -151,7 +151,7 @@ export async function refreshPluginCommandsLive(
   const { hostGen, activeSessionId } = tui;
   try {
     const [res, own] = await Promise.all([
-      tui.client
+      tui.client.getState().rights !== undefined ? undefined : tui.client
         .call<{
           readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
         }>('plugins.list', {}),

@@ -9,7 +9,6 @@ import {
   speechRequests,
   spokenText,
   type GoodVibesModule,
-  type KeptRecording,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
@@ -238,11 +237,12 @@ export class VoiceService {
     /** Where dictations are kept, who is told what becomes of them, and which device calls. */
     kept: {
       readonly dir?: string | undefined;
-      readonly onChange?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+      readonly onChange?: (() => void) | undefined;
       readonly device?: (() => string) | undefined;
+      readonly hasOnlyItsOwn?: (() => boolean) | undefined;
     } = {},
   ) {
-    this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device);
+    this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device, kept.hasOnlyItsOwn);
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
       if (raw === undefined) return undefined;
@@ -756,7 +756,7 @@ export class VoiceService {
     this.assertNotDisposed();
     const { recordingId, audioBase64, signal } = input;
     if (recordingId !== undefined) {
-      if (this.captures.has(recordingId)) await this.endCapture(recordingId);
+      if (this.captures.has(recordingId) && this.recordings.isForCaller(recordingId)) await this.endCapture(recordingId);
       signal?.throwIfAborted();
       const stop = (): void => { void this.stopRecording(recordingId); };
       signal?.addEventListener('abort', stop, { once: true });
@@ -1056,13 +1056,14 @@ export class VoiceService {
   }
 
   async stopRecording(id: string): Promise<boolean> {
-    if (!this.isRecording(id)) return this.recordings.stop(id);
+    if (!this.isRecording(id) || !this.recordings.isForCaller(id)) return this.recordings.stop(id);
     await this.endCapture(id);
     return true;
   }
 
   /** Throws a recording away, also one that is still going on. */
   async discardRecording(id: string): Promise<boolean> {
+    if (!this.recordings.isForCaller(id)) return false;
     if (this.isRecording(id)) return this.cancelCapture(id);
     this.captures.delete(id);
     return this.recordings.discard(id);

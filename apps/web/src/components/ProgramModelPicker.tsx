@@ -24,7 +24,7 @@ export function ProgramModelPicker(props: {
   readonly options: ModelOptionsView | undefined;
   readonly onChooseOption: (id: string, value: string | null) => void;
   readonly onOpenOptions: () => void;
-  readonly onSignIn: () => void;
+  readonly onSignIn?: (() => void) | undefined;
 }) {
   const { client, programName, currentModel, options, onClose, onSelectModel, onChooseOption, onOpenOptions, onSignIn } = props;
   const { driverId, acpAgentId } = props.program;
@@ -135,7 +135,7 @@ export function ProgramModelPicker(props: {
             <div className="gv-banner-warn gv-row-between" role="status">
               <span>{problem}{list?.models.length ? ' This is the last list it gave.' : ''}</span>
               <span className="gv-row">
-                {list?.problem?.canSignIn && (
+                {list?.problem?.canSignIn && onSignIn && (
                   <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>Sign in</button>
                 )}
                 <button type="button" className="gv-btn" onClick={() => load(true)}>Retry</button>

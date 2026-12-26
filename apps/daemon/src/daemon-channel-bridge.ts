@@ -341,7 +341,7 @@ export function createDaemonChannelBridge(deps: {
       dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
         body,
-        requiredAnyScopes: ['admin', 'session:read'],
+        requiredAnyScopes: ['admin'],
       });
     };
     /** Ends the repair that has begun, so that the next failure can have one. */

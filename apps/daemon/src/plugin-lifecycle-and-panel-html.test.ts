@@ -13,7 +13,6 @@ import {
   unpackBundleArchive,
 } from '@goodvibes/tools-core';
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from './http/preview-proxy.ts';
-import { requestPrincipalStorage, type AuthPrincipal } from './auth-principals.ts';
 import { RPC_AUTH_POLICY_MAP } from './rpc-auth-policy.ts';
 import { startDaemon } from './server.ts';
 
@@ -657,7 +656,7 @@ exports.activate = function(api) {
       expect(trustList.ok).toBe(true);
       expect(trustList.result?.records.find((r) => r.pluginName === 'rich-demo')?.effectiveTier).toBe('trusted');
 
-      // 7. plugins.listPanels includes slot and description (redacted for restricted devices)
+      // 7. plugins.listPanels includes slot and description, for what has full rights
       const ownerPanels = await callRpc<{
         readonly panels: ReadonlyArray<Record<string, unknown>>;
       }>(daemon.url, daemon.token, 'plugins.listPanels', {});
@@ -666,13 +665,9 @@ exports.activate = function(api) {
       expect(dashDesc?.['slot']).toBe('page');
       expect(typeof dashDesc?.['description']).toBe('string');
 
-      const devicePanels = await callRpc<{
-        readonly panels: ReadonlyArray<Record<string, unknown>>;
-      }>(daemon.url, readToken, 'plugins.listPanels', {});
-      expect(devicePanels.ok).toBe(true);
-      const devDashDesc = devicePanels.result?.panels.find((p) => p['pluginId'] === 'rich-demo' && p['panelId'] === 'dashboard');
-      expect(devDashDesc?.['slot']).toBe('page');
-      expect(String(devDashDesc?.['description'] ?? '')).not.toContain(homedir());
+      for (const [method, params] of [['plugins.listPanels', {}], ['plugins.renderPanel', { panelId: 'rich-demo:dashboard' }]] as const) {
+        expect((await callRpc(daemon.url, readToken, method, params)).ok, method).toBe(false);
+      }
 
       // 8. plugins.renderPanel propagates all declarative widgets & omits raw uiHtml in favor of uiHtmlUrl
       const renderRes = await callRpc<{
@@ -681,7 +676,7 @@ exports.activate = function(api) {
         readonly hasUiHtml?: boolean;
         readonly uiHtmlUrl?: string;
         readonly structured?: Record<string, unknown>;
-      }>(daemon.url, readToken, 'plugins.renderPanel', { panelId: 'rich-demo:dashboard' });
+      }>(daemon.url, daemon.token, 'plugins.renderPanel', { panelId: 'rich-demo:dashboard' });
       expect(renderRes.ok).toBe(true);
       expect(renderRes.result?.slot).toBe('page');
       expect(renderRes.result?.hasUiHtml).toBe(true);
@@ -714,9 +709,11 @@ exports.activate = function(api) {
       const contHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${continuationToken}` } });
       expect(contHtml.status).toBe(403);
 
-      // Device without session:read -> 403
-      const execOnlyHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${execOnlyToken}` } });
-      expect(execOnlyHtml.status).toBe(403);
+      // Device without full rights -> 403
+      for (const token of [execOnlyToken, readToken]) {
+        const deviceHtml = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${token}` } });
+        expect(deviceHtml.status).toBe(403);
+      }
 
       // Owner -> 200 with exact opaque-origin sandbox CSP, nosniff, no-store, and ONLY uiHtml
       expect(PLUGIN_PANEL_HTML_SANDBOX_CSP).toContain("frame-src 'none'");
@@ -734,14 +731,6 @@ exports.activate = function(api) {
       expect(ownerHtmlResp.headers.get('cache-control')).toBe('no-store');
       const ownerHtmlBody = await ownerHtmlResp.text();
       expect(ownerHtmlBody).toContain('<section id="sandbox-root">');
-
-      // Scoped session:read device -> 200 with export-redacted uiHtml & exact opaque-origin CSP
-      const devHtmlResp = await fetch(panelHtmlUrl, { headers: { Authorization: `Bearer ${readToken}` } });
-      expect(devHtmlResp.status).toBe(200);
-      expect(devHtmlResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
-      const devHtmlBody = await devHtmlResp.text();
-      expect(devHtmlBody).toContain('<section id="sandbox-root">');
-      expect(devHtmlBody).not.toContain(homedir());
 
       // Panel without uiHtml -> 404
       const plainHtmlResp = await fetch(`${daemon.url}/api/plugins/panel-html/rich-demo/plain`, {
@@ -918,7 +907,7 @@ exports.activate = function(api) {
     }
   });
 
-  test('panel-html strips malformed HTML5 <base>/<meta http-equiv>, enforces strict CSP, and hides the home folder from restricted devices, also in PANEL_RENDER_ERROR and in-process plugins.listPanels', async () => {
+  test('panel-html strips malformed HTML5 <base>/<meta http-equiv>, enforces strict CSP, and is closed to restricted devices', async () => {
     const workDir = makeTmp('gv-panel-html-hardening-');
     const dataDir = join(workDir, 'data');
     const homeMarker = `${homedir()}/panel-err-private-dir`;
@@ -999,10 +988,17 @@ exports.activate = function(api) {
       );
       expect(redeemRes.ok).toBe(true);
       const readToken = redeemRes.result!.bearerToken;
+      for (const panel of ['malicious', 'exploding']) {
+        const devResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/${panel}`, {
+          headers: { Authorization: `Bearer ${readToken}` },
+        });
+        expect(devResp.status).toBe(403);
+        expect(devResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
+      }
 
-      // 1. Malformed HTML5 tags stripped + <!DOCTYPE html> preserved + strict CSP + secret redaction
+      // 1. Malformed HTML5 tags stripped + <!DOCTYPE html> preserved + strict CSP
       const htmlResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/malicious`, {
-        headers: { Authorization: `Bearer ${readToken}` },
+        headers: { Authorization: `Bearer ${daemon.token}` },
       });
       expect(htmlResp.status).toBe(200);
       expect(htmlResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
@@ -1014,9 +1010,8 @@ exports.activate = function(api) {
       expect(htmlBody.toLowerCase()).not.toContain('http-equiv');
       expect(htmlBody.toLowerCase()).not.toContain('evil.example');
       expect(htmlBody).toContain(secretMarker);
-      expect(htmlBody).not.toContain(homedir());
 
-      // 2. PANEL_RENDER_ERROR hides homedir from the restricted device
+      // 2. PANEL_RENDER_ERROR
       const ownerErrResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/exploding`, {
         headers: { Authorization: `Bearer ${daemon.token}` },
       });
@@ -1025,34 +1020,6 @@ exports.activate = function(api) {
       const ownerErrJson = (await ownerErrResp.json()) as { readonly code?: string; readonly message?: string };
       expect(ownerErrJson.code).toBe('PANEL_RENDER_ERROR');
       expect(ownerErrJson.message ?? '').toContain(secretMarker);
-
-      const devErrResp = await fetch(`${daemon.url}/api/plugins/panel-html/hardening-plug/exploding`, {
-        headers: { Authorization: `Bearer ${readToken}` },
-      });
-      expect(devErrResp.status).toBe(500);
-      expect(devErrResp.headers.get('content-security-policy')).toBe(PLUGIN_PANEL_HTML_SANDBOX_CSP);
-      const devErrJson = (await devErrResp.json()) as { readonly code?: string; readonly message?: string };
-      expect(devErrJson.code).toBe('PANEL_RENDER_ERROR');
-      expect(devErrJson.message ?? '').not.toContain(homedir());
-
-      // 3. Direct in-process plugins.listPanels with an unregistered restricted device principal
-      // MUST still redact homedir via explicit fallback context!
-      const unregisteredDevice: AuthPrincipal = {
-        kind: 'device',
-        deviceId: 'unregistered-direct-rpc-device',
-        scopes: ['session:read'],
-      };
-      const directPanelsRes = await requestPrincipalStorage.run(unregisteredDevice, () =>
-        daemon.registry.invoke('plugins.listPanels', {}),
-      );
-      expect(directPanelsRes.ok).toBe(true);
-      const panelsPayload = directPanelsRes.ok
-        ? (directPanelsRes.result as { readonly panels: ReadonlyArray<{ readonly panelId: string; readonly title: string; readonly description?: string }> })
-        : undefined;
-      const malDesc = panelsPayload?.panels.find((p) => p.panelId === 'malicious');
-      expect(malDesc).toBeDefined();
-      expect(malDesc?.title ?? '').toContain(secretMarker);
-      expect(malDesc?.description ?? '').not.toContain(homedir());
     } finally {
       await daemon.stop();
     }

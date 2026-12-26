@@ -21,6 +21,7 @@ import {
   PURCHASE_WAIT,
   ReasoningEffortSchema,
   SCHEDULES_AND_WATCHERS,
+  SPEECH_LANGUAGE_SETTING,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -67,37 +68,21 @@ import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
-const ADMIN_ONLY_SETTING_PREFIXES = [
-  'owner.',
-  'cloudflare.',
-  'session.overrides.',
-  'session.ceiling.',
-  'local.',
-  'remote.',
-  'cluster.',
-  'peers.',
-  'peer.',
-  'peer_link.',
-  'embeddings.',
-  'decision.',
-  'mcp.',
-  'v3.',
-  'auth.',
-  'security.',
-  'secrets.',
-  'tailscale.',
-  'update.',
-  'hooks.',
-  'channels.',
-  'email.',
-  'calendar.',
-  'payments.',
-  'push.',
-  'plugins.',
-  'permissions.neverrun',
-  'events.retention.',
-  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.', 'projects.',
-] as const;
+/** What a device that is there for the chats needs to know. No other setting is shown to it. */
+const CHAT_SETTINGS: ReadonlySet<string> = new Set([
+  'permissions.mode',
+  'autonomy.level',
+  'drivers.default',
+  'drivers.providers',
+  'model.default',
+  'model.reasoningEffort',
+  'display.theme',
+  'display.showThinking',
+  'display.showUsage',
+  'voice.ttsProvider',
+  'voice.ttsVoice',
+  SPEECH_LANGUAGE_SETTING,
+]);
 
 /** Written by the service alone. */
 const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
@@ -116,12 +101,6 @@ const OutboxPageInputSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
 }).optional();
-
-function isAdminOnlySettingKey(key: string): boolean {
-  const normalized = key.trim().toLowerCase();
-  if (normalized === 'owner.profilemarkdown' || normalized === 'session.overrides') return true;
-  return ADMIN_ONLY_SETTING_PREFIXES.some((prefix) => normalized.startsWith(prefix));
-}
 
 const V3_FORBIDDEN_SYSTEM_ROOTS = new Set([
   '/', '/etc', '/usr', '/var', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/root',
@@ -796,6 +775,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     inputSchema: z.object({}).optional(),
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
+      // A sign-in is no device, so it has none of its own to list.
+      if (caller?.kind === 'user' && !isAdminPrincipal(caller)) return { devices: [] };
       assertPhoneCommandCaller(caller, 'list the devices lent to the agent');
       const devices = lentDevices.list();
       if (caller?.kind !== 'device') return { devices };
@@ -952,9 +933,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const caller = requestPrincipalStorage.getStore();
       const restricted = isRestrictedDevicePrincipal(caller);
-      if (isAdminOnlySettingKey(p.key) && restricted) {
-        const callerId = caller?.kind === 'device' ? caller.deviceId : caller?.kind === 'user' ? caller.userId : caller?.kind === 'guest' ? caller.shareId : 'unknown';
-        throw new Error(`Forbidden: restricted principal "${callerId}" cannot read restricted setting "${p.key}"`);
+      if (restricted && !CHAT_SETTINGS.has(p.key)) {
+        throw new Error(`Forbidden: this device was paired for the chats only, so it can't read the setting "${p.key}".`);
       }
       const rawValue = sink.getSetting<unknown>(p.key, null);
       return {
@@ -1657,9 +1637,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.health',
     riskClass: 'read',
-    description: 'Inspect daemon health along with managed policy summary, vault key storage status, and DB diagnostics',
+    description: 'Inspect daemon health along with managed policy summary, vault key storage status, and DB diagnostics; without full rights only the version and how far its events are',
     inputSchema: z.object({}).optional(),
-    handler: async () => buildDaemonHealthPayload(),
+    handler: async () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore())
+      ? { ok: true, version: DAEMON_VERSION, cursor: sink.getCurrentSeq() }
+      : buildDaemonHealthPayload(),
   });
 
   ctx.registerRpc({

@@ -759,6 +759,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               undefined,
               (sid) => sink.getSession(sid)?.projectId,
               isRoomAllowedForSsePrincipal,
+              (sid) => sink.getSession(sid),
             );
             if (!sanitizedEnv) return;
             const envelopes = isRestrictedDevicePrincipal(liveSsePrincipal)

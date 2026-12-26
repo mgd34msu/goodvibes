@@ -428,6 +428,7 @@ export function createBunWebsocketHandler(
                 undefined,
                 (sid) => sink.getSession(sid)?.projectId,
                 isRoomAllowedForPrincipal,
+                (sid) => sink.getSession(sid),
               );
               if (!sanitizedEnv) {
                 return true;

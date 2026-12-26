@@ -2,6 +2,7 @@ import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } fr
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted, shownMessage } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
+import { hasCommand } from '../limited-rights.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -101,10 +102,12 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
         summary: p.summary.trim() || (p.pluginId ? `Plugin command (${p.pluginId})` : 'Plugin command'),
       });
     }
-    const allCandidates: readonly SlashCandidate[] = [...s.commands, ...pluginCandidates];
+    const { rights } = s.client.getState();
+    const commands = s.commands.filter(({ name }) => hasCommand(rights, name));
+    const allCandidates: readonly SlashCandidate[] = [...commands, ...pluginCandidates];
     let pool: SlashCandidate[];
     if (partial.length === 0) {
-      pool = [...s.commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name)), ...pluginCandidates];
+      pool = [...commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name)), ...pluginCandidates];
     } else {
       const scoreName = (c: SlashCandidate): number => {
         const name = c.name.toLowerCase();
@@ -195,7 +198,7 @@ function computeWorkspaceModalCacheKey(
   rows: number,
   isLight: boolean,
 ): string {
-  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}`;
+  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}`;
   switch (wm.kind) {
     case 'context': {
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
@@ -367,7 +370,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
-      commit: commitViewOf(wm),
+      commit: commitViewOf(wm, s.client.getState().rights),
       problem: wm.problem,
       isLoading: wm.isLoading,
       isLight,
@@ -422,6 +425,7 @@ function buildWorkspaceModalLayerUncached(
       refreshing: wm.refreshing,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       lists: wm.lists,
+      isLimited: s.client.getState().rights !== undefined,
       isLight,
       tokens,
     });
@@ -458,6 +462,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       statusNotice: wm.statusNotice ?? wm.problem,
       isNotLoaded: wm.problem !== undefined,
+      isLimited: s.client.getState().rights !== undefined,
       isLight,
       tokens,
     });
@@ -816,6 +821,7 @@ function drawFrame(s: TuiSessionState): void {
       model: cur.model ?? contextUse?.model,
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
+      isLimited: st.rights !== undefined,
       gitBranch: cur.branchName,
       gitDirty: s.gitDirty,
       activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,

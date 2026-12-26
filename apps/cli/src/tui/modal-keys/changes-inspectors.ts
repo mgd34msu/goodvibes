@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, limitedLine, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState, type StageResult } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -422,6 +422,7 @@ export function handleChangesModalKey(
     }
     return;
   }
+  const { rights } = tui.client.getState();
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
     wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
@@ -447,7 +448,7 @@ export function handleChangesModalKey(
       commentDraft: wm.commentMode ? wm.commentDraft : undefined,
       commitDraft: wm.commitMode ? wm.commitDraft : undefined,
       statusNotice: wm.statusNotice,
-      commit: commitViewOf(wm),
+      commit: commitViewOf(wm, rights),
       cols,
       rows,
     });
@@ -461,6 +462,9 @@ export function handleChangesModalKey(
     const delta = ev.name === 'tab' && ev.shift ? scopes.length - 1 : 1;
     const nextScope = scopes[(scopes.indexOf(wm.scope) + delta) % scopes.length]!;
     switchChangesScope(tui, actions, wm, nextScope);
+  } else if (rights && ev.char && 'srgx'.includes(ev.char) && !ev.ctrl && !ev.alt) {
+    wm.statusNotice = failedNotice(limitedLine(rights));
+    actions.renderNow();
   } else if (ev.char === 's') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
@@ -591,7 +595,7 @@ export function handleChangesModalKey(
     actions.renderNow();
   } else if (ev.char === 'x' && wm.commitRun && canStopCommit(wm.commitRun)) {
     stopCommit(tui, actions, wm, wm.commitRun);
-  } else if (ev.char === 't' && wm.commitState && commitViewOf(wm).canTrust) {
+  } else if (ev.char === 't' && wm.commitState && commitViewOf(wm, rights).canTrust) {
     trustFolder(tui, actions, wm, wm.commitState);
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
@@ -904,7 +908,7 @@ export function handleInspectorModalKey(
             actions.renderNow();
           }
         });
-    } else if (wm.resourceKind === 'checkpoints') {
+    } else if (wm.resourceKind === 'checkpoints' && !tui.client.getState().rights) {
       if (tui.deps.sshActive) {
         const msg = 'With --ssh the checkpoints of this computer can’t be restored.';
         wm.statusNotice = failedNotice(msg);
@@ -946,6 +950,12 @@ export function handleInspectorModalKey(
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && focused) {
     if (wm.query.length > 0 && wm.readFrom === undefined && ev.name === 'delete') {
       wm.statusNotice = 'Empty the search with Ctrl+U first, or press Ctrl+D twice to remove it';
+      actions.renderNow();
+      return;
+    }
+    const { rights } = tui.client.getState();
+    if (rights) {
+      wm.statusNotice = failedNotice(limitedLine(rights));
       actions.renderNow();
       return;
     }

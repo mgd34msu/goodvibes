@@ -20,6 +20,7 @@ import {
   approvalDetailLabel,
   approvalKind,
   approvedText,
+  askedElsewhereLine,
   backgroundWorkLine,
   chooseProgramModel,
   createInitialClientState,
@@ -105,11 +106,12 @@ import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
-  BUILTIN_SLASH_SUGGESTIONS,
+  builtinSlashSuggestions,
   mergeSlashSuggestions,
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -279,7 +281,8 @@ export function ChatView(props: {
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
   readonly reasoningEffort: ReasoningEffort;
-  readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  /** Missing where it can't be changed. */
+  readonly onChangeReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
   readonly onSlashCommand: (cmd: string) => Promise<boolean>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
@@ -341,8 +344,12 @@ export function ChatView(props: {
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
   const storeServiceId = useClientStore(effectiveStore, (known) => known.serviceId);
+  const storeRights = useClientStore(effectiveStore, (known) => known.rights);
+  const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
+  const rights = stateProp ? stateProp.rights : storeRights;
+  const hasEverything = mayDoEverything(rights);
   const sessions = stateProp ? stateProp.sessions : storeSessions;
   const projects = stateProp ? stateProp.projects : storeProjects;
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
@@ -626,6 +633,7 @@ export function ChatView(props: {
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+  const askedElsewhere = askedElsewhereLine(rights, activeSession);
   /** Shown in the empty box; one who types or attaches something has their own next message. */
   const offeredText = !isTurnActive && !isNewChat && !isSending && composer === '' && attachments.length === 0
     && suggestion?.messageId !== dismissedSuggestion
@@ -948,11 +956,13 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
-  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(client, connection);
+  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(
+    client, connection, rights, (stateProp ? stateProp.isLoaded : storeIsLoaded) !== false,
+  );
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
-    () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
-    [pluginSlashSuggestions, programSlashSuggestions],
+    () => mergeSlashSuggestions(mergeSlashSuggestions(builtinSlashSuggestions(rights), pluginSlashSuggestions), programSlashSuggestions),
+    [rights, pluginSlashSuggestions, programSlashSuggestions],
   );
 
   const slashMatches = useMemo(() => {
@@ -1398,7 +1408,7 @@ export function ChatView(props: {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
     try {
-      const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
+      const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId, hasEverything);
       onNotify(modelId ? `${modelId} answers from now on` : `${programName} takes the model it chooses itself`, 'success');
       if (notice) onNotify(notice);
     } catch (err) { notifyRpcErr(err); }
@@ -1823,8 +1833,8 @@ export function ChatView(props: {
               retrying={retryingTurn}
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={signInToProgram}
-              onOpenSettings={(section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section))}
+              onSignIn={hasEverything ? signInToProgram : undefined}
+              onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}
             />
           );
         })()}
@@ -1835,7 +1845,7 @@ export function ChatView(props: {
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span>{programTrouble}</span>
-            <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>
+            {hasEverything && <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>}
           </div>
         </div>
       )}
@@ -2090,6 +2100,7 @@ export function ChatView(props: {
             <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>
           </div>
         )}
+        {askedElsewhere !== undefined && <div className="gv-banner-warn" role="status" style={{ fontSize: 12, marginBottom: 8 }}>{askedElsewhere}</div>}
         {backgroundWork !== undefined && !isTurnActive && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={backgroundWork}>{backgroundWork}</span>
@@ -2357,7 +2368,7 @@ export function ChatView(props: {
                     if (!sid || !client) return;
                     try {
                       await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
-                      await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
+                      if (hasEverything) await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
                       notifyRpcErr(err);
                     }
@@ -2492,13 +2503,15 @@ export function ChatView(props: {
             >
               See the agents
             </button>
-            <button
-              type="button"
-              className="gv-suggestion-chip"
-              onClick={() => onOpenSettings('harnesses')}
-            >
-              Set up programs and models
-            </button>
+            {hasEverything && (
+              <button
+                type="button"
+                className="gv-suggestion-chip"
+                onClick={() => onOpenSettings('harnesses')}
+              >
+                Set up programs and models
+              </button>
+            )}
             <ImportButton className="gv-suggestion-chip" />
           </div>
         )}
@@ -2519,7 +2532,7 @@ export function ChatView(props: {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={() => setSignInTo(program)}
+            onSignIn={hasEverything ? () => setSignInTo(program) : undefined}
           />
         </Suspense>
       )}
@@ -2555,13 +2568,13 @@ export function ChatView(props: {
                 if (!sid || !client) return;
                 try {
                   await callWithStepUp('session.update', { sessionId: sid, model });
-                  await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
+                  if (hasEverything) await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
                   onNotify(`${model} answers from now on`, 'success');
                 } catch (err) { notifyRpcErr(err); }
               })();
             }}
             onChangeReasoningEffort={onChangeReasoningEffort}
-            onSignIn={() => onOpenSettings('providers')}
+            onSignIn={hasEverything ? () => onOpenSettings('providers') : undefined}
           />
         </Suspense>
       )}

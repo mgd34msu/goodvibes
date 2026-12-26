@@ -803,8 +803,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (p.worktreePath && caller && !isAdminPrincipal(caller)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope to force-discard a preserved worktree path`);
+      if ((p.worktreePath || p.forceDeleteWorktree) && caller && !isAdminPrincipal(caller)) {
+        throw new Error('Forbidden: a worktree with unmerged work is only thrown away on a connection with full rights (admin scope). Do it on the computer GoodVibes runs on.');
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
       if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {

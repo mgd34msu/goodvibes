@@ -336,9 +336,9 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
 
     const sanitizedSnap = await sanitizeSnapshotForPrincipal(fakeSnap, wsAdmin);
     expect(sanitizedSnap.projects.map((p) => p.id)).toEqual(['proj_a']);
-    expect(sanitizedSnap.projects[0]?.path).toBe('[workspace]/alpha');
+    expect(sanitizedSnap.projects[0]?.path).toBe('[workspace]/proj_a/alpha');
     expect(sanitizedSnap.sessions.map((s) => s.id)).toEqual(['sess_a']);
-    expect(sanitizedSnap.sessions[0]?.worktreePath).toBeUndefined();
+    expect(sanitizedSnap.sessions[0]?.worktreePath).toBe('[workspace]/sess_a/wt-a');
     expect(sanitizedSnap.approvals.map((a) => a.id)).toEqual(['app_a']);
     expect(sanitizedSnap.previews).toEqual([]);
     expect(sanitizedSnap.drivers[0]?.binaryPath).toBeUndefined();
@@ -347,7 +347,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       { seq: 1, eventId: 'e1', ts: 1, event: { type: 'pty.output', ptyId: 'p1', chunk: 'secret' } },
       { seq: 2, eventId: 'e2', ts: 1, event: { type: 'pty.exited', ptyId: 'p1', exitCode: 0 } },
       { seq: 3, eventId: 'e3', ts: 1, event: { type: 'preview.updated', targets: [] } },
-      { seq: 4, eventId: 'e4', ts: 1, event: { type: 'settings.updated', permissionMode: 'yolo', defaultDriver: 'native', providerDrivers: {} } },
       { seq: 5, eventId: 'e5', ts: 1, event: { type: 'project.deleted', projectId: 'proj_b' } },
       { seq: 6, eventId: 'e6', ts: 1, sessionId: 'sess_deleted', event: { type: 'session.deleted', sessionId: 'sess_deleted' } },
     ] satisfies EventEnvelope[]) {

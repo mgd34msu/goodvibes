@@ -745,7 +745,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       expect(doc.body.textContent).toContain('Prod Box');
 
       const chosen: unknown[] = [];
-      win.addEventListener('goodvibes:switch-host', (event) => { chosen.push((event as CustomEvent<unknown>).detail); });
+      win.addEventListener('goodvibes:switch-host', (event) => { chosen.push('detail' in event ? event.detail : undefined); });
       const goThere = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.includes('Go There'));
       await act(async () => {
         goThere.at(-1)?.click();

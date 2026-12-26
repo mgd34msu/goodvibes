@@ -26,6 +26,7 @@ import {
   openFolder,
   openInPlace,
   openOrMakeFolder,
+  OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
@@ -34,10 +35,12 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startExpendable,
   startIn,
   temporaryPath,
   thoseInPlace,
   TO_READ,
+  watchMemory,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
@@ -1648,7 +1651,7 @@ export function createBuiltinCoreTools(options?: {
           output: rendered,
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
-            : `Exited with code ${res.exitCode}${netHint}`,
+            : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
           summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
@@ -2512,6 +2515,7 @@ export function createBuiltinCoreTools(options?: {
       let release: (() => readonly string[]) | undefined;
       let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
+      let hasRunOut: ReturnType<typeof watchMemory>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2531,14 +2535,15 @@ export function createBuiltinCoreTools(options?: {
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
-        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
+        hasRunOut = watchMemory();
+        proc = startIn(safeCwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        }));
+        })));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -2583,7 +2588,7 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
-        const newFileNotes = release?.() ?? [];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
@@ -2593,7 +2598,10 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) void output.add(Buffer.from(`${newFileNotes.join('\n')}\n`));
+        if (notes.length > 0) {
+          const said = output.text();
+          void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
+        }
         await output.finish();
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);

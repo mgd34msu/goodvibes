@@ -590,7 +590,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     let cancelled = false;
     let detach: (() => void) | null = null;
-    void import('../lib/phone-node.ts').then((mod) => {
+    void loadPart(() => import('../lib/phone-node.ts')).then((mod) => {
       if (cancelled) return;
       const hostScope = mod.resolvePhoneNodeHostScope(activeClient);
       const identity = mod.loadPhoneNodeIdentity(activeClient, {
@@ -904,7 +904,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     if (reconciledPushRef.current) return;
     reconciledPushRef.current = true;
-    void import('../lib/push-client.ts')
+    void loadPart(() => import('../lib/push-client.ts'))
       .then(({ reconcilePushSubscriptionOnOpen }) =>
         reconcilePushSubscriptionOnOpen(activeClient, { envId: activeEnvId }),
       )

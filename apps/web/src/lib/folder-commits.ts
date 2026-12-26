@@ -3,6 +3,7 @@ import {
   commitAndWatch, commitDoneLine, followCommit, parseBegunCommit, splitCommitError, type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { CommitOutcome, CommitRun, CommitState } from '@goodvibes/contracts';
+import { keysOf } from './begun-commits.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
@@ -21,9 +22,6 @@ export interface CommitView {
   readonly refusedMessage: string;
 }
 
-/** The commits that were begun in this browser and have not ended yet, each with its computer and its folder. */
-const BEGUN_PREFIX = 'gv_commit:';
-const keysOf = (computer: string): string => `${BEGUN_PREFIX}${encodeURIComponent(computer)}:`;
 /** Which computer a client leads to. */
 const computers = new WeakMap<GoodVibesClient, string>();
 
@@ -37,15 +35,6 @@ function begunOn(computer: string): readonly { readonly cwd: string; readonly co
   } catch {
     // No storage, so nothing is kept in it.
     return [];
-  }
-}
-
-/** For a sign-out. */
-export function forgetBegunCommits(): void {
-  try {
-    for (const key of Object.keys(window.localStorage)) if (key.startsWith(BEGUN_PREFIX)) safeRemoveLocalStorage(key);
-  } catch {
-    // As above.
   }
 }
 

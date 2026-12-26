@@ -7,7 +7,7 @@ import { firstChars } from '@goodvibes/contracts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure, saysAway } from './modals/notice.ts';
-import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
+import { pageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -35,6 +35,8 @@ export interface Pages<Page, Visit> {
   selectedIndex: number;
   /** The rows of a longer text that were scrolled past. */
   scroll?: number | undefined;
+  /** The notice that stood there when it was scrolled. */
+  scrolledUnder?: string | undefined;
   search: string;
   editor?: PageEditor<Visit> | undefined;
   statusNotice?: string | undefined;
@@ -57,6 +59,7 @@ export interface PagesOnScreen {
   readonly view: PageView;
   readonly selectedIndex: number;
   readonly scroll?: number | undefined;
+  readonly isNoticeNew: boolean;
   readonly editor: PageEditorView | undefined;
   readonly notice: string | undefined;
 }
@@ -80,6 +83,7 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
     view,
     selectedIndex,
     scroll,
+    isNoticeNew: isNoticeNew(screen),
     editor: editor && {
       label: editor.label,
       help: editor.help,
@@ -238,19 +242,31 @@ export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string
 
 const SCROLL_PAGE = 10;
 
+/** What is known of how the longer text of a page is scrolled. */
+export type Scrolled = Pick<Pages<unknown, unknown>, 'selectedIndex' | 'scroll' | 'scrolledUnder' | 'statusNotice'>;
+
+export function isNoticeNew(screen: Scrolled): boolean {
+  if (screen.statusNotice === undefined) screen.scrolledUnder = undefined;
+  return screen.statusNotice !== screen.scrolledUnder;
+}
+
 /** Up and down go through the rows first and then through the longer text. `false` when that is not where the key leads. */
-function scrollOnPage<Page, Visit>(screen: Pages<Page, Visit>, view: View<Visit>, tui: TuiSessionState, { name }: ModalKeyEvent, nav: ModalNav): boolean {
-  const longest = longestPageScroll({ ...pagesOnScreen(screen, view), ...tui.getSize() });
-  const from = Math.min(screen.scroll ?? 0, longest);
+export function scrollOnPage(screen: Scrolled, page: PagesOnScreen, tui: TuiSessionState, { name }: ModalKeyEvent, nav: ModalNav): boolean {
+  const scrolled = pageScroll({ ...page, ...tui.getSize() });
+  if (!scrolled || scrolled.longest === 0) return false;
+  const { from, longest, room } = scrolled;
+  // One line stays in sight, so that it is seen where it goes on
+  const pageRows = Math.min(SCROLL_PAGE, Math.max(1, room - 1));
   const isUp = nav === 'move-up' || name === 'up';
   const isDown = nav === 'move-down' || name === 'down';
   const step = name === 'home' || name === 'end'
     ? (name === 'end' ? longest : -longest)
     : name === 'pageup' || name === 'pagedown'
-      ? (name === 'pagedown' ? SCROLL_PAGE : -SCROLL_PAGE)
-      : isUp && from > 0 ? -1 : isDown && screen.selectedIndex >= view.rows.length - 1 ? 1 : 0;
+      ? (name === 'pagedown' ? pageRows : -pageRows)
+      : isUp && from > 0 ? -1 : isDown && screen.selectedIndex >= page.view.rows.length - 1 ? 1 : 0;
   if (step === 0) return false;
   screen.scroll = Math.max(0, Math.min(longest, from + step));
+  screen.scrolledUnder = screen.statusNotice;
   return true;
 }
 
@@ -305,7 +321,7 @@ export function pressOnPage<Page, Visit>(
     return true;
   }
 
-  if (view.written && scrollOnPage(screen, view, visit.tui, ev, nav)) return true;
+  if (scrollOnPage(screen, pagesOnScreen(screen, view), visit.tui, ev, nav)) return true;
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {

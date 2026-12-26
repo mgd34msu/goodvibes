@@ -1641,6 +1641,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
       stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
         await started.promise;
@@ -1929,7 +1930,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         });
       }
       if (isDaemonSupervised()) {
-        completeServiceEntry().catch((err: unknown) => {
+        completeServiceEntry('this version').catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
         });
       }

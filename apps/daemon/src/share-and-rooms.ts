@@ -41,6 +41,7 @@ import {
   BodyTooLargeError,
   createBoundedPerIpRateLimiter,
   readBoundedRequestBytes,
+  tryAgainIn,
   type HttpRequestHelpers,
 } from './http/shared.ts';
 
@@ -418,7 +419,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     if (!rateCheck.allowed) {
       return withCors(
         Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: 'Too many share redeem attempts; retry later' },
+          { ok: false, code: 'RATE_LIMITED', message: `Too many tries to open a shared session. ${tryAgainIn(rateCheck.retryAfterSec)}` },
           { status: 429, headers: { 'retry-after': String(rateCheck.retryAfterSec), 'cache-control': 'no-store', ...securityHeaders() } },
         ),
       );

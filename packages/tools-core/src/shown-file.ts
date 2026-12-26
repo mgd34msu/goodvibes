@@ -1,10 +1,10 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
-import { freemem } from 'node:os';
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { officeKindOf } from '@goodvibes/documents';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
 import { officeTextIn } from '@goodvibes/documents/text-file';
+import { freeMemory } from '@goodvibes/sandbox';
 import type { ReadImage, ToolRunOutput } from './index.ts';
 import type { PageRange } from './pdf-pages.ts';
 import { linesOfText, rangeOf, showLines, type ReadInput, type SomeLines } from './text-lines.ts';
@@ -63,7 +63,7 @@ async function officeTextOf(path: string, { head, fitsWhole, whole }: FileToShow
 
 /** A PDF or a picture that is too large for one result: some of its pages, or a smaller one; or else why there is none. */
 async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: PageRange | undefined, isPdf: boolean, signal: AbortSignal | undefined): Promise<Pick<ToolRunOutput, 'output' | 'images' | 'summary'> | string> {
-  if (sizeBytes * IN_MEMORY > freemem()) throw new Error('There is not enough free memory to open it.');
+  if (sizeBytes * IN_MEMORY > freeMemory()) throw new Error('There is not enough free memory to open it.');
   const size = fileSizeText(sizeBytes);
   const bytes = await whole();
   if (!isPdf) {

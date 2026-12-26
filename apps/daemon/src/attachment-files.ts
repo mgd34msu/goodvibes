@@ -6,7 +6,6 @@
 import { createHash } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
-import { freemem } from 'node:os';
 import { join } from 'node:path';
 import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
@@ -17,7 +16,7 @@ import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documen
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
-import { removeTree } from '@goodvibes/sandbox';
+import { freeMemory, removeTree } from '@goodvibes/sandbox';
 import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type ToolFile } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { workingCopy } from './working-copies.ts';
@@ -208,7 +207,7 @@ async function savedFiles(dataDir: string, sessionId: string, attachments: reado
 }
 
 function smallerPictures(path: string, sizeBytes: number): ReturnType<typeof pictureFiles> {
-  if (sizeBytes * PICTURE_MEMORY > freemem()) throw new Error('There is not enough free memory to open this picture.');
+  if (sizeBytes * PICTURE_MEMORY > freeMemory()) throw new Error('There is not enough free memory to open this picture.');
   return pictureFiles(path, undefined, SMALLER_PICTURE);
 }
 

@@ -589,6 +589,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
   readonly onChannelInbound?: ((msg: { readonly id?: string | undefined; readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }, mayGoElsewhere?: boolean) => Promise<boolean>) | undefined;
+  readonly onChannelMessagesLeftOut?: ((channelId: string, text: string) => boolean) | undefined;
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -1386,6 +1387,7 @@ export function createDefaultOptInCatalog(deps: {
         warmSecrets: warmExternalSecrets,
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
+        onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         sharing: deps.messageSharing,
         onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };

@@ -218,7 +218,7 @@ export function InspectorPanels(props: {
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
-  const [isLooking, setIsLooking] = useState(true);
+  const [look, setLook] = useState<'running' | 'done' | 'failed'>('running');
   const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
@@ -448,15 +448,17 @@ export function InspectorPanels(props: {
   /** Looks for dev servers. Those found come with the state. */
   const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
     const isLast = ++lookRef.current;
-    setIsLooking(true);
+    setLook('running');
+    let ended: typeof look = 'failed';
     try {
       await from.call('preview.scan', {});
+      ended = 'done';
     } finally {
-      if (isLast === lookRef.current) setIsLooking(false);
+      if (isLast === lookRef.current) setLook(ended);
     }
   }, []);
   useEffect(() => {
-    // Opening the page doesn't ask for a passkey. "Look Again" does, and says why nothing was found.
+    // Opening the page doesn't ask for a passkey, the page says then that it hasn't looked. "Look Again" asks for it.
     if (activeTab === 'preview' && state.connection === 'connected') void lookForServers(unwrapStepUpRawClient(client)).catch(() => {});
   }, [activeTab, client, lookForServers, state.connection]);
 
@@ -1645,7 +1647,9 @@ export function InspectorPanels(props: {
             {safePreviews.length === 0 ? (
               <div className="gv-card gv-muted">
                 {state.connection !== 'connected' ? 'Not connected. Dev servers are shown as soon as the connection is there.'
-                  : isLooking ? 'Looking for dev servers…' : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
+                  : look === 'running' ? 'Looking for dev servers…'
+                    : look === 'failed' ? 'GoodVibes hasn’t looked for dev servers. Press “Look Again”.'
+                      : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
               </div>
             ) : (
               <>

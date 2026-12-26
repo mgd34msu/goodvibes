@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, firstChars, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
-import { matchOfWord, runSchemaMigrations } from '@goodvibes/kernel';
+import { matchOfWord, runSchemaMigrations, wordsOf } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -830,7 +830,8 @@ export class MemoryStore {
     const terms = extractBoundedSearchTerms(query);
     if (terms.length > 0) {
       try {
-        const ftsExpr = terms.map((t) => matchOfWord(this.db, 'mod_memories_fts', t)).join(' OR ');
+        const words = wordsOf(this.db, 'mod_memories_fts');
+        const ftsExpr = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         const rows = this.db.query<
           RawMemoryRow & { readonly bm25_rank: number },
           [string, string | null, string | null, string | null, string | null, number, string | null, string | null, number, number, number, number]

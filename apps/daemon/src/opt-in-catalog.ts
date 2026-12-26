@@ -609,6 +609,11 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onOccasionsChanged?: (() => void) | undefined;
+  /** Resolves when the start is over. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
+  readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -1292,6 +1297,9 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
+        onChanged: deps.onCalendarChanged,
+        whenStarted: deps.whenStarted,
+        onSecretChanged: deps.onSecretChanged,
       }));
     }),
     entry('mod-voice', async () => {
@@ -1375,6 +1383,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
+        onChanged: deps.onOccasionsChanged,
         ...(deps.onOccasionDue ? {
           tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
           onDue: deps.onOccasionDue,

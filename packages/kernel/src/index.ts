@@ -34,6 +34,7 @@ export {
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+export { ChangeNotice } from './change-notice.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export {
   addModelMessages,

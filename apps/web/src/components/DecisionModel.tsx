@@ -319,7 +319,12 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
           <AddressField draft={fallback} placeholder="http://localhost:8080" onChange={(change) => changeFallback(at, change)} />
           <ModelField draft={fallback} placeholder={usual.model} onChange={(change) => changeFallback(at, change)} />
           <FormatField draft={fallback} onChange={(change) => changeFallback(at, change)} />
-          {fallback.address.trim() && <TestButton draft={fallback} name={`fallback ${at + 1}`} test={test} />}
+          {fallback.address.trim() && (
+            <>
+              <TargetKeyField draft={fallback} settings={settings} onChange={(change) => changeFallback(at, change)} />
+              <TestButton draft={fallback} name={`fallback ${at + 1}`} test={test} />
+            </>
+          )}
         </fieldset>
       ))}
       <div className="gv-row-between">

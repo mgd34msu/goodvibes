@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { inPlainLetters, isCaseInsensitivePlatform, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
 import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
@@ -1378,15 +1378,32 @@ function extractRawInputEnvMap(
   return merged;
 }
 
+/** All texts of an input, in the letters that the disk may take them for. Where it takes none for another, it is the same input. */
+function allInPlainLetters(input: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  if (!isCaseInsensitivePlatform()) return input;
+  const plain = (value: unknown): unknown => {
+    if (typeof value === 'string') return inPlainLetters(value);
+    if (Array.isArray(value)) return value.map(plain);
+    return typeof value === 'object' && value !== null ? Object.fromEntries(Object.entries(value).map(([name, inner]) => [name, plain(inner)])) : value;
+  };
+  return Object.fromEntries(Object.entries(input).map(([name, value]) => [name, plain(value)]));
+}
+
 /**
  * Inspect a tool call / shell command to determine whether it reaches GoodVibes's own binaries,
  * configuration/database/secrets home, or executes host-escape mechanisms capable of touching them.
  * Any action returning `reachesProduct: true` MUST NEVER be auto-approved (even in `yolo` or `just-vibes`).
  */
 export function reachesProductPastGate(
-  input: ProductReachInput,
+  asWritten: ProductReachInput,
   expandedCommands?: readonly string[],
 ): ProductReachResult {
+  const input = {
+    ...asWritten,
+    command: asWritten.command === undefined ? undefined : inPlainLetters(asWritten.command),
+    targetPaths: asWritten.targetPaths?.map(inPlainLetters),
+    rawInput: asWritten.rawInput && allInPlainLetters(asWritten.rawInput),
+  };
   const trustedEnv: Readonly<Record<string, string | undefined>> = input.env ?? process.env;
   const rawInputEnv = extractRawInputEnvMap(input.rawInput);
   // Always derive host `homeDir` and baseline `gvHomes` strictly from trusted host env so

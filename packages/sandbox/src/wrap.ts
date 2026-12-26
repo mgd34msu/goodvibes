@@ -52,7 +52,8 @@ import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
-import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
+import { buildSeatbeltRules, seatbeltStart } from './seatbelt.ts';
+import { startSeatbelt } from './seatbelt-start.ts';
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
@@ -1437,34 +1438,38 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
+        extraRwBinds: options.extraRwBinds,
+        writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
+        worktrees: worktrees?.all,
+        neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
+        around,
+        extraRoFiles: seatbeltRoFiles,
+        programFolders,
+        ownProgram,
+        settingsFolders: [gitIdentity, options.settingsFolder],
+        gitCommand,
+        ownFolders,
+        ownHome,
+        isSessionTmp,
+        readOnlyCwd: options.readOnlyCwd,
+      }));
       return applyPostWrapResourceLimits(
         {
           cmd: [
             seatbelt,
-            '-p',
-            buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
-              extraRwBinds: options.extraRwBinds,
-              writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
-              worktrees: worktrees?.all,
-              neverLocked: [...(worktrees?.folders.map((folder) => dirname(folder)) ?? []), ...(gitCommand?.writable ?? [])],
-              around,
-              extraRoFiles: seatbeltRoFiles,
-              programFolders,
-              ownProgram,
-              settingsFolders: [gitIdentity, options.settingsFolder],
-              gitCommand,
-              ownFolders,
-              ownHome,
-              isSessionTmp,
-              readOnlyCwd: options.readOnlyCwd,
-            }),
+            ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
             ...before,
             ...command,
           ],
           ...release,
+          release: onlyOnce(() => {
+            end();
+            return release.release?.() ?? [];
+          }),
           sandboxedWithBwrap: false,
           sandboxBackend: 'seatbelt',
           containmentStatus: 'active',

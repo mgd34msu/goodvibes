@@ -1,5 +1,6 @@
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
@@ -20,14 +21,56 @@ import {
   macPathVariants,
   matchesForbiddenSystemPath,
   normalizePathForCompare,
+  pathEntryLstat,
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import type { KnownWorktree } from './worktree-check.ts';
 
-function escapeSbplString(value: string): string {
+export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/** As it is in a pattern. A pattern can't hold a quotation mark, so there any sign may stand for one. */
+const inPattern = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('"', '.');
+
+/** One byte of a sign that isn't ASCII. */
+const OTHER = '[^ -~]';
+/** One of these letters, large or small. */
+const oneOf = (letters: string): string => `[${[...new Set(letters.toLowerCase())].map((letter) => `${letter}${letter.toUpperCase()}`).join('')}]`;
+const inEitherCase = (sign: string): string => (/[a-z]/i.test(sign) ? oneOf(sign) : inPattern(sign));
+
+/**
+ * A name as a pattern that fits however it is spelled. For the disk of a Mac `.ZPROFILE` and `.zproﬁle` are `.zprofile`, `ſ` is
+ * `s` and the sign for kelvin `k`, and an `é` is the same as one sign or as two. Some disks leave out signs that can't be seen.
+ */
+const inAnySpelling = (name: string): string => `${OTHER}*${name.normalize('NFD').replace(/([ -~]?)[^ -~]+|[fiklst]*(?:[ks]|f[fil])[fiklst]*|[ -~]/gi, (part: string, base: string | undefined) => {
+  if (base !== undefined) return `${inEitherCase(base)}${/[a-z]/i.test(base) ? '?' : ''}${OTHER}+`;
+  const plain = [...part].map((sign) => `${inEitherCase(sign)}${OTHER}*`).join('');
+  return /[ks]|f[fil]/i.test(part) ? `(${plain}|${oneOf(part)}*${OTHER}(${oneOf(part)}|${OTHER})*)` : plain;
+})}`;
+
+/** Where something is, or would be made, in the words of the disk: with every name as it is spelled there. */
+function onDisk(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return dirname(path) === path ? path : join(onDisk(dirname(path)), basename(path));
+  }
+}
+
+/**
+ * Closes places against writing under every spelling of their names. The other rules hold for a name as it is written, and what
+ * isn't there yet would be made under the name that a command gives it. All those in one folder share a pattern.
+ */
+export function denyInAnySpelling(places: Iterable<string>, what = 'file-write*'): readonly string[] {
+  const byFolder = new Map<string, Set<string>>();
+  for (const place of places) {
+    const folder = onDisk(dirname(place));
+    byFolder.set(folder, (byFolder.get(folder) ?? new Set()).add(inAnySpelling(basename(place))));
+  }
+  return [...byFolder].map(([folder, names]) => `(deny ${what} (regex #"^${inPattern(folder === '/' ? '' : folder)}/(${[...names].join('|')})(/|$)"))`);
 }
 
 /**
@@ -100,14 +143,19 @@ const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readon
  * there from another worktree is open: when a branch gets another name, or old history is cleared. Of the others, the
  * settings stay as they are, but can be deleted together with the worktree.
  */
-const worktreeRules = (worktrees: readonly KnownWorktree[]): readonly string[] => worktrees.filter(({ isOwn }) => !isOwn).flatMap(({ folder, isOfAnother }) =>
-  macPathVariants(folder).map(escapeSbplString).flatMap((path) => (isOfAnother
-    ? [
-        `(deny file-write* (subpath "${path}"))`,
-        `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (subpath "${path}/logs") (subpath "${path}/refs"))`,
-        `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
-      ]
-    : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`))));
+function worktreeRules(worktrees: readonly KnownWorktree[]): readonly string[] {
+  const others = worktrees.filter(({ isOwn }) => !isOwn);
+  return [
+    ...others.flatMap(({ folder, isOfAnother }) => macPathVariants(folder).map(escapeSbplString).flatMap((path) => (isOfAnother
+      ? [
+          `(deny file-write* (subpath "${path}"))`,
+          `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (subpath "${path}/logs") (subpath "${path}/refs"))`,
+          `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
+        ]
+      : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`)))),
+    ...denyInAnySpelling(others.flatMap(({ folder, isOfAnother }) => (isOfAnother ? [] : ['commondir', 'config.worktree'].map((name) => join(folder, name)))), 'file-write-create'),
+  ];
+}
 
 /**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
@@ -117,7 +165,15 @@ const worktreeRules = (worktrees: readonly KnownWorktree[]): readonly string[] =
  * - explicitly denies reading or writing sensitive credential/keychain/browser/GoodVibes paths
  * - optionally denies all network access.
  */
-export function buildSeatbeltProfile(
+export const buildSeatbeltProfile = (...how: Parameters<typeof buildSeatbeltRules>): string => buildSeatbeltRules(...how).rules;
+
+export interface SeatbeltRules {
+  readonly rules: string;
+  /** Folders that aren't there, but would hold a closed place and lie where the command may write. The rules only hold with them. */
+  readonly missingAbove: readonly string[];
+}
+
+export function buildSeatbeltRules(
   cwd: string,
   isolateNetwork: boolean,
   homeDir: string = homedir(),
@@ -151,7 +207,7 @@ export function buildSeatbeltProfile(
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
-): string {
+): SeatbeltRules {
   const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
   const lexicalCwd = resolve(cwd);
   const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
@@ -178,6 +234,9 @@ export function buildSeatbeltProfile(
   const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
+    // RubyGems puts everything into `~/.gem` as soon as that is there, and no longer where it has it so far. So that one can't
+    // be made for the sake of the closed file in it.
+    ...homeRoots.filter((h) => existsSync(join(h, '.local/share/gem')) && !existsSync(join(h, '.gem'))).map((h) => join(h, '.gem')),
     ...relocatedEnvTargets,
   ];
   const writeOnlyDeniedTargets = [
@@ -399,7 +458,7 @@ export function buildSeatbeltProfile(
       const lexicalVariants = macPathVariants(rawTarget);
       let resolvedVariants: string[] = [];
       try {
-        resolvedVariants = macPathVariants(resolveRealOrParent(rawTarget)).filter(
+        resolvedVariants = [resolveRealOrParent(rawTarget), onDisk(rawTarget)].flatMap(macPathVariants).filter(
           (t) => !isProtectedCoverRoot(t, true) && !isHomeAncestor(t),
         );
       } catch {
@@ -442,8 +501,7 @@ export function buildSeatbeltProfile(
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
-  // A browser may be installed while the command runs. These are many, and the whole profile has to fit on the command line, so
-  // the rules are short.
+  // A browser may be installed while the command runs.
   for (const target of browsersToCome(realHome, 'macos').flatMap(macPathVariants)) {
     if (emittedOtherTargets.has(target) || isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
     emittedOtherTargets.add(target);
@@ -502,29 +560,6 @@ export function buildSeatbeltProfile(
       roWriteDenyTargets.add(cv);
     }
   }
-  const extraRoDenyWriteRules: string[] = [];
-  for (const target of roWriteDenyTargets) {
-    if (isProtectedCoverRoot(target, true)) continue;
-    const escaped = escapeSbplString(target);
-    extraRoDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
-  }
-  const fixedInWritable: string[] = [];
-  for (const { path, fixed } of cwdIsReadOnly ? [] : extra?.writableInRo ?? []) {
-    const variants = filterExtraBind(path, false);
-    if (variants.length === 0) continue;
-    const fixedVariants = fixed.flatMap((p) => macPathVariants(p));
-    fixedInWritable.push(...fixedVariants);
-    extraRoDenyWriteRules.push(
-      `(allow file-write* ${variants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`,
-      ...variants.map((p) => `(deny file-write-unlink (literal "${escapeSbplString(p)}"))`),
-      ...fixedVariants.map((p) => `(deny file-write* (subpath "${escapeSbplString(p)}") (literal "${escapeSbplString(p)}"))`),
-    );
-  }
-
-  // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
-  // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
-  // Deny `file-write-unlink` on every intermediate ancestor strictly inside any writable allow root leading to
-  // any denied target (including resolved symlink/relocated targets, nested RO binds, and `/var`/`/private/var` aliases).
   const writableAllowRoots = [
     ...new Set([
       ...(cwdIsReadOnly ? [] : cwdVariants),
@@ -535,6 +570,34 @@ export function buildSeatbeltProfile(
   ];
   const isStrictlyInsideWritableAllowRoot = (candidate: string): boolean =>
     writableAllowRoots.some((root) => isPathStrictlyInside(candidate, root, true));
+  const inAnySpellingToo = (targets: Iterable<string>): readonly string[] => denyInAnySpelling([...targets].filter(isStrictlyInsideWritableAllowRoot));
+  productHomeDenyWriteRules.push(...inAnySpellingToo(emittedProductTargets));
+  otherDenyWriteRules.push(...inAnySpellingToo([...emittedOtherTargets, ...emittedWriteOnlyTargets]));
+  const extraRoDenyWriteRules: string[] = [];
+  for (const target of roWriteDenyTargets) {
+    if (isProtectedCoverRoot(target, true)) continue;
+    const escaped = escapeSbplString(target);
+    extraRoDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
+  extraRoDenyWriteRules.push(...inAnySpellingToo(roWriteDenyTargets));
+  const fixedInWritable: string[] = [];
+  for (const { path, fixed } of cwdIsReadOnly ? [] : extra?.writableInRo ?? []) {
+    const variants = filterExtraBind(path, false);
+    if (variants.length === 0) continue;
+    const fixedVariants = fixed.flatMap((p) => macPathVariants(p));
+    fixedInWritable.push(...fixedVariants);
+    extraRoDenyWriteRules.push(
+      `(allow file-write* ${variants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`,
+      ...variants.map((p) => `(deny file-write-unlink (literal "${escapeSbplString(p)}"))`),
+      ...fixedVariants.map((p) => `(deny file-write* (subpath "${escapeSbplString(p)}") (literal "${escapeSbplString(p)}"))`),
+      ...denyInAnySpelling(fixedVariants),
+    );
+  }
+
+  // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
+  // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
+  // Deny `file-write-unlink` on every intermediate ancestor strictly inside any writable allow root leading to
+  // any denied target (including resolved symlink/relocated targets, nested RO binds, and `/var`/`/private/var` aliases).
   const ancestorUnlinkDenyRules: string[] = [];
   const emittedAncestorUnlinkTargets = new Set<string>();
   const allDeniedWriteTargets = [
@@ -594,7 +657,7 @@ export function buildSeatbeltProfile(
   ];
   const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
 
-  return [
+  const rules = [
     '(version 1)',
     ';; Fail-closed Seatbelt profile: deny all operations unless explicitly allowlisted below.',
     ';; Apple SBPL evaluates last-matching-rule-wins; sensitive deny rules are emitted last.',
@@ -657,5 +720,10 @@ export function buildSeatbeltProfile(
     ...socketRules('deny', [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets].map(escapeSbplString)),
     ...socketRules('allow', ownWritable),
     ...(extra?.gitCommand?.socket ? variantsOf([extra.gitCommand.socket]).map((p) => `(allow network-outbound (remote unix-socket (subpath "${p}")))`) : []),
-  ].join('\n');
+  ];
+  const closed = [...emittedProductTargets, ...emittedOtherTargets, ...emittedWriteOnlyTargets];
+  return {
+    rules: rules.join('\n'),
+    missingAbove: [...emittedAncestorUnlinkTargets].filter((folder) => !pathEntryLstat(folder) && !closed.some((place) => isPathAtOrInside(folder, place, true))),
+  };
 }

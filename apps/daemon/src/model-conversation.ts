@@ -302,7 +302,8 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
 function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySummary): ConversationMessage {
   const output = reply.turnId === undefined ? undefined : outputOf(sink, { sessionId: reply.sessionId, turnId: reply.turnId }, call.callId);
   const failed = call.status !== 'done' || call.error !== undefined;
-  const result = output || call.error || call.detail || (failed ? 'It did not finish.' : '');
+  // Without a result or an error the details of a call only say what it was to do.
+  const result = output || call.error || (failed ? 'It did not finish.' : call.detail ?? '');
   const { images, droppedCount } = boundToolImages(imagesOfCall(call.callId, reply.attachments));
   return {
     id: `tool_${call.callId}`,

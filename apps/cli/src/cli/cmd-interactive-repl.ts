@@ -98,6 +98,7 @@ import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import type { TakenBackMessages } from '../taken-back.ts';
+import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
@@ -521,7 +522,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
     } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
-      writeInline(`\n${ansiWrap(theme.muted, 'This is another branch of the chat now.')}\n`);
+      writeInline(`\n${ansiWrap(theme.muted, `${otherMessagesText(env.event.isShortened)}.`)}\n`);
       repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);

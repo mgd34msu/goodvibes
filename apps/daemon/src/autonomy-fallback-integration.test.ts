@@ -9,7 +9,8 @@ import type { AgentDriver } from '@goodvibes/driver-core';
 import { describeSummary } from '@goodvibes/driver-native';
 import { RELAY_VIA_HEADER } from '@goodvibes/mod-remote-access';
 import { DaemonAutoUpdater } from './auto-updater.ts';
-import { addSummary, leftFor, packLeft } from './conversation-summary.ts';
+import { addSummary } from './conversation-summary.ts';
+import { leftFor, packPiece } from './left-chat.ts';
 import { isValidWildcardOriginPattern, startDaemon } from './server.ts';
 
 async function callRpc<T = unknown>(
@@ -253,7 +254,7 @@ describe('& + model-free autonomy fallback', () => {
           tokensBeforeEstimate: 100,
           tokensAfterEstimate: 50,
         }, before);
-        expect(addSummary(daemon.sink, summary, packLeft({ model: before }))).toBe(true);
+        expect(addSummary(daemon.sink, summary, [packPiece({ model: before })])).toBe(true);
         return summary.snapshotId;
       };
       const deleted = keep(s1.id, 'session 1 secret content');
@@ -268,8 +269,8 @@ describe('& + model-free autonomy fallback', () => {
       expect(delRes.ok).toBe(true);
 
       expect(await listed()).toEqual([kept]);
-      expect(leftFor(daemon.sink, deleted)).toBeUndefined();
-      expect(leftFor(daemon.sink, kept)).toBeDefined();
+      expect(await leftFor(daemon.sink, deleted)).toBeUndefined();
+      expect(await leftFor(daemon.sink, kept)).toBeDefined();
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

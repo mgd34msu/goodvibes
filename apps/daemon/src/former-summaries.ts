@@ -130,7 +130,7 @@ export class FormerSummaries {
     }
     if (!this.sink.getSession(sessionId)) return;
     this.files.set(sessionId, (this.files.get(sessionId) ?? new Set()).add(name));
-    this.sink.writeLarge(() => { addSummary(this.sink, summary, left); });
+    this.sink.writeLarge(() => { addSummary(this.sink, summary, left && [left]); });
     this.stored.add(name);
   }
 }

@@ -1322,7 +1322,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     }
   });
 
-  test('forkSession flushes mid-stream text, normalizes streaming deliveryState, and throws on unknown upToMessageId', () => {
+  test('forkSession flushes mid-stream text, normalizes streaming deliveryState, and throws on unknown upToMessageId', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-r16-'));
     try {
       const sink = new EventSink(join(dir, 'r16-fork.db'));
@@ -1346,11 +1346,11 @@ describe('@goodvibes/kernel event-sourced engine', () => {
 
         // Unknown upToMessageId MUST throw and MUST NOT leave an orphaned session behind
         const sessionsBeforeErr = sink.listSessions().length;
-        expect(() => engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).toThrow(/Anchor message not found/i);
+        await expect(engine.forkSession(sess.id, { upToMessageId: 'nonexistent-anchor-id' })).rejects.toThrow(/Anchor message not found/i);
         expect(sink.listSessions().length).toBe(sessionsBeforeErr);
 
         // Fork mid-stream: must flush deltas and normalize deliveryState
-        const forked = engine.forkSession(sess.id, { title: 'Mid-stream Fork' });
+        const forked = await engine.forkSession(sess.id, { title: 'Mid-stream Fork' });
         expect(forked.status).toBe('idle');
 
         const forkedMessages = sink.listMessages(forked.id);
@@ -1362,7 +1362,7 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         expect(forkedAssistant.thinking ?? '').toBe('Plan done');
 
         // Valid upToMessageId anchor copies up to and including only that message
-        const anchoredFork = engine.forkSession(sess.id, { upToMessageId: userMsg.id });
+        const anchoredFork = await engine.forkSession(sess.id, { upToMessageId: userMsg.id });
         const anchoredMessages = sink.listMessages(anchoredFork.id);
         expect(anchoredMessages.length).toBe(1);
         expect(anchoredMessages[0]?.role).toBe('user');

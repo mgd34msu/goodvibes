@@ -430,7 +430,7 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
     }
   });
 
-  test('multi-level forkSession preserves true ancestor tree lineage (A -> B -> C) and supports worktreePath/branchName overrides', () => {
+  test('multi-level forkSession preserves true ancestor tree lineage (A -> B -> C) and supports worktreePath/branchName overrides', async () => {
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink);
     try {
@@ -441,14 +441,14 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
         worktreePath: '/tmp/wt-a',
         branchName: 'main',
       });
-      const sessB = engine.forkSession(sessA.id, { title: 'Fork B' });
+      const sessB = await engine.forkSession(sessA.id, { title: 'Fork B' });
       expect(sessB.parentSessionId).toBe(sessA.id);
       // Inherits worktree/branch when not overridden
       expect(sessB.worktreePath).toBe('/tmp/wt-a');
       expect(sessB.branchName).toBe('main');
 
       // Fork-of-fork preserves C.parentSessionId === B.id (NOT flattened to A.id!)
-      const sessC = engine.forkSession(sessB.id, {
+      const sessC = await engine.forkSession(sessB.id, {
         title: 'Fork C',
         worktreePath: '/tmp/wt-c-isolated',
         branchName: 'feat/fork-c',

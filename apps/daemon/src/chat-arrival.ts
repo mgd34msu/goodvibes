@@ -8,7 +8,7 @@ import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import {
   boundToolOutput,
-  endRunsInCopy,
+  endedInCopy,
   firstChars,
   MAX_SESSION_NOTE_CHARS,
   RefusedError,
@@ -76,8 +76,8 @@ export interface ChatArrivals {
 }
 
 /** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
-function linkParts(parts: readonly MessagePart[], sessionIds: ReadonlyMap<string, string>, now: number): MessagePart[] {
-  return endRunsInCopy(parts, now).flatMap((p): MessagePart[] => {
+function linkParts(parts: readonly MessagePart[], sessionIds: ReadonlyMap<string, string>): MessagePart[] {
+  return parts.flatMap((p): MessagePart[] => {
     if (p.kind === 'agent') {
       const sessionId = sessionIds.get(p.sessionId);
       return sessionId ? [{ kind: 'agent', sessionId }] : [];
@@ -121,11 +121,8 @@ class ArrivingSession {
     return `ho3_${createHash('sha256').update(`${this.id}\n${sentId}`).digest('hex').slice(0, 26)}`;
   }
 
-  message(
-    { id: sentId, role, content, tools, parts, deliveryState, parentId: sentParent, thinking, ...rest }: MessageRecord,
-    sessionIds: ReadonlyMap<string, string>,
-    now: number,
-  ): MessageRecord {
+  message(sent: MessageRecord, sessionIds: ReadonlyMap<string, string>, now: number): MessageRecord {
+    const { id: sentId, role, content, tools, parts, deliveryState, parentId: sentParent, thinking, ...rest } = { ...sent, ...endedInCopy(sent, now) };
     const id = this.messageId(sentId);
     this.messageIds.set(sentId, id);
     for (const file of rest.attachments ?? []) {
@@ -141,14 +138,14 @@ class ArrivingSession {
       role: role === 'assistant' ? 'assistant' : 'user',
       content: role === 'system' ? `[Transferred system note] ${content}` : content,
       ...(thinking ? { thinking } : {}),
-      deliveryState: deliveryState === 'failed' ? 'failed' : deliveryState === 'cancelled' || deliveryState === 'streaming' ? 'cancelled' : 'sent',
+      deliveryState: deliveryState === 'failed' || deliveryState === 'cancelled' ? deliveryState : 'sent',
       ...(tools ? {
         tools: tools.map(({ output, ...call }) => ({
           ...call,
           ...(output && rest.turnId !== undefined && this.outputs.delete(callKey(rest.turnId, call.callId)) ? { output } : {}),
         })),
       } : {}),
-      ...(role === 'assistant' && parts ? { parts: linkParts(parts, sessionIds, now) } : {}),
+      ...(role === 'assistant' && parts ? { parts: linkParts(parts, sessionIds) } : {}),
     };
   }
 

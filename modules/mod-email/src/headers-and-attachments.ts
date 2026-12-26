@@ -308,7 +308,7 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
 
 export function isImapBufferLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded (?:max length|size limit|buffer limit)/i.test(msg);
+  return /exceeded (?:max length|size limit|buffer limit)|exceeds max buffer limit/i.test(msg);
 }
 
 export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {

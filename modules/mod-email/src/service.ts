@@ -180,6 +180,8 @@ import { sendViaSmtp } from './smtp.ts';
 const FILE_PIECE_BYTES = 24 * 1024 * 1024;
 /** The file opened last stays in memory this long, for its next piece or for saving it after a look. */
 const KEEP_OPENED_MS = 2 * 60_000;
+/** A mail server that is being repaired says no for a while; a mail it refused is asked for a few times, so far apart. */
+const ASK_REFUSED_AGAIN_MS = 60 * 60_000;
 /** So much of a file is compared with what a session sends out later. */
 const MAX_COMPARED_BYTES = 192 * 1024;
 
@@ -219,6 +221,8 @@ export class EmailService {
   private readonly gmailChangesMissed = new Set<string>();
   /** What is being done for stored mails from before this version, and for which account. */
   private readonly catchingUp = new Set<string>();
+  /** By account, until when the stored mails are left alone that its mail server refused. */
+  private readonly refusedMailsWaitUntil = new Map<string, number>();
   private readonly openingFiles = new Map<string, SingleFlightEntry<Buffer>>();
   private openedFile: { readonly id: string; readonly bytes: Buffer; readonly timer: ReturnType<typeof setTimeout> } | undefined;
   private autoSyncCursor = 0;
@@ -600,6 +604,8 @@ export class EmailService {
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
     /** What the mail has attached in the mail account. */
     readonly received?: MailAttachments | undefined;
+    /** Whether something of the text is missing that another try can bring. */
+    readonly isIncomplete?: boolean | undefined;
     /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
     readonly folder?: EmailFolder | undefined;
   }): EmailMessageRecord {
@@ -668,7 +674,7 @@ export class EmailService {
         input.uid ?? null,
         input.flags ? JSON.stringify(input.flags) : null,
         isReceived ? 'new' : null,
-        input.received === 'not known' ? LOOK_AGAIN_TRIES : null,
+        input.received === 'not known' || input.isIncomplete ? LOOK_AGAIN_TRIES : null,
         input.replyTo ?? null,
       );
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
@@ -1346,6 +1352,7 @@ export class EmailService {
         ...(m.uid !== undefined ? { uid: m.uid } : {}),
         ...(m.flags ? { flags: m.flags } : {}),
         ...(m.attachments ? { received: m.attachments } : {}),
+        isIncomplete: m.incomplete !== undefined,
       });
       if (before === 0) synced += 1;
     }
@@ -1448,9 +1455,13 @@ export class EmailService {
   }
 
   private catchUpOldMails(accountId: string, lookUp: OldMailLookUp, isStopped: () => boolean): void {
-    this.catchUp(`mails of ${accountId}`, () => lookAtOldMails({
-      ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped,
-    }));
+    const refusedWait = Date.now() < (this.refusedMailsWaitUntil.get(accountId) ?? 0);
+    this.catchUp(`mails of ${accountId}`, async () => {
+      const isDone = await lookAtOldMails({
+        ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped, refusedWait,
+      });
+      if (!isDone && !refusedWait) this.refusedMailsWaitUntil.set(accountId, Date.now() + ASK_REFUSED_AGAIN_MS);
+    });
   }
 
   /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
@@ -1623,6 +1634,7 @@ export class EmailService {
           folder,
           flags: mail.labels,
           received: mail.attachments ?? 'not known',
+          isIncomplete: mail.isIncomplete,
         });
         synced += 1;
       }
@@ -1701,6 +1713,7 @@ export class EmailService {
           ...(m.uid !== undefined ? { uid: m.uid } : {}),
           ...(m.flags ? { flags: m.flags } : {}),
           ...(m.attachments ? { received: m.attachments } : {}),
+          isIncomplete: m.incomplete !== undefined,
         });
         if (beforeCount === 0) synced += 1;
       }

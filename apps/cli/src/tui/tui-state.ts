@@ -4,12 +4,15 @@ import {
   backgroundWorkLine,
   elsewhereLine,
   formatRunning,
+  isOfService,
   isStopping,
+  keptOfDeleted,
   stopWaitingLabel,
   suggestedNextMessage,
   waitingLine,
   waitingWork,
   type GoodVibesClient,
+  type KeptOfChat,
   type MailOnServer,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
@@ -34,14 +37,16 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type HooksThatCannotRun,
   type RunningHook,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import type {
-  CliHostsListResult,
-  CliHostSummary,
-  CliHostSwitchResult,
+import {
+  loadSavedHostProfiles,
+  type CliHostsListResult,
+  type CliHostSummary,
+  type CliHostSwitchResult,
 } from '../cli-hosts.ts';
 import { redactCommandLineForHistory } from '../commands.ts';
 import type {
@@ -55,13 +60,17 @@ import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import type { EarlierPrompt } from '../prompt-history.ts';
-import { arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks } from '../send-message.ts';
+import {
+  arrivedMessages, rememberUnanswered, unansweredMessages, type FilesOnTheWay, type MessageHooks, type UnansweredMessage,
+} from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
-import { ComposerBuffer, createPasteBurstGuard, joinDrafts, unfoldPastes, withoutMessage, type ComposerDraft } from './composer.ts';
+import {
+  ComposerBuffer, createPasteBurstGuard, isSamePaste, joinDrafts, unfoldPastes, withoutMessage, withTokens, type ComposerDraft, type PasteBlock,
+} from './composer.ts';
 import { DraftImages, withoutImages } from './draft-images.ts';
 import {
   renderTurnFailureLines,
@@ -296,6 +305,7 @@ export type ActiveWorkspaceModal =
       items: ResourceInspectorItem[];
       /** In the list of hooks. */
       runningHooks?: readonly RunningHook[] | undefined;
+      hooksThatCannotRun?: readonly HooksThatCannotRun[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
@@ -693,6 +703,8 @@ export interface TuiSessionState {
   readonly openedFrom: string[];
   /** What was being written in the sessions that were left. */
   readonly drafts: Map<string, ComposerDraft>;
+  /** The service each shown session is on, and what was written there before, with the service that was for. */
+  readonly openedOn: Map<string, { readonly service: string | undefined; readonly found?: { readonly text: string; readonly service: string | undefined } }>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: PaintedWorkTree;
   /** The row the mouse button went down on. */
@@ -1040,6 +1052,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownNotes: new Set(),
     openedFrom: [],
     drafts: new Map(),
+    openedOn: new Map(),
     cachedWorkTree: { lines: [], blocks: [] },
     pressedTreeRow: undefined,
     compactionHistory: [],
@@ -1277,15 +1290,84 @@ const NOTHING_WRITTEN: ComposerDraft = { text: '', cursor: 0, pasteBlocks: [] };
 
 const draftText = ({ text, pasteBlocks }: ComposerDraft): string =>
   unfoldPastes(text, new Map(pasteBlocks.map((block) => [block.token, block])));
+/**
+ * A longer text stays in the files that it was written down in: the store of the folds is read and written as a whole. This is
+ * also as much as GoodVibes 4.4.0 reads there.
+ */
+const MAX_STORED_CHARS = 8_000;
+const isLongDraft = ({ text, pasteBlocks }: ComposerDraft): boolean =>
+  pasteBlocks.reduce((chars, block) => chars + (block.earlier ? MAX_STORED_CHARS : block.content.length), text.length) > MAX_STORED_CHARS;
+
+const STEER = /^\s*\/steer\s+/i;
 /** The message that goes out when `line` is entered. */
-const messageOf = (line: string): string => (/^\s*\/steer\s/i.test(line) ? line.trim().split(/\s+/).slice(1).join(' ') : line.trim());
+const messageOf = (line: string): string => (STEER.test(line) ? line.trim().split(/\s+/).slice(1).join(' ') : line.trim());
+
+/** How the messages without an answer were written, where that differs from their text. */
+const typedAs = new WeakMap<UnansweredMessage, ComposerDraft>();
+const typedLine = (message: UnansweredMessage): ComposerDraft => typedAs.get(message) ?? { text: message.text, cursor: 0, pasteBlocks: [] };
+
+/** A line with the tokens that its pastes have in `draft`. Undefined when one of them isn't in there any more. */
+function lineIn(draft: ComposerDraft, { text, pasteBlocks }: ComposerDraft): string | undefined {
+  const tokens = new Map<string, string>();
+  for (const block of pasteBlocks) {
+    if (block.image || !text.includes(block.token)) continue;
+    const token = draft.pasteBlocks.find((other) => isSamePaste(other, block))?.token;
+    if (token === undefined) return undefined;
+    tokens.set(block.token, token);
+  }
+  return withTokens(text, (token) => tokens.get(token));
+}
+
+/** The messages without an answer, with the texts that their tokens stand for. */
+function messagesIn({ draft: { pasteBlocks }, unanswered }: UnsentText): readonly UnansweredMessage[] {
+  return unanswered.map(({ key, text, before }) => {
+    const typed = { text, cursor: 0, pasteBlocks };
+    const message = { key, text: messageOf(draftText(typed)), before };
+    typedAs.set(message, typed);
+    return message;
+  });
+}
+
+/** As much as there can be of a command and of a secret behind it. */
+const ENDS_CHARS = 1_000;
+const pastesInCommands = new WeakMap<PasteBlock, { readonly ends: string; readonly hasSecret: boolean }>();
+
+/** Looks through a paste in a command once: a draft is written down several times a second. */
+function lookThrough(block: PasteBlock): { readonly ends: string; readonly hasSecret: boolean } {
+  const known = pastesInCommands.get(block);
+  if (known) return known;
+  const { content } = block;
+  const isShort = content.length <= 2 * ENDS_CHARS;
+  const line = `/ ${content}`.trim();
+  const looked = {
+    ends: isShort ? content : `${content.slice(0, ENDS_CHARS)}\n${content.slice(-ENDS_CHARS)}`,
+    hasSecret: !isShort && redactCommandLineForHistory(line, new Map()) !== line,
+  };
+  pastesInCommands.set(block, looked);
+  return looked;
+}
 
 /** Nothing in place of a draft with a secret, which must not be written down. */
 function withoutSecret(s: TuiSessionState, draft: ComposerDraft): ComposerDraft {
+  const { text } = draft;
   // Only a command can have one, and a paste at the beginning can hold a command.
-  if (!/^\s*[/[]/.test(draft.text)) return draft;
-  const text = draftText(draft);
-  return redactCommandLineForHistory(text, s.slashMap) === text.trim() ? draft : NOTHING_WRITTEN;
+  if (!/^\s*[/[]/.test(text)) return draft;
+  const pastes = new Map(draft.pasteBlocks.map((block) => [block.token, block]));
+  const begin = withTokens(text, (token) => {
+    const block = pastes.get(token);
+    return block && (block.earlier?.begin ?? block.content).trimStart().slice(0, ENDS_CHARS);
+  });
+  if (!begin.trimStart().startsWith('/')) return draft;
+  const looked = new Map([...pastes].filter(([token]) => text.includes(token)).map(([token, block]) => [token, lookThrough(block)]));
+  const line = withTokens(text, (token) => looked.get(token)?.ends);
+  const hasSecret = [...looked.values()].some((paste) => paste.hasSecret) || redactCommandLineForHistory(line, s.slashMap) !== line.trim();
+  return hasSecret ? NOTHING_WRITTEN : draft;
+}
+
+/** The service that what is written in a session is for: the one it is open on, once something was changed. */
+function serviceOf(s: TuiSessionState, sessionId: string, text: string): string | undefined {
+  const opened = s.openedOn.get(sessionId);
+  return opened?.found?.text === text ? opened.found.service : opened?.service;
 }
 
 /** What is being written in a session now. */
@@ -1298,13 +1380,16 @@ function unsentOf(s: TuiSessionState, sessionId: string, entered: readonly Enter
   const drafts = [...own.map(({ draft }) => draft), writtenIn(s, sessionId)].map((draft) => withoutSecret(s, draft));
   // `/steer` at the beginning would take in the messages after it as well.
   const isOne = drafts.filter(({ text }) => text.trim()).length < 2;
-  const draft = joinDrafts(isOne ? drafts : drafts.map((one) => ({ ...one, text: one.text.replace(/^\s*\/steer\s+/i, '') })));
+  const draft = joinDrafts(isOne ? drafts : drafts.map((one) => ({ ...one, text: one.text.replace(STEER, '') })));
   const unanswered = [...unansweredMessages(s.client, sessionId), ...own.flatMap((message) => message.unanswered ?? [])];
-  const text = unanswered.length > 0 ? withoutImages(draftText(draft)) : '';
   return {
     draft,
-    unanswered: [...new Map(unanswered.map((message) => [message.key, message])).values()]
-      .filter((message) => text.includes(withoutImages(message.text).trim())),
+    unanswered: [...new Map(unanswered.map((message) => [message.key, message])).values()].flatMap((message) => {
+      const text = lineIn(draft, typedLine(message));
+      const isIn = text !== undefined && withoutImages(draft.text).includes(withoutImages(text.replace(STEER, '')).trim());
+      return isIn ? [{ key: message.key, text, before: message.before }] : [];
+    }),
+    service: serviceOf(s, sessionId, draft.text),
   };
 }
 
@@ -1313,11 +1398,14 @@ export function keepDraft(s: TuiSessionState, sessionId: string, draft: Composer
   s.drafts.set(sessionId, draft);
   // As long as the app runs, the messages that were entered are on their way.
   const unsent = unsentOf(s, sessionId, s.closed ? s.entered : []);
-  const text = draftText(unsent.draft);
+  const isLong = isLongDraft(unsent.draft);
   try {
-    s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: unsent.unanswered });
-    s.draftImages.save(sessionId, unsent.draft, () => s.foldStore.sessionIds());
-    s.live.keep(sessionId, unsent, text);
+    if (isLong) s.live.keep(sessionId, unsent, undefined);
+    const stored = isLong ? NOTHING_WRITTEN : unsent.draft;
+    const text = draftText(stored);
+    s.foldStore.saveView(sessionId, { scroll, draft: text, unanswered: isLong ? [] : messagesIn(unsent), service: unsent.service });
+    s.draftImages.save(sessionId, stored, () => s.foldStore.kept().map((one) => one.sessionId));
+    if (!isLong) s.live.keep(sessionId, unsent, text);
   } catch { /* it comes back as it was written down last */ }
 }
 
@@ -1328,41 +1416,83 @@ export function keepSessionView(s: TuiSessionState): void {
 
 /** Keep everything that is not sent when the app is closed. Returns the sessions with messages on their way, to be kept again once those are there. */
 export function keepAllUnsent(s: TuiSessionState, before: readonly string[] = []): readonly string[] {
+  s.live.end();
   keepSessionView(s);
   const sessionIds = [...new Set([...before, ...s.entered.map(({ sessionId }) => sessionId)])];
   for (const sessionId of sessionIds) if (sessionId !== s.activeSessionId) keepDraft(s, sessionId, writtenIn(s, sessionId));
   return sessionIds;
 }
 
+function noteOpenedOn(s: TuiSessionState, sessionId: string, textIsFor: string | undefined): void {
+  const { text } = unsentOf(s, sessionId, []).draft;
+  s.openedOn.set(sessionId, { service: s.client.getState().serviceId, ...(text ? { found: { text, service: textIsFor } } : {}) });
+}
+
+/** The app went to another service that has the session on screen too. What is in the input came along. */
+export function goOnOnOtherService(s: TuiSessionState): void {
+  const { activeSessionId: sessionId } = s;
+  noteOpenedOn(s, sessionId, serviceOf(s, sessionId, unsentOf(s, sessionId, []).draft.text));
+}
+
 /** Go on where the session on screen was left. */
 export function restoreSessionView(s: TuiSessionState): void {
   const { activeSessionId: sessionId } = s;
-  const { scroll = 0, draft: kept = '', unanswered = [] } = s.foldStore.loadView(sessionId);
+  const { scroll = 0, draft: kept = '', unanswered = [], service: keptFor } = s.foldStore.loadView(sessionId);
   s.compositor.setScrollOffset(scroll);
   const own = s.drafts.get(sessionId);
   const left = own ? undefined : s.live.take(sessionId, kept);
   s.composer.setDraft(own ?? left?.draft ?? s.draftImages.load(sessionId, kept));
-  for (const message of left?.unanswered ?? unanswered) rememberUnanswered(s.client, sessionId, message);
+  noteOpenedOn(s, sessionId, left ? left.service : keptFor);
+  for (const message of left ? messagesIn(left) : unanswered) rememberUnanswered(s.client, sessionId, message);
   if (!own && !left) s.live.keep(sessionId, unsentOf(s, sessionId, []), kept);
   dropArrivedDrafts(s);
 }
 
 /** Take a message out of the input again that was put back there without an answer, and has arrived after all. */
 export function dropArrivedDrafts(s: TuiSessionState): void {
-  for (const { sessionId, text } of arrivedMessages(s.client)) {
-    const { pasteBlocks, ...draft } = writtenIn(s, sessionId);
-    const read = (part: string): string => withoutImages(messageOf(draftText({ text: part, cursor: 0, pasteBlocks }))).trim();
-    const left = withoutMessage({ ...draft, pasteBlocks }, withoutImages(text).trim(), read);
+  const read = (line: string): string => withoutImages(messageOf(line)).trim();
+  for (const { sessionId, message } of arrivedMessages(s.client)) {
+    const draft = writtenIn(s, sessionId);
+    const line = lineIn(draft, typedLine(message));
+    const left = line === undefined ? undefined : withoutMessage(draft, read(line), read);
     if (!left) continue;
     if (sessionId === s.activeSessionId) s.composer.setDraft(left);
     keepDraft(s, sessionId, left);
   }
 }
 
-/** The session is deleted, and what was written in it goes as well. */
+/** What is kept of deleted sessions goes as well. */
+function forgetKept(s: TuiSessionState, gone: readonly KeptOfChat[]): void {
+  if (gone.length === 0) return;
+  s.foldStore.forget(gone);
+  const left = new Set(s.foldStore.kept().map(({ sessionId }) => sessionId));
+  for (const one of gone) {
+    s.live.forget(one);
+    // What there still is was written in the same session of another service.
+    if (left.has(one.sessionId)) continue;
+    s.drafts.delete(one.sessionId);
+    s.draftImages.forget(one.sessionId);
+  }
+}
+
+const keptOfSessions = (s: TuiSessionState): readonly KeptOfChat[] => [...s.foldStore.kept(), ...s.live.kept()];
+const knowsOtherServices = (s: TuiSessionState): boolean => loadSavedHostProfiles(s.dataDir).length > 0;
+
+/** The service says that this session is deleted. */
 export function forgetDraft(s: TuiSessionState, sessionId: string): void {
-  s.drafts.delete(sessionId);
-  s.live.forget(sessionId);
+  try {
+    const { serviceId } = s.client.getState();
+    const hasOthers = knowsOtherServices(s);
+    forgetKept(s, keptOfSessions(s).filter((one) => one.sessionId === sessionId && isOfService(serviceId, one, hasOthers)));
+  } catch { /* the next start tries again */ }
+}
+
+/** Asks for the sessions that were deleted while no app was there to hear of it. */
+export async function forgetDeletedSessions(s: TuiSessionState): Promise<void> {
+  try {
+    const gone = await keptOfDeleted(s.client, keptOfSessions(s), knowsOtherServices(s));
+    if (!s.closed) forgetKept(s, gone.filter(({ sessionId }) => sessionId !== s.activeSessionId));
+  } catch { /* an older service can't say */ }
 }
 
 /** To be called after each frame, and at once when a message is entered or goes out. */
@@ -1372,7 +1502,9 @@ export function noteUnsent(s: TuiSessionState): void {
 
 /** Notes what has become of the message that was entered with `line`. Undefined when there is nothing left to do for it. */
 export function noteEntered(s: TuiSessionState, line: EnteredLine, change: Partial<EnteredMessage> | undefined): void {
-  if (!s.entered.some((message) => message.line === line)) return;
+  const entered = s.entered.find((message) => message.line === line);
+  if (!entered) return;
+  if (change?.unanswered) typedAs.set(change.unanswered, entered.draft);
   s.entered = s.entered.flatMap((message) => (message.line !== line ? [message] : change ? [{ ...message, ...change }] : []));
   noteUnsent(s);
 }

@@ -259,7 +259,8 @@ async function unpack(archive: string, program: string, dir: string): Promise<vo
           const part = data.subarray(0, inFile);
           if (wanted > 0) {
             const mine = part.subarray(0, wanted);
-            await out.write(mine);
+            // `write` only returns how much a full disk took.
+            await out.appendFile(mine);
             wanted -= mine.length;
           }
           inFile -= part.length;

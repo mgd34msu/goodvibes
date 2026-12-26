@@ -112,6 +112,32 @@ export const SOURCE_SCREENING_LIMITS = Object.freeze({
   referenceRoles: 1_024,
 });
 
+const PIECE_CHARS = 39_000;
+const OVERLAP_CHARS = 1_000;
+
+/**
+ * A text in pieces that can be captured one by one, so that all of a long one is looked at. Each piece begins a little
+ * before the end of the one before it, and none cuts a word in two where that can be avoided, so that nothing which
+ * must not be seen is missed or shown by half.
+ */
+export function piecesToScreen(text: string): readonly string[] {
+  const pieces: string[] = [];
+  let start = 0;
+  while (text.length - start > PIECE_CHARS) {
+    const end = behindSpace(text, start + PIECE_CHARS);
+    pieces.push(text.slice(start, end));
+    start = behindSpace(text, end - OVERLAP_CHARS);
+  }
+  pieces.push(text.slice(start));
+  return pieces;
+}
+
+/** The place behind the last white space before `at`, as long as that is near. */
+function behindSpace(text: string, at: number): number {
+  for (let place = at; place > at - OVERLAP_CHARS; place--) if (/\s/.test(text.charAt(place - 1))) return place;
+  return at;
+}
+
 const INVALID_OWNER_MSG = 'Protected source owner is unavailable or the handle is not current';
 const SENSITIVE_QUERY_PARAM_RE = /(?:^|[_-])(?:token|key|secret|auth|pass|pwd|password|sig|signature|session|sessionid|sessid|jsessionid|phpsessid|aspsessionid|sid|pat|code|cred|creds|hmac|cookie|jwt|bearer|api_key|apikey|access_token|refresh_token|csrftoken|xsrf|email|ssn|card|cvv)(?:$|[_-])/i;
 const RAW_REF_UNSAFE_CHARS_RE = /[\s\\\x00-\x1f\x7f]/;

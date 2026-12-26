@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { ChannelManager } from '@goodvibes/mod-channels';
@@ -540,7 +540,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
           sessionId: sess.id,
           turnId: 'turn_fail_push_1',
           assistantMessageId: 'msg_fail_push_1',
-          error: 'Provider HTTP 500 while calling upstream',
+          error: `Provider HTTP 500 while reading ${homedir()}/notes`,
         },
       }]);
 
@@ -552,6 +552,8 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       for (const fp of failurePushes) {
         expect(fp.title).toBe('GoodVibes turn failed');
         expect(fp.body).toContain('Provider HTTP 500');
+        // Only a device with all rights learns where the owner's files are
+        expect(fp.body.includes(homedir())).toBe(fp.deviceId === adminDevId);
         expect(fp.data).toEqual({
           kind: 'failure',
           sessionId: sess.id,

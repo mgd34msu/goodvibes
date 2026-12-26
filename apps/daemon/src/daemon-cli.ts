@@ -2,10 +2,12 @@ import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
+import { HomeLockBusyError } from '@goodvibes/kernel';
 import { endProgram } from '@goodvibes/sandbox';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
+import { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 import { CHECK_START_ENV, startArgs } from './whole-checkout.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
@@ -46,31 +48,6 @@ export function stripInheritedSupervisorEnv(
     }
   }
   return clean;
-}
-
-/**
- * Determine whether THIS exact daemon process is running under an OS service supervisor
- * (`systemd`, `launchd`, or explicit `GOODVIBES_SUPERVISED=1`) that will automatically
- * relaunch it on `EX_TEMPFAIL` (75).
- *
- * Never trusts inherited `INVOCATION_ID` or `NOTIFY_SOCKET` alone (which leak from
- * systemd-managed terminals/desktop sessions into CLI-started daemons); requires either
- * `GOODVIBES_SUPERVISED=1`, `SYSTEMD_EXEC_PID === String(pid)`, or macOS launchd's exact
- * `dev.goodvibes.daemon` `XPC_SERVICE_NAME`.
- */
-export function isDaemonSupervised(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  platform: NodeJS.Platform = process.platform,
-  pid: number = process.pid,
-): boolean {
-  if (env['GOODVIBES_SUPERVISED'] === '1') return true;
-  const systemdExecPid = env['SYSTEMD_EXEC_PID']?.trim();
-  if (systemdExecPid && systemdExecPid === String(pid)) return true;
-  if (platform === 'darwin') {
-    const xpcName = env['XPC_SERVICE_NAME']?.trim();
-    if (xpcName === 'dev.goodvibes.daemon') return true;
-  }
-  return false;
 }
 
 /**
@@ -236,8 +213,8 @@ export async function runDaemonCli(): Promise<void> {
           if (isDaemonSupervised()) {
             // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
             // Set process.exitCode immediately AND keep the timer ref'd so the process never exits 0 after stopDaemon() closes handles.
-            process.exitCode = 75;
-            setTimeout(() => endProgram(75), 50);
+            process.exitCode = START_AGAIN;
+            setTimeout(() => endProgram(START_AGAIN), 50);
             return { ok: true };
           }
           // Unsupervised daemon: release bound port & SQLite homeLock first, then spawn the swapped binary detached and exit 0.
@@ -255,8 +232,8 @@ export async function runDaemonCli(): Promise<void> {
         onIncompleteHandover: (reason, stopStarted) => {
           console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
           if (stopStarted) {
-            process.exitCode = 75;
-            setTimeout(() => endProgram(75), 50);
+            process.exitCode = START_AGAIN;
+            setTimeout(() => endProgram(START_AGAIN), 50);
           }
         },
       },
@@ -267,8 +244,10 @@ export async function runDaemonCli(): Promise<void> {
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)
       // to relaunch the restored `.previous` binary.
       relaunchWhenUnwatched();
-      endProgram(75);
+      endProgram(START_AGAIN);
     }
+    // Another one was faster. The next start waits for it.
+    if (err instanceof HomeLockBusyError && isDaemonSupervised()) endProgram(START_AGAIN);
     throw err;
   }
   if (isStartCheck()) {

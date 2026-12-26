@@ -25,11 +25,11 @@ import { launchdJob } from './launchd.ts';
 import { completeServiceEntry, SYSTEMD_UNIT, watchEndOfService } from '../../daemon/src/service-entry.ts';
 
 const LOOK_MS = 100;
-const IDLE_LOOK_MS = 1_000;
+export const IDLE_LOOK_MS = 1_000;
 
-type Say = (text: string) => void;
+export type Say = (text: string) => void;
 
-interface RunningProgram {
+export interface RunningProgram {
   readonly pid: number;
   /** The file it was started from; another one may be there now. */
   readonly file: string;
@@ -42,7 +42,7 @@ interface RunningProgram {
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** What a command of the system says. */
-async function output(argv: readonly string[]): Promise<string> {
+export async function output(argv: readonly string[]): Promise<string> {
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
   const { exitCode, stdout, stderr } = await runCommand(argv, { env });
   if (exitCode !== 0) throw new Error(stderr.trim() || `${argv.join(' ')} ended with ${exitCode}`);
@@ -50,7 +50,7 @@ async function output(argv: readonly string[]): Promise<string> {
 }
 
 /** What runs as this process. The system names the file by what became of it: replaced, or kept as the version before. */
-async function lookAt(pid: number): Promise<RunningProgram> {
+export async function lookAt(pid: number): Promise<RunningProgram> {
   if (process.platform !== 'linux') {
     // Both begin with what the program was called with, which need not be a path.
     const called = await output(['ps', '-o', 'comm=', '-p', String(pid)]);
@@ -69,8 +69,22 @@ async function lookAt(pid: number): Promise<RunningProgram> {
   };
 }
 
-function isService({ file, args }: RunningProgram): boolean {
-  return basename(file) === 'goodvibes-daemon' || args.some((arg) => ['daemon', 'web'].includes(SUBCOMMAND_ALIASES[arg] ?? ''));
+/** Otherwise it is the terminal app or a command, with the service in it. */
+export function isService({ file, args }: RunningProgram): boolean {
+  return basename(file) === 'goodvibes-daemon'
+    || args.some((arg) => arg.endsWith('/apps/daemon/src/index.ts') || ['daemon', 'web'].includes(SUBCOMMAND_ALIASES[arg] ?? ''));
+}
+
+/** Whether this command was started by that process, or by something it runs. */
+async function runsIn(pid: number): Promise<boolean> {
+  let above = process.ppid;
+  while (above > 1 && above !== pid) {
+    const parent = process.platform === 'linux'
+      ? /^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${above}/status`, 'utf8'))?.[1]
+      : await output(['ps', '-o', 'ppid=', '-p', String(above)]);
+    above = Number(parent);
+  }
+  return above === pid;
 }
 
 async function ask<T>({ url, token }: DiscoveryFile, method: string): Promise<T> {
@@ -92,29 +106,36 @@ async function workOf(service: DiscoveryFile): Promise<string | undefined> {
   return asks ? 'Waiting for your answer to an open question in GoodVibes' : undefined;
 }
 
-async function untilIdle(dataDir: string, pid: number, say: Say): Promise<void> {
+/** Waits until a restart cuts nothing off. False when it would wait for itself, and then it has said so. */
+export async function untilIdle(dataDir: string, pid: number, command: string, say: Say): Promise<boolean> {
   let said: string | undefined;
   while (isSpawnedPidAlive(pid)) {
     const service = await readLiveDiscovery(dataDir);
-    if (service && service.pid !== pid) return;
+    if (service && service.pid !== pid) return true;
     // One that has much to do may not answer at once.
     const work = service ? await workOf(service) : 'Waiting for the running GoodVibes to answer';
-    if (work === undefined) return;
-    if (work !== said) say(`${work}. To leave it for later, press Ctrl+C and run: goodvibes service refresh`);
+    if (work === undefined) return true;
+    // A reply that runs this command waits for its end. In a terminal of GoodVibes, somebody reads what it says.
+    if (said === undefined && !process.stdout.isTTY && await runsIn(pid).catch(() => false)) {
+      say(`This command runs in GoodVibes itself, which has to end for it. Once the running replies are finished, run it in a terminal of your own: ${command}`);
+      return false;
+    }
+    if (work !== said) say(`${work}. To leave it for later, press Ctrl+C and run: ${command}`);
     said = work;
     await pause(IDLE_LOOK_MS);
   }
+  return true;
 }
 
 /** Writes down which modules run: when one of them does not start in the new version, the one before comes back. */
-async function noteModules(dataDir: string, service: DiscoveryFile, version: string): Promise<void> {
+export async function noteModules(dataDir: string, service: DiscoveryFile, version: string): Promise<void> {
   const { modules } = await ask<{ modules: ReadonlyArray<{ readonly id: string; readonly enabled: boolean; readonly builtIn: boolean }> }>(service, 'modules.list');
   const running = modules.filter(({ enabled, builtIn }) => enabled && !builtIn).map(({ id }) => id);
   new BootRollbackCoordinator({ dataDir, currentVersion: version }).recordPreviousVersion(version, GOODVIBES_VERSION, running);
 }
 
 /** The service that runs now, once it answers. Undefined when it does not come up. */
-async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number, say: Say): Promise<DiscoveryFile | undefined> {
+export async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number, say: Say): Promise<DiscoveryFile | undefined> {
   const tell = waitingLines(say);
   while (true) {
     const service = await readLiveDiscovery(dataDir);
@@ -126,19 +147,26 @@ async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boo
   }
 }
 
-async function restartUnit(dataDir: string, pid: number, say: Say): Promise<DiscoveryFile | undefined> {
+/** By then the version before has come back, which takes a start that puts it back and one of its own. */
+export const HOPELESS_RESTARTS = CRASH_LOOP_FAILED_START_THRESHOLD + 2;
+
+/** Starts the service that systemd runs, or restarts it: then `pid` is its process, and its end can take a while. */
+export async function restartUnit(dataDir: string, pid: number | undefined, say: Say): Promise<DiscoveryFile | undefined> {
   // Otherwise systemd would end the version before by force when it takes long to store everything.
   await completeServiceEntry('version before').catch(() => {});
-  await output(['systemctl', '--user', '--no-block', 'restart', SYSTEMD_UNIT]);
+  await output(['systemctl', '--user', ...(pid === undefined ? [] : ['--no-block']), 'restart', SYSTEMD_UNIT]);
   const watch = watchEndOfService(say);
   const isComing = async (): Promise<boolean> => {
     await watch();
-    return !/^(?:failed|inactive)$/.test(await output(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', SYSTEMD_UNIT]));
+    const said = await output(['systemctl', '--user', 'show', '-p', 'Job', '-p', 'ActiveState', '-p', 'NRestarts', SYSTEMD_UNIT]);
+    // As long as systemd is at it, the rest is about the one before.
+    if (/^Job=[1-9]/m.test(said)) return true;
+    return !/^ActiveState=(?:failed|inactive)$/m.test(said) && Number(/^NRestarts=(\d+)$/m.exec(said)?.[1]) < HOPELESS_RESTARTS;
   };
-  return untilNewRuns(dataDir, pid, isComing, IDLE_LOOK_MS, say);
+  return untilNewRuns(dataDir, pid ?? 0, isComing, IDLE_LOOK_MS, say);
 }
 
-async function endProcess(pid: number, say: Say): Promise<void> {
+export async function endProcess(pid: number, say: Say): Promise<void> {
   const tell = waitingLines(say);
   if (isSpawnedPidAlive(pid)) process.kill(pid, 'SIGTERM');
   while (isSpawnedPidAlive(pid)) {
@@ -148,7 +176,7 @@ async function endProcess(pid: number, say: Say): Promise<void> {
 }
 
 /** Starts it as it was started before. When it does not come up again and again, it goes back to the version before. */
-async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, port }: DiscoveryFile, say: Say): Promise<DiscoveryFile | undefined> {
+export async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, port }: Partial<DiscoveryFile>, say: Say): Promise<DiscoveryFile | undefined> {
   const command = old.env ? [join(folder, basename(old.file)), ...old.args] : resolveDetachedDaemonCommand() ?? [];
   const env = old.env ?? { ...process.env, GOODVIBES_HOME: dataDir, GOODVIBES_HOST: host, GOODVIBES_PORT: port === undefined ? undefined : String(port) };
   const cwd = old.cwd !== undefined && existsSync(old.cwd) ? old.cwd : undefined;
@@ -188,7 +216,7 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
     say(`GoodVibes ${service.version} still runs in an open terminal window. Close the window and open it again to use ${GOODVIBES_VERSION}.`);
     return 0;
   }
-  await untilIdle(dataDir, pid, say);
+  if (!await untilIdle(dataDir, pid, 'goodvibes service refresh', say)) return 0;
   // It may have ended meanwhile, and then nobody knows.
   if (service.version !== undefined) await noteModules(dataDir, service, service.version).catch(() => {});
   let now: DiscoveryFile | undefined;

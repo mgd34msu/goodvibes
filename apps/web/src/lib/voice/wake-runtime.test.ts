@@ -249,7 +249,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     // Flush microtask queue so the chained .catch() runs
     await Promise.resolve();
     await Promise.resolve();
-    expect(states).toEqual([{ state: 'error', detail: 'SecurityError: Web Locks disabled in sandbox' }]);
+    expect(states).toEqual([{ state: 'error', detail: 'The speech recognition of this browser can\'t be started: SecurityError: Web Locks disabled in sandbox' }]);
   });
 
   test('re-instantiating WakeWordController after stop() awaits outgoing Web Lock release instead of self-colliding into blocked-other-tab', async () => {

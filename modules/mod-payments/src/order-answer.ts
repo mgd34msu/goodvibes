@@ -34,7 +34,8 @@ export interface OrderReading {
 /** Reads a shop's answer to an order by its wording, or gives nothing when the wording doesn't show the outcome. */
 export function readOrderAnswer(title: string, text: string): OrderReading | null {
   const cleanTitleLower = stripInvisibleFormatChars(title).toLowerCase();
-  const combined = stripInvisibleFormatChars(`${title}\n${text}`).toLowerCase();
+  // Long empty stretches would take the expressions below very long.
+  const combined = stripInvisibleFormatChars(`${title}\n${text}`).toLowerCase().replace(/\s{2,}/g, (gap) => (gap.includes('\n') ? '\n' : ' '));
   // Strip passive reCAPTCHA/hCaptcha/3DS legal footers ("Protected by reCAPTCHA...", "uses 3D Secure")
   // and conditional support boilerplate ("if your card is declined, contact support") before evaluating
   // active failure or 3DS/OTP verification cues so a draft `Order #...` on a failure/challenge page
@@ -106,7 +107,7 @@ const ABOUT_SOMETHING_ELSE_RE =
   /\b(?:add|adding|also|upgrade|insur\w*|protect\w*|warranty|subscri\w*|newsletter|renew\w*|recurring|weekly|monthly|yearly|annual\w*|(?:an?|per|each|every)\s+(?:week|month|year)|trial|donat\w*|tip|gift|cancel\w*|remove|delete|discard|leave|lose)\b|\/\s*(?:wk|week|mo|month|yr|year)\b/i;
 
 /** Whether OK to this question of the shop is part of the purchase the user approved: the same total and nothing else. */
-function belongsToApprovedOrder(question: string, totalMinor: MinorUnits, currency: string): boolean {
+export function belongsToApprovedOrder(question: string, totalMinor: MinorUnits, currency: string): boolean {
   if (
     hasForeignCurrencyAmount(question, currency)
     || hasUnparseableMonetaryToken(question, currency, { currencyMarkedOnly: true })
@@ -141,8 +142,10 @@ export async function waitForOrderAnswer(input: {
   readonly pageId: string;
   readonly sessionId: string;
   readonly before: { readonly url: string; readonly title: string; readonly text: string };
-  readonly totalMinor: MinorUnits;
-  readonly currency: string;
+  /** What a page says by its wording. */
+  readonly readAnswer: (title: string, text: string) => Promise<OrderReading | null>;
+  /** Whether OK to a question of the shop is part of the approved purchase. */
+  readonly belongsToOrder: (question: string) => Promise<boolean>;
   readonly scrub: (raw: string) => string;
   readonly modelReads: boolean;
   readonly timing?: OrderAnswerTiming | undefined;
@@ -154,6 +157,9 @@ export async function waitForOrderAnswer(input: {
   let refusedQuestion: string | undefined;
   let answer: OrderAnswer = { title: '', text: '' };
   let shown = '';
+  let working = false;
+  /** The page as it was at the last look. While it stays the same it isn't read again. */
+  let last: { readonly url: string; readonly title: string; readonly textExcerpt: string; readonly messages: number } | undefined;
   const start = Date.now();
   let changedAt = start;
 
@@ -162,7 +168,7 @@ export async function waitForOrderAnswer(input: {
     if (box) {
       let accept = box.type === 'alert' || box.type === 'beforeunload';
       if (box.type === 'alert') messages.push(box.message);
-      if (box.type === 'confirm') accept = belongsToApprovedOrder(box.message, input.totalMinor, input.currency);
+      if (box.type === 'confirm') accept = await input.belongsToOrder(box.message);
       if (!accept) refusedQuestion = scrub(box.message);
       await engine.answerCheckoutBox!(pageId, sessionId, accept).catch(() => {});
       changedAt = Date.now();
@@ -172,19 +178,21 @@ export async function waitForOrderAnswer(input: {
         : engine.snapshotControls!(pageId)
       ).catch(() => null); // A page that is just being replaced can't be read for a moment.
       if (snap) {
-        const samePage = pageAddress(snap.url) === pageAddress(before.url);
-        const lines = samePage ? textLines(snap.textExcerpt).filter((line) => !oldLines.has(line)) : textLines(snap.textExcerpt);
-        const text = scrub([...messages, ...lines].join('\n'));
-        const newTitle = samePage && snap.title === before.title ? '' : scrub(snap.title);
-        const reading = readOrderAnswer(newTitle, text) ?? undefined;
-        answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading };
-        const now = `${snap.url}\n${newTitle}\n${text}`;
-        if (now !== shown) {
-          shown = now;
-          changedAt = Date.now();
+        if (last?.textExcerpt !== snap.textExcerpt || last.title !== snap.title || last.url !== snap.url || last.messages !== messages.length) {
+          last = { url: snap.url, title: snap.title, textExcerpt: snap.textExcerpt, messages: messages.length };
+          const samePage = pageAddress(snap.url) === pageAddress(before.url);
+          const lines = samePage ? textLines(snap.textExcerpt).filter((line) => !oldLines.has(line)) : textLines(snap.textExcerpt);
+          const text = scrub([...messages, ...lines].join('\n'));
+          const newTitle = samePage && snap.title === before.title ? '' : scrub(snap.title);
+          answer = { url: snap.url, title: scrub(snap.title), text: text || newTitle, reading: await input.readAnswer(newTitle, text) ?? undefined };
+          const now = `${snap.url}\n${newTitle}\n${text}`;
+          if (now !== shown) {
+            shown = now;
+            changedAt = Date.now();
+          }
+          working = STILL_WORKING_RE.test(`${newTitle}\n${text}`);
         }
-        const working = STILL_WORKING_RE.test(`${newTitle}\n${text}`);
-        if (reading && !(working && reading.byOrderNumber)) break;
+        if (answer.reading && !(working && answer.reading.byOrderNumber)) break;
         const still = Date.now() - changedAt >= settleMs;
         if (still && !working && (answer.text ? input.modelReads : refusedQuestion !== undefined)) break;
       }
@@ -195,7 +203,7 @@ export async function waitForOrderAnswer(input: {
   }
   if (!answer.text && messages.length > 0) {
     const text = scrub(messages.join('\n'));
-    answer = { ...answer, text, reading: readOrderAnswer('', text) ?? undefined };
+    answer = { ...answer, text, reading: await input.readAnswer('', text) ?? undefined };
   }
   return { ...answer, ...(refusedQuestion !== undefined ? { refusedQuestion } : {}) };
 }

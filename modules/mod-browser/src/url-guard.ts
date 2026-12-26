@@ -17,6 +17,8 @@ export interface LiveNodeInspectInfo {
 }
 
 export interface LiveElementInspectInfo extends LiveNodeInspectInfo {
+  /** What the control is called now, where that stays the same while it is used. */
+  readonly name?: string | undefined;
   readonly targets?: readonly LiveNodeInspectInfo[] | undefined;
   readonly originError?: string | undefined;
 }
@@ -321,7 +323,10 @@ export interface BrowserPageSession {
   readonly sessionId?: string | undefined;
   readonly url: string;
   readonly title: string;
+  /** The beginning of its text. */
   readonly textExcerpt: string;
+  /** How many characters the whole text had when the page was opened. */
+  readonly textLength?: number | undefined;
   readonly backend: 'cdp' | 'fetch';
   readonly updatedAt: number;
 }
@@ -1012,6 +1017,26 @@ function stripTagBlocksLinear(html: string, tag: 'script' | 'style'): string {
   return out;
 }
 
+/** Longer than this, what follows a "<" is text and not a tag. */
+const LONGEST_TAG = 2_000;
+
+/** Puts a space in place of each tag. Goes over the text once, whatever is in it. */
+function stripTagsLinear(html: string): string {
+  const parts: string[] = [];
+  let kept = 0;
+  let end = -1;
+  for (let start = html.indexOf('<'); start !== -1; start = html.indexOf('<', start + 1)) {
+    if (start < kept) continue;
+    if (end < start) end = html.indexOf('>', start);
+    if (end === -1) break;
+    if (end - start - 1 > LONGEST_TAG) continue;
+    parts.push(html.slice(kept, start), ' ');
+    kept = end + 1;
+  }
+  parts.push(html.slice(kept));
+  return parts.join('');
+}
+
 export function extractTitleAndText(html: string): { title: string; text: string } {
   const lower = html.toLowerCase();
   let title = 'Untitled page';
@@ -1025,12 +1050,10 @@ export function extractTitleAndText(html: string): { title: string; text: string
     }
   }
   const noScripts = stripTagBlocksLinear(stripTagBlocksLinear(html, 'script'), 'style');
-  const stripped = noScripts.replace(/<[^>]{0,2000}>/g, ' ').replace(/\s+/g, ' ').trim();
-  return { title, text: stripped };
+  return { title, text: stripTagsLinear(noScripts).replace(/\s+/g, ' ').trim() };
 }
 
 export const MAX_REDIRECTS = 5;
-export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_OPEN_PAGES = 50;
 
 export interface BrowserTaintLedgerPort {

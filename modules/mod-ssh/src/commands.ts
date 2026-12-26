@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto';
 import { constants, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import type { SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
+import { lastChars } from '@goodvibes/contracts';
+import { sshHostKeyText, type SshHostKey, type SshRun, type SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import { ensurePrivateSafeTmpCwd, LongOutput, runContained, unrefTimer, wholeCharacters } from '@goodvibes/sandbox';
 
 /** What the agent gets of an output, as from its commands on this machine. */
@@ -30,6 +31,9 @@ export interface SshTarget {
   /** Where its output comes from, for the record of what a conversation has read. */
   readonly origin: string;
   readonly username: string;
+  readonly port: number;
+  /** The name that its key is stored under, with its port where that is not 22. */
+  readonly knownAs: string;
   /** The addresses to try, one after the other until one answers. */
   readonly addresses: readonly string[];
   /** What `ssh` is told about the host. */
@@ -51,7 +55,7 @@ export type SshRunner = (args: readonly string[], options: SshProgramOptions) =>
   readonly stderr?: string | undefined;
 }>;
 
-const runSsh: SshRunner = (args, options) =>
+export const runSsh: SshRunner = (args, options) =>
   runContained(['ssh', ...args], { cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh'), ...options });
 
 /**
@@ -105,13 +109,14 @@ exit 0
 
 /** ssh's own words that say nothing about why it ended. */
 const NOT_A_REASON = /^(?:Authenticated to |Transferred: |Bytes per second: |Warning: Permanently added |\*\*|@|debug\d)/;
-const NO_WAY_THERE = /(?:Connection refused|Network is unreachable|No route to host|Connection timed out|Operation timed out|Address family not supported|Can(?:not|'t) assign requested address)/i;
+export const NO_WAY_THERE = /(?:Connection refused|Network is unreachable|No route to host|Connection timed out|Operation timed out|Address family not supported|Can(?:not|'t) assign requested address)/i;
 const LINE_BROKE = /(?:^client_loop: |^Connection (?:to .+ )?(?:closed|reset) by |^Timeout, server |Broken pipe|Connection reset|Connection timed out|Connection corrupted)/m;
 /** This one ssh doesn't put with its other words, but behind what the command has written as errors. */
 const CLOSED_THERE = /Connection to \S+ closed by remote host\.\r\n$/;
+const KEY_REFUSED = /^Host key verification failed\./m;
 
-const reasonIn = (said: string): string =>
-  said.split('\n').map((line) => line.trim()).filter((line) => line && !NOT_A_REASON.test(line)).join(' ').replace(/^ssh: /, '').slice(-600);
+export const reasonIn = (said: string): string =>
+  lastChars(said.split('\n').map((line) => line.trim()).filter((line) => line && !NOT_A_REASON.test(line)).join(' ').replace(/^ssh: /, ''), 600);
 
 /** What a command writes, in one file in the order it comes. */
 class RunOutput {
@@ -224,6 +229,7 @@ interface OwnRun {
   ending: string | undefined;
   /** The connection broke, and with it went what could have said that it has ended. */
   isLost: boolean;
+  hostKey: SshHostKey | undefined;
   /** Never fails. */
   done: Promise<void>;
 }
@@ -251,7 +257,12 @@ export class SshCommands {
   private folder: string | undefined;
   private ownFolder: string | undefined;
 
-  constructor(private readonly run: SshRunner = runSsh, private readonly onChange?: () => void) {}
+  constructor(
+    private readonly run: SshRunner = runSsh,
+    private readonly onChange?: () => void,
+    /** The key a host shows, when it is not one that is known for it. */
+    private readonly unknownKeyAt?: (target: SshTarget, address: string, signal: AbortSignal) => Promise<SshHostKey | undefined>,
+  ) {}
 
   start(target: SshTarget, command: string, { sessionId, folder, timeoutMs, shownOfEach }: SshStart = {}): SshRun {
     const run: OwnRun = {
@@ -274,6 +285,7 @@ export class SshCommands {
       exitCode: undefined,
       ending: undefined,
       isLost: false,
+      hostKey: undefined,
       done: Promise.resolve(),
     };
     this.runs.set(run.id, run);
@@ -303,6 +315,11 @@ export class SshCommands {
 
   get(id: string): SshRun {
     return this.shown(this.own(id));
+  }
+
+  find(id: string): SshRun | undefined {
+    const run = this.runs.get(id);
+    return run && this.shown(run);
   }
 
   originOf(id: string): string {
@@ -371,6 +388,14 @@ export class SshCommands {
     this.onChange?.();
   }
 
+  /** The key of a host was trusted, or the old one forgotten: what its commands say of it isn't true any more. */
+  updateHostKeys(knownAs: string, now: (key: SshHostKey) => SshHostKey | undefined): void {
+    for (const run of this.runs.values()) {
+      if (run.hostKey && run.target.knownAs === knownAs) run.hostKey = now(run.hostKey);
+    }
+    this.onChange?.();
+  }
+
   /** Ends all of them. */
   async dispose(): Promise<void> {
     await Promise.all([...this.runs.values()].map((run) => this.end(run, 'service')));
@@ -399,6 +424,7 @@ export class SshCommands {
       exitCode: run.exitCode,
       ending: run.ending,
       mayStillRun: run.endedAt !== undefined && (run.isLost || (run.stopReason && !run.hasEndedThere)) ? true : undefined,
+      hostKey: run.hostKey,
       bytes: run.output.whole.all.bytes,
       kept: run.output.whole.bytesInFile,
     };
@@ -468,11 +494,16 @@ export class SshCommands {
       if (res.stdout) await add(0, Buffer.from(res.stdout));
       if (res.stderr) await add(1, Buffer.from(res.stderr));
       run.sshExitCode = res.exitCode;
+      if (res.exitCode === 255 && !isConnected && !run.stopping && KEY_REFUSED.test(words)) {
+        run.hostKey = await this.unknownKeyAt?.(run.target, address, controller.signal).catch(() => undefined);
+      }
       if (run.stopping) {
         if (!isConnected) run.hasEndedThere = true;
       } else if (res.exitCode !== 255) {
         run.exitCode = res.exitCode;
         run.ending = res.exitCode === 0 ? 'Done.' : `Ended with exit code ${res.exitCode}.`;
+      } else if (run.hostKey) {
+        run.ending = `Nothing was run. ${sshHostKeyText(host, run.hostKey)}`;
       } else if (!isConnected) {
         run.ending = `There was no connection to ${host}: ${reasonIn(words) || 'ssh gave no reason'}`;
       } else if (LINE_BROKE.test(said)) {
@@ -550,9 +581,9 @@ function nextNews({ waiting }: OwnRun, ms: number, signal: AbortSignal | undefin
 }
 
 /** In a path that ssh is given as an option, % stands for something. */
-const inOption = (path: string): string => path.replaceAll('%', '%%');
+export const inOption = (path: string): string => path.replaceAll('%', '%%');
 
-function takeText(path: string): string {
+export function takeText(path: string): string {
   try {
     const text = readFileSync(path, 'utf8');
     rmSync(path, { force: true });

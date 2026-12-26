@@ -6,8 +6,10 @@ import {
   waitRowId,
   type HookRun,
   type HookRunWatcher,
+  type HooksThatCannotRun,
   type ModuleContext,
   type RunningHook,
+  type RunningHooksAnswer,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { z } from 'zod';
@@ -111,13 +113,13 @@ export class RunningHooks {
   }
 }
 
-export function registerRunningHooksRpcs(ctx: ModuleContext, hooks: RunningHooks): void {
+export function registerRunningHooksRpcs(ctx: ModuleContext, hooks: RunningHooks, thoseThatCannotRun: () => readonly HooksThatCannotRun[]): void {
   ctx.registerRpc({
     method: 'hooks.running',
     riskClass: 'admin',
-    description: 'List the hooks that run right now, those of plugins too',
+    description: 'List the hooks that run right now, those of plugins too, and the plugins whose hooks can\'t run on this computer',
     inputSchema: z.object({}).optional(),
-    handler: async () => ({ hooks: hooks.list() }),
+    handler: async (): Promise<RunningHooksAnswer> => ({ hooks: hooks.list(), cannotRun: thoseThatCannotRun() }),
   });
   ctx.registerRpc({
     method: 'hooks.stop',

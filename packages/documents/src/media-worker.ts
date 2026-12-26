@@ -3,7 +3,7 @@
  * to end goes on with such a loop: only a process can be ended.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { OWN_BUN_ARGS } from '@goodvibes/sandbox';
+import { OWN_BUN_ARGS, startExpendable } from '@goodvibes/sandbox';
 import type { MediaAnswer, MediaTask, MediaTasks } from './media-worker-entry.ts';
 import { isPacked } from './packed-files.ts';
 
@@ -140,7 +140,7 @@ class ReadingProcess {
   private ending: ReturnType<typeof setTimeout> | undefined;
 
   constructor() {
-    this.process = Bun.spawn([...WITHOUT_CRASH_FILE, process.execPath, ...OWN_BUN_ARGS, '-e', HOST], {
+    this.process = startExpendable(() => Bun.spawn([...WITHOUT_CRASH_FILE, process.execPath, ...OWN_BUN_ARGS, '-e', HOST], {
       // It gets nothing of what GoodVibes knows, only the file. A compiled program is a Bun as well when it is told so.
       env: { BUN_BE_BUN: '1' },
       cwd: '/',
@@ -161,7 +161,7 @@ class ReadingProcess {
         clearTimeout(this.ending);
         this.tell(this.files > 1 ? undefined : { error: `It could not be read: the program that reads it ended with ${signal ?? exitCode}.` });
       },
-    });
+    }));
     this.process.send({ reader: readerProgram() });
   }
 

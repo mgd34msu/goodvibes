@@ -93,7 +93,7 @@ async function moveOut(pid: number): Promise<string | undefined> {
  * Waits for processes that were told to end, as long as they go on working, and ends the others by force. What doesn't go
  * even then gets a scope of its own. Returns what that was.
  */
-async function endTold(thoseLeft: () => Promise<readonly number[]>, say?: SayWaiting): Promise<readonly string[]> {
+async function endTold(thoseLeft: () => Promise<readonly number[]>, say?: SayWaiting, timeIsUp?: AbortSignal): Promise<readonly string[]> {
   await endToldPrograms({
     left: async () => {
       const pids = await thoseLeft();
@@ -102,6 +102,7 @@ async function endTold(thoseLeft: () => Promise<readonly number[]>, say?: SayWai
     },
     kill: (programs) => signalAll([...programs.values()].flat(), 'SIGKILL'),
     say,
+    timeIsUp,
   });
   for (const giveUpAt = Date.now() + KILLED_MS; Date.now() < giveUpAt && (await thoseLeft()).length > 0;) {
     await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
@@ -126,16 +127,16 @@ async function letsRestGoOn(unit: string, killMode: string | undefined, afterThe
 
 /**
  * Ends all else in a service, gently first. Called by its main process as the last it does, or after that has ended by
- * itself by a program that systemd runs then. Returns what had to be left behind.
+ * itself by a program that systemd runs then, and tells when its time is up. Returns what had to be left behind.
  */
-export async function endRestOfUnit(unit: string, say?: SayWaiting): Promise<readonly string[]> {
+export async function endRestOfUnit(unit: string, say?: SayWaiting, timeIsUp?: AbortSignal): Promise<readonly string[]> {
   if (process.platform !== 'linux' || !await isInUnit('self', unit)) return [];
   const { MainPID, KillMode, ExecStopPost, ControlGroup } = await propertiesOf(unit, ['MainPID', 'KillMode', 'ExecStopPost', 'ControlGroup']);
   if (!['0', String(process.pid)].includes(MainPID ?? '') || !ControlGroup || await letsRestGoOn(unit, KillMode, ExecStopPost)) return [];
   // Many programs take being told twice as an order to drop everything.
   const told = new Set([...(await processesOfGroups([...endingGroups()])).values()].flat());
   signalAll((await processesIn(ControlGroup)).filter((pid) => !told.has(pid)), 'SIGTERM');
-  return endTold(() => processesIn(ControlGroup), say);
+  return endTold(() => processesIn(ControlGroup), say, timeIsUp);
 }
 
 /**

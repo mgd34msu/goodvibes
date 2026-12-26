@@ -878,6 +878,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   });
 
   ctx.registerRpc({
+    method: 'session.gone',
+    riskClass: 'read',
+    description: 'Say which of these sessions were deleted here',
+    inputSchema: z.object({ sessionIds: z.array(z.string().min(1)).max(500) }),
+    handler: async ({ sessionIds }) => ({ deleted: sink.deletedSessions(sessionIds) }),
+  });
+
+  ctx.registerRpc({
     method: 'session.file',
     riskClass: 'read',
     description: 'Fetch the contents of a file in a message that came without them',
@@ -893,8 +901,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const message = sink.getMessage(p.messageId);
       const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
       if (file === undefined || (file.dataBase64 === undefined && file.storedAs === undefined)) throw new Error(`This message has no such file: ${p.fileId}`);
-      const piece = file.dataBase64 === undefined ? await readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
-      return cleanRpcOutputForPrincipal(piece, requestPrincipalStorage.getStore(), buildExportRedactionContext());
+      // As it is, for everybody: a file with something cut out of its bytes is broken.
+      return file.dataBase64 === undefined ? readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
     },
   });
 

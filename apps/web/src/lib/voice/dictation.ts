@@ -54,17 +54,34 @@ function sayError({ onNotice }: DictationTask, err: unknown): void {
   if (!isStepUpCancelledError(err) && text !== WRITING_STOPPED) onNotice(text, 'error');
 }
 
+/** Some microphones need a while until the first sound comes. The function it gives back is called with that sound. */
+function sayWhatItWaitsFor(task: DictationTask): () => void {
+  const waiting = setTimeout(() => { if (!isStopped(task)) task.onNotice('Waiting for the microphone of this computer', 'info'); }, 1_000);
+  return () => clearTimeout(waiting);
+}
+
 /** The desktop app records, and writes down itself. */
 const withDesktop: Way = async (task) => {
   if (!isDesktopShell()) return false;
-  task.onStart();
-  task.onRecording();
+  const waitNoLonger = sayWhatItWaitsFor(task);
+  let hasSound = false;
+  const onSound = (): void => {
+    waitNoLonger();
+    if (isStopped(task)) return;
+    hasSound = true;
+    task.onStart();
+    task.onRecording();
+  };
   const end = (): void => { void endDesktopSpeech().catch((err: unknown) => task.onNotice(errMsg(err), 'error')); };
+  window.addEventListener('goodvibes:dictation-has-sound', onSound, { once: true });
   task.stop.addEventListener('abort', end, { once: true });
   const result = await transcribeDesktopSpeech(task.language);
+  waitNoLonger();
+  window.removeEventListener('goodvibes:dictation-has-sound', onSound);
   task.stop.removeEventListener('abort', end);
   if (!result?.available && !isStopped(task)) return false;
   task.onEnd();
+  if (!hasSound && isStopped(task) && !result?.text && !result?.kept) return true;
   if (!isStopped(task)) sayWhy(task, result?.endedBecause);
   if (result?.text) {
     task.onText(result.text);
@@ -114,12 +131,28 @@ const withService: Way = async (task) => {
   const { client, language, stop } = task;
   if (!client?.isDaemonHere() || client.getState().connection !== 'connected') return false;
   const voice = new VoiceStreamClient(client);
-  const started = await voice.startCapture({ enableNoiseSuppression: true, language }).catch(() => undefined);
-  if (started?.mode !== 'daemon') return isStopped(task);
+  const waitNoLonger = sayWhatItWaitsFor(task);
+  const begunAt = Date.now();
+  const left = new AbortController();
+  const leave = (): void => left.abort();
+  window.addEventListener('pagehide', leave);
+  stop.addEventListener('abort', leave);
+  const started = await voice.startCapture({ enableNoiseSuppression: true, language }, left.signal).catch(() => undefined);
+  waitNoLonger();
+  window.removeEventListener('pagehide', leave);
+  stop.removeEventListener('abort', leave);
   if (isStopped(task)) {
-    void voice.cancelCapture();
+    if (started?.mode === 'daemon') {
+      void voice.cancelCapture();
+    } else {
+      // The first sound may have come just when it was stopped
+      void client.call<{ readonly activeSessionId?: string | null; readonly startedAt?: number | null }>('voice.capture.status', {}).then(async ({ activeSessionId, startedAt }) => {
+        if (activeSessionId && startedAt && startedAt >= begunAt) await client.call('voice.capture.cancel', { captureId: activeSessionId });
+      }).catch(() => {});
+    }
     return true;
   }
+  if (started?.mode !== 'daemon') return false;
   task.onKept(started.captureId);
   task.onStart();
   task.onRecording();
@@ -130,6 +163,8 @@ const withService: Way = async (task) => {
       language,
       onStopped: ({ endedBecause, diagnosis }) => { if (!isStopped(task) && !diagnosis) sayWhy(task, endedBecause); },
     });
+    // A service up to 4.4.0 answers before it has any sound
+    if (capture?.sampleCount === 0 && !capture.recordingId && !isStopped(task)) return false;
     if (text) {
       task.onText(text);
       task.onNotice(WRITTEN_DOWN, 'success');
@@ -154,7 +189,7 @@ type RecognitionConstructor = new () => {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
-  onstart: (() => void) | null;
+  onaudiostart: (() => void) | null;
   onresult: ((event: RecognitionEvent) => void) | null;
   onerror: ((event: { readonly error?: string }) => void) | null;
   onend: (() => void) | null;
@@ -177,6 +212,7 @@ const withRecognition: Way = async (task) => {
   if (isStopped(task)) return true;
   return await new Promise<boolean>((resolve) => {
     let emptyStarts = 0;
+    let hasSound = false;
     let isOver = false;
     let recognition: InstanceType<RecognitionConstructor> | undefined;
     /** Heard, and not a complete phrase yet. */
@@ -187,7 +223,7 @@ const withRecognition: Way = async (task) => {
       if (isOver) return;
       isOver = true;
       say(unfinished);
-      if (recognition) Object.assign(recognition, { onstart: null, onresult: null, onerror: null, onend: null });
+      if (recognition) Object.assign(recognition, { onaudiostart: null, onresult: null, onerror: null, onend: null });
       if (isDone) task.onEnd();
       resolve(isDone);
     };
@@ -204,8 +240,15 @@ const withRecognition: Way = async (task) => {
       one.lang = task.language;
       one.continuous = !isAndroid;
       one.interimResults = !isAndroid;
-      one.onstart = task.onRecording;
+      // `start` comes before the microphone is open
+      const onSound = one.onaudiostart = () => {
+        if (hasSound || isStopped(task)) return;
+        hasSound = true;
+        task.onStart();
+        task.onRecording();
+      };
       one.onresult = ({ results }) => {
+        onSound();
         emptyStarts = 0;
         unfinished = '';
         for (let i = taken; i < results.length; i += 1) {
@@ -257,7 +300,6 @@ const withRecognition: Way = async (task) => {
         finish(true);
       }
     };
-    task.onStart();
     task.stop.addEventListener('abort', stop, { once: true });
     again();
   });

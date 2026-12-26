@@ -29,3 +29,21 @@ export class Pace {
     this.since = performance.now();
   }
 }
+
+/** Does work that is written in small steps, one after the other without a rest. */
+export function doAtOnce<T>(work: Generator<void, T>): T {
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** The same, but everything else goes on in between. What is short is done before this returns its promise. */
+export async function doInSteps<T>(work: Generator<void, T>): Promise<T> {
+  const pace = new Pace();
+  for (;;) {
+    const step = work.next();
+    if (step.done) return step.value;
+    if (pace.isDue()) await pace.rest();
+  }
+}

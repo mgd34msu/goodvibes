@@ -68,7 +68,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
+import { foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -141,6 +141,7 @@ import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  forgetDeletedSessions,
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
@@ -2910,7 +2911,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const isMessage = sending !== undefined || (command !== undefined && !tui.slashMap.has(command));
     const isSent = isMessage || command === 'steer';
     const messageHooks = messageHooksFor(line, isSent || isShellCommand ? draft : undefined, sending?.sent);
-    if (isSent) followMessage(line, draft ?? { text: trimmed, cursor: trimmed.length, pasteBlocks: [] });
+    if (isSent) followMessage(line, draft ?? foldDraft(trimmed));
     const kindOf = (): LineKind => {
       if (isShellCommand) return 'command';
       const isAnswer = /^[yawAn]$/.test(trimmed) && tui.client.getState().approvals.some((a) => a.sessionId === line.sessionId);
@@ -3071,6 +3072,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
       resyncActiveSession();
+      void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals) noteAsked(tui);
@@ -3248,7 +3250,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     restoreTtySync();
     try {
       noteUnsent(tui);
-      tui.live.flush();
+      tui.live.end();
     } catch { /* what was written down before is there */ }
   };
 
@@ -3312,6 +3314,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({
       getLastFrame: () => tui.compositor.getLastFrame(),
@@ -3331,7 +3334,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       typedHistory.add(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
-      const draft: ComposerDraft = { text: promptText, cursor: promptText.length, pasteBlocks: [] };
+      const draft = foldDraft(promptText);
       const messageHooks = messageHooksFor(line, draft, sent);
       const { onFailed } = messageHooks;
       followMessage(line, draft);
@@ -3368,7 +3371,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What was typed after it has to go where it goes.
     let isPromptWaiting = Boolean(prompt && deps.onOpen && !deps.typedAhead);
     if (prompt && isPromptWaiting) {
-      tui.composer.setValue(prompt);
+      tui.composer.setEarlier(prompt);
       renderNow();
     } else if (prompt) {
       sendInitialPrompt(prompt);

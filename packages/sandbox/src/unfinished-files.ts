@@ -2,13 +2,14 @@
 import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { processStartedAt } from './process-start.ts';
 
 /**
  * What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be,
  * and so that no other program can have called it that.
  */
-export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.goodvibes.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+export const unfinishedName = (name: string): string => `${firstChars(name, 60)}.goodvibes.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
 
 const UNFINISHED_NAME = /\.goodvibes\.tmp\.(\d+)\.[0-9a-f]{12}$/;
 

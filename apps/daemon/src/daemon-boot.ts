@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
@@ -160,14 +159,6 @@ export function resolveDefaultRollbackTargets(options: DaemonOptions): readonly 
   }
   return undefined;
 }
-
-/** Resolve the canonical GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/v4`). */
-export function resolveGoodVibesV4Home(): string {
-  return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
-}
-
-/** Backwards-compatible alias for `resolveGoodVibesV4Home`. */
-export const resolveGoodVibesNextHome = resolveGoodVibesV4Home;
 
 const MIN_EXPLICIT_DAEMON_TOKEN_LENGTH = 12;
 

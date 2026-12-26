@@ -61,10 +61,12 @@ import {
   ADMISSION_GLOBAL_MAX_IN_FLIGHT,
   ADMISSION_MAX_FAILURES,
   ADMISSION_WINDOW_MS,
+  LEFT_REASON,
   MAX_ADMISSION_FAILURE_KEYS,
   MAX_CANDIDATE_NODE_ID_LENGTH,
   MAX_FORGET_NODE_ID_LENGTH,
   type ClusterGroupRuntimeOptions,
+  type Goodbye,
   type PersistedGroupMaterial,
 } from './mesh-types.ts';
 import {
@@ -1296,7 +1298,21 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
     this.broadcastSignedAuthorityDelta(delta);
   }
 
-  async leaveGroup(): Promise<void> {
+  /** The proof that this machine leaves its group; nothing when it is alone in it, or was removed from it. */
+  private goodbye(): Goodbye | null {
+    if (!this.material || !this.authority || this.isMemberRevoked(this.nodeId)) return null;
+    if (!this.listMembers().some(({ nodeId, revoked }) => !revoked && nodeId !== this.nodeId)) return null;
+    let { authority } = this;
+    const ids = this.memberEntriesForNode(this.nodeId).filter(({ revoked }) => !revoked).map(({ id }) => id);
+    for (const id of ids) {
+      authority = revokeAuthorityEntry(authority, { kind: 'member', id, origin: this.nodeId, reason: LEFT_REASON, at: this.clock.now() });
+    }
+    const entries = ids.flatMap((id) => authority.entries[authorityEntryKey('member', id)] ?? []);
+    return { groupId: this.material.groupId, entries, privatePem: this.material.nodeKeys.identityPrivatePem };
+  }
+
+  /** `sayGoodbye` tells the others, or sees to it that they are told later. This machine no longer has a say in the group meanwhile. */
+  async leaveGroup(sayGoodbye?: (goodbye: Goodbye) => Promise<void>): Promise<void> {
     if (this.disposed) return;
     if (this.pendingLeavePromise) {
       return this.pendingLeavePromise;
@@ -1324,6 +1340,11 @@ export class ClusterGroupRuntime extends ClusterGroupReconciliationBase {
           if (this.disposed || this.groupSessionEpoch !== leaveEpoch) {
             return;
           }
+        }
+        const goodbye = sayGoodbye ? this.goodbye() : null;
+        if (goodbye) {
+          await sayGoodbye?.(goodbye);
+          if (this.disposed || this.groupSessionEpoch !== leaveEpoch) return;
         }
         this.detachAndStopCurrentElection();
         this.roles.bind(null);

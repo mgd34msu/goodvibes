@@ -244,6 +244,8 @@ const DEFAULT_BASE_RESTART_DELAY_MS = 400;
 const MAX_RESTART_DELAY_MS = 15_000;
 const WAKE_LOCK_NAME = 'goodvibes-wake-word-owner';
 
+const notStarted = (err: unknown): string => `The speech recognition of this browser can't be started: ${err instanceof Error ? err.message : String(err)}`;
+
 interface PendingWakeLockEntry {
   readonly promise: Promise<void>;
   releasing: boolean;
@@ -342,9 +344,7 @@ export class WakeWordController {
           });
         })
         .catch((err: unknown) => {
-          if (this.running && this.runGen === gen) {
-            this.failFatally(err instanceof Error ? err.message : String(err));
-          }
+          if (this.running && this.runGen === gen) this.failFatally(notStarted(err));
         })
         .finally(() => {
           if (lockMap.get(WAKE_LOCK_NAME) === entry) {
@@ -488,9 +488,7 @@ export class WakeWordController {
 
       rec.start();
     } catch (err) {
-      if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : String(err));
-      }
+      if (this.running && this.runGen === gen) this.failFatally(notStarted(err));
     }
   }
 

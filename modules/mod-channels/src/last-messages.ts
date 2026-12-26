@@ -1,6 +1,7 @@
 /** What was said in a chat last, read from the chat service, for when the machine that answered there can't be asked. */
 import { z } from 'zod';
 import { isSignature, type ServiceCall } from './answer-marks.ts';
+import { discordSaid, inWords, ntfySaid, slackSaid } from './arrived-files.ts';
 import { discordIdAt, isLater, slackMessageId } from './missed-messages.ts';
 import { signs } from './slack-text.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
@@ -24,18 +25,21 @@ const SlackSaidSchema = z.object({
     user: z.string().optional(),
     bot_id: z.string().optional(),
     client_msg_id: z.string().optional(),
+    files: z.unknown(),
+    attachments: z.unknown(),
   })),
   has_more: z.boolean().optional(),
   response_metadata: z.object({ next_cursor: z.string().optional() }).optional(),
 });
 const DiscordMeSchema = z.object({ id: z.string() });
-const DiscordSaidSchema = z.array(z.object({ id: z.string(), content: z.string(), timestamp: z.string(), author: z.object({ id: z.string() }) }));
+const DiscordSaidSchema = z.array(z.object({ id: z.string(), content: z.string(), timestamp: z.string(), author: z.object({ id: z.string() }) }).passthrough());
 const NtfySaidSchema = z.object({
   id: z.string(),
   time: z.number(),
   event: z.literal('message'),
   topic: z.string(),
   message: z.string(),
+  attachment: z.unknown(),
   title: z.string().optional(),
   tags: z.array(z.string()).optional(),
 });
@@ -61,11 +65,11 @@ export async function saidInSlack(call: ServiceCall, token: string, channel: str
     cursor = since !== undefined && page.has_more ? page.response_metadata?.next_cursor ?? '' : '';
     if (!cursor) break;
   }
-  return messages.sort((a, b) => byPosition(a.ts, b.ts)).flatMap(({ ts, text, user, bot_id, client_msg_id }) => {
+  return messages.sort((a, b) => byPosition(a.ts, b.ts)).flatMap(({ ts, user, bot_id, client_msg_id, ...said }) => {
     const isReply = bot_id !== undefined && bot_id === own;
     if (!isReply && (bot_id !== undefined || user === undefined || !isUser(user))) return [];
     const id = isReply ? ts : slackMessageId(channel, { clientMsgId: client_msg_id, ts });
-    return id === undefined ? [] : [{ id, isReply, text, at: Math.round(Number(ts) * 1_000) }];
+    return id === undefined ? [] : [{ id, isReply, text: isReply ? said.text : inWords(slackSaid(said)), at: Math.round(Number(ts) * 1_000) }];
   });
 }
 
@@ -81,9 +85,12 @@ export async function saidInDiscord(call: ServiceCall, token: string, channelId:
     if (after === undefined || page.length < MESSAGES) break;
     after = page.map(({ id }) => BigInt(id)).reduce((a, b) => (a > b ? a : b));
   }
-  return messages.sort((a, b) => byPosition(a.id, b.id)).flatMap(({ id, content, timestamp, author }) => {
+  return messages.sort((a, b) => byPosition(a.id, b.id)).flatMap((message) => {
+    const { id, content, timestamp, author } = message;
     const isReply = author.id === me.id;
-    return isReply || isUser(author.id) ? [{ id: isReply ? id : `discord_${id}`, isReply, text: content, at: Date.parse(timestamp) }] : [];
+    return isReply || isUser(author.id)
+      ? [{ id: isReply ? id : `discord_${id}`, isReply, text: isReply ? content : inWords(discordSaid(message)), at: Date.parse(timestamp) }]
+      : [];
   });
 }
 
@@ -97,7 +104,7 @@ export async function saidOnNtfy(call: ServiceCall, token: string | undefined, t
     if (!data) return [];
     const isReply = data.tags?.includes(NTFY_SELF_TAG) === true;
     if (!isReply && !isUser(data.title ?? data.topic)) return [];
-    return [{ id: isReply ? data.id : `ntfy_${data.id}`, isReply, text: data.message, at: data.time * 1_000 }];
+    return [{ id: isReply ? data.id : `ntfy_${data.id}`, isReply, text: isReply ? data.message : inWords(ntfySaid(data)), at: data.time * 1_000 }];
   });
 }
 

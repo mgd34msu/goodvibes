@@ -9,6 +9,7 @@ import {
   buildSanitizedEnv,
   type CommitHookRun,
   folderOfGitFolder,
+  type GitFilterInput,
   type GitFilterPlan,
   hasOsContainmentBackend,
   isV4GoodVibesWorktreePath,
@@ -26,8 +27,9 @@ import {
   buildHardenedGitEnv,
   discoverRepoLayout,
   GitHardeningError,
+  leavesSubmodules,
   parseStrictGitPointerPath,
-  type RepositoryFilters,
+  readHashSize,
 } from './hardening.ts';
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
 import { createHiddenCheckpoint } from './checkpoints.ts';
@@ -40,10 +42,11 @@ import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './ne
 import { removeEmptyFolders, restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
 import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
+import { findUnmoved, markSubmodules } from './submodule-commits.ts';
 import { describeSubmoduleWork, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
-export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
+export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError, leavesSubmodules };
 export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { listAllGit, listChangedFiles, nameText } from './file-names.ts';
 export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, listMarkedFiles, type SubmoduleWork } from './submodules.ts';
@@ -476,6 +479,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly filesWorktree?: string | undefined;
   /** Store and put back files as they are, without the repository's own filters. */
   readonly exactFiles?: boolean | undefined;
+  /** The submodules that Git can go into, where that depends on more than its arguments. Without it, it's all where they allow any. */
+  readonly submodules?: readonly string[] | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
   /** Told once Git runs. */
@@ -550,11 +555,19 @@ export async function withPreparedGit<T>(
   cwd: string,
   args: readonly string[],
   env: Readonly<Record<string, string>>,
-  options: { readonly contained: boolean; readonly worktree?: string | undefined; readonly exactFiles?: boolean | undefined },
+  { submodules, ...options }: {
+    readonly contained: boolean;
+    readonly worktree?: string | undefined;
+    readonly exactFiles?: boolean | undefined;
+    readonly submodules?: readonly string[] | undefined;
+  },
   run: (prepared: PreparedGit) => Promise<T>,
 ): Promise<T> {
-  let repository: RepositoryFilters = { layout: { configFiles: [], submoduleConfigFiles: [] }, repoFilters: [], repoLfsPrograms: false };
-  const safetyFlags = buildHardenedGitArgs(cwd, [], { onRepository: (found) => { repository = found; } });
+  let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
+  const safetyFlags = buildHardenedGitArgs(cwd, [], {
+    submodules: leavesSubmodules(args) ? [] : submodules,
+    onRepository: (found) => { repository = found; },
+  });
   const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
   try {
     return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
@@ -612,6 +625,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     contained: isGitContained(options),
     worktree: options?.filesWorktree,
     exactFiles: options?.exactFiles,
+    submodules: options?.submodules,
   }, (prepared) => runPreparedGit(safeCwd, prepared, allowedGitEnvKeys, options));
 }
 
@@ -1176,6 +1190,15 @@ async function readChanges(cwd: string, compared: readonly string[], options: Gi
   return unreadable.length > 0 ? { ...result, unreadable } : result;
 }
 
+/** For a list of paths that Git takes: all but this one, its name being one as `listGit` gives them. */
+const without = (name: string): Buffer => Buffer.from(`:(top,exclude,literal)${name}`, 'latin1');
+
+/**
+ * The same for a submodule, as a pattern. With its name as it is, Git fails when a folder around it is ignored, as if it
+ * had been told to add that folder.
+ */
+const withoutSubmodule = (name: string): Buffer => Buffer.from(`:(top,exclude,glob)${name.replace(/^[^]|[*?[\]\\]/g, '\\$&')}`, 'latin1');
+
 /** The changes in `cwd` as `getGitDiff` gives them, and also the contents of new files that Git was not told of. */
 export async function getGitChanges(
   cwd: string,
@@ -1205,7 +1228,7 @@ export async function getGitChanges(
   const tmpDir = createTempCheckpointIndexDir(safeCwd);
   try {
     const index = join(tmpDir, 'index');
-    const { gitDir } = discoverRepoLayout(safeCwd);
+    const { worktreeRoot, gitDir, commonDir } = discoverRepoLayout(safeCwd);
     if (gitDir) await copyIndex(join(gitDir, 'index'), index);
     const opts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
     // Each file by its name would take Git minutes when there are very many. By its folder, Git goes over the files it
@@ -1215,12 +1238,13 @@ export async function getGitChanges(
     const files = join(tmpDir, 'new-files');
     writeFileSync(files, joinNames([
       ...where.slice(1).map((path) => Buffer.from(path === '.' ? path : `:(literal)${path}`, 'utf8')),
-      ...[...repositories, ...new Set(inConflict.map(([name]) => name))].map((name) => Buffer.from(`:(top,exclude,literal)${name}`, 'latin1')),
+      ...[...repositories, ...new Set(inConflict.map(([name]) => name))].map(without),
     ]));
+    if (gitDir) await markSubmodules(worktreeRoot ?? safeCwd, opts, readHashSize(gitDir, commonDir));
     const added = await git(
       safeCwd,
       ['add', '--intent-to-add', '--ignore-removal', '--ignore-errors', `--pathspec-from-file=${files}`, '--pathspec-file-nul'],
-      opts,
+      { ...opts, submodules: [] },
     );
     await addToIndex(safeCwd, inConflict, opts);
     // Git takes no file with a name like "git~1", for example.
@@ -1614,6 +1638,7 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
 async function prepareMergeCleanup(repoRoot: string, headBefore: string, c: VcsContainmentOptions): Promise<() => Promise<void>> {
   const withFilters: string[] = [];
   buildHardenedGitArgs(repoRoot, [], {
+    submodules: [],
     onRepository: ({ layout, repoFilters }) => {
       if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
     },
@@ -2025,8 +2050,17 @@ export async function stageFiles(cwd: string, paths: readonly string[], containm
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
   const c = pickContainment(containment);
-  const res = await onNames(safeCwd, await findNameBytes(safeCwd, safePaths, c), c, (where, opts) =>
-    git(safeCwd, ['--literal-pathspecs', 'add', ...where], opts));
+  const names = await findNameBytes(safeCwd, safePaths, c);
+  const hasFolder = names.some((name) => look(Buffer.concat([Buffer.from(`${safeCwd}/`), name]))?.isDirectory());
+  // Git goes only into submodules that are among what it is given.
+  const { unmoved, others } = hasFolder ? await findUnmoved(safeCwd) : { unmoved: [], others: [] };
+  const res = unmoved.length === 0
+    ? await onNames(safeCwd, names, c, (where, opts) => git(safeCwd, ['--literal-pathspecs', 'add', ...where], { ...opts, submodules: others }))
+    : await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+        ...c,
+        submodules: others,
+        input: joinNames([...names.map((name) => (name.toString() === '.' ? name : Buffer.concat([Buffer.from(':(literal)'), name]))), ...unmoved.map(withoutSubmodule)]),
+      });
   if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
 }
 
@@ -2104,13 +2138,13 @@ export async function commitStaged(
       await readStagedFolder(cwd, folder, c, indexOpts);
       const tree = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
       const meant = tree?.ok ? tree.stdout.trim() : undefined;
-      res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, hookRun, onStart: (pid) => onStart?.(pid, meant) });
+      res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, meant) });
       if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
     } finally {
       removeTreeSync(tmpDir);
     }
   } else {
-    res = await git(cwd, args, { ...c, env: dates, hookRun, onStart: (pid) => onStart?.(pid, undefined) });
+    res = await git(cwd, args, { ...c, env: dates, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, undefined) });
   }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
@@ -2158,8 +2192,9 @@ export async function revertFileChanges(
   const oldPath = options?.oldPath !== undefined ? assertSafeGitPathspec(absRoot, options.oldPath, 'oldPath', false) : safePath;
   const [name, oldName] = await findNameBytes(safeCwd, [safePath, oldPath], c) as [Buffer, Buffer];
   const fileOf = (bytes: Buffer): Buffer => Buffer.concat([Buffer.from(`${absRoot}/`), bytes]);
+  // Told to leave the submodules, Git doesn't go into one that is named here either.
   const checkOut = (source: readonly string[], bytes: Buffer): ReturnType<typeof git> => onNames(safeCwd, [bytes], c, (where, opts) =>
-    git(safeCwd, ['--literal-pathspecs', 'checkout', ...source, ...where], opts));
+    git(safeCwd, ['--literal-pathspecs', 'checkout', ...source, ...where], { ...opts, submodules: [] }));
   const { gitDir } = discoverRepoLayout(safeCwd);
   const kept = gitDir !== undefined ? join(gitDir, `gv-revert-${randomUUID()}`) : undefined;
   if (oldPath !== safePath) {

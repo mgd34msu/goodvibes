@@ -1,8 +1,8 @@
-import { freemem } from 'node:os';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   boundedPieces,
+  freeMemory,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
@@ -836,7 +836,7 @@ export async function getCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Pr
   const decoder = new TextDecoder();
   const text: string[] = [];
   try {
-    for await (const bytes of boundedPieces(resp, Math.floor(freemem() / EVENT_MEMORY), 'The event')) {
+    for await (const bytes of boundedPieces(resp, Math.floor(freeMemory() / EVENT_MEMORY), 'The event')) {
       text.push(files.take(decoder.decode(bytes, { stream: true })));
     }
   } catch (err) {

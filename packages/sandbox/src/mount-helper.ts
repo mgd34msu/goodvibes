@@ -232,11 +232,13 @@ sub answer {
   my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
   $asker = $who;
   # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
-  my ($error, $value) = (delete $untold{$who . substr $request, 8});
+  # Perl has made the text longer than what was asked, with whatever was in its memory.
+  my $same = $who . substr $request, 8, 72;
+  my ($error, $value) = (delete $untold{$same});
   ($error, $value) = act($id, $number, @given) unless defined $error;
   return if defined $value && $value < 0;
   my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
-  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$who . substr $request, 8} = $error;
+  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$same} = $error;
 }
 
 sub act {
@@ -258,7 +260,7 @@ sub act {
   }
   elsif ($number == $n{mkdirat}) { $error = make_folder(@given) }
   elsif ($number == $n{mkdir}) { $error = make_folder($here, @given) }
-  else { $error = act_more($number, @given) }
+  else { return act_more($number, @given) }
   return $error;
 }
 
@@ -863,6 +865,7 @@ const statWith = (path, flags) => {
   return {
     disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
     owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000,
+    device: kind === 0o020000 ? all.readUInt32LE(process.arch === "x64" ? 40 : 32) : 0,
     times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96),
   };
 };

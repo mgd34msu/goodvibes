@@ -8,6 +8,7 @@ import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import { shownContextUse } from './context-use.ts';
+import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
@@ -46,6 +47,7 @@ import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
+import { purchasesOnScreen } from './purchase-screen.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
@@ -231,6 +233,10 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
     case 'connection':
       return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
+    case 'channel':
+      return `${base}|${JSON.stringify(channelOnScreen(wm, s))}`;
+    case 'purchases':
+      return `${base}|${JSON.stringify(purchasesOnScreen(wm))}`;
     case 'contract-change':
       return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
@@ -462,6 +468,16 @@ function buildWorkspaceModalLayerUncached(
   if (wm.kind === 'connection') {
     const name = 'Connections';
     const layer = buildPagesModal({ name, cols, rows, ...connectionOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'channel') {
+    const name = 'Messaging Channels';
+    const layer = buildPagesModal({ name, cols, rows, ...channelOnScreen(wm, s), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'purchases') {
+    const name = 'Purchases';
+    const layer = buildPagesModal({ name, cols, rows, ...purchasesOnScreen(wm), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'contract-change') {

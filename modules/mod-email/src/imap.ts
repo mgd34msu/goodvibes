@@ -194,6 +194,8 @@ export async function appendDraftViaImap(config: {
   }
 }
 
+/** The end of a line behind which the headers of a mail come. The line can hold names of files that others chose. */
+const HEADER_FOLLOWS = /BODY\[HEADER[^[\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i;
 /** The first piece of a text, fetched along with the headers: enough for most mails. */
 const FIRST_TEXT_BYTES = 16_384;
 /** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
@@ -412,7 +414,7 @@ async function fetchViaImap(config: ImapMailbox & {
           }
           const joinSep = metaBuffer.length === 0 || prevEndedWithNonBodyLiteral ? '' : ' ';
           if (ch.literal !== undefined) {
-            if (/BODY(?:\.PEEK)?\[[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\+?\}$/i.test(line)) {
+            if (/BODY(?:\.PEEK)?\[[^[\]]*\]\s*(?:<\d+>)?\s*\{\d+\+?\}$/i.test(line)) {
               metaBuffer += `${joinSep}${line}`;
               prevEndedWithNonBodyLiteral = false;
             } else {
@@ -587,7 +589,7 @@ async function fetchViaImap(config: ImapMailbox & {
                 }
                 const sep = metaBuffer.length === 0 || prevNonBodyLiteral ? '' : ' ';
                 if (c.literal !== undefined) {
-                  if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
+                  if (HEADER_FOLLOWS.test(c.line)) {
                     hdrRaw = c.literalBytes ?? c.literal;
                     metaBuffer += `${sep}${c.line}`;
                     prevNonBodyLiteral = false;
@@ -769,7 +771,7 @@ async function fetchViaImap(config: ImapMailbox & {
       if (!current) continue;
       const joinSep = current.metaBuffer.length === 0 || current.prevEndedWithNonBodyLiteral ? '' : ' ';
       if (chunk.literal !== undefined) {
-        if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(line)) {
+        if (HEADER_FOLLOWS.test(line)) {
           current.headerRaw = chunk.literalBytes ?? chunk.literal;
           current.metaBuffer += `${joinSep}${line}`;
           current.prevEndedWithNonBodyLiteral = false;
@@ -840,7 +842,11 @@ async function fetchViaImap(config: ImapMailbox & {
       const readText = async (part: ImapPart): Promise<WrittenText | undefined> => {
         // The beginning of a mail that is only one text came with its headers.
         if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: decodeMimeBody(start, encoding, charset) };
-        if (sectionFetchDisabled || io!.isClosed()) return undefined;
+        if (sectionFetchDisabled) return undefined;
+        // The server stopped sending or the connection broke off. The mails read so far are kept, and the next sync
+        // goes on with this one; as the very first it is kept without this text, so that it cannot hold up the others.
+        const notSent: WrittenText = { text: '', missing: 'refused' };
+        if (io!.isClosed()) return notSent;
         sectionFetchIdx += 1;
         const tag = `A4P${sectionFetchIdx}`;
         const asked = part.size > FIRST_TEXT_BYTES ? NEXT_TEXT_BYTES : FIRST_TEXT_BYTES;
@@ -852,12 +858,13 @@ async function fetchViaImap(config: ImapMailbox & {
           const piece = isOk ? readSectionPiece(chunks, part.section) : undefined;
           return piece && await readWhole(part, part.section, piece.bytes, asked);
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          // The connection broke off, which the next sync makes up for.
-          if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(message)) throw err;
+          if (config.signal?.aborted) throw err;
           // An answer beyond the limits ends the connection; the other mails are kept with what came for them.
-          if (io!.isClosed() || /exceeded (?:size|max|buffer) limit|exceeds max buffer limit/i.test(message)) sectionFetchDisabled = true;
-          return undefined;
+          if (isImapBufferLimitError(err)) {
+            sectionFetchDisabled = true;
+            return undefined;
+          }
+          return io!.isClosed() ? notSent : undefined;
         }
       };
       const content = await readMailContent(mail, readText);

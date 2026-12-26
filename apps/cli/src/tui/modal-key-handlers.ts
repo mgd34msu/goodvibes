@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { handleChannelKey, leaveChannel } from './channel-screen.ts';
 import { handleContractChangeKey, leaveContractChange } from './contract-change.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
@@ -50,6 +51,7 @@ import { handleConnectionKey, leaveConnection } from './connections.ts';
 import { closeLog, followSelectedLog } from './plugin-log.ts';
 import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
+import { handlePurchaseKey, leavePurchases } from './purchase-screen.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 
@@ -152,6 +154,14 @@ export function handleWorkspaceModalKey(
     }
     if (wm.kind === 'connection' && !(ev.ctrl && ev.name === 'c')) {
       leaveConnection(tui, actions, wm);
+      return;
+    }
+    if (wm.kind === 'channel' && !(ev.ctrl && ev.name === 'c')) {
+      leaveChannel(tui, actions, wm);
+      return;
+    }
+    if (wm.kind === 'purchases' && !(ev.ctrl && ev.name === 'c')) {
+      leavePurchases(tui, actions, wm);
       return;
     }
     if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
@@ -280,6 +290,12 @@ export function handleWorkspaceModalKey(
       return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);
+      return;
+    case 'channel':
+      handleChannelKey(tui, actions, wm, ev, nav);
+      return;
+    case 'purchases':
+      handlePurchaseKey(tui, actions, wm, ev, nav);
       return;
     case 'contract-change':
       handleContractChangeKey(tui, actions, wm, ev, nav);

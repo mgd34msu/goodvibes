@@ -134,7 +134,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send', 'email.thread.get',
       'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.attachments.list',
-      'email.attachments.get', 'email.attachments.pdf', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
+      'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
     ],
   },
@@ -173,7 +173,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit set per card',
     capabilities: [
       'payments.registerProfile', 'payments.listProfiles', 'payments.checkSpendCap', 'payments.recordPurchase',
-      'payments.budgetStatus', 'payments.removePurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
+      'payments.budgetStatus', 'payments.removePurchase', 'payments.confirmPurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
       'payments.standing.list', 'payments.deleteProfile', 'payments.card.set',
       'payments.card.status', 'payments.card.delete', 'payments.card.setSecurityCode', 'payments.checkout.extract',
       'payments.checkout.reprice', 'payments.checkout.fillCard', 'payments.checkout.submit',
@@ -390,7 +390,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'contracts.create', 'contracts.list', 'contracts.detail', 'contracts.updateStatus', 'contracts.run',
       'contracts.amend', 'contracts.checks.list', 'contracts.proofs.list', 'contracts.tasks.add',
-      'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.pickWinner',
+      'contracts.tasks.update', 'contracts.attempts.add', 'contracts.attempts.list', 'contracts.attempts.pickWinner',
       'contracts.attempts.judgeBestOfN', 'contracts.verifyAttempt', 'contracts.judgeDeliverable',
       'contracts.judgeGroup', 'contracts.verifyCitations', 'contracts.verifyExecutionProof',
       'kanban.cards.list', 'kanban.cards.create', 'kanban.cards.move',

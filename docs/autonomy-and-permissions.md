@@ -54,6 +54,8 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
 - Runs nobody is watching ask you in the same way and wait.
 - When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.
+- When an order was sent and it isn't known whether the shop took it, for example because GoodVibes ended before the shop answered, you are told in the chat, and the order counts toward the limit. The agent looks in the shop before it does anything else about it: an order the shop has is recorded as bought, and one it doesn't have no longer counts.
+- The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed.
 
 ### Deletions name the actual path
 

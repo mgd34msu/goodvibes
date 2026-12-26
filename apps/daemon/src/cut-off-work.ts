@@ -13,7 +13,7 @@ const CONTINUE_REPLY =
 const CONTINUE_BACKGROUND_WORK = 'Your work in the background is gone: it was ended before it had finished. See how far it came, and begin anew with whatever of it the task still calls for.';
 
 /** Whether a turn goes on with a reply that a restart cut off. */
-export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content === CONTINUE_REPLY;
+export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content.startsWith(CONTINUE_REPLY) === true;
 
 /** Work that ends GoodVibes or its program each time is not taken up for ever. */
 const MAX_IN_A_ROW = 3;
@@ -41,6 +41,10 @@ export class CutOffWork {
   private readonly takenUp = new Map<string, readonly number[]>();
   /** The replies that the last end of GoodVibes cut off, by session; none until it has started. */
   private cutOff: ReadonlyMap<string, CutOffTurn> | undefined;
+  /** What became known since of a call that was cut off, by session. */
+  private readonly foundOut = new Map<string, string[]>();
+  /** What the user still has to be told about it, by session. */
+  private readonly toSay = new Map<string, (() => void)[]>();
 
   constructor(
     private readonly engine: SessionEngine,
@@ -60,6 +64,20 @@ export class CutOffWork {
     return this.cutOff !== undefined;
   }
 
+  /**
+   * What became of a call of the reply a restart cut off. GoodVibes' own agent reads it as the result of the call; a
+   * program has a conversation of its own, so it is told when it goes on with the reply.
+   */
+  addResult(sessionId: string, text: string): void {
+    this.foundOut.set(sessionId, [...(this.foundOut.get(sessionId) ?? []), text]);
+  }
+
+  /** `say` tells the user of this session something about what was cut off: after that, and before the session goes on. */
+  sayFirst(sessionId: string, say: () => void): void {
+    if (this.hasStarted) say();
+    else this.toSay.set(sessionId, [...(this.toSay.get(sessionId) ?? []), say]);
+  }
+
   /** Call once, when the daemon has started and before queued messages go out. */
   continueAfterStart(cutOff: readonly CutOffTurn[]): void {
     this.cutOff = new Map(cutOff.map((turn) => [turn.sessionId, turn]));
@@ -67,6 +85,7 @@ export class CutOffWork {
       if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
       if (this.jobs.stateOf(turn.sessionId) !== 'open') this.continueReply(turn);
     }
+    for (const sessionId of [...this.toSay.keys()]) this.sayTo(sessionId);
     this.jobs.goOn();
     for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
       if (!this.cutOff.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
@@ -145,8 +164,18 @@ export class CutOffWork {
   }
 
   private goOn({ sessionId, explicitOwnerTurn }: CutOffTurn, { to, reply, crashes }: CutOffReply): boolean {
-    return this.chats.goOn(sessionId, { to, reply }, () =>
-      this.engine.continueWork(sessionId, CONTINUE_REPLY, explicitOwnerTurn, { continuesReply: true, crashes }));
+    const foundOut = this.sink.getSession(sessionId)?.driverId === 'native' ? [] : this.foundOut.get(sessionId) ?? [];
+    this.foundOut.delete(sessionId);
+    return this.chats.goOn(sessionId, { to, reply }, () => {
+      this.sayTo(sessionId);
+      return this.engine.continueWork(sessionId, [CONTINUE_REPLY, ...foundOut].join('\n\n'), explicitOwnerTurn, { continuesReply: true, crashes });
+    });
+  }
+
+  private sayTo(sessionId: string): void {
+    const saying = this.toSay.get(sessionId) ?? [];
+    this.toSay.delete(sessionId);
+    for (const say of saying) say();
   }
 
   private canContinue(turn: CutOffTurn): boolean {

@@ -142,6 +142,8 @@ export interface VcsContainmentOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Prefer OS sandbox containment (`useBubblewrap: true`) even when not strictly required by policy. */
   readonly useBubblewrap?: boolean | undefined;
+  /** Ends Git when what it is for is over. It has no other limit: how long it takes is up to the repository. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface WorktreeDiffOptions extends VcsContainmentOptions {
@@ -451,7 +453,6 @@ export function isMarkedProductWorktree(worktreePath: string, expectedCommonGitD
 export interface GitExecOptions extends VcsContainmentOptions {
   readonly env?: Record<string, string | undefined> | undefined;
   readonly maxOutputBytes?: number | undefined;
-  readonly timeoutMs?: number | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   /** Optional sandbox working directory override (used when binding `~/.goodvibes/v4/worktrees/<id>` as primary `cwd` while targeting another repo with `git -C`). */
@@ -460,8 +461,10 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly filesWorktree?: string | undefined;
   /** Store and put back files as they are, without the repository's own filters. */
   readonly exactFiles?: boolean | undefined;
-  /** The hooks to run around a commit of the user. They may take as long as they like. */
+  /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
+  /** Told once Git runs. */
+  readonly onStart?: ((pid: number) => void) | undefined;
 }
 
 function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
@@ -469,6 +472,7 @@ function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
   return {
     ...(opts.requireOsContainment !== undefined ? { requireOsContainment: opts.requireOsContainment } : {}),
     ...(opts.useBubblewrap !== undefined ? { useBubblewrap: opts.useBubblewrap } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
   };
 }
 
@@ -565,17 +569,29 @@ async function readStreamBoundedGit(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-/** The arguments for one run of Git: safe ones, and with the filters its files have to pass through. */
-export async function prepareGit(
+/** What one run of Git is started with: safe arguments, and the filters its files have to pass through. */
+export interface PreparedGit {
+  readonly hardenedArgs: readonly string[];
+  readonly hardenedEnv: Readonly<Record<string, string>>;
+  readonly filters: GitFilterPlan;
+}
+
+/** Prepares one run of Git and clears up after it, also when `run` never comes to start it. */
+export async function withPreparedGit<T>(
   cwd: string,
   args: readonly string[],
   env: Readonly<Record<string, string>>,
   options: { readonly contained: boolean; readonly worktree?: string | undefined; readonly exactFiles?: boolean | undefined },
-): Promise<{ readonly hardenedArgs: string[]; readonly filters: GitFilterPlan }> {
+  run: (prepared: PreparedGit) => Promise<T>,
+): Promise<T> {
   let repository: RepositoryFilters = { layout: { configFiles: [], submoduleConfigFiles: [] }, repoFilters: [], repoLfsPrograms: false };
   const safetyFlags = buildHardenedGitArgs(cwd, [], (found) => { repository = found; });
   const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
-  return { hardenedArgs: [...filters.flags, ...args], filters };
+  try {
+    return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
+  } finally {
+    filters.finish();
+  }
 }
 
 interface GitExecResult {
@@ -586,6 +602,14 @@ interface GitExecResult {
   readonly truncated: boolean;
 }
 
+/**
+ * For an index of our own, whatever the user has set for theirs: a file is read again as soon as anything about it has
+ * changed, and the index is one file. Git loses all that is in a split one when it was written with `index.skipHash`.
+ */
+const OWN_INDEX_FLAGS: readonly string[] = [
+  '-c', 'core.ignoreStat=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', '-c', 'core.splitIndex=false',
+];
+
 export async function execHardenedGit(cwd: string, args: readonly string[], options?: GitExecOptions): Promise<GitExecResult> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   return runGitAlsoOutsideSparse(args, () => discoverRepoLayout(safeCwd).gitDir, (these) => execGitOnce(safeCwd, these, options));
@@ -593,8 +617,7 @@ export async function execHardenedGit(cwd: string, args: readonly string[], opti
 
 async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
   const hookRun = options?.hookRun;
-  const requireContainment = isContainmentRequired(options);
-  const effectiveUseBubblewrap = isContainmentRequested(options);
+  options?.signal?.throwIfAborted();
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -611,13 +634,24 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     sanitizedEnv,
     allowGitIndex !== undefined ? { allowGitIndexFile: true } : undefined,
   );
-  const { hardenedArgs, filters } = await prepareGit(safeCwd, hookRun ? [...hookRun.flags, ...args] : args, gitEnv, {
+  const flags = hookRun?.flags ?? (options?.exactFiles ? OWN_INDEX_FLAGS : []);
+  return withPreparedGit(safeCwd, [...flags, ...args], gitEnv, {
     contained: isGitContained(options),
     worktree: options?.filesWorktree,
     exactFiles: options?.exactFiles,
-  });
-  const hardenedEnv = { ...gitEnv, ...filters.env };
-  const timeoutMs = options?.timeoutMs ?? (hookRun ? 0 : 30_000);
+  }, (prepared) => runPreparedGit(safeCwd, prepared, allowedGitEnvKeys, options));
+}
+
+async function runPreparedGit(
+  safeCwd: string,
+  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
+  allowedGitEnvKeys: readonly string[],
+  options: GitExecOptions | undefined,
+): Promise<GitExecResult> {
+  const hookRun = options?.hookRun;
+  const requireContainment = isContainmentRequired(options);
+  const effectiveUseBubblewrap = isContainmentRequested(options);
+  const signal = options?.signal;
   const maxBytes = options?.maxOutputBytes ?? 256 * 1024;
 
   if (effectiveUseBubblewrap) {
@@ -658,28 +692,28 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
       noOtherPrograms: !filters.active && !hookRun,
-      ...(hookRun ? { sessionFolder: hookRun.sessionFolder } : {}),
+      sessionFolder: hookRun?.sessionFolder ?? filters.sessionFolder,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
+    options?.onStart?.(handle.pid);
     hookRun?.begun(handle.pid);
+    filters.begun(handle.pid);
 
     const readerKillController = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (): void => {
+      handle.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        handle.kill('SIGKILL');
+        readerKillController.abort();
+      }, 1_500);
+      unrefTimer(killTimer);
+    };
     try {
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          handle.kill('SIGTERM');
-          killTimer = setTimeout(() => {
-            handle.kill('SIGKILL');
-            readerKillController.abort();
-          }, 1_500);
-          unrefTimer(killTimer);
-        }, timeoutMs);
-        unrefTimer(timer);
-      }
+      if (signal?.aborted) stop();
+      else signal?.addEventListener('abort', stop, { once: true });
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
         readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
         readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
@@ -693,7 +727,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
         truncated: stdoutRes.truncated || stderrRes.truncated,
       };
     } finally {
-      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
       if (killTimer) clearTimeout(killTimer);
     }
   }
@@ -701,15 +735,19 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
   const res = await runContained(['git', ...hardenedArgs], {
     cwd: safeCwd,
     workspaceRoot: safeCwd,
-    timeoutMs,
+    signal,
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
     useBubblewrap: false,
     allowDangerousEnvKeys: allowedGitEnvKeys,
-    ...(hookRun ? { onStart: (pid: number) => hookRun.begun(pid) } : {}),
+    onStart: (pid) => {
+      options?.onStart?.(pid);
+      hookRun?.begun(pid);
+      filters.begun(pid);
+    },
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-  }).finally(filters.finish);
+  });
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,
@@ -879,7 +917,6 @@ export async function resolveGitRepoRoot(
   try {
     const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
       ...pickContainment(containment),
-      timeoutMs: 10_000,
       maxOutputBytes: 64 * 1024,
     });
     if (!res.ok || res.truncated) return null;
@@ -2412,6 +2449,35 @@ export async function addIgnoredFiles(cwd: string, ignored: readonly string[], t
 }
 
 /**
+ * The index of the last checkpoint stays in the Git folder of the worktree, so that the next one reads only the files
+ * that have changed since. The user's own can't serve for that: files in there can be marked so that Git keeps quiet
+ * about them, or have gone through a filter. With the sandbox and without, other filters apply.
+ */
+function lastCheckpointIndex(cwd: string, c: VcsContainmentOptions): string | undefined {
+  const { gitDir } = discoverRepoLayout(cwd);
+  return gitDir === undefined || canBeSparse(cwd) ? undefined : join(gitDir, isGitContained(c) ? 'gv-checkpoint-index' : 'gv-checkpoint-index-uncontained');
+}
+
+/** Fills the index of a checkpoint with the files of the last commit. */
+async function beginCheckpointIndex(cwd: string, commit: string, last: string | undefined, index: string, options: GitExecOptions): Promise<void> {
+  let isThere = false;
+  try {
+    if (last !== undefined) {
+      // Git never writes into an index but puts a new one in its place. As a link it also keeps its time, by which Git
+      // tells whether a file can have changed after it was read.
+      linkSync(last, index);
+      isThere = lstatSync(index).isFile();
+    }
+  } catch {
+    // This is the first checkpoint, or the disk has no links.
+  }
+  if (isThere && (await git(cwd, ['read-tree', '--reset', commit], options)).ok) return;
+  rmSync(index, { force: true });
+  const res = await git(cwd, ['read-tree', commit], options);
+  if (!res.ok) throw new Error(`Checkpoint read-tree failed: ${res.stderr || res.stdout}`);
+}
+
+/**
  * Create a hidden-ref checkpoint (`refs/goodvibes/checkpoints/<session>/<id>`)
  * using a temporary git index so user branch history and staged index are never polluted.
  */
@@ -2443,13 +2509,11 @@ export async function createHiddenCheckpoint(input: {
     GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] || 'checkpoint@goodvibes.local',
   };
   try {
-    const [ignoredFiles, readTreeRes] = await Promise.all([
+    const last = lastCheckpointIndex(safeCwd, c);
+    const [ignoredFiles] = await Promise.all([
       listIgnoredTrackedFiles(safeCwd, c),
-      parentSha ? git(safeCwd, ['read-tree', parentSha], indexExecOpts) : undefined,
+      parentSha ? beginCheckpointIndex(safeCwd, parentSha, last, tmpIndex, indexExecOpts) : undefined,
     ]);
-    if (readTreeRes && !readTreeRes.ok) {
-      throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
-    }
     await keepLeftOutFiles(safeCwd, c, indexExecOpts, true);
     let addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
     if (!addRes.ok) {
@@ -2467,6 +2531,11 @@ export async function createHiddenCheckpoint(input: {
     const treeRes = await git(safeCwd, ['write-tree'], indexExecOpts);
     if (!treeRes.ok) {
       throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
+    }
+    try {
+      if (last !== undefined) renameSync(tmpIndex, last);
+    } catch {
+      // The next checkpoint reads all files again.
     }
     const treeSha = treeRes.stdout.trim();
     const commitArgs = ['commit-tree', treeSha, '-m', input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}`];
@@ -2692,6 +2761,13 @@ export async function restoreHiddenCheckpoint(input: {
         };
     if (safetyCheckpoint) input.keepSafetyCheckpoints?.([safetyCheckpoint]);
 
+    // From that checkpoint Git knows which files are as they were already, and doesn't write them again below.
+    const last = hasTargetSubtree ? lastCheckpointIndex(safeCwd, c) : undefined;
+    if (last !== undefined) {
+      rmSync(tmpIndex, { force: true });
+      await beginCheckpointIndex(safeCwd, input.checkpoint.commitSha, last, tmpIndex, indexExecOpts);
+    }
+
     // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
     //      collisions, or checking out target files throws partway through, immediately restore
     //      the pre-restore safety checkpoint taken above so files are never left half-restored.
@@ -2898,10 +2974,17 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
 export async function commitStaged(
   cwd: string,
   message: string,
-  options?: VcsContainmentOptions & { readonly hookRun?: CommitHookRun | undefined },
+  options?: VcsContainmentOptions & {
+    readonly hookRun?: CommitHookRun | undefined;
+    /** The date of the commit, as Git takes it. */
+    readonly date?: string | undefined;
+    /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
+    readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+  },
 ): Promise<{ readonly sha: string; readonly summary: string }> {
   const c = pickContainment(options);
-  const hookRun = options?.hookRun;
+  const { hookRun, onStart } = options ?? {};
+  const dates: Record<string, string> = options?.date === undefined ? {} : { GIT_AUTHOR_DATE: options.date, GIT_COMMITTER_DATE: options.date };
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
   const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
@@ -2910,30 +2993,37 @@ export async function commitStaged(
   if (await isMoreStagedThanFolder(cwd, folder, c)) {
     const tmpDir = await createTempCheckpointIndexDir(cwd, c);
     try {
-      const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
+      const indexEnv = { GIT_INDEX_FILE: join(tmpDir, 'index') };
+      const indexOpts: GitExecOptions = { ...c, env: indexEnv, extraRwBinds: [tmpDir] };
       await readStagedFolder(cwd, folder, c, indexOpts);
-      const meant = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
-      res = await git(cwd, args, { ...indexOpts, hookRun });
-      // What a hook has staged is only in the temporary index. In the other one it would now show as taken back.
-      const top = discoverRepoLayout(cwd).worktreeRoot;
-      if (res.ok && meant?.ok && top) {
-        const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant.stdout.trim(), 'HEAD'], c);
-        if (changed.length > 0) {
-          await unstageNames(top, changed, c).catch((err: unknown) => {
-            throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-      }
+      const tree = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
+      const meant = tree?.ok ? tree.stdout.trim() : undefined;
+      res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, hookRun, onStart: (pid) => onStart?.(pid, meant) });
+      if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   } else {
-    res = await git(cwd, args, { ...c, hookRun });
+    res = await git(cwd, args, { ...c, env: dates, hookRun, onStart: (pid) => onStart?.(pid, undefined) });
   }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   if (!head.ok) throw new Error(`git rev-parse HEAD failed: ${head.stderr || head.stdout}`);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
+}
+
+/**
+ * When only a part of what is staged is committed, what a hook has staged is only in the temporary index. In the other
+ * one it would now show as taken back.
+ */
+export async function unstageHookChanges(cwd: string, meant: string, commit: string, c: VcsContainmentOptions): Promise<void> {
+  const top = discoverRepoLayout(cwd).worktreeRoot;
+  if (!top) return;
+  const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant, commit], c);
+  if (changed.length === 0) return;
+  await unstageNames(top, changed, c).catch((err: unknown) => {
+    throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
 /** Whether `file` is there, also as a link that leads nowhere. */

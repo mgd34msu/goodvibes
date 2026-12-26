@@ -267,6 +267,9 @@ interface FileResult {
 
 const results: FileResult[] = [];
 let cursor = 0;
+/** Variables that hold a credential, by their name. No test gets those of whoever runs it; one that needs such a variable sets it itself. */
+const CREDENTIAL_NAME_RE = /(?:^|_)(?:KEYS?|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS)\d*(?:_|$)/;
+
 const startedAll = Date.now();
 
 const runWorker = async (): Promise<void> => {
@@ -287,6 +290,7 @@ const runWorker = async (): Promise<void> => {
         || ku === 'CLAUDE_AGENT_SDK_VERSION'
         || ku === 'ELECTRON_RUN_AS_NODE'
         || ku === 'GOODVIBES_ACP_STARTED_FOR'
+        || CREDENTIAL_NAME_RE.test(ku)
       ) {
         continue;
       }

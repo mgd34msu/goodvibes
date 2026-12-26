@@ -472,6 +472,7 @@ export const PEER_ALLOWED_READ_METHODS = new Set([
   'fleet.list',
   'contracts.list',
   'contracts.detail',
+  'contracts.attempts.list',
   'autonomy.get',
 ]);
 

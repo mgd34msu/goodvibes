@@ -245,7 +245,6 @@ describe('component parity & defect regression proofs', () => {
       <AttemptComparison
         client={null}
         contractId="c_1"
-        contractGoal="Ship fix"
         attempts={attempts}
         onWinnerPicked={async () => {}}
         onNotify={noop}
@@ -267,7 +266,6 @@ describe('component parity & defect regression proofs', () => {
       <AttemptComparison
         client={null}
         contractId="c_1"
-        contractGoal="Ship fix"
         attempts={[attempts[0]!]}
         onWinnerPicked={async () => {}}
         onNotify={noop}

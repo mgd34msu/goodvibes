@@ -5,6 +5,7 @@
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
 import {
   isRestrictedHost,
+  NoAnswerError,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafeServiceDestination,
@@ -149,15 +150,11 @@ async function send(
 }
 
 function whySilent(error: unknown, url: string, seconds = LIST_TIMEOUT_SECONDS): string {
+  if (error instanceof NoAnswerError) return error.message;
   const { host, hostname } = new URL(url);
-  const code = asRecord(error)?.['code'];
-  const said = `${typeof code === 'string' ? code : ''} ${error instanceof Error ? error.message : String(error)}`.trim();
+  const said = error instanceof Error ? error.message : String(error);
   if (error instanceof Error && error.name === 'TimeoutError') return `${host} did not answer within ${seconds} seconds.`;
   if (/cloud metadata/i.test(said)) return `${hostname} leads to the credentials of a cloud machine and is never asked.`;
-  if (/DNS resolution|ENOTFOUND|EAI_AGAIN/i.test(said)) return `The name ${hostname} is not known.`;
-  if (/ECONNREFUSED|ConnectionRefused/i.test(said)) return `Nothing answers at ${host}.`;
-  if (/EHOSTUNREACH|ENETUNREACH/i.test(said)) return `${host} can't be reached.`;
-  if (/cert|self.signed/i.test(said)) return `The certificate of ${host} is not accepted: ${said}`;
   return `${host} can't be reached: ${said}`;
 }
 

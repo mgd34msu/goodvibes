@@ -2,7 +2,8 @@ import { createContext, memo, useContext, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Image as ImageIcon } from 'lucide-react';
-import { openExternalUrl, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 
 const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;

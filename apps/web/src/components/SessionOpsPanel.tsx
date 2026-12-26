@@ -20,9 +20,6 @@ export interface SessionOpsPanelProps {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-/** A session with a long history takes a while over a slow line; the service gives up by itself. */
-const HANDOFF_TIMEOUT_MS = 20 * 60_000;
-
 type SessionOpsTab = 'session' | 'tree' | 'handoff' | 'share' | 'rooms';
 
 export function SessionOpsPanel(props: SessionOpsPanelProps) {
@@ -370,7 +367,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                         includeDiff: handoffIncludeGit,
                         includeGit: handoffIncludeGit,
                         version: 2,
-                      }, { timeoutMs: HANDOFF_TIMEOUT_MS });
+                      });
                     } finally {
                       setHandoffTargetBearerToken('');
                       readWaitingHandoff();

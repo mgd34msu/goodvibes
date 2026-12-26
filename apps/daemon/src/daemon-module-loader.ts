@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
@@ -581,10 +582,12 @@ export function populateOptInCatalog(deps: {
       sink,
       live,
       channelReplies,
+      cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
+      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }); },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -667,7 +670,11 @@ export function populateOptInCatalog(deps: {
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
-      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      if (!eng) return;
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      eng.onRefused = ({ sessionId, note }) => {
+        if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
+      };
     },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
@@ -678,6 +685,7 @@ export function populateOptInCatalog(deps: {
         step.timeoutMs ?? context?.timeoutMs,
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+    onWorkflowRunRead: turnPipeline.noteRunRead,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
@@ -719,7 +727,10 @@ export function populateOptInCatalog(deps: {
         void svc.manager.startConnector().catch(() => {});
       }
     },
-    onChannelsReady: (mgr) => { live.channelManager = mgr; },
+    onChannelsReady: (mgr) => {
+      live.channelManager = mgr;
+      if (mgr) mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+    },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onHookWarning: (sessionId, warning) => {
@@ -1100,7 +1111,7 @@ export function populateOptInCatalog(deps: {
         });
       }
     },
-    onChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true }),
+    onChannelInbound: (msg, mayGoElsewhere) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere }),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),

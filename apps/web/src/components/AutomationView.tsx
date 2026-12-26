@@ -19,7 +19,7 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
@@ -116,6 +116,7 @@ interface WorkflowRunView {
   readonly startedAt: number;
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly WorkflowPendingApprovalView[] | undefined;
+  readonly results?: ReadonlyArray<{ readonly stepId: string; readonly status: string; readonly error?: string | undefined }> | undefined;
 }
 
 interface WatcherChangeView {
@@ -845,6 +846,8 @@ export function AutomationView(props: {
                 {runs.slice(0, 10).map((r) => {
                   const canCancel = r.status === 'running' || r.status === 'waiting_approval' || r.status === 'interrupted';
                   const pending = r.pendingApprovals ?? [];
+                  const failed = r.results?.filter((step) => step.status === 'failed' && step.error) ?? [];
+                  const stepNames = new Map(workflows.find((w) => w.id === r.workflowId)?.steps.map((step) => [step.id, step.name]));
                   return (
                     <div key={r.runId} className="gv-card" style={{ padding: 8, gap: 6, fontSize: 12 }}>
                       <div className="gv-row-between">
@@ -870,6 +873,12 @@ export function AutomationView(props: {
                           )}
                         </div>
                       </div>
+                      {failed.map((step) => (
+                        <div key={step.stepId}>
+                          <strong>{stepNames.get(step.stepId) ?? step.stepId}</strong> failed
+                          <pre className="gv-code" tabIndex={0} style={{ maxHeight: 160, overflow: 'auto', fontSize: 11 }}>{step.error}</pre>
+                        </div>
+                      ))}
                       {pending.map((pa) => {
                         const choiceKey = `${r.runId}:${pa.stepId}`;
                         const selectedChoice = wfApprovalChoices[choiceKey] ?? pa.choices?.[0] ?? '';

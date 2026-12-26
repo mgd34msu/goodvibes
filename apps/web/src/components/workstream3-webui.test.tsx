@@ -84,7 +84,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
       <PlacesView client={null} state={state} initialTab="channels" onNotify={noop} />,
     );
     expect(channelsHtml).toContain('Target project: Auto');
-    expect(channelsHtml).toContain('Failed Channel Deliveries');
+    expect(channelsHtml).toContain('Messages That Did Not Arrive');
     expect(channelsHtml).toContain('Telegram Unknown-Sender Quarantine');
     expect(channelsHtml).toContain('Quarantine unknown senders on Telegram Start Polling');
     expect(channelsHtml).not.toMatch(/\b\d{18}\b/);

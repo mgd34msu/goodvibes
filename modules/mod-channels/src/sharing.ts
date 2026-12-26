@@ -11,8 +11,15 @@ export interface ArrivedMessage {
   readonly isGroup?: boolean | undefined;
   /** The user wrote it to the bot alone, so it can be the answer to a question about a purchase. */
   readonly isDirect?: boolean | undefined;
+  /** When it was written, as the chat service puts it, where the message can only be found again by that. */
+  readonly writtenAt?: string | undefined;
   /** The session here that the listener was started for. The other machines don't get to know it. */
   readonly sessionId?: string | undefined;
+}
+
+export interface AnsweringMachine {
+  readonly name: string;
+  readonly nodeId: string;
 }
 
 /** Answers, on this machine, what arrives in the places it has set up. */
@@ -23,8 +30,16 @@ export interface MessageTaker {
   accounts?(): readonly string[];
   /** Whether it can be answered here at all. */
   accepts(message: ArrivedMessage): boolean;
-  /** Answers it here; false when that is not possible, so that another machine can. */
-  take(message: ArrivedMessage): Promise<boolean>;
+  /**
+   * Settles at the chat service that this machine answers, for when another one that has the chat can't be asked. False
+   * when that one answers.
+   */
+  claimAtService?(message: ArrivedMessage, me: AnsweringMachine): Promise<boolean>;
+  /**
+   * Answers it here; false when that is not possible, so that another machine can. With `isLast`, no other machine
+   * could: the chat is told why, and the message is settled.
+   */
+  take(message: ArrivedMessage, isLast?: boolean): Promise<boolean>;
   /** Whether it has been answered before, here or on another machine. */
   isTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
   noteTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): void;
@@ -44,6 +59,11 @@ export interface MessageSharing {
   settle(message: ArrivedMessage): Promise<boolean>;
   /** Whether this machine is the one to fetch the messages of this account. */
   fetchesHere(account: string): boolean;
+  /**
+   * Which place this machine has, from 0 on, among itself and those that fetch from the account too and can't be asked;
+   * undefined when all of them can.
+   */
+  placeAmongUnreached(account: string): number | undefined;
   /** This machine takes messages from other places than before. */
   placesChanged(): void;
 }

@@ -64,6 +64,8 @@ export interface MailScreen {
   folder: MailFolder;
   /** Missing until they are read. */
   mails: readonly Mail[] | undefined;
+  /** Why they could not be read. */
+  problem: string | undefined;
   query: string;
   selectedIndex: number;
   opened: OpenedMail | undefined;
@@ -188,9 +190,16 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
   y += 1;
   searchRow(frame, y, screen.query, 'Search these mails', screen.mails ? `${mails.length} shown` : undefined);
   y += 2;
-  for (const line of noticeRows(screen, frame.r - frame.l + 1)) {
+  const width = frame.r - frame.l + 1;
+  for (const line of noticeRows(screen, width)) {
     frame.canvas.put(frame.l, y, line, { fg: screen.notice?.isError ? tokens.error : tokens.success, bold: true });
     y += 1;
+  }
+  if (screen.problem !== undefined) {
+    for (const line of wrapAnsiLine(`This list could not be loaded: ${oneLine(screen.problem)}`, width).slice(0, 5)) {
+      frame.canvas.put(frame.l, y, line, { fg: tokens.error, bold: true });
+      y += 1;
+    }
   }
   const rows: KitRow[] = mails.map((mail, index) => {
     const files = mail.attachments?.length ?? 0;
@@ -202,7 +211,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
       hitId: `mail:${index}`,
     };
   });
-  if (rows.length === 0) {
+  if (rows.length === 0 && screen.problem === undefined) {
     rows.push({ label: screen.mails === undefined ? 'Loading…' : screen.query.trim() ? `No mail matching "${screen.query.trim()}".` : folder.whenEmpty, muted: true });
   }
   const shown = drawList(frame.canvas, { rows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });

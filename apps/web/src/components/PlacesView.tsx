@@ -14,8 +14,8 @@ import {
 } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
-import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -63,7 +63,7 @@ export interface PasskeyCredentialView {
 interface ChannelDlqItemView {
   readonly id: string;
   readonly channelId: string;
-  readonly maskedTarget: string;
+  readonly originalTarget: string;
   readonly text: string;
   readonly errorReason: string;
   readonly status: string;
@@ -324,26 +324,25 @@ export function PlacesView(props: {
   const [schCron, setSchCron] = useState('0 9 * * *');
   const [schPrompt, setSchPrompt] = useState('');
 
-  const [channels, setChannels] = useState<Array<{
-    id: string;
-    kind: string;
-    label: string;
-    target: string;
-    enabled: boolean;
-    projectId?: string | undefined;
-    listenerActive?: boolean | undefined;
-    allowedSenderIds?: readonly string[] | undefined;
-    quarantineNonOwner?: boolean | undefined;
-    accountRequired?: boolean | undefined;
-    accountCode?: string | undefined;
-  }>>([]);
+  const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
+  const channelName = (id: string): string => channels.find((channel) => channel.id === id)?.label ?? id;
+  const channelReadingRef = useRef({ last: 0, shown: 0 });
+  /** Answers `false` when a later reading of the channels is shown already. */
+  const showChannels = (profiles: MessagingChannel[], reading: number): boolean => {
+    if (reading < channelReadingRef.current.shown) return false;
+    channelReadingRef.current.shown = reading;
+    setChannels(profiles);
+    return true;
+  };
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
   const [telegramReviews, setTelegramReviews] = useState<TelegramQuarantineReviewView[]>([]);
   const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
   const [tgAllowedSenders, setTgAllowedSenders] = useState('');
   const [channelAllowedSendersById, setChannelAllowedSendersById] = useState<Record<string, string>>({});
+  const accountDraftsRef = useRef(channelAllowedSendersById);
+  accountDraftsRef.current = channelAllowedSendersById;
   const [channelListenerBusyId, setChannelListenerBusyId] = useState<string | null>(null);
   const [chKind, setChKind] = useState<'webhook' | 'slack' | 'discord' | 'telegram' | 'whatsapp' | 'ntfy' | 'homeassistant' | 'matrix' | 'teams' | 'mattermost' | 'irc'>('webhook');
   const [chLabel, setChLabel] = useState('');
@@ -630,6 +629,7 @@ export function PlacesView(props: {
         setDefaultTimeZone(res.defaultTimeZone ?? '');
         setScheduleRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : []);
       } else if (targetTab === 'channels') {
+        const reading = ++channelReadingRef.current.last;
         const [res, dlqRes, reviewsRes] = await Promise.all([
           reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {}),
           reqClient.call<{ items?: ChannelDlqItemView[] }>('channels.dlq.list', { status: 'queued' }).catch(() => ({ items: [] })),
@@ -637,7 +637,7 @@ export function PlacesView(props: {
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = res.profiles ?? [];
-        setChannels(profiles);
+        showChannels(profiles, reading);
         const nextAllowedById: Record<string, string> = {};
         let firstTelegram: (typeof profiles)[number] | undefined;
         for (const p of profiles) {
@@ -816,29 +816,28 @@ export function PlacesView(props: {
     });
   };
 
-  // While a one-time code is waiting to be sent, look whether it has arrived and show the account it added.
-  const waitsForAccountCode = tab === 'channels' && state.connection === 'connected' && channels.some((c) => c.enabled && c.accountCode);
+  // A channel begins to listen or stops, gets an account through its one-time code, or is changed elsewhere. What is being typed stays.
   useEffect(() => {
-    if (!waitsForAccountCode || !client) return undefined;
     const reqClient = client;
+    if (!reqClient || tab !== 'channels' || state.channelChanges === undefined) return;
     const reqHostGen = hostGenRef.current;
-    const timer = setInterval(() => {
-      const reqGen = loadGenRef.current;
-      void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
-        const profiles = res.profiles ?? [];
-        for (const before of channelsRef.current) {
-          const now = profiles.find((p) => p.id === before.id);
-          if (before.accountCode && now && !now.accountCode && (now.allowedSenderIds?.length ?? 0) > 0) {
-            dropAccountDraft(now.id);
-            onNotify(`Your account was added to ${now.label}`, 'success');
-          }
-        }
-        setChannels(profiles);
-      }).catch(() => {});
-    }, 3_000);
-    return () => clearInterval(timer);
-  }, [waitsForAccountCode, client]);
+    const reading = ++channelReadingRef.current.last;
+    void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
+      if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
+      const profiles = res.profiles ?? [];
+      const before = channelsRef.current;
+      if (!showChannels(profiles, reading)) return;
+      for (const now of profiles) {
+        const { accountCode, allowedSenderIds = [] } = before.find(({ id }) => id === now.id) ?? {};
+        const ids = now.allowedSenderIds ?? [];
+        if (!accountCode || now.accountCode || ids.length <= allowedSenderIds.length) continue;
+        const typed = accountDraftsRef.current[now.id];
+        if (typed !== undefined && typedAccountIds(now.kind, typed).join(',') === ids.join(',')) continue;
+        dropAccountDraft(now.id);
+        onNotify(`Your account was added to ${now.label}`, 'success');
+      }
+    }).catch(() => {});
+  }, [state.channelChanges]);
 
   const giveMcpServerToProject = async (id: string, project: string): Promise<void> => {
     const reqClient = client;
@@ -1447,20 +1446,11 @@ export function PlacesView(props: {
               mattermost: 'Format: <serverUrl>|<channelId> (with MATTERMOST_TOKEN in Secrets) or an HTTPS webhook URL.',
               irc: 'TLS-only ircs://<host>[:6697]/#<channel>.',
             };
-            const getListenerMethods = (c: { kind: string; target: string }): { readonly start: string; readonly stop: string; readonly label: string } | null => {
-              const isUrl = /^https?:\/\//i.test(c.target.trim());
-              if (c.kind === 'telegram' && !isUrl) return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling', label: 'Polling' };
-              if (c.kind === 'slack' && !isUrl) return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
-              if (c.kind === 'discord' && !isUrl) return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
-              if (c.kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
-              return null;
-            };
             // The user's account IDs are saved on the channel itself and count from that moment.
             const saveAccountIds = async (c: (typeof channels)[number]): Promise<void> => {
               const draft = channelAllowedSendersById[c.id];
               if (draft === undefined) return;
-              // A phone number may be written with spaces.
-              const ids = draft.split(c.kind === 'whatsapp' ? ',' : /[,\s]+/).map((s) => s.trim()).filter((s) => s.length > 0);
+              const ids = typedAccountIds(c.kind, draft);
               if (ids.join(',') === (c.allowedSenderIds ?? []).join(',')) {
                 dropAccountDraft(c.id);
                 return;
@@ -1544,7 +1534,8 @@ export function PlacesView(props: {
                   {channels.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
-                    const listenerMethods = getListenerMethods(c);
+                    const listenerMethods = channelListener(c);
+                    const missing = missingSecretsText(c);
                     const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
                     const senderIdsInput = (
@@ -1576,13 +1567,13 @@ export function PlacesView(props: {
                     <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
-                        {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
-                        {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
+                        {c.enabled && listenerMethods && !missing && (
+                          <span className={`gv-pill ${c.listenerActive ? 'gv-pill-ok' : ''}`} style={{ marginLeft: 6 }}>{c.listenerActive ? 'listening' : 'not listening'}</span>
+                        )}
                         {c.kind === 'telegram' && c.quarantineNonOwner && (
                           <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
-                        {isTelegramListener && senderIdsInput}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1685,25 +1676,41 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
-                      {c.accountRequired && (
-                        <div style={{ flexBasis: '100%' }}>
-                          {senderIdsInput}
-                          {c.enabled && (
-                            <ChannelAccountSetup
-                              kind={c.kind}
-                              label={c.label}
-                              hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
-                              code={c.accountCode}
-                              startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
-                              onCreateCode={() => void runStepUpAwareRemoteRpc(
-                                'channels.createAccountCode',
-                                { channelId: c.id },
-                                `Created a code for ${c.label}`,
-                              )}
-                            />
+                      {missing && <div style={{ flexBasis: '100%' }}><span className="gv-pill gv-pill-warn" style={{ whiteSpace: 'normal' }}>{missing}</span></div>}
+                      <div style={{ flexBasis: '100%' }}>
+                        <select
+                          aria-label={`Target project of ${c.label}`}
+                          className="gv-select"
+                          style={{ fontSize: 11, width: '100%' }}
+                          value={c.projectId ?? ''}
+                          onChange={(e) => void runStepUpAwareRemoteRpc(
+                            'channels.upsertProfile',
+                            { id: c.id, kind: c.kind, label: c.label, enabled: c.enabled, projectId: e.target.value || null },
+                            `Saved the project of ${c.label}`,
                           )}
-                        </div>
-                      )}
+                        >
+                          <option value="">Target project: Auto (active project)</option>
+                          {c.projectId && !state.projects.some((p) => p.id === c.projectId) && (
+                            <option value={c.projectId}>Project is no longer in GoodVibes</option>
+                          )}
+                          {state.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                        {(isTelegramListener || c.accountRequired) && senderIdsInput}
+                        {c.accountRequired && c.enabled && (
+                          <ChannelAccountSetup
+                            kind={c.kind}
+                            label={c.label}
+                            hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
+                            code={c.accountCode}
+                            startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
+                            onCreateCode={() => void runStepUpAwareRemoteRpc(
+                              'channels.createAccountCode',
+                              { channelId: c.id },
+                              `Created a code for ${c.label}`,
+                            )}
+                          />
+                        )}
+                      </div>
                     </div>
                     );
                   })}
@@ -1749,7 +1756,7 @@ export function PlacesView(props: {
                   telegramReviews.slice(0, 15).map((rev) => (
                     <div key={rev.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
                       <div style={{ minWidth: 0 }}>
-                        <strong>{rev.sender}</strong> · <code>{rev.channelId}</code>
+                        <strong>{rev.sender}</strong> · {channelName(rev.channelId)}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{rev.content.slice(0, 160)}</div>
                       </div>
                       <div className="gv-row" style={{ gap: 4, flexShrink: 0 }}>
@@ -1782,19 +1789,18 @@ export function PlacesView(props: {
               </div>
               <div className="gv-card" data-testid="channel-dlq-panel">
                 <div className="gv-row-between">
-                  <strong>Failed Channel Deliveries (DLQ: {channelDlq.length})</strong>
+                  <strong>Messages That Did Not Arrive ({channelDlq.length})</strong>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('channels')}>Refresh</button>
                 </div>
                 {channelDlq.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No failed channel deliveries queued for replay.</div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>Every message arrived.</div>
                 ) : (
                   channelDlq.slice(0, 10).map((item) => (
                     <div key={item.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
                       <div style={{ minWidth: 0 }}>
-                        <strong><code>{item.channelId}</code></strong> · <span className="gv-muted">{item.maskedTarget}</span>
-                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>
-                          {item.errorReason} — {item.text.slice(0, 120)}
-                        </div>
+                        <strong>{channelName(item.channelId)}</strong> · <span className="gv-muted">{item.originalTarget}</span>
+                        <div style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{item.errorReason}</div>
+                        <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{item.text.slice(0, 120)}</div>
                       </div>
                       <button
                         type="button"
@@ -1803,25 +1809,27 @@ export function PlacesView(props: {
                           const reqClient = client;
                           if (!reqClient) return;
                           const reqHostGen = hostGenRef.current;
-                          try {
-                            await callWithStepUp('channels.dlq.replay', { id: item.id });
+                          const sendAgain = async (params: Readonly<Record<string, unknown>>): Promise<void> => {
+                            const { delivered, error } = await callWithStepUp<{ readonly delivered: boolean; readonly error?: string }>('channels.dlq.replay', { id: item.id, ...params });
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             await loadTab('channels');
-                            if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed dead-letter message ${item.id}`, 'success');
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            if (delivered) onNotify(`Sent to ${channelName(item.channelId)}`, 'success');
+                            else onNotify(error ?? `${channelName(item.channelId)} did not take the message.`, 'error');
+                          };
+                          try {
+                            await sendAgain({});
                           } catch (err) {
                             if (!isCurrentHost(reqClient, reqHostGen)) return;
                             if (err instanceof Error && /toCurrent:\s*true/i.test(err.message)) {
                               setConfirmAction({
-                                title: 'Channel Destination Changed',
-                                message: `Channel "${item.channelId}" target changed since this delivery failed. Replay to the current channel target instead?`,
-                                confirmLabel: 'Replay to Current Target',
+                                title: 'Send to the New Address',
+                                message: `The channel "${channelName(item.channelId)}" has another address since this message was written.`,
+                                confirmLabel: 'Send There',
                                 danger: true,
                                 run: async () => {
                                   try {
-                                    await callWithStepUp('channels.dlq.replay', { id: item.id, toCurrent: true });
-                                    if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                    await loadTab('channels');
-                                    if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Replayed ${item.id} to current target`, 'success');
+                                    await sendAgain({ toCurrent: true });
                                   } catch (replayErr) {
                                     if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(replayErr);
                                   }
@@ -1833,7 +1841,7 @@ export function PlacesView(props: {
                           }
                         }}
                       >
-                        Replay
+                        Send Again
                       </button>
                     </div>
                   ))

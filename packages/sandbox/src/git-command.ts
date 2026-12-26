@@ -4,7 +4,8 @@ import { GitSettingsCopy } from './git-settings.ts';
 import { coreSetting } from './worktree-git.ts';
 
 /**
- * Git for a command on macOS and under Landlock, where nothing can be mounted in the place of a repository's settings.
+ * Git for a command on macOS, where nothing can be mounted in the place of a repository's settings, and nobody can do for
+ * the command what it isn't allowed to. The same goes for Landlock on a computer where its helper doesn't run.
  *
  * The settings are closed there, and Git saves which remote branch belongs to a branch in no other place than the folder
  * a repository has its settings in. So for each repository there is a second one of these folders: links to everything in

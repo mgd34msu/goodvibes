@@ -28,7 +28,15 @@ interface PicturePage {
   readonly pageCount: number;
 }
 
-const readPages = new WeakMap<AttachmentRecord, Map<number, Promise<PicturePage>>>();
+/** A picture the service has, which makes a PNG or JPEG of each of its pages. */
+export interface ServicePicture {
+  readonly name: string;
+  /** What was read of the picture is kept as long as this is. */
+  readonly file: object;
+  readonly read: (client: GoodVibesClient, page: number) => Promise<PicturePage>;
+}
+
+const readPages = new WeakMap<object, Map<number, Promise<PicturePage>>>();
 
 export interface AttachedPictureProps {
   readonly client: GoodVibesClient | null | undefined;
@@ -38,16 +46,12 @@ export interface AttachedPictureProps {
   readonly maxHeight: number | string;
 }
 
-function readPage({ client, sessionId, messageId, attachment }: AttachedPictureProps & { readonly client: GoodVibesClient }, page: number): Promise<PicturePage> {
-  const pages = readPages.get(attachment) ?? new Map<number, Promise<PicturePage>>();
-  readPages.set(attachment, pages);
+export function readPage(client: GoodVibesClient, { file, read }: ServicePicture, page: number): Promise<PicturePage> {
+  const pages = readPages.get(file) ?? new Map<number, Promise<PicturePage>>();
+  readPages.set(file, pages);
   const known = pages.get(page);
   if (known) return known;
-  const reading = client.call<PicturePage>(
-    'session.attachedPicture',
-    { sessionId, messageId, attachmentId: attachment.id, page },
-    { timeoutMs: READ_TIMEOUT_MS },
-  );
+  const reading = read(client, page);
   pages.set(page, reading);
   reading.catch(() => pages.delete(page));
   return reading;
@@ -79,8 +83,12 @@ function Picture({ mimeType, dataBase64, name, maxHeight, onError }: {
 }
 
 /** For a kind the browser does not show: the service makes a PNG or JPEG of each page. */
-function PictureFromService(props: AttachedPictureProps) {
-  const { client, attachment, maxHeight } = props;
+export function PictureFromService({ client, picture, maxHeight }: {
+  readonly client: GoodVibesClient | null | undefined;
+  readonly picture: ServicePicture;
+  readonly maxHeight: number | string;
+}) {
+  const { name, file } = picture;
   const [page, setPage] = useState(1);
   const [shown, setShown] = useState<PicturePage & { readonly page: number } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -90,17 +98,17 @@ function PictureFromService(props: AttachedPictureProps) {
     if (!client || !isConnected) return undefined;
     let isWanted = true;
     setProblem(null);
-    readPage({ ...props, client }, page).then(
-      (picture) => { if (isWanted) setShown({ ...picture, page }); },
+    readPage(client, picture, page).then(
+      (read) => { if (isWanted) setShown({ ...read, page }); },
       (err: unknown) => { if (isWanted) setProblem(errMsg(err)); },
     );
     return () => { isWanted = false; };
-  }, [client, isConnected, attachment, page]);
+  }, [client, isConnected, file, page]);
 
   if (!shown) {
     return (
-      <span className="gv-pill">
-        <Paperclip size={11} /> {attachment.name}{problem === null ? '' : ` can't be shown here: ${problem}`}
+      <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+        <Paperclip size={11} style={{ flexShrink: 0 }} /> {name}{problem === null ? '' : ` can't be shown here: ${problem}`}
       </span>
     );
   }
@@ -108,17 +116,17 @@ function PictureFromService(props: AttachedPictureProps) {
     setShown(null);
     setProblem('It is damaged.');
   };
-  const picture = <Picture {...shown} name={attachment.name} maxHeight={maxHeight} onError={onError} />;
-  if (shown.pageCount === 1) return picture;
+  const image = <Picture {...shown} name={name} maxHeight={maxHeight} onError={onError} />;
+  if (shown.pageCount === 1) return image;
   return (
     <div className="gv-dest-stack" style={{ gap: 6, alignItems: 'flex-start' }} aria-busy={shown.page !== page}>
-      {picture}
+      {image}
       <div className="gv-row" style={{ gap: 6 }}>
-        <button type="button" className="gv-btn" aria-label={`Previous page of ${attachment.name}`} disabled={page <= 1} onClick={() => setPage(page - 1)}>
+        <button type="button" className="gv-btn" aria-label={`Previous page of ${name}`} disabled={page <= 1} onClick={() => setPage(page - 1)}>
           <ChevronLeft size={12} /> Prev
         </button>
         <span className="gv-pill gv-mono">Page {page} of {shown.pageCount}</span>
-        <button type="button" className="gv-btn" aria-label={`Next page of ${attachment.name}`} disabled={page >= shown.pageCount} onClick={() => setPage(page + 1)}>
+        <button type="button" className="gv-btn" aria-label={`Next page of ${name}`} disabled={page >= shown.pageCount} onClick={() => setPage(page + 1)}>
           Next <ChevronRight size={12} />
         </button>
       </div>
@@ -128,13 +136,17 @@ function PictureFromService(props: AttachedPictureProps) {
 }
 
 /** A picture attached to a message, of any kind the service reads. */
-export function AttachedPicture(props: AttachedPictureProps) {
-  const { attachment, maxHeight } = props;
+export function AttachedPicture({ client, sessionId, messageId, attachment, maxHeight }: AttachedPictureProps) {
   const [isRefused, setIsRefused] = useState(false);
   const type = attachedPictureType(attachment);
   // Not every browser shows every one of these.
   if (isSafeAttachmentImageMime(type) && type && attachment.dataBase64 && !isRefused) {
     return <Picture mimeType={type} dataBase64={attachment.dataBase64} name={attachment.name} maxHeight={maxHeight} onError={() => setIsRefused(true)} />;
   }
-  return <PictureFromService {...props} />;
+  const picture: ServicePicture = {
+    name: attachment.name,
+    file: attachment,
+    read: (service, page) => service.call('session.attachedPicture', { sessionId, messageId, attachmentId: attachment.id, page }, { timeoutMs: READ_TIMEOUT_MS }),
+  };
+  return <PictureFromService client={client} picture={picture} maxHeight={maxHeight} />;
 }

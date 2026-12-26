@@ -442,7 +442,7 @@ async function unpackTar(unzipped: Unzipped, stagingDir: string): Promise<Unpack
       await writeNewFile(targetPath, unzipped, effectiveSize, 0o755);
       binaries.push({ name: normalized, stagedPath: targetPath });
     } else {
-      folders.add(normalized.slice(0, normalized.indexOf('/')));
+      for (let folder = dirname(normalized); folder !== '.'; folder = dirname(folder)) folders.add(folder);
       mkdirSync(dirname(targetPath), { recursive: true, mode: 0o755 });
       await writeNewFile(targetPath, unzipped, effectiveSize, 0o644);
     }

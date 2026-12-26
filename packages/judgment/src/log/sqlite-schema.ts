@@ -29,7 +29,7 @@ export const TABLE = 'decisions';
  * MIGRATIONS is brought forward in place; any other version is refused rather
  * than misread.
  */
-const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 6;
 export const NOTES_TABLE = 'decision_notes';
 /**
  * Each distinct question set once, keyed by the SHA-256 of its JSON. A

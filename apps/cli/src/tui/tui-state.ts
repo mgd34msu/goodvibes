@@ -98,8 +98,10 @@ import {
   type BracketedPasteTrackerState,
   type TerminalPalette,
 } from './palette-probe.ts';
+import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
+import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
@@ -128,6 +130,8 @@ export type { WorkspaceModalKind } from '../commands.ts';
 export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
+  | ChannelScreen
+  | PurchaseScreen
   | ContractChangeScreen
   | {
       readonly kind: 'context';

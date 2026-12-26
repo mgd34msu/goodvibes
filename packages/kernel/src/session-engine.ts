@@ -332,8 +332,6 @@ export class SessionEngine {
   private readonly approvalWaitingEffectIds = new Set<number>();
   private readonly approvalWaitCountsByEffectId = new Map<number, number>();
   private readonly interactiveOwnerSessions = new Set<string>();
-  /** Sessions another session's reply started as an agent. */
-  private readonly agentSessions = new Set<string>();
   /** The sessions that show the failure of the decision model that lasts now. */
   private readonly modelFailureShown = new Set<string>();
   /** The decision model that is set answers nothing any more. */
@@ -521,7 +519,6 @@ export class SessionEngine {
     this.approvalWaitingEffectIds.clear();
     this.approvalWaitCountsByEffectId.clear();
     this.interactiveOwnerSessions.clear();
-    this.agentSessions.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
   }
@@ -764,25 +761,13 @@ export class SessionEngine {
       updatedAt: now,
     };
     this.sink.commit([{ event: { type: 'session.created', session, ...(input.agent ? { agent: true } : {}) }, sessionId: session.id }]);
-    if (input.agent) this.agentSessions.add(session.id);
     return session;
-  }
-
-  /** The agents a session's replies started, and those these started in turn. */
-  agentsOf(sessionId: string): string[] {
-    const found = [sessionId];
-    for (const id of this.agentSessions) {
-      const parent = this.sink.getSession(id)?.parentSessionId;
-      // An agent is always younger than what started it, so its parent has come up before it.
-      if (parent && found.includes(parent)) found.push(id);
-    }
-    return found.slice(1);
   }
 
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
   userSessionOf(sessionId: string): string {
     let id = sessionId;
-    for (let depth = 0; depth < 16 && this.agentSessions.has(id); depth += 1) {
+    for (let depth = 0; depth < 16 && this.sink.isAgentSession(id); depth += 1) {
       const parent = this.sink.getSession(id)?.parentSessionId;
       if (!parent) break;
       id = parent;
@@ -849,7 +834,6 @@ export class SessionEngine {
     }
     this.clearToolMetaForSession(sessionId);
     this.interactiveOwnerSessions.delete(sessionId);
-    this.agentSessions.delete(sessionId);
     this.sessionOverrides.delete(sessionId);
     this.sink.deleteSetting(`session.overrides.${sessionId}`);
     this.policy.exposure.clear(sessionId);
@@ -2748,7 +2732,7 @@ export class SessionEngine {
 
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
+  if ('retryable' in error && typeof error.retryable === 'boolean') return error.retryable;
   const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
   return code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN';
 }

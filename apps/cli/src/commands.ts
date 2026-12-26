@@ -8,6 +8,7 @@ import {
   commitRunLine,
   lookForUpdate,
   readWholeList,
+  sendToChannel,
   unofferedApprovalText,
   versionLine,
   type GoodVibesClient,
@@ -20,6 +21,7 @@ import {
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
   DRIVER_IDS,
+  eachListPage,
   keyHoldLine,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
@@ -168,6 +170,7 @@ export type WorkspaceModalKind =
   | 'panels'
   | 'hosts'
   | 'mail'
+  | 'purchases'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -908,14 +911,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('work');
           return;
         }
-        const res = await callWithAutoEnable<{ contracts: Array<{ id: string; title: string; status: string }> }>(
-          ctx,
-          'mod-contracts',
-          'contracts.list',
-          {},
-        );
-        if (res.contracts.length === 0) { ctx.write('No work contracts.\n'); return; }
-        for (const c of res.contracts) ctx.write(`  ${sanitizeDisplayText(c.id)}  [${sanitizeDisplayText(c.status)}]  ${sanitizeDisplayText(c.title)}\n`);
+        const pages = eachListPage(async (cursor) => {
+          const { contracts, nextCursor } = await callWithAutoEnable<{
+            contracts: Array<{ id: string; title: string; status: string }>; nextCursor?: string;
+          }>(ctx, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {});
+          return { items: contracts, nextCursor };
+        }, ({ id }) => id);
+        let isNone = true;
+        for await (const { items } of pages) {
+          isNone &&= items.length === 0;
+          for (const c of items) ctx.write(`  ${sanitizeDisplayText(c.id)}  [${sanitizeDisplayText(c.status)}]  ${sanitizeDisplayText(c.title)}\n`);
+        }
+        if (isNone) ctx.write('No work contracts.\n');
       },
     }),
 
@@ -1878,7 +1885,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
-          await callWithAutoEnable(ctx, 'mod-channels', 'channels.send', { channelId: args[1], text: args.slice(2).join(' ') });
+          await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], args.slice(2).join(' '));
           ctx.write(`Sent message to channel ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }

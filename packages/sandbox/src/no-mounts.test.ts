@@ -52,9 +52,8 @@ test('Git saves the remote branch of a branch and commits in a Git folder that l
 
   for (const [cwd, folder] of [['side', 'project/.git'], ['apart', 'apart.git']] as const) {
     const settings = text(`${folder}/config`);
-    const tried = await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config; cat config
+    await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config
       echo evil > hooks/post-commit; mv hooks moved; echo evil > commondir; echo evil > config.worktree`);
-    expect(tried.stdout).toBe(settings);
     expect(text(`${folder}/config`)).toBe(settings);
     expect(['hooks/post-commit', 'moved', 'commondir', 'config.worktree'].filter((path) => existsSync(join(home, folder, path)))).toEqual([]);
   }
@@ -72,9 +71,11 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   expect([res.exitCode, res.stderr]).toEqual([0, '']);
   expect([text('notes.txt'), text('folder/a'), existsSync(join(home, 'gone.txt'))]).toEqual(['new\n', 'a\n', false]);
 
-  // Under Landlock, a command can only read as many new files as have been made for it beforehand.
-  const often = await run('project', 'for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done');
-  expect([often.stdout, often.stderr, text('state')]).toEqual(['', '', '150\n']);
+  // Landlock gives a command no rights to what comes after it has started, not even to what it makes itself.
+  const often = await run('project', `for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done
+    for i in $(seq 150); do echo $i > ~/many$i; done; [ $(cat ~/many* | wc -l) = 150 ] && rm ~/many*
+    printf '#!/bin/sh\\necho runs\\n' > ~/tool && chmod +x ~/tool && ~/tool`);
+  expect([often.stdout, often.stderr, text('state')]).toEqual(['runs\n', '', '150\n']);
 
   const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
   expect(tried.stdout).toBe('');

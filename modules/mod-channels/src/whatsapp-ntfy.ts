@@ -8,6 +8,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { movedText, refusalOf } from './refusals.ts';
 
 const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -157,7 +158,7 @@ export async function sendWhatsAppMessage(params: {
   readonly accessToken: string;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined }> {
+}): Promise<{ readonly delivered: boolean; readonly messageId?: string | undefined; readonly error?: string | undefined }> {
   const accessToken = params.accessToken.trim();
   if (!accessToken || isUnresolvedSecretValue(accessToken)) {
     throw new Error('WhatsApp accessToken is missing, malformed, or contains an unresolved secret reference');
@@ -191,7 +192,7 @@ export async function sendWhatsAppMessage(params: {
     resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`WhatsApp redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('WhatsApp', resp.status));
     }
   } else {
     resp = await fetchImpl(url, {
@@ -202,10 +203,7 @@ export async function sendWhatsAppMessage(params: {
       signal,
     });
   }
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return { delivered: false };
-  }
+  if (!resp.ok) return { delivered: false, error: (await refusalOf('WhatsApp', resp)).text };
   const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'WhatsApp send');
   const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
     ? (rawData as { messages?: unknown })
@@ -234,7 +232,7 @@ export async function publishNtfy(params: {
   readonly accessToken?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
-}): Promise<{ readonly delivered: boolean }> {
+}): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
   const accessToken = params.accessToken?.trim();
   if (accessToken && isUnresolvedSecretValue(accessToken)) {
     throw new Error('ntfy accessToken is malformed or contains an unresolved secret reference');
@@ -265,7 +263,7 @@ export async function publishNtfy(params: {
     });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`ntfy publish redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText('ntfy', resp.status));
     }
   } else {
     resp = await fetchImpl(dest.url.toString(), {
@@ -276,8 +274,9 @@ export async function publishNtfy(params: {
       signal,
     });
   }
+  if (!resp.ok) return { delivered: false, error: (await refusalOf('ntfy', resp)).text };
   await resp.body?.cancel().catch(() => {});
-  return { delivered: resp.ok };
+  return { delivered: true };
 }
 
 /**
@@ -335,9 +334,19 @@ export class NtfySubscriber {
       readonly reconnectDelayMs?: number | undefined;
       readonly connectTimeoutMs?: number | undefined;
       readonly idleTimeoutMs?: number | undefined;
+      /** From when on ntfy sends what it has kept, in seconds, each time the stream begins; without it only what is new. */
+      readonly since?: (() => number | undefined) | undefined;
+      /** The stream has begun, at this time of the ntfy server in seconds. */
+      readonly onOpen?: ((time: number) => void) | undefined;
+      /** The server no longer lets it in, and it has given up. */
+      readonly onRefused?: (() => void) | undefined;
       readonly onMessage: (ev: NtfyInboundEvent) => void;
     },
   ) {}
+
+  isMadeWith(token: string | undefined): boolean {
+    return this.options.accessToken === token;
+  }
 
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();
@@ -350,6 +359,8 @@ export class NtfySubscriber {
     if (!parsedTopic.pathname.endsWith('/json')) {
       parsedTopic.pathname = `${parsedTopic.pathname.replace(/\/$/, '')}/json`;
     }
+    const since = this.options.since?.();
+    if (since !== undefined) parsedTopic.searchParams.set('since', String(since));
     const streamUrl = parsedTopic.toString();
     const dest = fetchImpl === fetch || this.options.dnsLookupFn
       ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps })
@@ -431,6 +442,16 @@ export class NtfySubscriber {
     unrefTimer(this.idleTimer);
   }
 
+  /** Reset reconnect backoff only once a valid JSON NDJSON frame (open/keepalive/message) arrives. */
+  private noteFrame(line: string): void {
+    try {
+      const obj = JSON.parse(line) as { readonly event?: unknown; readonly time?: unknown } | null;
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+      this.reconnectAttempts = 0;
+      if (obj.event === 'open' && typeof obj.time === 'number') this.options.onOpen?.(obj.time);
+    } catch { /* ignore invalid JSON */ }
+  }
+
   private async pumpStream(resp: Response, gen: number): Promise<void> {
     if (!resp.body) return;
     if (this.stopped || gen !== this.startGen) {
@@ -458,12 +479,7 @@ export class NtfySubscriber {
           if (!this.stopped && gen === this.startGen) {
             const trimmedTail = carry.trim();
             if (trimmedTail) {
-              try {
-                const obj = JSON.parse(trimmedTail) as unknown;
-                if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-                  this.reconnectAttempts = 0;
-                }
-              } catch { /* ignore invalid JSON */ }
+              this.noteFrame(trimmedTail);
               const ev = parseNtfyNdjsonLine(carry);
               if (ev) this.options.onMessage(ev);
             }
@@ -488,15 +504,7 @@ export class NtfySubscriber {
           const line = carry.slice(0, nl);
           carry = carry.slice(nl + 1);
           const trimmedLine = line.trim();
-          if (trimmedLine) {
-            // Reset reconnect backoff only once a valid JSON NDJSON frame (open/keepalive/message) arrives.
-            try {
-              const obj = JSON.parse(trimmedLine) as unknown;
-              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-                this.reconnectAttempts = 0;
-              }
-            } catch { /* ignore invalid JSON */ }
-          }
+          if (trimmedLine) this.noteFrame(trimmedLine);
           const ev = parseNtfyNdjsonLine(line);
           if (ev) this.options.onMessage(ev);
           if (this.stopped || gen !== this.startGen) break;
@@ -546,6 +554,7 @@ export class NtfySubscriber {
         .catch((err) => {
           if (err instanceof NtfyFatalAuthError) {
             this.stopped = true;
+            this.options.onRefused?.();
             return;
           }
           if (!this.stopped && gen === this.startGen) this.scheduleReconnect();

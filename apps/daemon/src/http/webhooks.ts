@@ -1,5 +1,5 @@
 import type { ModuleHttpRequest } from '@goodvibes/contracts';
-import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent } from '@goodvibes/forge-github';
+import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent, runOfCheckRun, runOfCommitStatus, runOfWorkflow } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
@@ -220,7 +220,12 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         let ref: string | undefined;
         let prNumber: number | undefined = event.number;
         let suiteId: number | undefined;
+        let endedAt: string | undefined;
         const checks: CiCheckRun[] = [];
+        const commitOf = (from: Record<string, unknown>): string | undefined => {
+          const sha = from['head_sha'] ?? from['sha'];
+          return typeof sha === 'string' && sha ? sha : undefined;
+        };
         if (event.event === 'check_run' && payload['check_run'] && typeof payload['check_run'] === 'object') {
           const cr = payload['check_run'] as Record<string, unknown>;
           const cs = cr['check_suite'] && typeof cr['check_suite'] === 'object'
@@ -231,6 +236,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             || undefined;
           const app = cr['app'] && typeof cr['app'] === 'object' ? (cr['app'] as Record<string, unknown>) : undefined;
           if (app?.['slug'] === GITHUB_ACTIONS_APP && typeof cs?.['id'] === 'number') suiteId = cs['id'];
+          if (typeof cr['completed_at'] === 'string') endedAt = cr['completed_at'];
           const prs = Array.isArray(cr['pull_requests']) ? cr['pull_requests'] : [];
           const firstPr = prs[0] && typeof prs[0] === 'object' ? (prs[0] as Record<string, unknown>) : undefined;
           if (prNumber === undefined && typeof firstPr?.['number'] === 'number') {
@@ -263,6 +269,13 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             name: screenedName.held ? 'check_run' : screenedName.text,
             status: typeof cr['status'] === 'string' ? cr['status'] : 'completed',
             conclusion: typeof cr['conclusion'] === 'string' ? cr['conclusion'] : null,
+            run: runOfCheckRun({
+              name: rawCheckName,
+              id: typeof cr['id'] === 'number' ? cr['id'] : undefined,
+              details_url: typeof cr['details_url'] === 'string' ? cr['details_url'] : undefined,
+              app: { slug: typeof app?.['slug'] === 'string' ? app['slug'] : undefined },
+            }),
+            commit: commitOf(cr),
             ...(typeof cr['details_url'] === 'string' ? { detailsUrl: cr['details_url'] } : {}),
             ...(screenedExcerpt ? { jobLogExcerpt: screenedExcerpt } : {}),
           });
@@ -280,6 +293,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             name: screenedWfName.held ? 'workflow_run' : screenedWfName.text,
             status: typeof wr['status'] === 'string' ? wr['status'] : 'completed',
             conclusion: typeof wr['conclusion'] === 'string' ? wr['conclusion'] : null,
+            ...(typeof wr['id'] === 'number' ? { run: runOfWorkflow(wr['id'], typeof wr['run_attempt'] === 'number' ? wr['run_attempt'] : undefined) } : {}),
+            commit: commitOf(wr),
             ...(typeof wr['html_url'] === 'string' ? { detailsUrl: wr['html_url'] } : {}),
           });
         } else if (event.event === 'check_suite' && payload['check_suite'] && typeof payload['check_suite'] === 'object') {
@@ -297,7 +312,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             name: screenedApp.held ? 'check_suite' : screenedApp.text,
             status: typeof cs['status'] === 'string' ? cs['status'] : 'completed',
             conclusion: typeof cs['conclusion'] === 'string' ? cs['conclusion'] : null,
+            commit: commitOf(cs),
           });
+          // Which run a suite is of only GitHub Actions knows; another app also tells of its checks one by one.
+          if (app?.['slug'] === GITHUB_ACTIONS_APP && typeof cs['id'] === 'number') suiteId = cs['id'];
         } else if (event.event === 'status') {
           const branches = Array.isArray(payload['branches']) ? payload['branches'] : [];
           const firstBranch = branches[0] && typeof branches[0] === 'object' ? (branches[0] as Record<string, unknown>) : undefined;
@@ -314,6 +332,12 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             name: screenedStatusCtx.held ? 'status' : screenedStatusCtx.text,
             status: state === 'pending' ? 'in_progress' : 'completed',
             conclusion: state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
+            run: runOfCommitStatus({
+              context: rawStatusCtx,
+              id: typeof payload['id'] === 'number' ? payload['id'] : undefined,
+              target_url: typeof payload['target_url'] === 'string' ? payload['target_url'] : undefined,
+            }),
+            commit: commitOf(payload),
             ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
           });
         }
@@ -324,9 +348,10 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             owner: repo.owner,
             repo: repo.name,
             ref,
+            commit: checks[0]?.commit,
             ...(prNumber !== undefined ? { prNumber } : {}),
             checks,
-          }, suiteId);
+          }, { suiteId, endedAt });
           const ingested = live.ciWatchService.ingestWebhookCheckEvent(ciEvent);
           matchedCount = ingested.matched.length;
           newlyFailingCount = ingested.newlyFailing.length;

@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -13,6 +13,7 @@ import {
   buildSanitizedEnv,
   type FailedJobMeans,
   type GitFilterInput,
+  type GitFilterPlan,
   hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
@@ -30,6 +31,7 @@ import {
   runGitAlsoOutsideSparse,
   spawnContainedProcess,
   type DnsLookupFn,
+  type RunOfCheck,
 } from '@goodvibes/sandbox';
 import { commitStaged } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
@@ -84,17 +86,12 @@ function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string |
 async function readStreamBoundedGit(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
-  killSignal: AbortSignal,
 ): Promise<{ readonly text: string; readonly truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
-  const onKill = (): void => {
-    void reader.cancel().catch(() => {});
-  };
-  killSignal.addEventListener('abort', onKill, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -113,9 +110,8 @@ async function readStreamBoundedGit(
       }
     }
   } catch {
-    // Stream cancelled during forced termination
+    // Nothing more can be read
   } finally {
-    killSignal.removeEventListener('abort', onKill);
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   const combined = new Uint8Array(total);
@@ -154,6 +150,61 @@ export interface GitHubCheckRun {
   readonly status: string;
   readonly conclusion: string | null;
   readonly detailsUrl?: string | undefined;
+  readonly run?: RunOfCheck | undefined;
+  /** The commit it has checked. */
+  readonly commit?: string | undefined;
+}
+
+/** A check run as GitHub gives it, in a list and in an event. */
+export interface RawGitHubCheckRun {
+  readonly id?: number | undefined;
+  readonly name: string;
+  readonly head_sha?: string | undefined;
+  readonly completed_at?: string | null | undefined;
+  readonly details_url?: string | null | undefined;
+  readonly check_suite?: { readonly id?: number | undefined } | null | undefined;
+  readonly app?: { readonly slug?: string | undefined } | null | undefined;
+}
+
+/** The run a failed job of GitHub Actions belongs to, and what its failure means. */
+export interface GitHubJobVerdict {
+  readonly means: FailedJobMeans;
+  /** The run with the number of the try that ended at that time. */
+  readonly runOf: (check: RunOfCheck | undefined, endedAt: string | null | undefined) => RunOfCheck | undefined;
+}
+
+interface WorkflowRun {
+  readonly id?: number;
+  readonly path?: string;
+  readonly head_sha?: string;
+  readonly status?: string | null;
+  readonly conclusion?: string | null;
+  readonly run_attempt?: number;
+  /** When its latest try started. */
+  readonly run_started_at?: string;
+}
+
+const WORKFLOW_RUN_RE = /^https?:\/\/[^/]+\/.+\/actions\/runs\/(\d+)/;
+
+/** The address of the workflow run that an address of GitHub leads to, or to a job or try of. */
+export function workflowRunAddress(url: string): string | undefined {
+  return WORKFLOW_RUN_RE.exec(url)?.[0];
+}
+
+export const runOfWorkflow = (id: number | string, attempt?: number): RunOfCheck => ({ id: `run ${id}`, ...(attempt !== undefined ? { attempt } : {}) });
+
+/** The run of a check run. For a job of GitHub Actions the number of the try is missing, which `judgeFailedJob` knows. */
+export function runOfCheckRun({ id, name, app, details_url: url }: RawGitHubCheckRun): RunOfCheck | undefined {
+  const job = id === undefined ? undefined : { name, id };
+  if (app?.slug !== GITHUB_ACTIONS_APP) return job && { id: `check ${app?.slug ?? ''} ${name}`, attempt: job.id };
+  const run = WORKFLOW_RUN_RE.exec(url ?? '')?.[1];
+  return run === undefined ? undefined : { ...runOfWorkflow(run), ...(job ? { job } : {}) };
+}
+
+/** A service that reports to GitHub makes a new page for a new try, but may tell of one twice. */
+export function runOfCommitStatus({ id, context, target_url: url }: { readonly id?: number | undefined; readonly context: string; readonly target_url?: string | null | undefined }): RunOfCheck | undefined {
+  const attempt = url || id;
+  return attempt === undefined ? undefined : { id: `status ${context}`, attempt };
 }
 
 export interface GitHubWebhookEvent {
@@ -742,9 +793,8 @@ export class GitHubForgeService {
   private async runHardenedGit(
     safeCwd: string,
     args: readonly string[],
-    timeoutMs = 30_000,
-    maxOutputBytes?: number,
     options?: {
+      readonly maxOutputBytes?: number | undefined;
       readonly allowHttpsProtocol?: boolean | undefined;
       readonly pinnedCurloptResolves?: readonly string[] | undefined;
     },
@@ -772,6 +822,25 @@ export class GitHubForgeService {
       contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
       ...repository,
     });
+    try {
+      return await this.runPreparedGit(safeCwd, filters, args, gitEnv, { requireContainment, effectiveUseBubblewrap, maxOutputBytes: options?.maxOutputBytes });
+    } finally {
+      filters.finish();
+    }
+  }
+
+  private async runPreparedGit(
+    safeCwd: string,
+    filters: GitFilterPlan,
+    args: readonly string[],
+    gitEnv: Readonly<Record<string, string>>,
+    options: {
+      readonly requireContainment: boolean;
+      readonly effectiveUseBubblewrap: boolean;
+      readonly maxOutputBytes: number | undefined;
+    },
+  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
+    const { requireContainment, effectiveUseBubblewrap, maxOutputBytes } = options;
     const hardenedArgs = [...filters.flags, ...args];
     const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
@@ -805,41 +874,24 @@ export class GitHubForgeService {
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
         noOtherPrograms: !filters.active,
+        sessionFolder: filters.sessionFolder,
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
         ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
         ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
+      filters.begun(handle.pid);
 
-      const readerKillController = new AbortController();
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        if (timeoutMs > 0) {
-          timer = setTimeout(() => {
-            handle.kill('SIGTERM');
-            killTimer = setTimeout(() => {
-              handle.kill('SIGKILL');
-              readerKillController.abort();
-            }, 1_500);
-            unrefTimer(killTimer);
-          }, timeoutMs);
-          unrefTimer(timer);
-        }
-        const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-          readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
-          readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
-          handle.exited,
-        ]);
-        return {
-          exitCode,
-          stdout: stdoutRes.text,
-          stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-          truncated: stdoutRes.truncated || stderrRes.truncated,
-        };
-      } finally {
-        if (timer) clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-      }
+      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+        readStreamBoundedGit(handle.stdout, maxBytes),
+        readStreamBoundedGit(handle.stderr, maxBytes),
+        handle.exited,
+      ]);
+      return {
+        exitCode,
+        stdout: stdoutRes.text,
+        stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+      };
     }
 
     const res = await runContained(['git', ...hardenedArgs], {
@@ -848,11 +900,11 @@ export class GitHubForgeService {
       env: hardenedEnv,
       replaceEnv: true,
       allowDangerousEnvKeys: ['GIT_ASKPASS'],
-      timeoutMs,
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
-    }).finally(filters.finish);
+      onStart: filters.begun,
+    });
     return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 
@@ -887,8 +939,7 @@ export class GitHubForgeService {
     const remoteUrlRes = await this.runHardenedGit(
       safeCwd,
       ['remote', 'get-url', '--push', '--all', '--', safeRemote],
-      30_000,
-      MAX_REMOTE_URL_LIST_BYTES,
+      { maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES },
     );
     if (remoteUrlRes.truncated) {
       throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
@@ -938,7 +989,7 @@ export class GitHubForgeService {
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
     const args = ['push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
-    const res = await this.runHardenedGit(safeCwd, args, 60_000, undefined, {
+    const res = await this.runHardenedGit(safeCwd, args, {
       allowHttpsProtocol: true,
       pinnedCurloptResolves: [...pinnedByHostPort.values()],
     });
@@ -1029,29 +1080,50 @@ export class GitHubForgeService {
   }
 
   /**
-   * What a failed job of GitHub Actions means, asked by the check suite it belongs to. Without a right to read the
-   * workflow it stays open until the suite is over.
+   * What a failed job of GitHub Actions means, and in which try of its run it failed, asked by the check suite it
+   * belongs to. Without a right to read the workflow the meaning stays open until the suite is over.
    */
-  async meaningOfFailedJob(owner: string, repo: string, suiteId: number): Promise<FailedJobMeans> {
+  async judgeFailedJob(owner: string, repo: string, suiteId: number): Promise<GitHubJobVerdict> {
     const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
-    const suite = await this.requestJson<{ status: string | null; conclusion: string | null }>(
+    const runs = await this.unlessForbidden(() => this.requestJson<{ workflow_runs?: WorkflowRun[] }>(
+      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run'));
+    const run = runs?.workflow_runs?.[0];
+    const { status, conclusion } = run?.status !== undefined ? run : await this.requestJson<{ status?: string | null; conclusion?: string | null }>(
       `${repository}/check-suites/${suiteId}`, {}, 'GitHub check-suite');
-    const isOver = suite.status === 'completed';
-    return meaningOfFailedJob({
-      ...(isOver ? { passed: suite.conclusion === 'success' || suite.conclusion === 'neutral' } : {}),
-      workflow: () => this.unlessForbidden(() => this.workflowOfSuite(repository, suiteId)),
+    const means = await meaningOfFailedJob({
+      ...(status === 'completed' ? { passed: conclusion === 'success' || conclusion === 'neutral' } : {}),
+      workflow: async () => run && this.unlessForbidden(() => this.workflowOfRun(repository, suiteId, run)),
     });
+    return {
+      means,
+      runOf: (check, endedAt) => {
+        if (run?.id === undefined || run.run_attempt === undefined) return check;
+        const isOfOneBefore = Date.parse(endedAt ?? '') < Date.parse(run.run_started_at ?? '');
+        return { ...check, ...runOfWorkflow(run.id, isOfOneBefore ? run.run_attempt - 1 : run.run_attempt) };
+      },
+    };
   }
 
-  /** The workflow file as it was for the commit of the suite, which never changes. */
-  private async workflowOfSuite(repository: string, suiteId: number): Promise<string | undefined> {
+  /** The commit that a branch or tag is at, or a pull request. */
+  async newestCommit(owner: string, repo: string, ref: string, prNumber?: number): Promise<string | undefined> {
+    const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
+    if (prNumber !== undefined) {
+      const pull = await this.unlessForbidden(() => this.requestJson<{ head?: { sha?: string } }>(
+        `${repository}/pulls/${assertPositiveInt(prNumber, 'GitHub PR number')}`, {}, 'GitHub PR'));
+      if (pull?.head?.sha) return pull.head.sha;
+    }
+    const commits = await this.unlessForbidden(() => this.requestJson<Array<{ sha?: string }>>(
+      `${repository}/commits?sha=${encodeURIComponent(ref)}&per_page=1`, {}, 'GitHub commits'));
+    return commits?.[0]?.sha;
+  }
+
+  /** The workflow file as it was for the commit of the run, which never changes. */
+  private async workflowOfRun(repository: string, suiteId: number, run: WorkflowRun): Promise<string | undefined> {
     const key = `${repository} ${suiteId}`;
     const known = this.workflowsOfSuites.get(key);
     if (known !== undefined) return known;
-    const { workflow_runs: [run] = [] } = await this.requestJson<{ workflow_runs?: Array<{ path?: string; head_sha?: string }> }>(
-      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run');
-    const path = run?.path?.split('@')[0];
-    if (!path || !run?.head_sha) return undefined;
+    const path = run.path?.split('@')[0];
+    if (!path || !run.head_sha) return undefined;
     const file = await this.requestJson<{ content?: string }>(
       `${repository}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(run.head_sha)}`, {}, 'GitHub workflow file');
     if (typeof file.content !== 'string') return undefined;
@@ -1077,41 +1149,43 @@ export class GitHubForgeService {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
     const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
-    const suiteOfFailed = new Map<GitHubCheckRun, number>();
+    const failedJobs = new Map<GitHubCheckRun, RawGitHubCheckRun>();
     let out: GitHubCheckRun[] = await this.everyPage<
-      {
-        check_runs?: Array<{
-          name: string;
-          status: string;
-          conclusion: string | null;
-          details_url?: string;
-          check_suite?: { id?: number } | null;
-          app?: { slug?: string } | null;
-        }>;
-      },
+      { check_runs?: Array<RawGitHubCheckRun & { readonly status: string; readonly conclusion: string | null }> },
       GitHubCheckRun
     >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => {
-      const run = { name: c.name, status: c.status, conclusion: c.conclusion, detailsUrl: c.details_url };
-      const suiteId = c.app?.slug === GITHUB_ACTIONS_APP ? c.check_suite?.id : undefined;
-      if (suiteId !== undefined && c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion)) suiteOfFailed.set(run, suiteId);
-      return run;
+      const check = {
+        name: c.name,
+        status: c.status,
+        conclusion: c.conclusion,
+        detailsUrl: c.details_url ?? undefined,
+        ...(options?.verdict ? { run: runOfCheckRun(c), commit: c.head_sha } : {}),
+      };
+      const hasFailed = c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion);
+      if (hasFailed && c.app?.slug === GITHUB_ACTIONS_APP && c.check_suite?.id !== undefined) failedJobs.set(check, c);
+      return check;
     }));
-    if (options?.verdict && suiteOfFailed.size > 0) {
-      const suiteIds = [...new Set(suiteOfFailed.values())];
-      const meanings = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.meaningOfFailedJob(owner, repo, id)] as const)));
-      out = out.map((run) => asItCounts(run, meanings.get(suiteOfFailed.get(run) ?? -1) ?? 'failure'));
+    if (options?.verdict && failedJobs.size > 0) {
+      const suiteIds = [...new Set([...failedJobs.values()].map((c) => c.check_suite?.id ?? 0))];
+      const verdicts = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.judgeFailedJob(owner, repo, id)] as const)));
+      out = out.map((check) => {
+        const job = failedJobs.get(check);
+        const verdict = job && verdicts.get(job.check_suite?.id ?? 0);
+        return verdict ? asItCounts({ ...check, run: verdict.runOf(check.run, job.completed_at) }, verdict.means) : check;
+      });
     }
     const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
     // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
     if (options?.sparing && !this.getToken() && !out.every(isOver)) return out;
     const statuses = await this.unlessForbidden(() => this.everyPage<
-      { statuses?: Array<{ context: string; state: string; target_url?: string | null }> },
+      { sha?: string; statuses?: Array<{ id?: number; context: string; state: string; target_url?: string | null }> },
       GitHubCheckRun
     >(`${commit}/status?per_page=100`, 'GitHub commit statuses', (body) => (body.statuses ?? []).map((s) => ({
       name: s.context,
       status: s.state === 'pending' ? 'in_progress' : 'completed',
       conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
       detailsUrl: s.target_url ?? undefined,
+      ...(options?.verdict ? { run: runOfCommitStatus(s), commit: body.sha } : {}),
     }))));
     if (statuses) out.push(...statuses);
     // Alone it would read as everything having passed, while nothing has checked the commit yet.
@@ -1155,7 +1229,7 @@ export class GitHubForgeService {
     return [...(await this.pageOfIssues(owner, repo, state)).items];
   }
 
-  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues: a page can be short or empty. */
+  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues, so a page can be short. */
   pageOfIssues(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubIssue>> {
     return this.pageOfList<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }, GitHubIssue>(
       'issues',

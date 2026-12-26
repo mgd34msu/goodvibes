@@ -1,5 +1,6 @@
 import {
   assertSafeServiceBaseUrl,
+  NoAnswerError,
   pinnedHttpRequestAnyAddress,
   resolveSafeServiceDestination,
   type ResolvedDestination,
@@ -17,6 +18,9 @@ export function toJudgmentError(error: unknown): JudgmentError {
   catch { return new JudgmentError('internal', 'The decision client failed internally. The operation has stopped.'); }
 }
 
+/** How servers with the chat completions API say that a request is longer than their model reads. */
+const TOO_LONG_WORDING = /context_length_exceeded|exceed_context_size|maximum context length|exceeds the (?:available |model'?s? )?(?:maximum )?context/i;
+
 function classifyJudgmentError(error: unknown): JudgmentError {
   if (error instanceof JudgmentError) return error.kind === 'internal'
     ? new JudgmentError('internal', 'The decision client failed internally. The operation has stopped.',
@@ -28,7 +32,8 @@ function classifyJudgmentError(error: unknown): JudgmentError {
     const { status, requestId } = error;
     const body = error.body;
     const detail = body && typeof body === 'object' && 'detail' in body ? body.detail : undefined;
-    if (status === 400 && detail && typeof detail === 'object' && 'error_type' in detail && detail.error_type === 'max_tokens_exceeded') {
+    if (status === 400 && detail && typeof detail === 'object' && 'error_type' in detail && detail.error_type === 'max_tokens_exceeded'
+      || (status === 400 || status === 413) && TOO_LONG_WORDING.test(typeof body === 'string' ? body : JSON.stringify(body) ?? '')) {
       return new JudgmentContextLimitError(requestId === undefined ? {} : { requestId });
     }
     const kind = transientStatus(status) ? 'unavailable' : 'rejected';
@@ -148,7 +153,8 @@ export async function requestWithoutDeadline(
       if (signal.aborted) throw new APIUserAbortError(undefined, { cause: err });
       const msg = err instanceof Error ? err.message : '';
       if (
-        !/DNS resolution (?:failed|returned no addresses)/i.test(msg)
+        !(err instanceof NoAnswerError)
+        && !/DNS resolution failed/i.test(msg)
         && /Blocked\b.*(?:metadata|private|restricted|loopback)/i.test(msg)
       ) {
         throw new JudgmentError('invalid-request', 'Blocked unsafe judgment endpoint');

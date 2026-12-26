@@ -33,6 +33,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { browserLaunchCauseBattery, browserProvisionFailureBattery } from './batteries.ts';
+import { endBrowser, endLeftBrowser, endLeftBrowsers, starterArgument } from './left-browser.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export interface ManagedChromiumOptions {
@@ -344,6 +345,7 @@ export function buildChromiumLaunchArgs(params: {
     '--disable-default-apps',
     '--disable-quic',
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    starterArgument(),
   ];
   if (params.proxyServer) {
     args.push(`--proxy-server=${params.proxyServer}`, '--proxy-bypass-list=<-loopback>');
@@ -987,6 +989,11 @@ export class ManagedChromiumManager {
     return this.statusState;
   }
 
+  /** Ends the browser that a killed GoodVibes left behind. */
+  endLeft(): Promise<void> {
+    return endLeftBrowsers(this.defaultProfilesRoot);
+  }
+
   /** Internal-only CDP base URL for BrowserController; never exposed over public RPCs. */
   getInternalCdpBaseUrl(): string | undefined {
     return this.statusState.running ? this.internalCdpBaseUrl : undefined;
@@ -1112,6 +1119,10 @@ export class ManagedChromiumManager {
       ? 0
       : (options.debugPort === 0 ? 0 : Math.max(1024, Math.min(65535, Math.floor(options.debugPort))));
     const fetchFn = options?.fetchImpl ?? this.fetchImpl;
+    await endLeftBrowser(profileDir);
+    if (gen !== this.launchGen) {
+      throw new Error('Managed Chromium launch cancelled by shutdown.');
+    }
     const activePortFile = join(profileDir, 'DevToolsActivePort');
     assertSafeActivePortFilePath(activePortFile, profileDir);
     try {
@@ -1374,10 +1385,11 @@ export class ManagedChromiumManager {
     this.child = null;
     const proxy = this.pinningProxy;
     this.pinningProxy = null;
+    const address = this.internalWsEndpoint;
     this.internalCdpBaseUrl = undefined;
     this.internalWsEndpoint = undefined;
     if (c) {
-      await stopChildGracefully(c, { graceMs: 500, forcedExitMs: 3_000 });
+      await endBrowser(c, address, 1_000);
     }
     if (proxy) {
       await proxy.close().catch(() => {});

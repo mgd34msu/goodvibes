@@ -19,6 +19,7 @@ import {
   sameValues,
   unrefTimer,
   waitRowId,
+  withoutMiddle,
 } from '@goodvibes/contracts';
 import {
   detectUnverifiableCommand,
@@ -70,7 +71,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff, shortenAgentText } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type {
@@ -99,6 +100,8 @@ import { noteReadOutside, workflowSources } from './workflow-sources.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
+/** So much a workflow step is told of all the steps before it together. */
+const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -307,6 +310,8 @@ export interface DaemonTurnPipeline {
     timerClock?: PausableTimerClock,
   ) => Promise<string>;
   readonly runWorkflowToolInDaemon: WorkflowToolRunner;
+  /** An agent gets to read what the steps of a run said: what they have read from outside, it has too. */
+  readonly noteRunRead: (sessionId: string, runId: string, text: string) => void;
 }
 
 export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipeline {
@@ -777,6 +782,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           prompt: hctx.prompt.slice(0, 500),
         });
         const preTurnContextParts: string[] = [];
+        // The agent of a contract's attempt reads in its own chat why its last result was refused.
+        const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
+        if (refused) preTurnContextParts.push(refused.prompt);
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preTurnContextParts.push(res.additionalContext.join('\n'));
         }
@@ -1050,11 +1058,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (!isDescendant) {
           throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
         }
-        const capDelegateOutput = (raw: string): string => {
-          if (raw.length <= 32 * 1024) return raw;
-          const head = raw.slice(0, 18 * 1024);
-          const tail = raw.slice(raw.length - 12 * 1024);
-          return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
+        /** The answer the waiting agent gets. One whose machine was lost may still finish. */
+        const answerOf = (status: string, text: string): string => {
+          const content = shortenAgentText(text);
+          return status === 'timeout' || status === 'cancelled' ? content
+            : daemon.clusterBridges?.answerFor(req.parentSessionId, child.id, content) ?? content;
         };
         const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
           if (live.daemonStopped || sink.isClosed()) {
@@ -1072,7 +1080,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : last?.deliveryState === 'cancelled'
                   ? 'cancelled'
                   : 'completed';
-            return { content: capDelegateOutput(lastReplyText(sink, req.childSessionId)), status };
+            return { content: shortenAgentText(lastReplyText(sink, req.childSessionId)), status };
           } catch {
             return { content: '', status: 'cancelled' };
           }
@@ -1089,12 +1097,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
         if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
-          return {
-            sessionId: child.id,
-            status: child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status,
-            content: last.content,
-            ...resolveChildWorktreeMeta(),
-          };
+          const status = child.status === 'closed' && last.status !== 'completed' ? 'cancelled' : last.status;
+          return { sessionId: child.id, status, content: answerOf(status, last.content), ...resolveChildWorktreeMeta() };
         }
         if (req.signal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped) {
           return {
@@ -1123,7 +1127,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 narrowSessionCeiling(req.parentSessionId, child.id);
               } catch { /* ignore if sink closed during shutdown */ }
             }
-            resolveWait({ ...res, content: capDelegateOutput(res.content), ...resolveChildWorktreeMeta() });
+            resolveWait({ ...res, content: answerOf(res.status, res.content), ...resolveChildWorktreeMeta() });
           };
           const onAbort = (): void => {
             finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
@@ -2754,6 +2758,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     context?.onReadOutside?.();
   };
 
+  const noteRunRead: DaemonTurnPipeline['noteRunRead'] = (sessionId, runId, text) => {
+    const { stepSessionIds, hasReadOutside } = workflowSources(sink, runId, undefined);
+    for (const stepSessionId of stepSessionIds) {
+      exposure.inherit(stepSessionId, sessionId);
+      policy.taintLedger.inherit(stepSessionId, sessionId);
+    }
+    if (!hasReadOutside) return;
+    if (!exposure.isExposed(sessionId)) exposure.record(sessionId, 'mcp', `workflow:${runId}:steps`);
+    policy.taintLedger.recordRead(sessionId, 'mcp', `workflow:${runId}:steps`, text);
+  };
+
   /** Whether the user answers a step. One from another machine brings that along. */
   const isAnsweredStep = (context: WorkflowStepRunContext | undefined): boolean =>
     !context?.startedFrom && !(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
@@ -2848,9 +2863,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
-    const priorSummary = Object.entries(priorOutputs)
-      .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
-      .join('\n');
+    const prior = Object.entries(priorOutputs);
+    const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
+    const priorSummary = prior.map(([k, v]) => `[${k}]: ${withoutMiddle(v, maxEach)}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
@@ -3191,7 +3206,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       });
     }
     if (!result.ok) {
-      const errMsg = result.error || result.output || `Workflow tool "${tool.name}" failed`;
+      const errMsg = toolFailureText(tool.name, result);
       await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
         cwd: project.path,
         sessionId: sess.id,
@@ -3224,5 +3239,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     wireTurnExecutor,
     runWorkflowStepInDaemon,
     runWorkflowToolInDaemon,
+    noteRunRead,
   };
 }

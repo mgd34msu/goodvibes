@@ -77,6 +77,8 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
   // A remote that the command has added or renamed isn't saved, so no branch may lead to it either.
   const hasRemote = (settings: Settings, name: string): boolean => [...settings.keys()].some((key) => key.startsWith(`remote.${name}.`));
   const isOnlyInCopy = (values: readonly (string | null)[]): boolean => values.some((name) => name !== null && hasRemote(now, name) && !hasRemote(before, name));
+  // Something else has been written over the file, or it is only half there, or the remote was removed, which isn't saved.
+  const hasLostOthers = [...before.keys()].some((key) => !ofBranch(key) && !now.has(key));
   const gone = new Map<string, boolean>();
   const isGone = (branch: string): boolean => {
     const known = gone.get(branch) ?? (!hasSettings(branch) && !hasBranch(branch));
@@ -87,7 +89,7 @@ function sortChanges(before: Settings, now: Settings, hasBranch: (name: string) 
     const values = now.get(key) ?? [];
     if (sameValues(before.get(key), values)) continue;
     const [branch, name] = ofBranch(key) ?? [];
-    const isSaved = branch !== undefined && name !== undefined && !key.includes('\uFFFD') && (
+    const isSaved = branch !== undefined && name !== undefined && !key.includes('\uFFFD') && !(hasLostOthers && values.length === 0) && (
       (isAboutRemoteBranch(name, values) && !(/remote$/.test(name) && isOnlyInCopy(values)))
       // A deleted branch takes all its settings with it, and a renamed one keeps them.
       || (values.length === 0

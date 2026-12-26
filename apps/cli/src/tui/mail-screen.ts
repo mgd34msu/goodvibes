@@ -5,7 +5,7 @@ import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { MAIL_FOLDERS, maxMailScroll, shownMails, type Mail, type MailFile, type MailFolder, type OpenedMail } from './modals/mail.ts';
-import { saveToDownloads, writeToOpen } from './received-files.ts';
+import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -16,7 +16,7 @@ type MailModal = Extract<ActiveWorkspaceModal, { kind: 'mail' }>;
 const LISTED = { limit: 200, previewChars: 180 };
 
 /** What the desktop has apps for. A program is not among them: it would run. */
-const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|heic|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
+const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|hei[cf]|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
 
 /** A longer text is read better in the saved file. */
 const MAX_TEXT_CHARS = 1_000_000;
@@ -46,19 +46,20 @@ async function loadMails(tui: TuiSessionState, actions: TuiSessionActions, scree
     if (screen.folder !== folder) return;
     const selected = shownMails(screen)[screen.selectedIndex]?.id;
     screen.mails = messages;
+    screen.problem = undefined;
     screen.selectedIndex = Math.max(0, shownMails(screen).findIndex(({ id }) => id === selected));
     draw(actions, screen);
   } catch (err) {
-    if (screen.folder !== folder) return;
-    screen.mails ??= [];
-    say(tui, actions, screen, messageOf(err), true);
+    if (screen.folder !== folder || tui.closed) return;
+    screen.problem = messageOf(err);
+    draw(actions, screen);
   }
 }
 
 export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen: MailModal = {
     kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
-    folder: 'inbox', mails: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
+    folder: 'inbox', mails: undefined, problem: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
   };
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
@@ -66,7 +67,7 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
 }
 
 function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
-  Object.assign(screen, { folder, mails: undefined, selectedIndex: 0, notice: undefined });
+  Object.assign(screen, { folder, mails: undefined, problem: undefined, selectedIndex: 0, notice: undefined });
   draw(actions, screen);
   void loadMails(tui, actions, screen);
 }
@@ -93,33 +94,44 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
 }
 
 async function openMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
-  const loading: OpenedMail = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
-  screen.opened = loading;
+  screen.opened = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
   screen.notice = undefined;
   draw(actions, screen);
+  /** The mail as it stands open now: one of its files may be shown already. */
+  const stillLoading = (): OpenedMail | undefined =>
+    (screen.opened?.mail.id === listed.id && screen.opened.isLoading ? screen.opened : undefined);
   try {
     const mail = await tui.client.call<Mail>('email.read', { id: listed.id });
-    if (screen.opened !== loading) return;
-    screen.opened = { ...loading, mail, isLoading: false };
+    const open = stillLoading();
+    if (!open) return;
+    screen.opened = { ...open, mail, isLoading: false };
     draw(actions, screen);
   } catch (err) {
-    if (screen.opened !== loading) return;
+    if (!stillLoading()) return;
     screen.opened = undefined;
     say(tui, actions, screen, messageOf(err), true);
   }
 }
 
-/** Get a file of a mail and do something with it, once at a time for each. */
+/** Do something with a file of a mail, once at a time for each. */
 async function withFile(
   tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, file: MailFile,
-  use: (bytes: Uint8Array) => Promise<string | undefined>,
+  use: (read: () => Promise<Uint8Array>) => Promise<string | undefined>,
 ): Promise<void> {
   if (screen.filesOnTheWay.has(file.id)) return;
   screen.filesOnTheWay.add(file.id);
-  say(tui, actions, screen, `Fetching ${file.filename}…`);
+  let fetching: MailModal['notice'];
   try {
-    const said = await use(await readMailFile(tui.client, file.id));
+    const said = await use(() => {
+      say(tui, actions, screen, `Fetching ${file.filename}…`);
+      fetching = screen.notice;
+      return readMailFile(tui.client, file.id);
+    });
     if (said !== undefined) say(tui, actions, screen, said);
+    else if (fetching && screen.notice === fetching) {
+      screen.notice = undefined;
+      draw(actions, screen);
+    }
   } catch (err) {
     say(tui, actions, screen, messageOf(err), true);
   } finally {
@@ -134,19 +146,24 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
     screen.notice = undefined;
     return draw(actions, screen);
   }
-  void withFile(tui, actions, screen, file, async (bytes) => {
-    // Closed meanwhile
-    if (tui.activeWorkspaceModal !== screen || screen.opened !== mail) return undefined;
+  void withFile(tui, actions, screen, file, async (read) => {
+    /** The mail as it stands open now: its text may have come since. Undefined when it was closed. */
+    const stillOpen = (): OpenedMail | undefined =>
+      (tui.activeWorkspaceModal === screen && screen.opened?.mail.id === mail.mail.id ? screen.opened : undefined);
     if (FOR_THE_DESKTOP.test(file.filename)) {
-      const path = await writeToOpen(file.id, file.filename, bytes);
+      const path = await placeToOpen(tui.dataDir, file, read);
+      if (!stillOpen()) return undefined;
       return tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)
         ? `Opened ${file.filename}`
         : `There is no desktop here to open ${file.filename}. Press s to save it.`;
     }
+    const bytes = await read();
+    const open = stillOpen();
+    if (!open) return undefined;
     const text = fileText(bytes, file.contentType);
     if (text === undefined) return `${file.filename} holds no text that can be shown. Press s to save it.`;
     screen.opened = {
-      ...mail,
+      ...open,
       scroll: 0,
       shownFile: {
         name: file.filename,
@@ -164,8 +181,8 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
   const file = files[opened.fileIndex];
   if ((nav === 'choose' || ev.name === 'return') && file) return openFile(tui, actions, screen, opened, file);
   if (ev.char === 's' && !ev.ctrl && !ev.alt && file) {
-    void withFile(tui, actions, screen, file, async (bytes) => {
-      const path = await saveToDownloads(file.filename, bytes);
+    void withFile(tui, actions, screen, file, async (read) => {
+      const path = await saveToDownloads(file.filename, await read());
       return `Saved as ${basename(path)} in ${collapseHome(dirname(path))}`;
     });
     return;

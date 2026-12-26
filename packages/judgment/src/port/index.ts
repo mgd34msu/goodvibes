@@ -13,9 +13,10 @@ export {
   isPinnedJudgmentModel,
 } from './config.ts';
 export {
-  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason,
+  JudgmentError, JudgmentContextLimitError, JUDGMENT_FAILURE_REASONS, isJudgmentFailureReason, isTooLongToRead,
   type JudgmentErrorKind, type JudgmentFailureReason,
 } from './errors.ts';
+export type { ShorterState } from './long-state.ts';
 export { LIMITS, estimateTokens, validateContextBudget, validateQuestions } from './limits.ts';
 export { createModelCatalog, type ModelCatalog } from './models.ts';
 export {

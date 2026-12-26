@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { contractRounds, readWholeList, unchangeableReason, type ChangeableContract } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
@@ -9,6 +9,7 @@ import {
   type McpServerAfterCalls,
   type McpServerSignIn,
   type McpServerVariable,
+  type ProjectRecord,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -186,50 +187,69 @@ export async function callAutoEnableRpc<T>(
   }
 }
 
-interface ChannelProfileEntry {
-  readonly id: string;
-  readonly kind: string;
-  readonly label: string;
-  readonly enabled: boolean;
-  readonly accountRequired?: boolean | undefined;
-  readonly allowedSenderIds?: readonly string[] | undefined;
-  readonly accountCode?: string | undefined;
+/** The code the channel waits for, while it is on. */
+export function waitingCode({ enabled, accountRequired, accountCode }: MessagingChannel): string | undefined {
+  return enabled && accountRequired ? accountCode : undefined;
 }
 
-/** One channel in the list. A narrow window shows only the row, so the code to send is in it too. */
-function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
-  const accounts = c.allowedSenderIds ?? [];
-  const needsAccount = c.enabled && c.accountRequired === true && accounts.length === 0;
-  const code = c.enabled && c.accountRequired ? c.accountCode : undefined;
-  const accountLines = !c.enabled || !c.accountRequired ? [] : [
-    needsAccount
-      ? 'Nobody can write to GoodVibes here yet, you included. Your own account has to be added first.'
-      : `Your accounts: ${accounts.join(', ')}`,
-    '',
+export function needsAccount({ enabled, accountRequired, allowedSenderIds }: MessagingChannel): boolean {
+  return enabled && accountRequired === true && (allowedSenderIds?.length ?? 0) === 0;
+}
+
+/** Whether you can write to GoodVibes in a channel that takes only added accounts, and the code to send if one waits. */
+export function channelAccountLines(channel: MessagingChannel): string[] {
+  if (!channel.enabled || !channel.accountRequired) return [];
+  const code = waitingCode(channel);
+  const listener = channelListener(channel);
+  // The code comes first: a small window has room for the first lines only.
+  return [
     ...(code
       ? [
-          'Send this code once in the channel from your own account:',
-          code,
-          'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it. Enter makes a new code.',
+          `Send this code once in the channel from your own account: ${code}`,
+          ...(listener && !channel.listenerActive && !channel.missingSecrets?.length
+            ? [`Start listening first, so that it can arrive${channel.kind === 'slack' ? ', unless Slack sends messages here by webhook' : ''}.`]
+            : []),
+          'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it.',
         ]
-      : [`Press Enter for a code that adds ${needsAccount ? 'your account' : 'another account of yours'}.`]),
-    ...(needsAccount ? ['You can also enter your account ID in the web app under Places, Channels.'] : []),
-    '',
+      : []),
+    needsAccount(channel)
+      ? 'Nobody can write to GoodVibes here yet, you included. Your own account has to be added first.'
+      : `Your accounts: ${(channel.allowedSenderIds ?? []).join(', ')}`,
   ];
+}
+
+/** The project the messages of a channel go to. */
+export function channelProjectText({ projectId }: MessagingChannel, projects: readonly Pick<ProjectRecord, 'id' | 'name'>[]): string {
+  if (!projectId) return 'Auto';
+  return projects.find(({ id }) => id === projectId)?.name ?? 'project is gone';
+}
+
+/** One channel in the list. A narrow window shows only the row, so the code to send and the project are in it too. */
+function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord[]): ResourceInspectorItem {
+  const { id, kind, label, enabled, projectId, accountRequired } = channel;
+  const code = waitingCode(channel);
+  const project = channelProjectText(channel, projects);
+  const accountLines = channelAccountLines(channel);
+  const missing = missingSecretsText(channel);
   return {
-    id: c.id,
-    label: c.label || c.id,
-    desc: code ? `${c.kind} · send ${code}` : c.kind,
-    right: needsAccount ? 'no account' : c.enabled ? 'on' : 'off',
-    status: needsAccount ? 'warn' : c.enabled ? 'ok' : 'off',
-    ...(code ? { accountCode: code } : {}),
+    id,
+    label: label || id,
+    desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
+    // Two names would leave no room for the label.
+    right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
+      ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
+    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    channel,
     detailLines: [
+      ...(missing ? [`${missing}.`] : []),
       ...accountLines,
-      `Kind: ${c.kind}`,
-      `ID: ${c.id}`,
-      `Status: ${c.enabled ? 'enabled' : 'disabled'}`,
+      ...(missing || accountLines.length > 0 ? [''] : []),
+      projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
+      `Kind: ${kind}`,
+      `ID: ${id}`,
+      `Status: ${enabled ? 'enabled' : 'disabled'}`,
       '',
-      'Use /channels send <channelId> <message> to send a message.',
+      `Press Enter to choose its project${accountRequired ? ', add your account' : ''} or send a message.`,
     ],
   };
 }
@@ -250,6 +270,34 @@ export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
   };
 }
 
+function contractItem(contract: ChangeableContract): ResourceInspectorItem {
+  const { id, title, goal, status, structuredCriteria } = contract;
+  return {
+    id,
+    label: title,
+    desc: id,
+    right: status,
+    status: status === 'failed' ? 'warn' : ['running', 'verifying', 'completed'].includes(status) ? 'ok' : 'off',
+    detailLines: [
+      `Status: ${status}, ${contractRounds(contract)}`,
+      `Goal: ${goal}`,
+      '',
+      structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
+      ...structuredCriteria.map(({ text }) => `- ${text}`),
+      '',
+      unchangeableReason(contract) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
+    ],
+  };
+}
+
+/** The page of the contracts that `cursor` asks for; an empty one asks for the first page. */
+export async function readContractItems(tui: TuiSessionState, cursor: string): Promise<{ items: ResourceInspectorItem[]; nextCursor: string | undefined }> {
+  const { contracts, nextCursor } = await callAutoEnableRpc<{ contracts: ChangeableContract[]; nextCursor?: string }>(
+    tui, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {},
+  );
+  return { items: contracts.map(contractItem), nextCursor };
+}
+
 export interface ResourceInspectorList {
   readonly title: string;
   readonly subtitle?: string | undefined;
@@ -257,6 +305,8 @@ export interface ResourceInspectorList {
   readonly primaryHint?: string | undefined;
   readonly deleteHint?: string | undefined;
   readonly items: ResourceInspectorItem[];
+  /** What asks for the items after these. `showContracts` reads them. */
+  readonly nextCursor?: string | undefined;
   /** Why it could not be loaded. */
   readonly problem?: string | undefined;
 }
@@ -430,13 +480,14 @@ async function readResourceInspector(
       };
     }
     case 'channels': {
-      const res = await callAutoEnableRpc<{ profiles?: ChannelProfileEntry[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(otherwise({ profiles: [] }));
+      const res = await callAutoEnableRpc<{ profiles?: MessagingChannel[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(otherwise({ profiles: [] }));
       const list = Array.isArray(res?.profiles) ? res.profiles : [];
+      const { projects } = tui.client.getState();
       return {
         title: 'Messaging Channels',
         emptyMessage: 'No messaging channels configured.',
-        ...(list.some((c) => c.accountRequired) ? { primaryHint: 'code for your account' } : {}),
-        items: list.map(channelItem),
+        ...(list.length > 0 ? { primaryHint: 'project and more' } : {}),
+        items: list.map((channel) => channelItem(channel, projects)),
       };
     }
     case 'templates': {
@@ -541,28 +592,12 @@ async function readResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(otherwise({ contracts: [] }));
-      const list = Array.isArray(res?.contracts) ? res.contracts : [];
+      const page = await readContractItems(tui, '').catch(otherwise({ items: [], nextCursor: undefined }));
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
         primaryHint: 'open contract',
-        items: list.map((c) => ({
-          id: c.id,
-          label: c.title,
-          desc: c.id,
-          right: c.status,
-          status: c.status === 'active' || c.status === 'completed' ? ('ok' as const) : ('warn' as const),
-          detailLines: [
-            `Status: ${c.status}, ${contractRounds(c)}`,
-            `Goal: ${c.goal}`,
-            '',
-            c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
-            ...c.structuredCriteria.map(({ text }) => `- ${text}`),
-            '',
-            unchangeableReason(c) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
-          ],
-        })),
+        ...page,
       };
     }
     case 'checkpoints': {

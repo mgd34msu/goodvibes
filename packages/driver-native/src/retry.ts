@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { redactKnownValues } from '@goodvibes/redaction';
+import { NoAnswerError } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
@@ -79,13 +80,18 @@ export const STATED_CONTEXT_LIMIT_WORDINGS: readonly RegExp[] = [
 ];
 
 /**
- * "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000": what is sent, what it may answer,
- * and what the model takes. The request alone would have been short enough.
+ * What providers say of a request that is too long together with the longest answer it may have: how long it is without
+ * the answer (`sent`) or with it (`all`), the answer, and what the model takes, if that does not stand elsewhere.
  */
-const REQUEST_WITH_ANSWER_TOO_LONG = /(\d[\d,_]*)\s*\+\s*\d[\d,_]*\s*>\s*(\d[\d,_]*)/;
-
-/** "you requested 94590 tokens (62590 in the messages, 32000 in the completion)", beside the limit of the model. */
-const TOKENS_IN_MESSAGES = /(\d[\d,_]*)\s*(?:tokens\s*)?in the (?:messages|input|prompt)\b.{0,40}?\bin the (?:completion|output)/i;
+const WITH_ANSWER_WORDINGS: readonly RegExp[] = [
+  // "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"
+  /(?<sent>\d[\d,_]*)\s*\+\s*(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)/,
+  // "'max_tokens' is too large: 32000. [...] your request has 120000 input tokens (32000 > 131072 - 120000)"
+  /(?<answer>\d[\d,_]*)\s*>\s*(?<limit>\d[\d,_]*)\s*-\s*(?<sent>\d[\d,_]*)/,
+  // "you requested about 94590 tokens (62590 of text input, 32000 in the output)"
+  // "You requested a total of 94590 tokens: 62590 tokens from the input messages and 32000 tokens for the completion."
+  /\brequested\D{0,20}(?<all>\d[\d,_]*) tokens\b[^)]{0,150}?(?<answer>\d[\d,_]*) (?:tokens )?(?:in|for) the (?:completion|output)/i,
+];
 
 const plainNumber = (digits: string | undefined): number => Number.parseInt((digits ?? '').replace(/[,_]/g, ''), 10);
 
@@ -93,14 +99,25 @@ const plainNumber = (digits: string | undefined): number => Number.parseInt((dig
 const textOfRefusal = (refusal: unknown): string =>
   refusal instanceof ProviderHttpError && CONTEXT_REFUSAL_STATUSES.has(refusal.statusCode) ? `${refusal.message} ${refusal.body}` : '';
 
-/** What the model can still answer to a request that a provider refuses only together with the longest answer asked for. */
-export function statedRoomForAnswer(refusal: unknown): number | undefined {
+function lengthsWithAnswer(text: string): { readonly sent: number; readonly answer: number; readonly limit: number } | undefined {
+  for (const wording of WITH_ANSWER_WORDINGS) {
+    const said = wording.exec(text)?.groups;
+    if (!said) continue;
+    const answer = plainNumber(said['answer']);
+    return { answer, sent: said['sent'] ? plainNumber(said['sent']) : plainNumber(said['all']) - answer, limit: plainNumber(said['limit']) };
+  }
+  return undefined;
+}
+
+/**
+ * When a provider refuses a request only together with its answer: the longest answer the request could have had, which
+ * some providers set themselves, and what there is room for.
+ */
+export function statedRoomForAnswer(refusal: unknown): { readonly answer: number; readonly room: number } | undefined {
   const text = textOfRefusal(refusal);
-  const sum = REQUEST_WITH_ANSWER_TOO_LONG.exec(text);
-  const room = sum
-    ? plainNumber(sum[2]) - plainNumber(sum[1])
-    : (extractStatedContextLimit(text) ?? 0) - plainNumber(TOKENS_IN_MESSAGES.exec(text)?.[1]);
-  return room > 0 ? room : undefined;
+  const lengths = lengthsWithAnswer(text);
+  const room = lengths ? (extractStatedContextLimit(text) ?? 0) - lengths.sent : 0;
+  return lengths && room > 0 ? { answer: lengths.answer, room } : undefined;
 }
 
 /** Whether a provider says that a request is too long and gives no numbers, so that the answer asked for can be the reason too. */
@@ -108,7 +125,7 @@ export const isTooLongWithoutNumbers = (refusal: unknown): boolean =>
   isContextSizeExceededError(refusal) && extractStatedContextLimit(textOfRefusal(refusal)) === null;
 
 export function extractStatedContextLimit(text: string): number | null {
-  const withAnswer = plainNumber(REQUEST_WITH_ANSWER_TOO_LONG.exec(text)?.[2]);
+  const withAnswer = lengthsWithAnswer(text)?.limit ?? 0;
   if (withAnswer >= 1024 && withAnswer <= 10_000_000) return withAnswer;
   for (const re of STATED_CONTEXT_LIMIT_WORDINGS) {
     const m = re.exec(text);
@@ -176,6 +193,9 @@ export function extractErrorCodeFromBody(body: string): string | undefined {
   return undefined;
 }
 
+/** How a connection failed when trying again may help. */
+const WORTH_ANOTHER_TRY: ReadonlySet<string> = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND']);
+
 export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure {
   const message = err instanceof Error ? err.message : String(err);
   const statusCode = err instanceof ProviderHttpError
@@ -231,10 +251,10 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   if (statusCode === undefined && err instanceof Error && err.name === 'TimeoutError') {
     return { category: 'timeout', retryable: true, message };
   }
-  if (
-    statusCode === undefined
-    && /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message)
-  ) {
+  const isNetwork = err instanceof NoAnswerError
+    ? WORTH_ANOTHER_TRY.has(err.code)
+    : /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|socket hang up|network|stream closed prematurely/i.test(message);
+  if (statusCode === undefined && isNetwork) {
     return { category: 'network', retryable: true, message };
   }
   return { category: 'unknown', statusCode, retryable: false, message };
@@ -321,7 +341,11 @@ export async function withRetry<T>(
       return await operation(attempt);
     } catch (err) {
       lastError = err;
-      if (attempt >= maxRetries) throw err;
+      if (attempt >= maxRetries) {
+        // The kernel would otherwise start the whole reply over, and with it every one of these tries.
+        if (attempt > 0 && err instanceof NoAnswerError) Object.assign(err, { retryable: false });
+        throw err;
+      }
       if (options.signal?.aborted) throw err;
       if (options.canRetry && !options.canRetry()) throw err;
 

@@ -63,7 +63,8 @@ import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
-import { refreshContracts } from './contract-change.ts';
+import { refreshChannels } from './channel-screen.ts';
+import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
@@ -82,7 +83,6 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { openConnection } from './connections.ts';
-import { followAccountCodes } from './modal-keys/channel-account-code.ts';
 import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,
@@ -113,6 +113,7 @@ import {
   type OscReplyEvent,
 } from './palette-probe.ts';
 import { openProgramAccounts } from './program-accounts.ts';
+import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
@@ -998,6 +999,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'cluster',
     'work',
     'mail',
+    'purchases',
     'import',
   ]);
 
@@ -1140,6 +1142,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
     if (kind === 'mail') { openMailScreen(tui, actions); return; }
+    if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
@@ -1784,8 +1787,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         selectedIndex: 0,
       };
       renderNow();
-      followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
       if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (data.nextCursor !== undefined) void showContracts(tui, { renderNow }, tui.activeWorkspaceModal, data);
       return;
     }
 
@@ -2279,6 +2282,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
       { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
+      { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
@@ -2319,6 +2323,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
+    if (picked.id === '__modal:purchases') { await openWorkspaceModal('purchases'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
@@ -2766,6 +2771,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resyncActiveSession();
     }
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
+    if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
+    if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');

@@ -71,7 +71,14 @@ export async function callOpenAiCompatible(
   fetchImpl: FetchLike,
   reasoningEffort?: ReasoningEffort,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: { readonly noCacheWrite?: boolean | undefined; readonly sessionId?: string | undefined; readonly providerId?: string | undefined; readonly customProviderIds?: ReadonlySet<string> | undefined },
+  cacheOpts?: {
+    readonly noCacheWrite?: boolean | undefined;
+    readonly sessionId?: string | undefined;
+    readonly providerId?: string | undefined;
+    readonly customProviderIds?: ReadonlySet<string> | undefined;
+    /** How long the answer can be. Without it the provider decides. */
+    readonly longestAnswer?: number | undefined;
+  },
   secretValues?: readonly string[] | undefined,
 ): Promise<ParsedLlmResponse> {
   const headers: Record<string, string> = {
@@ -132,6 +139,7 @@ export async function callOpenAiCompatible(
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length > 0 ? { tools: openAiToolSchemas(tools) } : {}),
+    ...(cacheOpts?.longestAnswer !== undefined ? { max_tokens: cacheOpts.longestAnswer } : {}),
   };
   if (
     !cacheOpts?.noCacheWrite

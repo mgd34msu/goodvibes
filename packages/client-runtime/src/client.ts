@@ -76,6 +76,7 @@ import {
   setOwnRecordEntry,
   type ClientRuntimeState,
 } from './state-reducer.ts';
+import { seekSocket } from './socket-seek.ts';
 import {
   DEFAULT_STREAM_BUDGET_WINDOW_MS,
   StreamBudgetTracker,
@@ -106,6 +107,8 @@ const RECENTLY_HEARD_MS = 5_000;
 const CONNECTION_ANSWER_MS = 10_000;
 /** How long a session may take to come in. A line that died is noticed long before. */
 const SESSION_TIMEOUT_MS = 5 * 60_000;
+/** Calls that last as long as the files of a repository, a model or a download need. They end with their answer or their connection. */
+const OPEN_ENDED = /^(?:git\.|contracts\.|github\.(?:commit|push)$|plugins\.bundles\.install$|session\.(?:compact|delete|handoff|restoreCheckpoint|rewind)$)/;
 const DEFAULT_PART_CHARS = 150_000;
 
 /**
@@ -226,6 +229,10 @@ export class GoodVibesClient {
       snapshotResyncInFlight: false,
       openResolve: null,
       openReject: null,
+      relayCalls: new Set(),
+      leftTunnels: new Set(),
+      cameOnce: { both: false, eventIds: new Set() },
+      oldStream: null,
       setState: (next) => this.setState(next),
       isRouteAllowedForCredentials: (route) => this.isRouteAllowedForCredentials(route),
       getTokenForRoute: (route) => this.getTokenForRoute(route),
@@ -237,6 +244,7 @@ export class GoodVibesClient {
       sendFrame: (frame) => this.sendFrame(frame),
       triggerSnapshotResync: () => this.triggerSnapshotResync(),
       scheduleMultiRouteReconnect: () => scheduleMultiRouteReconnect(this.transport),
+      seekSocket: (stream) => { void seekSocket(this.transport, stream); },
     };
   }
 
@@ -803,6 +811,7 @@ export class GoodVibesClient {
           this.triggerSnapshotResync();
           break;
         }
+        if (this.cameOverTheOther(frame.envelope)) break;
         const budgetRes = this.streamBudget.push(frame.envelope, rawByteLength);
         if (!budgetRes.accepted) {
           if (budgetRes.trippedNow) {
@@ -916,6 +925,16 @@ export class GoodVibesClient {
     }
   }
 
+  /** Whether an event without a number is here already, while a socket takes over from another connection. */
+  private cameOverTheOther(envelope: EventEnvelope): boolean {
+    const { both, eventIds } = this.transport.cameOnce;
+    // Of the pieces of an answer the later copy may be the one that fits, and what is there already is left out anyway
+    if (envelope.seq !== 0 || envelope.event.type === 'turn.delta' || envelope.event.type === 'turn.thinking_delta') return false;
+    if (eventIds.delete(envelope.eventId)) return true;
+    if (both) eventIds.add(envelope.eventId);
+    return false;
+  }
+
   /** Sends a frame and tells how many characters it had. */
   private sendFrame(frame: WsClientFrame): number {
     const ws = this.transport.ws;
@@ -942,9 +961,10 @@ export class GoodVibesClient {
     if (t.closed) {
       throw new Error('Client is closed');
     }
+    const limitMs = timeoutMs ?? (OPEN_ENDED.test(method) ? 0 : undefined);
     const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
-      ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
-      : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
+      ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? limitMs }
+      : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs: limitMs };
     if (this.options.showsFiles) this.lateFiles.keep(params);
     return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
   }
@@ -1073,7 +1093,7 @@ export class GoodVibesClient {
           ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
         });
       };
-      const res = await postRpc(useRelayTransport ? sendOverRelay : sendOverHttp, {
+      const posted = postRpc(useRelayTransport ? sendOverRelay : sendOverHttp, {
         method,
         params,
         token: this.getTokenForRoute(t.activeRoute),
@@ -1083,6 +1103,8 @@ export class GoodVibesClient {
         timeoutMs: effectiveTimeout,
         signal: callerSignal,
       }, useRelayTransport ? tunnel : null);
+      if (useRelayTransport) t.relayCalls.add(posted);
+      const res = await posted.finally(() => { t.relayCalls.delete(posted); });
       const rawText = res.text;
       let body: Record<string, unknown> | null = null;
       if (rawText.trim()) {

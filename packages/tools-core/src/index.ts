@@ -26,7 +26,6 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
-  wasConnectionLost,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -1977,8 +1976,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
       } catch (err) {
-        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer within ${(input.timeoutMs ?? 0) / 1000} s` };
-        if (wasConnectionLost(err)) return { ok: false, output: '', error: 'The connection was lost before the whole answer came' };
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
         throw err;
       }
       const origin = new URL(res.finalUrl).origin;

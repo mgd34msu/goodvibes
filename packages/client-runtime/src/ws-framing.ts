@@ -259,6 +259,16 @@ export function buildRelativeSsePath(
   return `/api/events?${params.toString()}`;
 }
 
+/**
+ * What was sent on it before the socket opened has come as soon as something comes that was sent later: an event after
+ * `afterSeq`, or the second of the signs of life that the service gives every 20 seconds.
+ */
+export interface OldStream {
+  readonly abort: AbortController;
+  readonly afterSeq: number;
+  signsOfLife: number;
+}
+
 export interface ClientTransportContext {
   readonly options: GoodVibesClientOptions;
   readonly environmentId: string;
@@ -287,6 +297,17 @@ export interface ClientTransportContext {
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
   openReject: ((err: Error) => void) | null;
+  /** The calls that are under way over a relay. */
+  readonly relayCalls: Set<Promise<unknown>>;
+  /** Relay lines that a socket took over from. They stay open for what began on them. */
+  readonly leftTunnels: Set<RelayTunnelConnection>;
+  /**
+   * Events without a number that came over one of two connections, for as long as `both` bring the events and until the
+   * other one brings them too. Those with a number and the pieces of an answer are recognised without it.
+   */
+  readonly cameOnce: { both: boolean; readonly eventIds: Set<string> };
+  /** The event stream that a socket took over from, while something without a number may still be on its way there. */
+  oldStream: OldStream | null;
   setState(next: ClientRuntimeState): void;
   isRouteAllowedForCredentials(route: ClientRoute | null): boolean;
   getTokenForRoute(route: ClientRoute | null): string | undefined;
@@ -298,6 +319,8 @@ export interface ClientTransportContext {
   sendFrame(frame: WsClientFrame): void;
   triggerSnapshotResync(): void;
   scheduleMultiRouteReconnect(): void;
+  /** Looks for a socket to take over from an event stream, until that ends. */
+  seekSocket(stream: AbortSignal): void;
 }
 
 export function stopHeartbeat(ctx: ClientTransportContext): void {
@@ -309,6 +332,14 @@ export function stopHeartbeat(ctx: ClientTransportContext): void {
     clearTimeout(ctx.relayCheckTimer);
     ctx.relayCheckTimer = null;
   }
+}
+
+export function endOldStream(ctx: ClientTransportContext): void {
+  const old = ctx.oldStream;
+  if (!old) return;
+  ctx.oldStream = null;
+  ctx.cameOnce.both = false;
+  old.abort.abort();
 }
 
 export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): void {

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
-import { isDesktopShell, transcribeDesktopSpeech } from '../lib/desktop-bridge.ts';
+import { transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
+import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
+import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
 import { splitForSpeech } from '../lib/voice/speech-parts.ts';
 import {
   DEFAULT_WAKE_PHRASES,
@@ -13,6 +15,15 @@ import {
   selectSupportedAudioMimeType,
   type WakeRuntimeState,
 } from '../lib/voice/wake-settings.ts';
+
+/** One message being read aloud. */
+interface Reading {
+  readonly isCurrent: () => boolean;
+  /** The same notice comes once. */
+  readonly say: (notice: string, kind: 'info' | 'error') => void;
+}
+
+const noVoiceNotice = (language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
 
 export interface UseChatVoiceParams {
   readonly client: GoodVibesClient | null;
@@ -123,6 +134,8 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     }
     return voiceStreamRef.current;
   };
+
+  useEffect(askForVoices, []);
 
   useEffect(() => {
     const onWakeChanged = (): void => {
@@ -540,8 +553,9 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     reqClient: GoodVibesClient,
     audio: HTMLAudioElement,
     parts: readonly string[],
-    isCurrent: () => boolean,
+    reading: Reading,
   ): Promise<readonly string[]> => {
+    const { isCurrent, say } = reading;
     const activeStream = await ensureVoiceStreamClient(reqClient).catch(() => null);
     if (!activeStream || !isCurrent()) return parts;
     const [provRes, voiceRes] = await Promise.all([
@@ -556,39 +570,43 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     for (let i = 0; i < parts.length; i += 1) {
       const result = await next;
       if (!isCurrent() || result.interrupted) return [];
-      if (result.chunks.length === 0) return parts.slice(i);
-      if (i === 0) onNotify('Playing speech via mod-voice TTS', 'info');
+      const pieces = [...result.chunks, ...(result.withoutVoice ?? [])].sort((a, b) => a.index - b.index);
+      if (pieces.length === 0) return parts.slice(i);
       const following = parts[i + 1];
       if (following) next = activeStream.speakText(following, { ...options, follows: activeStream.getSpokenGeneration() });
-      for (const [at, chunk] of result.chunks.entries()) {
-        const isPlayed = await playSound(audio, chunk);
+      for (const [at, piece] of pieces.entries()) {
+        if (!('audioBase64' in piece)) {
+          const before = pieces.slice(0, at).map((c) => c.text).join(' ');
+          if (!(await speakWithBrowser([piece.text], reading, before))) say(noVoiceNotice(piece.language), 'error');
+          if (!isCurrent()) return [];
+          continue;
+        }
+        say('Playing speech via mod-voice TTS', 'info');
+        const isPlayed = await playSound(audio, piece);
         if (!isCurrent()) return [];
         if (!isPlayed) {
           void activeStream.bargeInSpoken();
-          return [...result.chunks.slice(at).map((c) => c.text), ...parts.slice(i + 1)];
+          return [...pieces.slice(at).map((c) => c.text), ...parts.slice(i + 1)];
         }
       }
     }
     return [];
   };
 
-  /** Speaks with the browser's own voice. False when it cannot. */
-  const speakWithBrowser = async (parts: readonly string[], isCurrent: () => boolean): Promise<boolean> => {
+  /** Speaks with the browser's own voices, what comes after `before`. False when it cannot. */
+  const speakWithBrowser = async (parts: readonly string[], { isCurrent, say }: Reading, before = ''): Promise<boolean> => {
     if (!('speechSynthesis' in window)) return false;
-    onNotify('Speaking message via browser TTS', 'info');
-    // Some voices of Chrome fall silent after 15 seconds of one text.
-    for (const sentence of parts.flatMap((part) => splitForSpeech(part, 200))) {
-      const isSpoken = await new Promise<boolean>((resolve) => {
-        const utter = new SpeechSynthesisUtterance(sentence);
-        utteranceRef.current = utter;
-        utter.onend = () => resolve(true);
-        utter.onerror = () => resolve(false);
-        window.speechSynthesis.speak(utter);
-      });
-      if (!isCurrent()) return true;
-      if (!isSpoken) return false;
-    }
-    return true;
+    return await speakWithBrowserVoices({
+      sentences: parts.flatMap((part) => splitForSpeech(part, PIECE_CHARS, 1)),
+      before,
+      ofPerson: [...new Set([languageRef.current, speechLanguage(navigator.language)])].filter((tag) => tag !== undefined),
+      isCurrent,
+      onSpeak: (utterance) => {
+        utteranceRef.current = utterance;
+        say('Speaking message via browser TTS', 'info');
+      },
+      onNoVoice: (language) => say(noVoiceNotice(language), 'error'),
+    });
   };
 
   const speakMessage = async (text: string): Promise<void> => {
@@ -607,10 +625,19 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const audio = new Audio();
     audio.load();
     setSpeakingActive(true);
-    const unspoken = reqClient ? await speakWithDaemon(reqClient, audio, parts, isCurrent) : parts;
+    const said = new Set<string>();
+    const reading: Reading = {
+      isCurrent,
+      say: (notice, kind) => {
+        if (!isCurrent() || said.has(notice)) return;
+        said.add(notice);
+        onNotify(notice, kind);
+      },
+    };
+    const unspoken = reqClient ? await speakWithDaemon(reqClient, audio, parts, reading) : parts;
     if (!isCurrent()) return;
-    if (unspoken.length > 0 && !(await speakWithBrowser(unspoken, isCurrent)) && isCurrent()) {
-      onNotify('This browser can\'t read the message aloud to its end', 'error');
+    if (unspoken.length > 0 && !(await speakWithBrowser(unspoken, reading))) {
+      reading.say('This browser can\'t read the message aloud to its end', 'error');
     }
     if (isCurrent()) setSpeakingActive(false);
   };

@@ -120,6 +120,7 @@ function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
   return {
     ...(opts?.useBubblewrap !== undefined ? { useBubblewrap: opts.useBubblewrap } : {}),
     ...(opts?.requireOsContainment !== undefined ? { requireOsContainment: opts.requireOsContainment } : {}),
+    ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
   };
 }
 
@@ -133,7 +134,6 @@ async function verifyCommitExistsInRepo(
   }
   const res = await execHardenedGit(safeCwd, ['rev-parse', '--verify', `${commitSha}^{commit}`], {
     ...containment,
-    timeoutMs: 15_000,
     maxOutputBytes: 64 * 1024,
   });
   if (!res.ok) {

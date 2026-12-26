@@ -16,6 +16,7 @@ import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
+import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
@@ -52,6 +53,7 @@ import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
+import { clickPurchase } from './purchase-screen.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
@@ -591,6 +593,10 @@ export function handleTerminalEvent(
             clickProgramAccount(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'connection') {
             clickConnection(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'channel') {
+            clickChannel(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'purchases') {
+            clickPurchase(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {
             clickContractChange(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
@@ -899,6 +905,8 @@ export function handleTerminalEvent(
         pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
       } else if (wm.kind === 'connection') {
         pasteIntoConnection(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'channel') {
+        typeInChannel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'contract-change') {
         typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {

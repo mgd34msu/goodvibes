@@ -17,6 +17,14 @@ export function leftOff(
   return { stillToCome: false, lastReply: engine.sink.listMessages(session.id).findLast((m) => m.role === 'assistant') };
 }
 
+/** What an agent gets of the text another one has written for it: all, or the beginning and the end. */
+export function shortenAgentText(text: string): string {
+  if (text.length <= 32 * 1024) return text;
+  const head = text.slice(0, 18 * 1024);
+  const tail = text.slice(text.length - 12 * 1024);
+  return `${head}\n\n... [${text.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
+}
+
 /** The text of a session's last reply, with what was written of it before the user paused it. */
 export function lastReplyText(sink: EventSink, sessionId: string): string {
   const messages = sink.listMessages(sessionId).filter((m) => m.role !== 'system');

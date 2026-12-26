@@ -135,7 +135,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
       {expanded && (tool.detail || tool.error) && (
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
-          {tool.error && <div className="gv-text-danger">{tool.error}</div>}
+          {tool.error && <div className="gv-text-danger" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tool.error}</div>}
           {mcpUiUri && (
             <div style={{ marginTop: 6 }}>
               <button
@@ -357,7 +357,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                 return <AttachedPicture key={key} client={client} sessionId={m.sessionId} messageId={m.id} attachment={att} maxHeight={140} />;
               }
               const docKind = detectDocumentKind(mime, name);
-              if (docKind && typeof att.dataBase64 === 'string' && att.dataBase64) {
+              // The service draws the pages of a PDF, so its contents need not be here.
+              if (docKind && (att.dataBase64 || (docKind === 'pdf' && att.dataLeftOut))) {
                 const isOpen = openDocAttachment?.key === key;
                 return (
                   <button

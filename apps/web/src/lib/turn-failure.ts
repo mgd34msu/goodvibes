@@ -1,4 +1,5 @@
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endedForSignIn } from '@goodvibes/contracts/programs';
 import {
   safeGetSessionStorage,
@@ -57,6 +58,18 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
     };
   }
 
+  const connectionFailed: ClassifiedTurnFailure = {
+    category: 'network',
+    title: 'Upstream connection failed',
+    guidance: 'Check your network or local runtime endpoint, then retry the turn.',
+    rawDetail: text,
+    canRetry: true,
+    canSwitchModel: true,
+    canSignIn: false,
+  };
+  // Before the words below, which may be in an address. What the other models said comes after the reason itself.
+  if (saysNoAnswer(text.slice(0, MAX_CLASSIFY_CHARS).split(' (fallbacks failed: ')[0] ?? '')) return connectionFailed;
+
   if (
     /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
   ) {
@@ -108,15 +121,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   }
 
   if (/\b(econnrefused|enotfound|etimedout|timeout|network|fetch failed|socket|disconnected|502|503|504)\b/.test(lower)) {
-    return {
-      category: 'network',
-      title: 'Upstream connection failed',
-      guidance: 'Check your network or local runtime endpoint, then retry the turn.',
-      rawDetail: text,
-      canRetry: true,
-      canSwitchModel: true,
-      canSignIn: false,
-    };
+    return connectionFailed;
   }
 
   if (/\b(404|model not found|does not exist|unsupported model|invalid model)\b/.test(lower)) {

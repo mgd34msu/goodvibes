@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ReadListPage } from '@goodvibes/contracts';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
@@ -92,6 +92,14 @@ function ForgeRow(props: { readonly name: string; readonly title: string; readon
     </button>
   );
 }
+
+/** A saved credential is only ever sent to the server saved with it. */
+const EXTENDED_SERVERS = {
+  matrix: { name: 'Matrix', field: 'matrixHomeserverUrl', example: 'Its server, https://matrix.example.com' },
+  teams: { name: 'Microsoft Teams', field: 'teamsServiceUrl', example: 'Its server, https://smba.trafficmanager.net' },
+  mattermost: { name: 'Mattermost', field: 'mattermostServerUrl', example: 'Its server, https://chat.example.com' },
+  irc: { name: 'IRC', field: 'ircServerUrl', example: 'Its server, ircs://irc.example.com:6697' },
+} as const;
 
 const KANBAN_STATUSES = ['backlog', 'triage', 'ready', 'in_progress', 'review', 'done', 'blocked'] as const;
 
@@ -179,6 +187,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const [extAdapter, setExtAdapter] = useState<'matrix' | 'teams' | 'mattermost' | 'irc'>('matrix');
   const [extPrimarySecret, setExtPrimarySecret] = useState('');
   const [extWebhookSecret, setExtWebhookSecret] = useState('');
+  const [extServer, setExtServer] = useState('');
 
   // Quarantined skill proposals state
   const [proposals, setProposals] = useState<SkillProposalView[]>([]);
@@ -841,7 +850,10 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
               aria-label="Extended channel adapter"
               className="gv-select"
               value={extAdapter}
-              onChange={(e) => setExtAdapter(e.target.value as typeof extAdapter)}
+              onChange={(e) => {
+                setExtAdapter(e.target.value as typeof extAdapter);
+                setExtServer('');
+              }}
             >
               <option value="matrix">Matrix</option>
               <option value="teams">Microsoft Teams</option>
@@ -866,6 +878,16 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
               value={extPrimarySecret}
               onChange={(e) => setExtPrimarySecret(e.target.value)}
             />
+            <input
+              className="gv-input"
+              type="url"
+              autoComplete="off"
+              style={{ flex: 1, minWidth: 180 }}
+              aria-label="Server the credential belongs to"
+              placeholder={EXTENDED_SERVERS[extAdapter].example}
+              value={extServer}
+              onChange={(e) => setExtServer(e.target.value)}
+            />
             {(extAdapter === 'teams' || extAdapter === 'mattermost') && (
               <input
                 className="gv-input"
@@ -881,13 +903,15 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={disabled || (!extPrimarySecret && !extWebhookSecret)}
+              disabled={disabled || (!extPrimarySecret && !extWebhookSecret && !extServer.trim())}
               onClick={() => {
                 const primary = extPrimarySecret;
                 const webhook = extWebhookSecret;
+                const server = extServer.trim();
                 setExtPrimarySecret('');
                 setExtWebhookSecret('');
                 const payload: Record<string, string> = {};
+                if (server) payload[EXTENDED_SERVERS[extAdapter].field] = server;
                 if (extAdapter === 'matrix' && primary) payload['matrixAccessToken'] = primary;
                 if (extAdapter === 'teams') {
                   if (primary) payload['teamsBotToken'] = primary;
@@ -901,7 +925,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 void runRpc(
                   'channels.extended.configure',
                   () => callWithStepUp('channels.extended.configure', payload),
-                  `Saved ${extAdapter} channel vault credentials`,
+                  `Saved for ${EXTENDED_SERVERS[extAdapter].name}`,
                 );
               }}
             >

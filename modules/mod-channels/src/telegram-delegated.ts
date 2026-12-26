@@ -130,16 +130,21 @@ export class DelegatedTelegramReviewQueue {
     this.db.query('DELETE FROM mod_channel_delegated_reviews WHERE channel_id = ?').run(channelId);
   }
 
-  list(state?: DelegatedReviewState): DelegatedReviewRecord[] {
-    const rows = state
-      ? this.db.query<
-          { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-          [string]
-        >('SELECT * FROM mod_channel_delegated_reviews WHERE state = ? ORDER BY created_at DESC LIMIT 100').all(state)
-      : this.db.query<
-          { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
-          []
-        >('SELECT * FROM mod_channel_delegated_reviews ORDER BY created_at DESC LIMIT 100').all();
+  count(state?: DelegatedReviewState, channelId?: string): number {
+    return this.db.query<{ total: number }, [string | null, string | null]>(
+      'SELECT COUNT(*) AS total FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)',
+    ).get(state ?? null, channelId ?? null)?.total ?? 0;
+  }
+
+  /** The newest first, of all channels or of one. */
+  list(state?: DelegatedReviewState, channelId?: string, limit = 100, offset = 0): DelegatedReviewRecord[] {
+    const rows = this.db.query<
+      { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },
+      [string | null, string | null, number, number]
+    >(
+      `SELECT * FROM mod_channel_delegated_reviews WHERE state = COALESCE(?, state) AND channel_id = COALESCE(?, channel_id)
+       ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(state ?? null, channelId ?? null, limit, offset);
     return rows.map((r) => ({
       id: r.id,
       channelId: r.channel_id,
@@ -174,7 +179,7 @@ export class DelegatedTelegramReviewQueue {
       "UPDATE mod_channel_delegated_reviews SET state = ?, resolved_at = ? WHERE id = ? AND state = 'pending'",
     ).run(decision, now, id);
     if (res.changes === 0) {
-      throw new Error(`Delegated review "${id}" not found or already resolved`);
+      throw new Error('This message was already approved or rejected.');
     }
     const row = this.db.query<
       { id: string; channel_id: string; sender: string; content: string; state: string; created_at: number; resolved_at: number | null },

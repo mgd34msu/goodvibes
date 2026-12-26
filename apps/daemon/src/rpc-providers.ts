@@ -1967,15 +1967,13 @@ export function registerProviderRpcs(
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
       cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
-      if (p.provider === 'openai-codex') {
-        secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
-        secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-        nativeDriver?.providerHealth.clearProvider('openai-codex');
-        return { loggedOut: true, provider: p.provider };
-      }
-      secrets.delete('GITHUB_COPILOT_TOKEN');
-      nativeDriver?.providerHealth.clearProvider('github-copilot');
-      return { loggedOut: true, provider: p.provider };
+      const names = p.provider === 'openai-codex'
+        ? ['OPENAI_CODEX_ACCESS_TOKEN', 'OPENAI_CODEX_REFRESH_TOKEN']
+        : ['GITHUB_COPILOT_TOKEN', 'COPILOT_GITHUB_TOKEN'];
+      for (const name of names) secrets.delete(name);
+      nativeDriver?.providerHealth.clearProvider(p.provider);
+      const inEnvironment = names.find((name) => process.env[name]?.trim());
+      return { loggedOut: inEnvironment === undefined, provider: p.provider, ...(inEnvironment ? { inEnvironment } : {}) };
     },
   });
 

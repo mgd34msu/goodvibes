@@ -378,11 +378,17 @@ export class PaymentVaultStore {
     ).all().map((row) => [row.window_id, row.id]));
   }
 
-  budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
+  budgetStatus(profileId: string, now = new Date(), limit = 25, offset = 0): {
+    readonly dailySpentUsd: number;
+    readonly monthlySpentUsd: number;
+    readonly recent: PurchaseLedgerEntry[];
+    /** How many purchases there are, of which `recent` may be only some. */
+    readonly total: number;
+  } {
     const recent = this.db.query<
       { id: string; profile_id: string; merchant: string; amount_usd: number; currency: string | null; amount_minor: number | null; fx_rate_to_usd: number | null; note: string | null; created_at: number; window_id: string | null; unconfirmed: number },
-      [string]
-    >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC LIMIT 25').all(profileId).map((r) => ({
+      [string, number, number]
+    >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?').all(profileId, limit, offset).map((r) => ({
       id: r.id,
       profileId: r.profile_id,
       merchant: r.merchant,
@@ -399,6 +405,7 @@ export class PaymentVaultStore {
       dailySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'day', now)),
       monthlySpentUsd: PaymentVaultStore.ceilUsdCents(this.spentUsdSince(profileId, 'month', now)),
       recent,
+      total: this.db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM mod_payment_ledger WHERE profile_id = ?').get(profileId)?.count ?? 0,
     };
   }
 
@@ -520,6 +527,8 @@ export class PaymentVaultStore {
 }
 
 const ANSWER_NOT_READ = 'The order was sent, but the shop\'s answer could not be read.';
+
+const WINDOWS_PER_PAGE = 50;
 
 const nameOrder = (win: PurchaseWindowRecord): string => `${formatMinorUnits(win.totalMinor, win.currency)} at ${win.merchantName}`;
 
@@ -901,9 +910,13 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.budgetStatus',
         riskClass: 'admin',
-        description: 'What was spent with a card today and this month, with its recent purchases',
-        inputSchema: z.object({ profileId: z.string().min(1) }),
-        handler: async (p) => getStore().budgetStatus(p.profileId),
+        description: 'What was spent with a card today and this month, with its purchases page by page, the newest first',
+        inputSchema: z.object({
+          profileId: z.string().min(1),
+          limit: z.number().int().min(1).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
+        }),
+        handler: async (p) => getStore().budgetStatus(p.profileId, undefined, p.limit, p.offset),
       });
       ctx.registerRpc({
         method: 'payments.removePurchase',
@@ -1269,13 +1282,22 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.windows.list',
         riskClass: 'admin',
-        description: 'List purchase approval windows',
-        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        description: 'List the purchases, the newest first, and with them every older one that needs something from the user. For older ones, give the nextCursor of the last answer in "through": everything down to that one comes again, and "limit" more',
+        inputSchema: z.object({
+          sessionId: z.string().trim().min(1).optional(),
+          limit: z.number().int().nonnegative().optional(),
+          through: z.string().trim().min(1).optional(),
+        }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
+          const manager = getWindows();
+          const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
+          const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
+          const { items, nextCursor } = manager.pageOfWindows({ sessionId, limit: known + more });
+          const listed = new Set(items.map(({ id }) => id));
           const unconfirmed = getStore().unconfirmedOrders();
           return {
-            windows: getWindows().listWindows(sessionId).map((win) => {
+            windows: [...items, ...manager.windowsForTheUser(sessionId).filter(({ id }) => !listed.has(id))].map((win) => {
               const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
               return {
                 ...asShown(win),
@@ -1283,6 +1305,7 @@ export function createPaymentsModule(
                 ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
               };
             }),
+            nextCursor,
           };
         },
       });
@@ -1953,10 +1976,11 @@ export function createPaymentsModule(
         windowId: z.string().trim().min(1).optional(),
         pageId: z.string().trim().min(1).optional(),
         orderPlaced: z.boolean().optional(),
+        cursor: z.string().trim().min(1).optional().describe('For the older purchases of the list: the nextCursor of the last answer'),
       });
       ctx.registerTool?.({
         name: 'payments_window_status',
-        description: 'See where a purchase stands, by its windowId, or list the recent purchases of this session. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
+        description: 'See where a purchase stands, by its windowId, or list the purchases of this session, the newest first. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
         riskClass: 'read',
         inputSchema: toolWindowStatusSchema,
         activityLabel: (input) => {
@@ -1981,7 +2005,13 @@ export function createPaymentsModule(
                 data: { window: asShown(getWindows().getWindow(win.id) ?? win), ...(next ? { next } : {}), journal: getWindows().listJournal(win.id) },
               };
             }
-            return { data: { windows: getWindows().listWindows(sid).map(asShown) } };
+            const { items, nextCursor } = getWindows().pageOfWindows({ sessionId: sid, cursor: parsed.cursor, limit: WINDOWS_PER_PAGE });
+            return {
+              data: {
+                windows: items.map(asShown),
+                ...(nextCursor ? { nextCursor, next: 'There are older ones. For them, call this again with that cursor.' } : {}),
+              },
+            };
           }),
       });
 

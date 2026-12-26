@@ -351,7 +351,7 @@ export async function buildTurnKnowledgeInjection(
       controller.abort(opts.signal?.reason ?? new Error('Scope selection aborted'));
     };
     opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-    const timer = setTimeout(() => controller.abort(new Error('Scope selection timed out')), 4_000);
+    const timer = setTimeout(() => controller.abort(new DOMException('Scope selection timed out', 'TimeoutError')), 4_000);
     unrefTimer(timer);
     try {
       const run = await scopeSelectionBattery.run(

@@ -1,7 +1,8 @@
 /** Keeps an attached picture next to itself as PNG or JPEG, for programs whose models do not read its kind and for browsers. */
-import { readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { picturesWithin, type Picture } from './pictures.ts';
+import { writeWhole } from './whole-files.ts';
 
 export interface PictureFile extends Picture {
   readonly path: string;
@@ -26,10 +27,7 @@ const withBytes = async ({ path, mimeType }: KeptFile): Promise<PictureFile> => 
 async function make(path: string, bytes: Uint8Array): Promise<readonly PictureFile[]> {
   const files = (await picturesWithin(bytes, { alsoTakes: ['image/webp', 'image/gif'] }))
     .map((picture, i) => ({ ...picture, path: `${path}.${i + 1}.${picture.mimeType === 'image/png' ? 'png' : 'jpg'}` }));
-  for (const file of files.toReversed()) {
-    await writeFile(`${file.path}.part`, file.bytes, { mode: 0o600 });
-    await rename(`${file.path}.part`, file.path);
-  }
+  for (const file of files.toReversed()) await writeWhole(file.path, file.bytes);
   return files;
 }
 

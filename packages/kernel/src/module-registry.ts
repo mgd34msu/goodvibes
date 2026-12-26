@@ -26,7 +26,9 @@ import {
   MODULE_HTTP_SCOPE_PATTERN,
   OUTBOX_REPLAY_CLASSES,
   RPC_PARTS_PATH,
+  RPC_RESEND_WITHIN_MS,
   SOCKET_FILES_CHARS,
+  unrefTimer,
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
@@ -70,8 +72,8 @@ const IDEMPOTENCY_SENSITIVE_VALUE_RE =
 
 const MAX_IDEMPOTENCY_RESPONSE_BYTES = 64 * 1024;
 
-function isIdempotencyPersistenceAllowed(method: string, riskClass: RiskClass): boolean {
-  if (riskClass === 'admin') return false;
+/** Whether a call with a key is done only once. The others take in or give out secrets, and nothing is kept of them. */
+function isDoneOncePerKey(method: string): boolean {
   const lower = method.toLowerCase();
   if (IDEMPOTENCY_DENIED_METHOD_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
     return false;
@@ -82,17 +84,13 @@ function isIdempotencyPersistenceAllowed(method: string, riskClass: RiskClass): 
   return true;
 }
 
-function isSafeToPersistIdempotentResponse(result: unknown): boolean {
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(result ?? null);
-  } catch {
-    return false;
-  }
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
-    return false;
-  }
-  return !IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized);
+/** An answer as JSON, or '' for one that is not written down: it is large, or may hold a secret. */
+function answerToSave(result: unknown, riskClass: RiskClass): string {
+  if (riskClass === 'admin') return '';
+  const serialized = JSON.stringify(result ?? null);
+  return Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES || IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized)
+    ? ''
+    : serialized;
 }
 
 export interface ModuleToolBridge {
@@ -381,7 +379,8 @@ export class ModuleRegistry {
   private readonly outboxHandlers = new Map<string, RegisteredOutboxHandler>();
   private readonly moduleHttpRoutes = new Map<string, InternalHttpRouteEntry>();
   private readonly storageOwnership = createModuleStorageOwnershipRegistry();
-  private readonly inFlightIdempotent = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
+  /** Calls with a key that are under way, and for a while those whose answer is not written down. */
+  private readonly keyedCalls = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
   private readonly rpcLatency = new RpcLatencyTracker();
   private readonly sink: EventSink;
   private readonly toolBridge?: ModuleToolBridge | undefined;
@@ -887,17 +886,18 @@ export class ModuleRegistry {
         status: 400,
       };
     }
-    const effectiveIdempotencyKey =
-      idempotencyKey && isIdempotencyPersistenceAllowed(reg.method, reg.riskClass)
-        ? idempotencyKey
-        : undefined;
-    const scopedIdemKey = effectiveIdempotencyKey
-      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${effectiveIdempotencyKey}`
+    const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
+      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
       : undefined;
     if (scopedIdemKey) {
+      const here = this.keyedCalls.get(`${method}\0${scopedIdemKey}`);
+      if (here) return here;
       try {
-        const cached = this.sink.getIdempotentResponse(scopedIdemKey, method);
-        if (cached !== undefined) return { ok: true, result: cached };
+        const saved = this.sink.getIdempotentResponse(scopedIdemKey, method);
+        if (saved === '') {
+          return { ok: false, code: 'DONE_ALREADY', message: 'This was done already. GoodVibes no longer has the answer to it.', status: 409 };
+        }
+        if (saved !== undefined) return { ok: true, result: JSON.parse(saved) as unknown };
       } catch (error) {
         return {
           ok: false,
@@ -906,15 +906,12 @@ export class ModuleRegistry {
           status: 500,
         };
       }
-      const pending = this.inFlightIdempotent.get(`${method}\0${scopedIdemKey}`);
-      if (pending) return pending;
     }
+    let isSaved = true;
     const run = (async (): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> => {
       try {
         const result = await reg.handler(parsed.data);
-        if (scopedIdemKey && isSafeToPersistIdempotentResponse(result)) {
-          this.sink.saveIdempotentResponse(scopedIdemKey, method, result);
-        }
+        if (scopedIdemKey) isSaved = this.saveAnswer(scopedIdemKey, reg, result);
         return { ok: true, result };
       } catch (error) {
         return {
@@ -926,15 +923,27 @@ export class ModuleRegistry {
       }
     })();
     if (scopedIdemKey) {
-      const inflightKey = `${method}\0${scopedIdemKey}`;
-      this.inFlightIdempotent.set(inflightKey, run);
+      const callKey = `${method}\0${scopedIdemKey}`;
+      this.keyedCalls.set(callKey, run);
+      const forget = (): void => { this.keyedCalls.delete(callKey); };
       void run.finally(() => {
-        if (this.inFlightIdempotent.get(inflightKey) === run) {
-          this.inFlightIdempotent.delete(inflightKey);
-        }
+        if (isSaved) forget();
+        else unrefTimer(setTimeout(forget, RPC_RESEND_WITHIN_MS));
       });
     }
     return run;
+  }
+
+  /** Keeps the answer for a client that did not get it and calls again. False when only the fact could be written down. */
+  private saveAnswer(key: string, { method, riskClass }: RpcMethodRegistration, result: unknown): boolean {
+    try {
+      const answer = answerToSave(result, riskClass);
+      this.sink.saveIdempotentResponse(key, method, answer);
+      return answer !== '';
+    } catch {
+      // What was asked for is done all the same
+      return false;
+    }
   }
 
   async disposeAll(): Promise<void> {
@@ -993,6 +1002,8 @@ export interface WsConnectionAdapter {
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
   close?: (() => void) | undefined;
+  /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
+  readonly loadsFilesLater?: boolean | undefined;
   readonly deviceId?: string | undefined;
   /** Optional session ID when this WS connection is scoped to a single session (e.g. `gvcont_` continuation token). */
   readonly sessionId?: string | undefined;
@@ -1037,6 +1048,8 @@ export interface KernelWsHubMetrics {
 export class KernelWsHub {
   private readonly clients = new Set<ClientSubState>();
   private readonly serializedFrameCache = new WeakMap<EventEnvelope, string>();
+  /** The same without the files that `loadsFilesLater` clients load by themselves, for the events that differ there. */
+  private readonly lightFrameCache = new WeakMap<EventEnvelope, string>();
   private readonly unsubSink: () => void;
   private readonly unsubLiveDelta: () => void;
   private memoHits = 0;
@@ -1125,15 +1138,17 @@ export class KernelWsHub {
     this.unsubLiveDelta = this.sink.subscribeLiveDelta(liveFanout);
   }
 
-  private getSerializedEventFrame(envelope: EventEnvelope): string {
-    const cached = this.serializedFrameCache.get(envelope);
+  /** `sent` is `envelope`, or what goes out of it to a client that loads large files by itself. */
+  private getSerializedEventFrame(envelope: EventEnvelope, sent: EventEnvelope): string {
+    const frames = sent === envelope ? this.serializedFrameCache : this.lightFrameCache;
+    const cached = frames.get(envelope);
     if (cached !== undefined) {
       this.memoHits += 1;
       return cached;
     }
     this.memoMisses += 1;
-    const serialized = JSON.stringify({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) } satisfies WsServerFrame);
-    this.serializedFrameCache.set(envelope, serialized);
+    const serialized = JSON.stringify({ kind: 'event', envelope: sent } satisfies WsServerFrame);
+    frames.set(envelope, serialized);
     return serialized;
   }
 
@@ -1192,8 +1207,9 @@ export class KernelWsHub {
   }
 
   private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
-    if (!adapter.sendRaw) return adapter.send({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) });
-    const serialized = this.getSerializedEventFrame(envelope);
+    const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
+    if (!adapter.sendRaw) return adapter.send({ kind: 'event', envelope: sent });
+    const serialized = this.getSerializedEventFrame(envelope, sent);
     return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }
 

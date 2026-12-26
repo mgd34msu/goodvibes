@@ -1,17 +1,22 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply } from 'lucide-react';
 import {
   mailSenders,
+  openMail,
   otherSenderNotice,
   replyStart,
   senderOfAccount,
   type GoodVibesClient,
   type MailAccounts,
 } from '@goodvibes/client-runtime';
+import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { forgetUnsentMail, keepUnsentMail, unsentMail, type UnsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
+import { usePagedList, useStableCallback } from '../lib/use-paged-list.ts';
+import { ListEnd } from './ListEnd.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm } from './MailForm.tsx';
 import { MailSetup, type MailExpectation } from './MailSetup.tsx';
@@ -39,10 +44,10 @@ interface Mail {
   readonly accountId?: string | undefined;
   readonly receivedAt: number;
   readonly attachments?: readonly MailAttachment[] | undefined;
+  readonly isIncomplete?: boolean | undefined;
 }
 
-/** Out of sight without losing its place, and out of reach of the keyboard. */
-const HIDDEN = { visibility: 'hidden', height: 0, overflow: 'hidden' } as const;
+const NO_MAILS: readonly Mail[] = [];
 
 /** What stands in the place of the list. */
 type Opened =
@@ -56,27 +61,30 @@ const keptAs = (opened: Opened): string => (opened.kind === 'mail' ? opened.mail
 
 const mailTime = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-function MailRow({ mail, client, onOpen, onNotify }: {
-  readonly mail: Mail;
+/** Drawn again only when the mails change, not at every key pressed in a field beside them. */
+const MailRows = memo(function MailRows({ mails, client, onOpen, onNotify }: {
+  readonly mails: readonly Mail[];
   readonly client: GoodVibesClient | null;
-  readonly onOpen: () => void;
+  readonly onOpen: (mail: Mail) => void;
   readonly onNotify: Notify;
 }) {
-  const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
-  return (
-    <div className="gv-card" data-row={mail.id}>
-      <div className="gv-row-between">
-        <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
-        <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={onOpen}>Read</button>
+  return mails.map((mail) => {
+    const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
+    return (
+      <div key={mail.id} className="gv-card" data-row={mail.id}>
+        <div className="gv-row-between">
+          <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
+          <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
+        </div>
+        <div className="gv-muted" style={{ fontSize: 12 }}>
+          {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {mailTime(mail.receivedAt)}
+        </div>
+        <div>{mail.body}</div>
+        <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
       </div>
-      <div className="gv-muted" style={{ fontSize: 12 }}>
-        {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {mailTime(mail.receivedAt)}
-      </div>
-      <div>{mail.body}</div>
-      <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
-    </div>
-  );
-}
+    );
+  });
+});
 
 function OpenedMail({ mail, isLoading, client, onNotify }: {
   readonly mail: Mail;
@@ -91,6 +99,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
         {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {mailTime(mail.receivedAt)}
       </div>
+      {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
       {isLoading
         ? <div className="gv-muted">Loading…</div>
         : <MailContent client={client} body={mail.body} attachments={mail.attachments} onNotify={onNotify} />}
@@ -103,14 +112,16 @@ export function MailPage(props: {
   readonly client: GoodVibesClient | null;
   readonly hostId: string;
   readonly isConnected: boolean;
+  /** Counts up whenever mails came in, were changed or went. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
 }) {
   const { client, hostId, isConnected, onNotify } = props;
   const [folder, setFolder] = useState<MailFolder>('inbox');
-  /** Missing until they are read. */
-  const [mails, setMails] = useState<readonly Mail[]>();
+  /** The folder that `mails` are from; missing until the first is read. */
+  const [readFolder, setReadFolder] = useState<MailFolder>();
   const [listError, setListError] = useState<string>();
   const [setup, setSetup] = useState<{ readonly accounts: MailAccounts; readonly expectations: readonly MailExpectation[] }>({
     accounts: { accounts: [] },
@@ -127,24 +138,40 @@ export function MailPage(props: {
   const { run, tellError } = useClientCalls(client, onNotify, () => {
     folderRef.current = 'inbox';
     setFolder('inbox');
-    setMails(undefined);
+    setReadFolder(undefined);
     setListError(undefined);
     setSetup({ accounts: { accounts: [] }, expectations: [] });
     back();
     setSending(undefined);
     setIsSyncing(false);
   });
-  const listRef = useListPlace(folder, mails);
-  const columnRef = useRef<HTMLDivElement | null>(null);
-  const backRef = useRef<HTMLButtonElement | null>(null);
+  const listFailed = (err: unknown): void => {
+    if (isRpcNotFound(err)) {
+      props.onModuleOff();
+      return;
+    }
+    setListError(errMsg(err));
+    tellError(err);
+  };
+  const mails = usePagedList<Mail>(client, async (c, page) => {
+    const { messages, total } = await c.call<{ messages: Mail[]; total: number }>(
+      'email.list',
+      { folder: folderRef.current, previewChars: MAIL_PREVIEW_CHARS, ...page },
+    );
+    return { items: messages, total };
+  }, listFailed);
+  const isRead = readFolder === folder;
+  const rows = isRead ? mails.items : NO_MAILS;
+  const listRef = useListPlace(`${folder} ${mails.shownQuery}`, rows);
   const newMailRef = useRef<HTMLButtonElement | null>(null);
-  /** What was opened from the list, and how far the page was scrolled then. */
-  const cameFrom = useRef<{ readonly id: string; readonly pageTop: number }>(undefined);
-  const page = (): Element | null | undefined => columnRef.current?.closest('.gv-dest-root');
+  const { columnRef, backRef, comeFrom } = useInPlaceOfList(
+    opened && keptAs(opened),
+    (id) => (id === NEW_MAIL ? newMailRef.current : buttonOfRow(listRef.current, id)),
+  );
 
   const open = (next: Opened): void => {
     reading.current += 1;
-    cameFrom.current = { id: keptAs(next), pageTop: page()?.scrollTop ?? 0 };
+    comeFrom(keptAs(next));
     setOpened(next);
     setAsked(0);
   };
@@ -154,22 +181,19 @@ export function MailPage(props: {
     setWritten(undefined);
   }
 
-  const loadMails = async (): Promise<void> => {
+  const loadMails = async (read = mails.reload): Promise<void> => {
     const wanted = folderRef.current;
     await run(
-      (c) => c.call<{ messages: Mail[] }>('email.list', { folder: wanted, previewChars: MAIL_PREVIEW_CHARS })
-        .then(({ messages }) => ({ messages }), (error: unknown) => ({ error })),
+      () => read().then((isShown) => ({ isShown }), (error: unknown) => ({ error })),
       (answer) => {
         if (folderRef.current !== wanted) return;
-        setFolder(wanted);
-        if ('messages' in answer) {
-          setMails(answer.messages);
+        if ('error' in answer) {
+          setFolder(wanted);
+          listFailed(answer.error);
+        } else if (answer.isShown) {
+          setFolder(wanted);
+          setReadFolder(wanted);
           setListError(undefined);
-        } else if (isRpcNotFound(answer.error)) {
-          props.onModuleOff();
-        } else {
-          setListError(errMsg(answer.error));
-          tellError(answer.error);
         }
       },
     );
@@ -182,27 +206,11 @@ export function MailPage(props: {
   };
 
   useEffect(() => {
-    if (!isConnected) return;
-    void loadMails();
-    void loadSetup();
+    if (isConnected) void loadMails();
+  }, [client, isConnected, props.changes]);
+  useEffect(() => {
+    if (isConnected) void loadSetup();
   }, [client, isConnected]);
-
-  useLayoutEffect(() => {
-    if (opened) {
-      // What opens stands at the top of the column, which may be scrolled away
-      const column = columnRef.current;
-      if (column && column.getBoundingClientRect().top < 0) column.scrollIntoView({ block: 'start' });
-      backRef.current?.focus({ preventScroll: true });
-    } else if (cameFrom.current) {
-      const { id, pageTop } = cameFrom.current;
-      cameFrom.current = undefined;
-      const whole = page();
-      if (whole) whole.scrollTop = pageTop;
-      const rows = [...listRef.current?.children ?? []] as HTMLElement[];
-      const button = id === NEW_MAIL ? newMailRef.current : rows.find((one) => one.dataset['row'] === id)?.querySelector('button');
-      button?.focus({ preventScroll: true });
-    }
-  }, [opened !== undefined]);
 
   const senders = mailSenders(setup.accounts);
   const answering = opened?.kind === 'mail' && opened.mail.folder !== 'drafts' ? opened.mail : undefined;
@@ -212,15 +220,18 @@ export function MailPage(props: {
     setWritten(mail);
     setAsked((n) => n + 1);
   };
-  const openMail = async (mail: Mail): Promise<void> => {
+  const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
     setWritten(unsentMail(hostId, mail.id));
     const gen = reading.current;
-    const isRead = await run((c) => c.call<Mail>('email.read', { id: mail.id }), (whole) => {
+    let isHere = false;
+    await run((c) => openMail<Mail>(c, mail.id, (whole) => {
+      isHere = true;
       if (gen === reading.current) setOpened({ kind: 'mail', mail: whole, isLoading: false });
-    });
-    if (!isRead && gen === reading.current) back();
+    }));
+    if (!isHere && gen === reading.current) back();
   };
+  const openListed = useStableCallback((mail: Mail) => void showMail(mail));
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });
@@ -322,7 +333,7 @@ export function MailPage(props: {
                     aria-pressed={folder === f.id}
                     onClick={() => {
                       folderRef.current = f.id;
-                      void loadMails();
+                      void loadMails(() => mails.search(mails.query));
                     }}
                   >
                     {f.name}
@@ -336,12 +347,25 @@ export function MailPage(props: {
                 <button ref={newMailRef} type="button" className="gv-btn" onClick={newMail}><PenLine size={13} /> New Mail</button>
               </div>
             </div>
-            <strong>{shownFolder.name}{mails && ` (${mails.length})`}</strong>
-            {!mails?.length && (
-              <div className="gv-muted" role="status">{listError ?? (mails ? shownFolder.whenEmpty : 'Loading…')}</div>
+            <strong>{shownFolder.name}{isRead && ` (${mails.total}${mails.shownQuery && ' found'})`}</strong>
+            <input
+              className="gv-input"
+              placeholder="Search these mails"
+              aria-label="Search these mails"
+              value={mails.query}
+              onChange={(e) => {
+                setListError(undefined);
+                mails.setQuery(e.target.value);
+              }}
+            />
+            {rows.length === 0 && (
+              <div className="gv-muted" role="status">
+                {listError ?? (!isRead ? 'Loading…' : mails.shownQuery ? `No mail found for "${mails.shownQuery}".` : shownFolder.whenEmpty)}
+              </div>
             )}
             <div ref={listRef} className="gv-long-list">
-              {mails?.map((mail) => <MailRow key={mail.id} mail={mail} client={client} onOpen={() => void openMail(mail)} onNotify={onNotify} />)}
+              <MailRows mails={rows} client={client} onOpen={openListed} onNotify={onNotify} />
+              <ListEnd shown={rows.length} hasMore={isRead && mails.hasMore} onMore={mails.loadMore} />
             </div>
           </div>
         </div>

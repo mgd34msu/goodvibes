@@ -48,8 +48,10 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  RPC_RESEND_WITHIN_MS,
   withProgress,
   withToolAttachments,
+  WORKFLOW_NODE_PREFIX,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -614,8 +616,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const stuckFleet = this.listFleetNodes().filter(
-      (f) => f.status === 'running' && !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
+    const runningFleet = this.listFleetNodes().filter((f) => f.status === 'running');
+    // A workflow run that goes on says so itself. One that ended up to version 4.4.0 was left as running.
+    for (const f of runningFleet) {
+      if (f.id.startsWith(WORKFLOW_NODE_PREFIX)) eventsToCommit.push({ event: { type: 'fleet.removed', nodeId: f.id } });
+    }
+    const stuckFleet = runningFleet.filter(
+      (f) => !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
     );
     for (const f of stuckFleet) {
       eventsToCommit.push({
@@ -1918,32 +1925,24 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return ok;
   }
 
-  getIdempotentResponse(key: string, method?: string): unknown | undefined {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    const row = method !== undefined
-      ? this.db.query<{ response_json: string }, [string, string, number]>(
-          'SELECT response_json FROM idempotency WHERE key = ? AND method = ? AND created_at >= ?',
-        ).get(key, method, cutoff)
-      : this.db.query<{ response_json: string }, [string, number]>(
-          'SELECT response_json FROM idempotency WHERE key = ? AND created_at >= ?',
-        ).get(key, cutoff);
-    return row ? (JSON.parse(row.response_json) as unknown) : undefined;
+  /** What is known of a call made with this key: its answer as JSON, or '' when it was done but its answer is not kept. */
+  getIdempotentResponse(key: string, method: string): string | undefined {
+    return this.db.query<{ response_json: string }, [string, string, number]>(
+      'SELECT response_json FROM idempotency WHERE key = ? AND method = ? AND created_at >= ?',
+    ).get(key, method, Date.now() - 24 * 60 * 60 * 1000)?.response_json;
   }
 
-  saveIdempotentResponse(key: string, method: string, response: unknown): void {
-    const serialized = JSON.stringify(response ?? null);
-    // Bound entry size (64 KB) and total rows (512) so idempotency never causes unbounded SQLite growth,
-    // and refuse persisting responses containing GoodVibes bearer tokens.
-    if (Buffer.byteLength(serialized, 'utf8') > 64 * 1024) return;
-    if (/\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}/.test(serialized)) return;
+  /** Keeps that a call was done, with its answer as JSON, or '' for one that must not be written down. */
+  saveIdempotentResponse(key: string, method: string, response: string): void {
     const now = Date.now();
     this.db.transaction(() => {
       this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
-        .run(key, method, serialized, now);
+        .run(key, method, response, now);
       this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
+      // Of the older ones the last 512, so that they stay few. A call can still come again as long as a client repeats it.
       this.db.query(
-        'DELETE FROM idempotency WHERE rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
-      ).run();
+        'DELETE FROM idempotency WHERE created_at < ? AND rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
+      ).run(now - 2 * RPC_RESEND_WITHIN_MS);
     })();
   }
 

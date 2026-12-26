@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -25,14 +25,16 @@ import {
   parseStrictGitPointerPath,
   type RepositoryFilters,
 } from './hardening.ts';
+import { findFilesToKeep, findLeftOut, isReadable, nameTogether, readIgnoreRules, storeNotes } from './checkpoint-notes.ts';
 import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNames } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { canBeSparse, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
+import { canBeSparse, inCalls, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
 import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
+export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
@@ -79,6 +81,11 @@ export interface RollbackSyncResult {
   readonly removedFiles?: readonly string[] | undefined;
   /** What the restore left alone because it is, or belongs to, another repository inside the project folder. */
   readonly leftAlone?: readonly string[] | undefined;
+  /**
+   * What stays although the checkpoint does not hold it, since it can have been there: it was ignored then, for
+   * example. A folder stands for all that is in it.
+   */
+  readonly notRemoved?: readonly string[] | undefined;
 }
 
 /** Gets what is saved before a restore. It is called before any file changes, and when it throws none does. */
@@ -453,6 +460,8 @@ export function isMarkedProductWorktree(worktreePath: string, expectedCommonGitD
 export interface GitExecOptions extends VcsContainmentOptions {
   readonly env?: Record<string, string | undefined> | undefined;
   readonly maxOutputBytes?: number | undefined;
+  /** What Git reads, for commands with `--stdin`. */
+  readonly input?: Uint8Array | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   /** Optional sandbox working directory override (used when binding `~/.goodvibes/v4/worktrees/<id>` as primary `cwd` while targeting another repo with `git -C`). */
@@ -585,7 +594,7 @@ export async function withPreparedGit<T>(
   run: (prepared: PreparedGit) => Promise<T>,
 ): Promise<T> {
   let repository: RepositoryFilters = { layout: { configFiles: [], submoduleConfigFiles: [] }, repoFilters: [], repoLfsPrograms: false };
-  const safetyFlags = buildHardenedGitArgs(cwd, [], (found) => { repository = found; });
+  const safetyFlags = buildHardenedGitArgs(cwd, [], { onRepository: (found) => { repository = found; } });
   const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
   try {
     return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
@@ -686,7 +695,7 @@ async function runPreparedGit(
       cwd: effectiveSandboxCwd,
       env: hardenedEnv,
       allowDangerousEnvKeys: allowedGitEnvKeys,
-      stdin: 'ignore',
+      stdin: options?.input ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       sandboxPolicy: 'contain',
@@ -714,6 +723,10 @@ async function runPreparedGit(
     try {
       if (signal?.aborted) stop();
       else signal?.addEventListener('abort', stop, { once: true });
+      if (options?.input) {
+        // When Git ends before it has read all, it says why itself.
+        for (const written of [handle.stdin?.write(options.input), handle.stdin?.end?.()]) void Promise.resolve(written).catch(() => {});
+      }
       const [stdoutRes, stderrRes, exitCode] = await Promise.all([
         readStreamBoundedGit(handle.stdout, maxBytes, readerKillController.signal),
         readStreamBoundedGit(handle.stderr, maxBytes, readerKillController.signal),
@@ -747,6 +760,7 @@ async function runPreparedGit(
       filters.begun(pid);
     },
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
+    input: options?.input,
   });
   return {
     ok: res.exitCode === 0,
@@ -900,32 +914,23 @@ export async function resolveGitRepoRoot(
   dir: string,
   containment?: VcsContainmentOptions,
 ): Promise<string | null> {
-  if (!dir.trim() || !existsSync(dir)) return null;
-  let safeDir: string;
-  try {
-    safeDir = assertSafeWorkspaceDir(dir, 'git working directory');
-  } catch {
-    return null;
-  }
-  let layout: ReturnType<typeof discoverRepoLayout>;
-  try {
-    layout = discoverRepoLayout(safeDir);
-  } catch {
-    return null;
-  }
-  if (!layout.worktreeRoot) return null;
-  try {
-    const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
-      ...pickContainment(containment),
-      maxOutputBytes: 64 * 1024,
-    });
-    if (!res.ok || res.truncated) return null;
-    const rawTop = res.stdout.trim();
-    if (!rawTop) return null;
-    return assertSafeWorkspaceDir(rawTop, 'git repository root');
-  } catch {
-    return null;
-  }
+  return findGitRepoRoot(dir, containment).catch(() => null);
+}
+
+/** The same, but a folder that lies in a repository that can't be used is an error that says why. */
+export async function findGitRepoRoot(
+  dir: string,
+  containment?: VcsContainmentOptions,
+): Promise<string | null> {
+  if (!dir.trim() || !existsSync(dir) || !discoverRepoLayout(dir).worktreeRoot) return null;
+  const safeDir = assertSafeWorkspaceDir(dir, 'git working directory');
+  const res = await git(safeDir, ['rev-parse', '--show-toplevel'], {
+    ...pickContainment(containment),
+    maxOutputBytes: 64 * 1024,
+  });
+  if (!res.ok) throw new Error(res.stderr.trim() || 'Git could not open the repository');
+  const rawTop = res.stdout.trim();
+  return rawTop ? assertSafeWorkspaceDir(rawTop, 'git repository root') : null;
 }
 
 /**
@@ -1725,8 +1730,10 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
  */
 async function prepareMergeCleanup(repoRoot: string, headBefore: string, c: VcsContainmentOptions): Promise<() => Promise<void>> {
   const withFilters: string[] = [];
-  buildHardenedGitArgs(repoRoot, [], ({ layout, repoFilters }) => {
-    if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
+  buildHardenedGitArgs(repoRoot, [], {
+    onRepository: ({ layout, repoFilters }) => {
+      if (repoFilters.length > 0 && layout.worktreeRoot) withFilters.push(layout.worktreeRoot);
+    },
   });
   const top = withFilters[0];
   let before: CheckpointRecord | undefined;
@@ -2396,11 +2403,8 @@ async function listIgnoredFilesInTheWay(cwd: string, commit: string, options: Gi
   const whatIsAt = (path: string): 'folder' | 'file' | 'nothing' => {
     let what = known.get(path);
     if (what === undefined) {
-      try {
-        what = lstatSync(join(cwd, path)).isDirectory() ? 'folder' : 'file';
-      } catch {
-        what = 'nothing';
-      }
+      const st = look(join(cwd, path));
+      what = st ? (st.isDirectory() ? 'folder' : 'file') : 'nothing';
       known.set(path, what);
     }
     return what;
@@ -2421,6 +2425,30 @@ async function listIgnoredFilesInTheWay(cwd: string, commit: string, options: Gi
     }
   }
   return [...inTheWay].filter((path) => !isStored.has(path));
+}
+
+/** What is at a path itself, a link included. */
+function look(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** What paths in the folder `cwd` begin with at the top of its repository: nothing, or the folder with a slash. */
+function prefixOf(cwd: string): string {
+  const { worktreeRoot } = discoverRepoLayout(cwd);
+  const folder = worktreeRoot === undefined ? '' : relative(realpathSync(worktreeRoot), realpathSync(cwd));
+  return folder && `${folder}/`;
+}
+
+/** Files of `commit` that are not there now and that the ignore rules of now pass over, as paths from the top of the repository. */
+async function listIgnoredFilesNotThere(top: string, commit: string, tmpDir: string, c: VcsContainmentOptions): Promise<readonly string[]> {
+  const options: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'next-index') }, extraRwBinds: [tmpDir], exactFiles: true };
+  const res = await git(top, ['read-tree', commit], options);
+  if (!res.ok) throw new Error(`Checkpoint read-tree failed: ${res.stderr || res.stdout}`);
+  return (await listIgnoredTrackedFiles(top, options)).filter((path) => !look(join(top, path)));
 }
 
 /** `git add -A` passes over ignored files, also those that are staged. This adds them, as they are now, to the index in `options`. */
@@ -2510,24 +2538,35 @@ export async function createHiddenCheckpoint(input: {
   };
   try {
     const last = lastCheckpointIndex(safeCwd, c);
-    const [ignoredFiles] = await Promise.all([
+    const top = discoverRepoLayout(safeCwd).worktreeRoot ?? safeCwd;
+    const [ignoredFiles, rules] = await Promise.all([
       listIgnoredTrackedFiles(safeCwd, c),
+      readIgnoreRules(top, c),
       parentSha ? beginCheckpointIndex(safeCwd, parentSha, last, tmpIndex, indexExecOpts) : undefined,
     ]);
     await keepLeftOutFiles(safeCwd, c, indexExecOpts, true);
-    let addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
-    if (!addRes.ok) {
-      // Git refuses the whole project over one repository inside it that has no commit yet.
-      const inner = await listUntrackedRepositories(safeCwd, c);
-      if (inner.length > 0) {
-        addRes = await git(safeCwd, ['add', '-A', '--', ':/', ...inner.map((dir) => `:(top,exclude,literal)${dir}`)], indexExecOpts);
-      }
+    // Without `--ignore-errors` Git refuses the whole project over one file that can't be read.
+    const addRes = await git(safeCwd, ['add', '-A', '--ignore-errors'], { ...indexExecOpts, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
+    const leftOut = findLeftOut(top, addRes);
+    if (!leftOut) throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
+    for (const names of inCalls(leftOut.map((path) => [path]))) {
+      // Nor does it hold what they were like in the last commit.
+      const removed = await git(top, ['--literal-pathspecs', 'rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', '--', ...names], indexExecOpts);
+      if (!removed.ok) throw new Error(`Checkpoint rm failed: ${removed.stderr || removed.stdout}`);
     }
-    if (!addRes.ok) {
-      throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
-    }
-    const inTheWay = input.beforeRestoring ? await listIgnoredFilesInTheWay(safeCwd, input.beforeRestoring, indexExecOpts) : [];
-    await addIgnoredFiles(safeCwd, [...ignoredFiles, ...inTheWay], tmpDir, indexExecOpts);
+    const [inTheWay, notThere] = input.beforeRestoring
+      ? await Promise.all([
+          listIgnoredFilesInTheWay(safeCwd, input.beforeRestoring, indexExecOpts),
+          listIgnoredFilesNotThere(top, input.beforeRestoring, tmpDir, c),
+        ])
+      : [[], []];
+    const unreadable = ignoredFiles.filter((path) => !isReadable(join(safeCwd, path)));
+    await addIgnoredFiles(safeCwd, [...ignoredFiles, ...inTheWay].filter((path) => !unreadable.includes(path)), tmpDir, indexExecOpts);
+    const notes = await storeNotes(top, {
+      ...rules,
+      notHeld: [...leftOut.filter((path) => existsSync(join(top, path))), ...unreadable.map((path) => prefixOf(safeCwd) + path)],
+      notThere,
+    }, c);
     const treeRes = await git(safeCwd, ['write-tree'], indexExecOpts);
     if (!treeRes.ok) {
       throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
@@ -2540,6 +2579,7 @@ export async function createHiddenCheckpoint(input: {
     const treeSha = treeRes.stdout.trim();
     const commitArgs = ['commit-tree', treeSha, '-m', input.label ?? `GoodVibes checkpoint turn ${input.turnNumber}`];
     if (parentSha) commitArgs.push('-p', parentSha);
+    commitArgs.push('-p', notes);
     const commitRes = await git(safeCwd, commitArgs, { ...c, env: commitIdentityEnv });
     if (!commitRes.ok) {
       throw new Error(`Checkpoint commit-tree failed: ${commitRes.stderr || commitRes.stdout}`);
@@ -2768,6 +2808,35 @@ export async function restoreHiddenCheckpoint(input: {
       await beginCheckpointIndex(safeCwd, input.checkpoint.commitSha, last, tmpIndex, indexExecOpts);
     }
 
+    // What is there now and not in the checkpoint: files made since then, and files it could not hold.
+    const added: string[] = [];
+    for (const relPath of beforeFiles) {
+      if (trackedGitlinkSet.has(relPath)) holdsRepositories(relPath);
+      if (targetFileSet.has(relPath) || ignoredStaged.has(relPath)) continue;
+      const relCheck = isSafeRepoRelativePath(absRoot, relPath);
+      if (!relCheck || belongsToNested(relCheck)) continue;
+      if (!hasSafeRealAncestors(absRoot, relCheck)) continue;
+      const leafStat = look(resolve(absRoot, relCheck));
+      if (!leafStat) continue;
+      if (!leafStat.isDirectory()) {
+        added.push(relCheck);
+      } else if (!trackedGitlinkSet.has(relPath)) {
+        // Git lists a repository or worktree inside the project as one entry (`name/`). A folder that has taken the place of
+        // a tracked file can hold ignored files; the others in it are listed on their own.
+        holdsRepositories(relCheck);
+      }
+      // The folder of a submodule stays as well: a checkpoint holds which commit it is at, nothing of what is in there.
+    }
+    const toKeep = await findFilesToKeep({
+      ...c,
+      top: discoverRepoLayout(safeCwd).worktreeRoot ?? safeCwd,
+      commit: input.checkpoint.commitSha,
+      files: added.map((path) => repoPrefix + path),
+      repositories: [...targetGitlinkSet].map((path) => repoPrefix + path),
+      contents: new Set([...targetContent.values()].map((content) => content.split(' ')[1]!)),
+      tmpDir,
+    });
+
     // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
     //      collisions, or checking out target files throws partway through, immediately restore
     //      the pre-restore safety checkpoint taken above so files are never left half-restored.
@@ -2776,35 +2845,11 @@ export async function restoreHiddenCheckpoint(input: {
     try {
       // 3. Remove post-checkpoint files NOT in targetFiles BEFORE checkout-index so directory-vs-file
       //    replacements never fail mid-checkout with EISDIR/ENOTDIR.
-      for (const relPath of beforeFiles) {
-        if (trackedGitlinkSet.has(relPath)) holdsRepositories(relPath);
-        if (targetFileSet.has(relPath) || ignoredStaged.has(relPath)) continue;
-        const relCheck = isSafeRepoRelativePath(absRoot, relPath);
-        if (!relCheck || belongsToNested(relCheck)) continue;
-        if (!hasSafeRealAncestors(absRoot, relCheck)) continue;
-        const full = resolve(absRoot, relCheck);
-        let leafStat: ReturnType<typeof lstatSync> | undefined;
-        try {
-          leafStat = lstatSync(full);
-        } catch {
-          leafStat = undefined;
-        }
-        if (leafStat) {
-          // Never recursively delete Git submodule working trees (mode 160000 gitlinks):
-          // checkpoints only capture the gitlink SHA, not submodule contents or inline `.git/`.
-          if (trackedGitlinkSet.has(relPath) && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
-            continue;
-          }
-          // Git lists a repository or worktree inside the project as one entry (`name/`). A folder that has taken the place of
-          // a tracked file can hold ignored files; the others in it are listed on their own.
-          if (leafStat.isDirectory()) {
-            holdsRepositories(relCheck);
-            continue;
-          }
-          rmSync(full, { force: true });
-          removedFiles.push(relPath);
-          removeEmptyParentDirs(safeCwd, relCheck);
-        }
+      for (const relPath of added) {
+        if (toKeep.has(repoPrefix + relPath)) continue;
+        rmSync(resolve(absRoot, relPath), { force: true });
+        removedFiles.push(relPath);
+        removeEmptyParentDirs(safeCwd, relPath);
       }
 
       // 4. Clear any remaining file-vs-directory collisions on target paths (e.g. gitignored files inside a
@@ -2898,12 +2943,18 @@ export async function restoreHiddenCheckpoint(input: {
     //    conversation kept up to the checkpoint.
     const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
+    // One that stood in the way of a file of the checkpoint is gone. What is saved before a restore holds it.
+    const notRemoved = nameTogether(
+      added.filter((path) => toKeep.has(repoPrefix + path) && look(resolve(absRoot, path))?.isDirectory() === false),
+      [...targetFiles, ...removedFiles],
+    );
     return {
       checkpointId: input.checkpoint.id,
       restoredCommitSha: input.checkpoint.commitSha,
       driverRolledBack,
       ...(safetyCheckpoint ? { safetyCheckpointId: safetyCheckpoint.id, safetyCheckpoint } : {}),
       ...(leftAlone.size > 0 ? { leftAlone: [...leftAlone].sort() } : {}),
+      ...(notRemoved.length > 0 ? { notRemoved } : {}),
       restoredFiles: notPutBack.size > 0 ? targetFiles.filter((path) => !notPutBack.has(path)) : targetFiles,
       removedFiles,
     };

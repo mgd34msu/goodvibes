@@ -7,7 +7,7 @@ export interface BookmarkItem { readonly id: string; readonly title: string; rea
 
 export interface MemoryItem { readonly id: string; readonly scope: string; readonly title: string; readonly content: string; readonly tags: readonly string[] }
 
-/** How much of a note's text its row shows. */
+/** How much of an entry's text its row shows. The service ends a cut text with "…". */
 export const NODE_PREVIEW_CHARS = 220;
 
 // All of these are drawn again only when their rows change, not at every key pressed in a field beside them
@@ -36,26 +36,27 @@ export const MemoryRows = memo(function MemoryRows(props: {
 
 export const KnowledgeNodeRows = memo(function KnowledgeNodeRows(props: {
   readonly nodes: readonly KnowledgeNode[];
+  readonly onOpen: (id: string) => void;
   readonly onDelete: (node: KnowledgeNode) => void;
 }) {
   return props.nodes.map((n) => (
-    <div key={n.id} className="gv-card">
+    <div key={n.id} className="gv-card" data-row={n.id}>
       <div className="gv-row-between">
-        <strong>{n.title}</strong>
+        <strong style={{ minWidth: 0 }}>{n.title}</strong>
         <div className="gv-row">
-          <span className="gv-pill">rev {n.revision}</span>
+          <button type="button" className="gv-btn" aria-label={`Read ${n.title}`} onClick={() => props.onOpen(n.id)}>Read</button>
           <button
             type="button"
             className="gv-icon-btn"
-            title="Delete node"
-            aria-label={`Delete knowledge node ${n.title}`}
+            title="Delete entry"
+            aria-label={`Delete ${n.title}`}
             onClick={() => props.onDelete(n)}
           >
             <Trash2 size={13} />
           </button>
         </div>
       </div>
-      <div className="gv-muted" style={{ fontSize: 13 }}>{(n.body ?? '').slice(0, NODE_PREVIEW_CHARS)}</div>
+      <div className="gv-muted" style={{ fontSize: 13 }}>{n.body}</div>
     </div>
   ));
 });

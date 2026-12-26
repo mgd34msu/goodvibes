@@ -3,19 +3,18 @@ import { randomUUID } from 'node:crypto';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
-import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
+import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './former-accounts.ts';
+import { fetchGmailMail, GMAIL_PROFILE, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
 import { addressHeader, parseRecipients, replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
-import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { cutText, KEEP_AFTER_MS, MailTextError, MAX_LIST_BYTES, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
 import { sanitizeMimeContentType, sanitizeMimeFilename, type MimeAttachmentSpec } from './mime.ts';
 import type { FoundMail } from './old-mails.ts';
-import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
+import { buildContainedUrl, isSafeRemotePathSegment, pinnedEmailHttpsFetch } from './pinned-transport.ts';
 import type { MailAttachments } from './received-attachments.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
@@ -54,7 +53,8 @@ export interface EmailAccountCredentials {
 
 export interface GmailDeltaSyncResult {
   readonly messages: ReadonlyArray<{
-    readonly externalId: string;
+    /** The id Gmail or Outlook has the mail under. */
+    readonly remoteId: string;
     readonly threadId?: string | undefined;
     readonly messageId?: string | undefined;
     readonly inReplyTo?: string | undefined;
@@ -104,18 +104,16 @@ function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to
   return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
 }
 
+/** Whether something of a text is missing that another try can bring. */
+function isIncomplete({ missing }: WrittenText): boolean {
+  return missing !== undefined && missing !== 'too-long';
+}
+
 /** When a mail came in, in milliseconds; 0 when Graph does not say. */
 function graphReceivedAt(m: GraphInboxMessage): number {
   return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
 }
 
-/**
- * Time after which a sync fetches no further mail; the next one goes on. With the time one mail may take it lies below
- * the deadline of the sync, so what was fetched is always kept.
- */
-const GRAPH_SYNC_BUDGET_MS = 35_000;
-/** Less than for Graph: when a text cannot be read, Gmail is asked once more for the rest of the mail. */
-const GMAIL_SYNC_BUDGET_MS = 20_000;
 /** What `MAX_TEXT_BYTES` of text can take up in JSON, where one character can become six. */
 const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
 
@@ -138,14 +136,6 @@ function assertSafeTenantId(raw: string): string {
     throw new Error('Invalid Microsoft OAuth tenantId: must be a safe path segment (no ".", "..", slashes, or control chars)');
   }
   return trimmed;
-}
-
-function combineAbortSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const active: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
-  for (const s of signals) {
-    if (s) active.push(s);
-  }
-  return active.length === 1 ? active[0]! : AbortSignal.any(active);
 }
 
 export function validateMailHost(raw: string, label: string): string {
@@ -267,6 +257,31 @@ export function runSingleFlight<T>(
   });
 }
 
+/** `mod_email_former_accounts`: see former-accounts.ts. */
+export const EMAIL_ACCOUNTS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_email_accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    email_address TEXT NOT NULL,
+    imap_host TEXT,
+    imap_port INTEGER,
+    smtp_host TEXT,
+    smtp_port INTEGER,
+    token_endpoint TEXT,
+    tenant_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_email_former_accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT,
+    email_address TEXT,
+    imap_host TEXT,
+    account_id TEXT
+  );
+`;
+
 export class EmailAccountRegistry {
   private readonly inflightRefresh = new Map<string, SingleFlightEntry<string>>();
   private readonly accountGen = new Map<string, number>();
@@ -279,22 +294,7 @@ export class EmailAccountRegistry {
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_email_accounts (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        email_address TEXT NOT NULL,
-        imap_host TEXT,
-        imap_port INTEGER,
-        smtp_host TEXT,
-        smtp_port INTEGER,
-        token_endpoint TEXT,
-        tenant_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    this.db.exec(EMAIL_ACCOUNTS_DDL);
   }
 
   private mapRow(r: {
@@ -318,7 +318,7 @@ export class EmailAccountRegistry {
     };
   }
 
-  registerAccount(input: {
+  registerAccount(given: {
     readonly id?: string | undefined;
     readonly label: string;
     readonly provider: EmailAccountProvider;
@@ -331,6 +331,17 @@ export class EmailAccountRegistry {
     readonly tenantId?: string | undefined;
     readonly credentials?: EmailAccountCredentials | undefined;
   }): EmailAccountRecord {
+    // Connecting a mailbox again, with a new password for instance, makes no second account. What is left out stays.
+    const connected = given.id?.trim() ? undefined : this.accountOf(given);
+    const input = connected === undefined ? given : {
+      ...given,
+      id: connected.id,
+      imapPort: given.imapPort ?? connected.imapPort,
+      smtpHost: given.smtpHost ?? connected.smtpHost,
+      smtpPort: given.smtpPort ?? connected.smtpPort,
+      tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
+      tenantId: given.tenantId ?? connected.tenantId,
+    };
     const id = input.id?.trim() || `eacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
       throw new Error('Invalid email account identifier');
@@ -428,6 +439,7 @@ export class EmailAccountRegistry {
       if (retargeted) {
         this.purgeAccountCursors(id);
       }
+      if (!existing) connectFormer(this.db, { id, provider: input.provider, emailAddress, imapHost: validatedImapHost });
 
       // Persist new credentials INSIDE the SQLite savepoint so any secretStore failure rolls back
       // the SQLite host/endpoint/cursor changes and never retargets old credentials to a new host.
@@ -452,7 +464,7 @@ export class EmailAccountRegistry {
     for (const [key, entry] of this.inflightRefresh.entries()) {
       if (key.startsWith(prefix)) {
         this.inflightRefresh.delete(key);
-        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated`)); } catch { /* ignore */ }
+        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`)); } catch { /* ignore */ }
       }
     }
   }
@@ -497,7 +509,18 @@ export class EmailAccountRegistry {
     this.evictInflightRefreshes(id);
     this.secretStore?.delete(`email.account.${id}`);
     this.purgeAccountCursors(id);
-    return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
+    const account = this.getAccount(id);
+    if (!account) return false;
+    this.db.transaction(() => {
+      this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id);
+      keepFormer(this.db, account, this.accountOf(account)?.id);
+    })();
+    return true;
+  }
+
+  /** The account a mailbox is connected as. */
+  private accountOf(mailbox: Mailbox): EmailAccountRecord | undefined {
+    return this.listAccounts().find((account) => isSameMailbox(account, mailbox));
   }
 
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -734,7 +757,7 @@ export class EmailAccountRegistry {
     );
   }
 
-  private async publicHttpsRequest(
+  private publicHttpsRequest(
     rawUrl: string,
     init: {
       readonly method?: string | undefined;
@@ -743,25 +766,10 @@ export class EmailAccountRegistry {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<Response> {
-    const parsed = assertSafePublicHttpsUrl(rawUrl);
-    const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
-    const dest = shouldResolve
-      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: true })
-      : { url: parsed, addresses: [] as readonly string[] };
-    if (this.fetchImpl === fetch && dest.addresses.length > 0) {
-      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
-      }
-      return resp;
-    }
-    return this.fetchImpl(dest.url.toString(), {
-      ...(init.method ? { method: init.method } : {}),
-      redirect: 'error',
-      ...(init.headers ? { headers: init.headers } : {}),
-      ...(init.body !== undefined ? { body: init.body } : {}),
-      ...(init.signal ? { signal: init.signal } : {}),
+    const signals = [this.disposeSignal, init.signal].filter((s) => s !== undefined);
+    return pinnedEmailHttpsFetch(rawUrl, this.fetchImpl, this.dnsLookupFn, {
+      ...init,
+      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
     });
   }
 
@@ -825,7 +833,7 @@ export class EmailAccountRegistry {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: combineAbortSignals(15_000, this.disposeSignal, signal),
+      signal,
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -902,7 +910,7 @@ export class EmailAccountRegistry {
     return updated.accessToken!;
   }
 
-  /** Asks a mail service in the name of an account, for as long as the signal of each question allows. */
+  /** Asks a mail service in the name of an account. */
   async accountRequest(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal?: AbortSignal): Promise<AccountRequest> {
     return this.requestWith(await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal));
   }
@@ -913,8 +921,8 @@ export class EmailAccountRegistry {
 
   /** Asks Gmail in the name of an account. */
   async gmailRequest(accountId: string, signal?: AbortSignal): Promise<GmailRequest> {
-    const request = await this.accountRequest(accountId, 'gmail-oauth', signal);
-    return (url, maxMs = 15_000) => request(url, combineAbortSignals(maxMs, this.disposeSignal, signal));
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'gmail-oauth', signal);
+    return (url) => this.publicHttpsRequest(url, { headers: { authorization: `Bearer ${token}` }, signal });
   }
 
   /**
@@ -935,8 +943,7 @@ export class EmailAccountRegistry {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<GmailDeltaSyncResult> {
-    const MAX_HISTORY_PAGES = 20;
-    const deadlineAt = Date.now() + GMAIL_SYNC_BUDGET_MS;
+    const keepAt = Date.now() + KEEP_AFTER_MS;
     const request = await this.gmailRequest(accountId, options?.signal);
     const orderedMessageIds: string[] = [];
     const seenMessageIds = new Set<string>();
@@ -980,7 +987,7 @@ export class EmailAccountRegistry {
     if (startHistoryId) {
       let pageToken: string | undefined;
       const seenPageTokens = new Set<string>();
-      for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
+      for (let page = 0; ; page += 1) {
         const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
         const histResp = await request(
           `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=${Math.min(100, Math.max(50, limit))}${pageParam}`,
@@ -988,7 +995,7 @@ export class EmailAccountRegistry {
         if (histResp.ok) {
           usedHistoryApi = true;
           type HistoryMessage = { message?: { id?: string; labelIds?: string[] }; labelIds?: string[] };
-          const data = (await readBoundedJsonStrict(histResp, 1024 * 1024, 'Gmail history')) as {
+          const data = (await readBoundedJsonStrict(histResp, MAX_LIST_BYTES, 'Gmail history')) as {
             historyId?: string;
             nextPageToken?: string;
             history?: Array<{
@@ -1032,11 +1039,7 @@ export class EmailAccountRegistry {
             historyRecords.push({ id: h.id, messageIds: recIds });
           }
           if (data.nextPageToken) {
-            if (
-              pendingMessageIds.length >= limit
-              || page === MAX_HISTORY_PAGES - 1
-              || seenPageTokens.has(data.nextPageToken)
-            ) {
+            if (pendingMessageIds.length >= limit || seenPageTokens.has(data.nextPageToken)) {
               truncated = true;
               break;
             }
@@ -1076,14 +1079,14 @@ export class EmailAccountRegistry {
         await listResp.body?.cancel().catch(() => {});
         throw new Error(`Gmail message list failed: HTTP ${listResp.status}`);
       }
-      const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
+      const listData = (await readBoundedJsonStrict(listResp, MAX_LIST_BYTES, 'Gmail list')) as { messages?: Array<{ id?: string }> };
       for (const m of listData.messages ?? []) {
         if (m.id) enqueueCandidateId(m.id);
       }
     }
 
     const out: Array<{
-      externalId: string;
+      remoteId: string;
       threadId?: string | undefined;
       messageId?: string | undefined;
       inReplyTo?: string | undefined;
@@ -1104,8 +1107,8 @@ export class EmailAccountRegistry {
     let abortedMidLoop = false;
 
     for (const id of pendingMessageIds.slice(0, limit)) {
-      const isOutOfTime = out.length > 0 && Date.now() > deadlineAt;
-      const mail = isAborted() || isOutOfTime ? undefined : await fetchGmailMail(request, id, { mayWait: out.length > 0 });
+      const isEnough = out.length > 0 && Date.now() > keepAt;
+      const mail = isAborted() || isEnough ? undefined : await fetchGmailMail(request, id, { mayWait: out.length > 0 });
       if (isAborted()) abortedMidLoop = true;
       if (!mail || abortedMidLoop) {
         truncated = true;
@@ -1134,7 +1137,7 @@ export class EmailAccountRegistry {
       if (!folder) continue;
       const isOwn = folder === 'sent' || folder === 'drafts';
       out.push({
-        externalId: `gmail:${accountId}:${id}`,
+        remoteId: id,
         ...(mail.threadId ? { threadId: mail.threadId } : {}),
         ...(messageId ? { messageId } : {}),
         ...(inReplyTo ? { inReplyTo } : {}),
@@ -1158,7 +1161,7 @@ export class EmailAccountRegistry {
       // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
       if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
         try {
-          const profResp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+          const profResp = await request(GMAIL_PROFILE);
           if (profResp.ok) {
             const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
             if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
@@ -1207,13 +1210,13 @@ export class EmailAccountRegistry {
   ): Promise<{ readonly messages: readonly GraphInboxMessage[]; readonly nextLink?: string | undefined }> {
     const resp = await this.publicHttpsRequest(
       url,
-      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
+      { headers: { authorization: `Bearer ${token}` }, signal },
     );
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Microsoft Graph inbox')) as {
+    const data = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Microsoft Graph inbox')) as {
       value?: GraphInboxMessage[];
       '@odata.nextLink'?: unknown;
     };
@@ -1250,7 +1253,7 @@ export class EmailAccountRegistry {
         );
         const itemResp = await this.publicHttpsRequest(
           itemUrl,
-          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, signal) },
+          { headers: { authorization: `Bearer ${token}` }, signal },
         );
         if (itemResp.ok) {
           item = (await readLongTextJson(itemResp, MAX_JSON_TEXT_BYTES)) as GraphInboxMessage;
@@ -1279,8 +1282,7 @@ export class EmailAccountRegistry {
     const body = await this.readGraphBody({ id: outlookId }, token, signal);
     if (body.retry) throw new Error('Outlook did not send the mail');
     const { text, attachments } = await outlookContent(body, files);
-    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
-    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
+    return { ...(text && !isIncomplete(body) ? { text } : {}), isIncomplete: isIncomplete(body), attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
   }
 
   /**
@@ -1298,8 +1300,9 @@ export class EmailAccountRegistry {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<{ readonly messages: GmailDeltaSyncResult['messages']; readonly syncedUntil?: string | undefined }> {
-    const deadlineAt = Date.now() + GRAPH_SYNC_BUDGET_MS;
+    const keepAt = Date.now() + KEEP_AFTER_MS;
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', options?.signal);
+    const api = mailApi('Outlook', this.requestWith(token), options?.signal);
     const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
     const select = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,replyTo,receivedDateTime,hasAttachments';
     const results: Array<GmailDeltaSyncResult['messages'][number]> = [];
@@ -1310,11 +1313,10 @@ export class EmailAccountRegistry {
     const take = async (m: GraphInboxMessage): Promise<boolean> => {
       if (isAborted()) return false;
       if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || options?.isAlreadyIngested?.(m.id)) return true;
-      if (results.length > 0 && Date.now() > deadlineAt) return false;
-      const within = combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, options?.signal);
+      if (results.length > 0 && Date.now() > keepAt) return false;
       const readFiles = async (): Promise<readonly OutlookPart[] | undefined> => {
         try {
-          return await outlookAttachments(mailApi('Outlook', this.requestWith(token), within), m.id!);
+          return await outlookAttachments(api, m.id!);
         } catch {
           return undefined;
         }
@@ -1328,7 +1330,7 @@ export class EmailAccountRegistry {
       const { from, to, replyTo } = graphPeople(m);
       taken.add(m.id);
       results.push({
-        externalId: `msgraph:${accountId}:${m.id}`,
+        remoteId: m.id,
         ...(m.conversationId ? { threadId: m.conversationId } : {}),
         ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
         fromAddr: from || 'unknown@outlook.com',
@@ -1338,7 +1340,7 @@ export class EmailAccountRegistry {
         body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
         received: files ? attachments : 'not known',
-        isIncomplete: body.retry,
+        isIncomplete: isIncomplete(body),
       });
       return true;
     };
@@ -1363,7 +1365,7 @@ export class EmailAccountRegistry {
       const from = `${new Date(since).toISOString().slice(0, 19)}Z`;
       let link: string | undefined = `${inboxUrl}?$filter=receivedDateTime%20ge%20${from}&$orderby=receivedDateTime%20asc&$top=50&${select}`;
       const seenLinks = new Set<string>();
-      paging: while (link !== undefined && !seenLinks.has(link) && !isAborted() && Date.now() <= deadlineAt) {
+      paging: while (link !== undefined && !seenLinks.has(link) && !isAborted() && Date.now() <= keepAt) {
         seenLinks.add(link);
         let page: Awaited<ReturnType<EmailAccountRegistry['listGraphInbox']>>;
         try {
@@ -1461,7 +1463,7 @@ export class EmailAccountRegistry {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
-      signal: combineAbortSignals(15_000, this.disposeSignal, params.signal),
+      signal: params.signal,
       body: JSON.stringify({
         message: {
           subject: safeSubject,

@@ -7,12 +7,14 @@ import {
   commitDoneLine,
   commitRunLine,
   lookForUpdate,
+  newIdempotencyKey,
   readWholeList,
   sendToChannel,
   unofferedApprovalText,
   versionLine,
   type GoodVibesClient,
   type ProgramRpcCall,
+  type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -20,6 +22,8 @@ import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
+  type DeletedKey,
+  deletedKeyNote,
   DRIVER_IDS,
   eachListPage,
   keyHoldLine,
@@ -71,6 +75,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -86,7 +91,6 @@ import {
   formatMultiRepoCheckpointList,
   formatUndoSummary,
   runTreeSlashCommand,
-  type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
@@ -185,6 +189,8 @@ export interface WorkspaceModalOptions {
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
+  /** Where a message may wait for a connection. Without them a command waits itself. */
+  readonly messageHooks?: MessageHooks | undefined;
   readonly sessionId: string;
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
@@ -226,6 +232,31 @@ export interface SlashCommandDef {
   readonly secretArgIndices?: readonly number[] | undefined;
   readonly complete?: ((partialArgs: readonly string[], approvals?: readonly ApprovalRecord[]) => readonly string[]) | undefined;
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
+}
+
+/** Sends a message for a command. True when it is there, false when it waits for a connection or failed. */
+async function sendFrom(
+  { client, sessionId, messageHooks }: SlashCommandContext,
+  method: 'turn.send' | 'turn.steer',
+  content: string,
+  onFailed: () => void = () => {},
+): Promise<boolean> {
+  const message = { sessionId, content };
+  if (messageHooks) {
+    return sendMessage(client, method, message, {
+      ...messageHooks,
+      onFailed: (err) => {
+        onFailed();
+        messageHooks.onFailed(err);
+      },
+    });
+  }
+  try {
+    return await sendMessage(client, method, message);
+  } catch (err) {
+    onFailed();
+    throw err;
+  }
 }
 
 /** The folder of the project, also while the session works in a worktree of it. */
@@ -549,7 +580,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: msgId,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.write(`Rewound session (${res.removedMessages} messages removed).\n`);
       },
@@ -573,12 +604,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           workspaceRestored?: boolean;
           restoredGroupId?: string;
           restoredRepos?: readonly string[];
-          leftAlone?: readonly string[];
-        }>('session.rewind', {
+        } & RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
         if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -598,8 +628,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const prompt = ctx.popUndoPrompt?.();
         if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`Re-sent undone prompt.\n`);
+        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write(`Re-sent undone prompt.\n`);
       },
     }),
     defineCommand({
@@ -614,14 +643,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || turn.prompt;
-        const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
+        const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
+        const leftAlone = formatLeftAlone(rewound);
+        if (leftAlone) ctx.write(leftAlone);
+        // The prompt is no longer in the conversation, so /redo has to know it when it can't be sent.
+        const isSent = await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt));
+        if (isSent) ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
       },
     }),
     defineCommand({
@@ -632,8 +664,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = args.join(' ').trim();
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        await ctx.client.call('turn.steer', { sessionId: ctx.sessionId, content });
-        ctx.write('Steered active turn.\n');
+        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Steered active turn.\n');
       },
     }),
     defineCommand({
@@ -1343,7 +1374,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+          const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
           ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
@@ -1373,7 +1404,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+        const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
@@ -1539,8 +1570,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await ctx.client.call('secrets.delete', { key: args[1] });
-          ctx.write(`Deleted secret "${sanitizeDisplayText(args[1])}".\n`);
+          const res = await ctx.client.call<DeletedKey>('secrets.delete', { key: args[1] });
+          const said = [res.deleted ? `Deleted secret "${args[1]}".` : undefined, deletedKeyNote(args[1], res)].filter(Boolean).join(' ');
+          ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
@@ -1832,9 +1864,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'runs') {
-          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', { limit: 500 });
-          if (res.runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of res.runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          const runs = await readWholeList(async (offset) => {
+            const page = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }>; total?: number }>(
+              ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
+            );
+            return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
+          });
+          if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
+          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1849,7 +1886,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete schedules',
+      summary: 'Create, switch and delete schedules, and see when they ran',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {

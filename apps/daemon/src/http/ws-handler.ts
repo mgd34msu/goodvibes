@@ -446,6 +446,7 @@ export function createBunWebsocketHandler(
         close: () => {
           detachAndClose(4003, 'Device revoked');
         },
+        loadsFilesLater: ws.data.loadsFilesLater,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
         getPrincipalScope: () => toPrincipalIdempotencyScope(ws.data.principal),

@@ -35,6 +35,8 @@ export {
   writeAllSync,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { endWithout } from './busy-threads.ts';
+export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -157,6 +159,7 @@ export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
+export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   endCommand,
   launchDetachedCommand,

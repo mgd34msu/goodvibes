@@ -175,6 +175,8 @@ function sha256Digest(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
 }
 
+const CHAT_IS_OVER = 'The chat this program works for has ended.';
+
 function jsonRpcError(id: string | number | null, code: number, message: string): Response {
   return Response.json(
     { jsonrpc: '2.0', id, error: { code, message } },
@@ -521,9 +523,7 @@ export class McpUpstreamGateway {
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
     await this.awaitPendingServerReconnect(record.serverName);
     const entry = this.daemon.mcpClients.get(record.serverName);
-    if (!entry) {
-      return new Response('Unauthorized', { status: 401 });
-    }
+    if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
 
     if (method === 'initialize') {
       return jsonRpcResult(id, {
@@ -584,7 +584,7 @@ export class McpUpstreamGateway {
       const sess = this.daemon.sink.getSession(record.sessionId);
       if (!sess || sess.status === 'closed' || sess.status === 'suspended') {
         this.deleteRecord(record);
-        return new Response('Unauthorized', { status: 401 });
+        return jsonRpcError(id, -32000, CHAT_IS_OVER);
       }
       reclampSessionCeilingForLiveGlobal(
         this.daemon.sink,
@@ -678,7 +678,7 @@ export class McpUpstreamGateway {
       const sess = this.daemon.sink.getSession(record.sessionId);
       if (!sess || sess.status === 'closed' || sess.status === 'suspended') {
         this.deleteRecord(record);
-        return new Response('Unauthorized', { status: 401 });
+        return jsonRpcError(id, -32000, CHAT_IS_OVER);
       }
       reclampSessionCeilingForLiveGlobal(
         this.daemon.sink,

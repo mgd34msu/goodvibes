@@ -62,6 +62,8 @@ export interface DaemonChannelBridge {
   readonly handleCiFailure: (target: CiWatchTarget, checks?: readonly GitHubCheckRun[]) => void;
   readonly handleChannelInbound: (
     msg: {
+      /** The same one when it comes again after GoodVibes ended in the middle. */
+      readonly id?: string | undefined;
       readonly channelId: string;
       readonly sender: string;
       readonly content: string;
@@ -517,11 +519,25 @@ export function createDaemonChannelBridge(deps: {
     const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     // The second of two quick messages goes into the session that the first one begins.
-    return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, () => {
+    return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
-      return bringIntoSession(msg, { text, safeSender, fromOutside, holdReason: outside?.holdReason }, opts);
+      try {
+        return await bringIntoSession(msg, { text, safeSender, fromOutside, holdReason: outside?.holdReason }, opts);
+      } catch (err) {
+        // The channel gives it again after the next start.
+        assertNotEnding();
+        if (msg.channelId.startsWith('plugin:')) throw err;
+        if (opts?.mayGoElsewhere) return false;
+        if (!fromOutside) {
+          channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return true;
+      }
     });
   };
+
+  const isInSession = (messageId: string): boolean =>
+    sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null;
 
   const bringIntoSession = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
@@ -533,6 +549,8 @@ export function createDaemonChannelBridge(deps: {
     },
     opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
   ): Promise<boolean> => {
+    // It comes once more when GoodVibes ended before its channel knew that a session has it.
+    if (msg.id !== undefined && isInSession(msg.id)) return true;
     const chat = { channelId: msg.channelId, sender: safeSender };
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
@@ -542,9 +560,11 @@ export function createDaemonChannelBridge(deps: {
     const inboundCaller = requestPrincipalStorage.getStore();
     const canImplicitBindExistingSession =
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
-    if (msg.sessionId) {
-      const existingTarget = sink.getSession(msg.sessionId);
-      if (!existingTarget || existingTarget.status === 'closed') return false;
+    const namedSession = msg.sessionId ? sink.getSession(msg.sessionId) : undefined;
+    const existingTarget = namedSession?.status === 'closed' ? undefined : namedSession;
+    if (msg.sessionId && !existingTarget && !canImplicitBindExistingSession) return false;
+    // A session the user's own channel was tied to can be closed by now. Then it goes on as any other chat.
+    if (existingTarget) {
       const bound = sink.db.query<{ channel_id: string }, [string, string]>(
         'SELECT channel_id FROM channel_session_bindings WHERE channel_id = ? AND session_id = ?',
       ).get(msg.channelId, existingTarget.id);
@@ -589,6 +609,7 @@ export function createDaemonChannelBridge(deps: {
           source: 'channel',
         });
       } catch (err) {
+        assertNotEnding();
         // The user's hook has turned it down.
         if (!fromOutside) channelReplies.tellNotTaken(chat, err instanceof Error ? err.message : String(err));
         return true;
@@ -603,7 +624,7 @@ export function createDaemonChannelBridge(deps: {
       isNewlyBoundSession = true;
     }
     const lockedTargetSessionId = targetSessionId;
-    return withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
+    const isTaken = await withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
       assertNotEnding();
       const lockedSess = sink.getSession(lockedTargetSessionId);
       if (!lockedSess || lockedSess.status === 'closed') return false;
@@ -636,10 +657,12 @@ export function createDaemonChannelBridge(deps: {
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
         `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
-        { explicitOwnerTurn: !fromOutside },
+        { explicitOwnerTurn: !fromOutside, messageId: msg.id },
       ));
       return true;
     });
+    // The session was closed meanwhile: the user's message goes into another one.
+    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason }, opts));
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so

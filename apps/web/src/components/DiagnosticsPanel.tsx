@@ -110,8 +110,7 @@ function extractRpcLatencies(perf: PerfMetricsSnapshot | null): RpcLatencyMetric
   if (Array.isArray(perf.rpcLatencies)) {
     return [...perf.rpcLatencies]
       .filter((row) => typeof row.method === 'string')
-      .sort((a, b) => (b.p95Ms ?? 0) - (a.p95Ms ?? 0))
-      .slice(0, 12);
+      .sort((a, b) => (b.p95Ms ?? 0) - (a.p95Ms ?? 0));
   }
   if (perf.rpc && typeof perf.rpc === 'object') {
     return Object.entries(perf.rpc)
@@ -122,8 +121,7 @@ function extractRpcLatencies(perf: PerfMetricsSnapshot | null): RpcLatencyMetric
         p95Ms: typeof stats?.p95Ms === 'number' ? stats.p95Ms : undefined,
         maxMs: typeof stats?.maxMs === 'number' ? stats.maxMs : undefined,
       }))
-      .sort((a, b) => (b.p95Ms ?? 0) - (a.p95Ms ?? 0))
-      .slice(0, 12);
+      .sort((a, b) => (b.p95Ms ?? 0) - (a.p95Ms ?? 0));
   }
   return [];
 }
@@ -384,7 +382,7 @@ export function DiagnosticsPanel(props: {
               </div>
             )}
             {rpcLatencies.length > 0 ? (
-              <div className="gv-dest-stack" style={{ gap: 3, marginTop: 4 }}>
+              <div className="gv-long-list" style={{ gap: 3, marginTop: 4, maxHeight: 320 }}>
                 <div className="gv-row-between gv-muted" style={{ fontSize: 11 }}>
                   <span>RPC Method</span>
                   <span>Calls · p50 · p95</span>

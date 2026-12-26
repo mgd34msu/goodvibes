@@ -26,6 +26,10 @@
     "./picture-files": {
       "types": "./src/picture-files.ts",
       "default": "./src/picture-files.ts"
+    },
+    "./whole-files": {
+      "types": "./src/whole-files.ts",
+      "default": "./src/whole-files.ts"
     }
   },
   "dependencies": {

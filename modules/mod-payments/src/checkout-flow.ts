@@ -10,7 +10,7 @@ import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer, type ListPage } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -398,19 +398,42 @@ export class PurchaseWindowManager {
     return row ? this.mapWindow(row) : null;
   }
 
-  listWindows(sessionId?: string): PurchaseWindowRecord[] {
-    const rows = sessionId
-      ? this.db.query<PurchaseWindowRow, [string]>(
-          'SELECT * FROM mod_payment_windows WHERE session_id = ? ORDER BY created_at DESC LIMIT 50',
-        ).all(sessionId)
-      // An open order is there until it is settled, however old it is.
-      : this.db.query<PurchaseWindowRow, []>(
-          `SELECT * FROM mod_payment_windows
-           WHERE id IN (SELECT id FROM mod_payment_windows ORDER BY created_at DESC LIMIT 50)
-              OR id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1)
-           ORDER BY created_at DESC`,
-        ).all();
-    return rows.map((r) => this.mapWindow(r));
+  /** The newest first, or the ones before the one that `cursor` names. */
+  pageOfWindows({ sessionId, cursor, limit }: { readonly sessionId?: string | undefined; readonly cursor?: string | undefined; readonly limit: number }): ListPage<PurchaseWindowRecord> {
+    const before = cursor === undefined ? undefined : this.placeOf(cursor);
+    if (cursor !== undefined && !before) throw new Error(`There is no purchase "${cursor}" to go on from.`);
+    const rows = this.db.query<PurchaseWindowRow, [string | null, number | null, number | null, number]>(
+      `SELECT * FROM mod_payment_windows
+       WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR (created_at, rowid) < (?2, ?3))
+       ORDER BY created_at DESC, rowid DESC LIMIT ?4`,
+    ).all(sessionId ?? null, before?.createdAt ?? null, before?.rowid ?? null, limit + 1);
+    const items = rows.slice(0, limit).map((r) => this.mapWindow(r));
+    return { items, nextCursor: rows.length > limit ? items.at(-1)?.id : undefined };
+  }
+
+  /** How many there are from the newest to this one; none when there is no such purchase. */
+  countDownTo(windowId: string, sessionId?: string): number {
+    const last = this.placeOf(windowId);
+    if (!last) return 0;
+    return this.db.query<{ count: number }, [string | null, number, number]>(
+      'SELECT count(*) AS count FROM mod_payment_windows WHERE (?1 IS NULL OR session_id = ?1) AND (created_at, rowid) >= (?2, ?3)',
+    ).get(sessionId ?? null, last.createdAt, last.rowid)?.count ?? 0;
+  }
+
+  /** The ones that need something from the user, however old they are: an answer, or whether the shop has the order. */
+  windowsForTheUser(sessionId?: string): PurchaseWindowRecord[] {
+    return this.db.query<PurchaseWindowRow, [string | null]>(
+      `SELECT * FROM mod_payment_windows
+       WHERE (?1 IS NULL OR session_id = ?1)
+         AND (state IN ('pending_approval', 'awaiting_security_code') OR id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1))
+       ORDER BY created_at DESC, rowid DESC`,
+    ).all(sessionId ?? null).map((r) => this.mapWindow(r));
+  }
+
+  private placeOf(windowId: string): { readonly createdAt: number; readonly rowid: number } | null {
+    return this.db.query<{ createdAt: number; rowid: number }, [string]>(
+      'SELECT created_at AS createdAt, rowid AS rowid FROM mod_payment_windows WHERE id = ?',
+    ).get(windowId);
   }
 
   /** The purchases the agent asked about that are not decided. */
@@ -771,7 +794,7 @@ export class PurchaseWindowManager {
       if (port) {
         const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error('Security code reply classification timed out')), 15_000);
+        const timer = setTimeout(() => controller.abort(new DOMException('Security code reply classification timed out', 'TimeoutError')), 15_000);
         unrefTimer(timer);
         let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
         try {
@@ -842,7 +865,7 @@ export class PurchaseWindowManager {
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
       const scrubbedSummary = this.withoutCards(rawSummary, active.sessionId);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Payment reply classification timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
       try {

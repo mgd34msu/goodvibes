@@ -72,6 +72,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_channel_health',
     'mod_channel_offsets',
     'mod_channel_fetched_updates',
+    'mod_channel_waiting_messages',
     'mod_channel_delegated_reviews',
   ],
 };

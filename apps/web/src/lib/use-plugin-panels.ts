@@ -163,7 +163,7 @@ export function usePluginPanels(input: {
     if (!client || !isShown) return undefined;
     void latest.current.list();
     return client.subscribeEvents?.((envelope) => {
-      const event = envelope?.event as unknown as Readonly<Record<string, unknown>> | undefined;
+      const { event } = envelope as { readonly event?: Readonly<Record<string, unknown>> };
       if (event?.['type'] !== 'plugin.changed') return;
       void latest.current.list();
       const key = now.current.openKey;

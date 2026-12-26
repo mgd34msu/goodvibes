@@ -13,6 +13,8 @@ export interface MessagingChannel {
   readonly listenerActive?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
+  /** Why what was written while nothing listened can't be fetched, as a sentence. */
+  readonly missedProblem?: string | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
@@ -61,8 +63,88 @@ export async function changeChannel(
   await call('channels.upsertProfile', { id: now.id, kind: now.kind, label: now.label, enabled: now.enabled, ...change });
 }
 
+interface Delivery {
+  readonly delivered: boolean;
+  readonly error?: string;
+}
+
+function assertDelivered({ delivered, error }: Delivery): void {
+  if (!delivered) throw new Error(error ?? 'The channel did not take the message.');
+}
+
 /** Throws the reason when the channel did not take the message. */
 export async function sendToChannel(call: ProgramRpcCall, channelId: string, text: string): Promise<void> {
-  const { delivered, error } = await call('channels.send', { channelId, text }) as { readonly delivered: boolean; readonly error?: string };
-  if (!delivered) throw new Error(error ?? 'The channel did not take the message.');
+  assertDelivered(await call('channels.send', { channelId, text }) as Delivery);
+}
+
+/** A message that did not arrive in its channel. */
+export interface UndeliveredMessage {
+  readonly id: string;
+  readonly channelId: string;
+  /** Where it was to go, without its secrets. */
+  readonly originalTarget: string;
+  readonly text: string;
+  readonly errorReason: string;
+  readonly createdAt: number;
+}
+
+/** What an unknown sender wrote to a Telegram bot. It waits until the user approves or rejects it. */
+export interface HeldMessage {
+  readonly id: string;
+  readonly channelId: string;
+  readonly sender: string;
+  readonly text: string;
+  readonly createdAt: number;
+}
+
+/** A part of the messages that wait, the newest first, and how many wait in all. */
+export interface WaitingMessages<Message> {
+  readonly items: readonly Message[];
+  readonly total: number;
+}
+
+interface WaitingPart {
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** A service up to 4.4.0 gives the newest 100 of all channels and no total. */
+function waitingMessages<Message extends { readonly channelId: string }>(all: readonly Message[], total: number | undefined, channelId: string | undefined): WaitingMessages<Message> {
+  const items = channelId === undefined ? all : all.filter((message) => message.channelId === channelId);
+  return { items, total: total ?? items.length };
+}
+
+/** Of one channel, or of all of them. */
+export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<UndeliveredMessage>> {
+  const { items, total } = await call('channels.dlq.list', { status: 'queued', ...(channelId ? { channelId } : {}), ...part }) as {
+    readonly items: readonly UndeliveredMessage[];
+    readonly total?: number;
+  };
+  return waitingMessages(items, total, channelId);
+}
+
+/** Of one channel, or of all of them. */
+export async function heldMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<HeldMessage>> {
+  const { reviews, total } = await call('channels.delegated.list', { state: 'pending', ...(channelId ? { channelId } : {}), ...part }) as {
+    readonly reviews: ReadonlyArray<Omit<HeldMessage, 'text'> & { readonly content: string }>;
+    readonly total?: number;
+  };
+  return waitingMessages(reviews.map(({ id, channelId: from, sender, content, createdAt }) => ({ id, channelId: from, sender, text: content, createdAt })), total, channelId);
+}
+
+/** `false` when the channel has another address by now and `toNewAddress` was not said. Throws the reason when the channel did not take it. */
+export async function sendMessageAgain(call: ProgramRpcCall, id: string, toNewAddress = false): Promise<boolean> {
+  let delivery: Delivery;
+  try {
+    delivery = await call('channels.dlq.replay', { id, ...(toNewAddress ? { toCurrent: true } : {}) }) as Delivery;
+  } catch (err) {
+    if (!toNewAddress && err instanceof Error && /toCurrent:\s*true/i.test(err.message)) return false;
+    throw err;
+  }
+  assertDelivered(delivery);
+  return true;
+}
+
+export async function decideHeldMessage(call: ProgramRpcCall, id: string, decision: 'approved' | 'denied'): Promise<void> {
+  await call('channels.delegated.resolve', { id, decision });
 }

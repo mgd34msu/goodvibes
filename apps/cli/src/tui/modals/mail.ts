@@ -1,6 +1,7 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
-import { fileSizeText, mailTextWithFiles } from '@goodvibes/contracts';
+import { fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
+import { rowsInView, type RowsView } from '../paged-rows.ts';
 import {
   beginModal,
   clipText,
@@ -48,12 +49,13 @@ export interface Mail {
   readonly body: string;
   readonly receivedAt: number;
   readonly attachments?: readonly MailFile[] | undefined;
+  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface OpenedMail {
-  readonly mail: Mail;
+  mail: Mail;
   /** The whole text is still on its way. */
-  readonly isLoading: boolean;
+  isLoading: boolean;
   /** One of its files, shown here as text. */
   readonly shownFile?: { readonly name: string; readonly text: string } | undefined;
   fileIndex: number;
@@ -62,12 +64,8 @@ export interface OpenedMail {
 
 export interface MailScreen {
   folder: MailFolder;
-  /** Missing until they are read. */
-  mails: readonly Mail[] | undefined;
-  /** Why they could not be read. */
-  problem: string | undefined;
+  mails: RowsView<Mail>;
   query: string;
-  selectedIndex: number;
   opened: OpenedMail | undefined;
   notice: { readonly text: string; readonly isError?: boolean | undefined } | undefined;
 }
@@ -86,21 +84,14 @@ function openedHints({ mail, shownFile }: OpenedMail): readonly KitHint[] {
   return [['↑↓', 'move'], ['PgUp/PgDn', 'scroll'], ...files, ['esc', 'back']];
 }
 
-export function shownMails({ mails, query }: MailScreen): readonly Mail[] {
-  const wanted = query.trim().toLowerCase();
-  if (!wanted || !mails) return mails ?? [];
-  return mails.filter((mail) => [mail.subject, mail.fromAddr, mail.toAddr ?? '', mail.body, ...(mail.attachments ?? []).map((file) => file.filename)]
-    .some((text) => text.toLowerCase().includes(wanted)));
-}
-
-function dayOrTime(at: number): string {
+export function dayOrTime(at: number): string {
   const date = new Date(at);
   const now = new Date();
   if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return date.toLocaleDateString([], { day: 'numeric', month: 'short', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
 }
 
-const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+export const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
 
 const noticeRows = ({ notice }: MailScreen, width: number): readonly string[] => (notice ? wrapAnsiLine(oneLine(notice.text), width).slice(0, 5) : []);
 
@@ -114,6 +105,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
     ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
     ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
     new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
+    ...(mail.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
   ].flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, 4));
   const files = shownFile ? [] : mail.attachments ?? [];
   // Many files leave room for the text; the list of them scrolls.
@@ -183,38 +175,40 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     tokens,
     isLight: options.isLight,
   });
-  const mails = shownMails(screen);
+  const { rows: mails, total, shownQuery, problem, selectedIndex } = screen.mails;
   const isOwn = folder.id === 'sent' || folder.id === 'drafts';
   let y = frame.top;
   drawTabs(frame.canvas, frame.l, y, MAIL_FOLDERS.map(({ id, name }) => ({ id: `mail:${id}`, label: name, active: id === folder.id })), frame.r);
   y += 1;
-  searchRow(frame, y, screen.query, 'Search these mails', screen.mails ? `${mails.length} shown` : undefined);
+  searchRow(frame, y, screen.query, 'Search these mails', mails && (shownQuery ? `${total} found` : `${total} ${total === 1 ? 'mail' : 'mails'}`));
   y += 2;
   const width = frame.r - frame.l + 1;
   for (const line of noticeRows(screen, width)) {
     frame.canvas.put(frame.l, y, line, { fg: screen.notice?.isError ? tokens.error : tokens.success, bold: true });
     y += 1;
   }
-  if (screen.problem !== undefined) {
-    for (const line of wrapAnsiLine(`This list could not be loaded: ${oneLine(screen.problem)}`, width).slice(0, 5)) {
+  if (problem !== undefined) {
+    for (const line of wrapAnsiLine(`This list could not be loaded: ${oneLine(problem)}`, width).slice(0, 5)) {
       frame.canvas.put(frame.l, y, line, { fg: tokens.error, bold: true });
       y += 1;
     }
   }
-  const rows: KitRow[] = mails.map((mail, index) => {
+  const view = rowsInView(screen.mails, Math.max(1, frame.bottom - y + 1));
+  const rows: KitRow[] = view.rows.map((mail, at) => {
+    const index = view.from + at;
     const files = mail.attachments?.length ?? 0;
     return {
       label: oneLine(mail.subject) || '(no subject)',
       desc: oneLine(isOwn ? mail.toAddr ?? '' : mail.fromAddr),
       right: [...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []), dayOrTime(mail.receivedAt)].join(' · '),
-      selected: index === screen.selectedIndex,
+      selected: index === selectedIndex,
       hitId: `mail:${index}`,
     };
   });
-  if (rows.length === 0 && screen.problem === undefined) {
-    rows.push({ label: screen.mails === undefined ? 'Loading…' : screen.query.trim() ? `No mail matching "${screen.query.trim()}".` : folder.whenEmpty, muted: true });
+  if (rows.length === 0 && problem === undefined) {
+    rows.push({ label: !mails ? 'Loading…' : shownQuery ? `No mail found for "${shownQuery}".` : folder.whenEmpty, muted: true });
   }
-  const shown = drawList(frame.canvas, { rows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-  frame.hintRight = scrollCountText(shown.above, shown.below);
+  drawList(frame.canvas, { rows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+  frame.hintRight = scrollCountText(view.from, total - view.from - view.rows.length);
   return finishModal(frame);
 }

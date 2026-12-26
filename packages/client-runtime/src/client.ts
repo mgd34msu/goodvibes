@@ -112,6 +112,9 @@ const OPEN_ENDED = /^(?:git\.|contracts\.|github\.(?:commit|push)$|plugins\.bund
 /** How much of a session one answer brings when all of it is wanted, so that no session is too large to be sent. */
 const LARGEST_PART_CHARS = 16 * 1024 * 1024;
 
+/** The answer didn't come in time. `AbortSignal.timeout` ends a request with the same name. */
+const isTimeout = (err: unknown): boolean => err instanceof Error && err.name === 'TimeoutError';
+
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
  * WebUI (`apps/web`), Tauri Desktop (`apps/desktop`), and CLI/TUI (`apps/cli`).
@@ -973,7 +976,10 @@ export class GoodVibesClient {
     return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
   }
 
-  /** When the connection breaks before the answer is in, a call that may be repeated goes out again on the next one. */
+  /**
+   * When the connection breaks before the answer is in, a call that may be repeated goes out again on the next one.
+   * When it works and the answer only takes long, such a call is made again on it, and gets the answer of the first.
+   */
   private async callUntilAnswered<TResult>(
     method: string,
     params: unknown,
@@ -990,12 +996,16 @@ export class GoodVibesClient {
           err instanceof GoodVibesRpcError
           || !(repeatable || canGoOn(params))
           || callOptions.signal?.aborted
-          || this.options.reconnect === false
-          // Work without a time limit may be long under way when its connection breaks.
-          || !(await this.hasOtherConnection(connection, (callOptions.timeoutMs === 0 ? Date.now() : startedAt) + RPC_RESEND_WITHIN_MS, callOptions.signal))
         ) {
           throw err;
         }
+        // The service keeps its answer for this long. Work may be long under way when its connection breaks.
+        const next = this.options.reconnect !== false
+          ? await this.nextConnection(connection, Date.now() + RPC_RESEND_WITHIN_MS, callOptions.signal)
+          : connection !== null && this.currentConnection() === connection ? 'same' : 'none';
+        const isSlow = next === 'same' && isTimeout(err) && callOptions.timeoutMs === undefined
+          && Date.now() < startedAt + RPC_RESEND_WITHIN_MS;
+        if (next !== 'other' && !isSlow) throw err;
       }
     }
   }
@@ -1007,33 +1017,41 @@ export class GoodVibesClient {
     return t.sseAbort?.signal.aborted ? null : t.sseAbort;
   }
 
-  /** After a call that got no answer: true once a connection other than `failed` is there, false when that one still works. */
-  private async hasOtherConnection(failed: object | null, giveUpAt: number, signal: AbortSignal | undefined): Promise<boolean> {
+  /** After a call that got no answer: `same` when `failed` still works, or else `other` once there is another connection. */
+  private async nextConnection(
+    failed: object | null,
+    giveUpAt: number,
+    signal: AbortSignal | undefined,
+  ): Promise<'same' | 'other' | 'none'> {
     const t = this.transport;
-    if (Date.now() >= giveUpAt) return false;
     if (failed !== null && this.currentConnection() === failed) {
       // Timed out without a word from the connection: ask it, and replace it if it doesn't answer.
-      await this.resume({
+      const givenUp = new Promise<void>((resolve) => {
+        if (signal?.aborted) resolve();
+        signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      await Promise.race([givenUp, this.resume({
         resumeReplacementAfterMs: CONNECTION_ANSWER_MS,
         existingProbeTimeoutMs: CONNECTION_ANSWER_MS * 2,
-      }).catch(() => {});
-      if (this.currentConnection() === failed) return false;
+      }).catch(() => {})]);
+      if (signal?.aborted) return 'none';
+      if (this.currentConnection() === failed) return 'same';
     }
     const isThere = (): boolean => t.state.connection === 'connected' && this.currentConnection() !== null;
-    return new Promise<boolean>((resolve) => {
-      const finish = (there: boolean): void => {
+    return new Promise((resolve) => {
+      const finish = (next: 'other' | 'none'): void => {
         unsubscribe();
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
-        resolve(there);
+        resolve(next);
       };
-      const onAbort = (): void => finish(false);
+      const onAbort = (): void => finish('none');
       const look = (): void => {
-        if (t.closed || t.disposed) finish(false);
-        else if (isThere()) finish(true);
+        if (t.closed || t.disposed) finish('none');
+        else if (isThere()) finish('other');
       };
       const unsubscribe = this.subscribeState(look);
-      const timer = setTimeout(() => finish(false), Math.max(0, giveUpAt - Date.now()));
+      const timer = setTimeout(() => finish('none'), Math.max(0, giveUpAt - Date.now()));
       unrefTimer(timer);
       signal?.addEventListener('abort', onAbort, { once: true });
       look();
@@ -1169,7 +1187,7 @@ export class GoodVibesClient {
           timer = setTimeout(() => {
             if (this.pendingRpc.delete(requestId)) {
               cleanup();
-              reject(new Error(`RPC "${method}" timed out after ${effectiveTimeout}ms`));
+              reject(new DOMException(`RPC "${method}" timed out after ${effectiveTimeout}ms`, 'TimeoutError'));
             }
           }, effectiveTimeout + sendingTimeMs(sentChars));
           unrefTimer(timer);
@@ -1213,7 +1231,8 @@ export class GoodVibesClient {
   }
 
   /** How much of the files of its messages a session is asked for with. The rest comes later, each file by itself. */
-  private filesAlong(): { readonly filesLater: true } | { readonly filesUpTo: number } {
+  private filesAlong(): { readonly filesLater?: true; readonly filesUpTo?: number } {
+    if (this.options.showsFiles === undefined) return {};
     return this.transport.activeTransport === 'ws' ? { filesUpTo: SOCKET_FILES_CHARS } : { filesLater: true };
   }
 

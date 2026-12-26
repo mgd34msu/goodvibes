@@ -29,6 +29,7 @@ import {
   executeWriteQuit,
   type SlashCommandContext,
 } from '../commands.ts';
+import { sendMessage, type MessageHooks } from '../send-message.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -263,6 +264,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       readonly out: (s: string) => void;
       readonly errOut: (s: string) => void;
       readonly onSend?: ((content: string, messageId?: string) => void) | undefined;
+      readonly messageHooks: MessageHooks;
       readonly getSessionId: () => string;
       readonly buildContext: () => SlashCommandContext;
       readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
@@ -493,18 +495,23 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
       contentToSend = expanded.expanded;
     }
-    const shellContext = isProgramCommand ? [] : [...pendingShellContext];
+    const shellContext = isProgramCommand ? [] : pendingShellContext.splice(0);
     const prefix = shellContext.length > 0 ? `${shellContext.join('\n\n')}\n\n` : '';
     const content = `${prefix}${contentToSend}`;
     hooks.onSend?.(content);
-    const { messageId } = await activeClient.call<{ messageId: string }>('turn.send', {
+    await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
       content,
       ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
+    }, {
+      onWaiting: hooks.messageHooks.onWaiting,
+      onSent: (messageId) => hooks.onSend?.(content, messageId),
+      onFailed: (err) => {
+        // It goes with the message when that is sent again.
+        if (hooks.getSessionId() === curSid) pendingShellContext.unshift(...shellContext);
+        hooks.messageHooks.onFailed(err);
+      },
     });
-    // Kept until now, to go with the message when it has to be sent again.
-    for (const sent of shellContext) if (pendingShellContext[0] === sent) pendingShellContext.shift();
-    hooks.onSend?.(content, messageId);
   };
 
   const isDumbTerm = process.env['TERM'] === 'dumb';
@@ -567,11 +574,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             out: io.out,
             errOut: io.errOut,
             onSend: io.onSend,
+            messageHooks: io.messageHooks,
             getSessionId: io.getSessionId,
             getApprovalShownAt: io.getApprovalShownAt,
             getVisibleApprovalId: io.getVisibleApprovalId,
             buildContext: () => ({
               client: activeClient,
+              messageHooks: io.messageHooks,
               sessionId: io.getSessionId(),
               ...placeOfSession(activeClient, io.getSessionId(), state.startedIn),
               cwd: folderOf(io.getSessionId()),

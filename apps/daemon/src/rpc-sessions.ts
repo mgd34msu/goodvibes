@@ -29,7 +29,6 @@ import {
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
-  type QueuedMessageRecord,
   type SessionEvent,
   type SessionRecord,
   type ToolActivitySummary,
@@ -611,7 +610,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
-      await linkSeenFiles(dataDir, p.sessionId, forked.id);
+      // At once, before anything can happen in the copy.
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (isTriggerOrigin(p.sessionId)) {
@@ -619,6 +618,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const caller = requestPrincipalStorage.getStore();
       daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
+      await linkSeenFiles(dataDir, p.sessionId, forked.id);
       tellWarnings(forked.id);
       return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),
@@ -664,15 +664,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      let workspaceRestored = false;
-      let leftAlone: readonly string[] = [];
-      if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
-        const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
-        if (restored) {
-          workspaceRestored = restored.workspaceRestored;
-          leftAlone = restored.leftAlone ?? [];
-        }
-      }
+      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
+        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
+        : undefined;
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
@@ -692,8 +686,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return {
         ok: true,
         removedMessages: removed,
-        workspaceRestored,
-        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+        workspaceRestored: false,
+        ...restored,
       };
     }),
   });
@@ -1095,25 +1089,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       offerToPurchase(p.sessionId, p.content);
-      if (pausedFleetSessions.has(p.sessionId)) {
-        const now = Date.now();
-        const existingQueue = sink.listQueued(p.sessionId);
-        const item: QueuedMessageRecord = {
-          id: `q_${randomUUID().slice(0, 12)}`,
-          sessionId: p.sessionId,
-          content: effectiveContent,
-          position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
-          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
-          createdAt: now,
-        };
-        sink.enqueueQueuedMessage(item, p.attachments);
-        return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
-      }
-      fleet.clearSessionTerminated(p.sessionId);
-      return nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+      const paused = pausedFleetSessions.has(p.sessionId);
+      if (!paused) fleet.clearSessionTerminated(p.sessionId);
+      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
         attachments: p.attachments,
         explicitOwnerTurn: true,
       }));
+      return paused ? { ...sent, paused } : sent;
     }),
   });
 
@@ -1479,6 +1461,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
+          notRemoved: multiRes.notRemoved,
         };
       } else {
         const result = await restoreHiddenCheckpoint({

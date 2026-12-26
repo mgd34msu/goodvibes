@@ -11,6 +11,7 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
+import { databaseMounts } from './database-sockets.ts';
 import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
@@ -41,6 +42,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { withNamedGits } from './git-command.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
 import {
@@ -48,7 +50,8 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
-import { closedIn, gitAccessFor, gitFolderView, type GitFolder, removePlanted, settingsFileOf } from './worktree-git.ts';
+import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, removePlanted, settingsFileOf, worktreesOf } from './worktree-git.ts';
+import { filesOfWorktree, type KnownWorktree, WorktreeCheck } from './worktree-check.ts';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -297,6 +300,15 @@ export function wrapContainedCommand(
       if (expandedProductHomes.some((folder) => isPathAtOrInside(path, folder))) return false;
       const real = resolveRealOrParent(path);
       return real === path || ownFolders.some((folder) => isPathAtOrInside(real, folder));
+    };
+    const findWorktrees = (): { readonly folders: readonly string[]; readonly all: readonly KnownWorktree[] } => {
+      const repositories = gitFolders.filter((git) => git.writable);
+      const open = [...(options.readOnlyCwd ? [] : [realCwd]), ...(options.extraRwBinds ?? []).map((path) => resolveRealOrParent(path))];
+      const closed = (options.extraRoBinds ?? []).map((path) => resolveRealOrParent(path));
+      const mayWrite = (path: string): boolean => !isInOneOf(path, new Set(closed))
+        && (open.some((folder) => isPathAtOrInside(path, folder)) || (isInOwnFolder(path) && !expandedWriteDeniedTargets.some((denied) => isPathAtOrInside(path, denied))));
+      const folders = repositories.map(worktreesOf);
+      return { folders, all: WorktreeCheck.worktreesIn(folders, new Set(repositories.flatMap((git) => git.onTheWay.slice(-1))), mayWrite) };
     };
     const aroundToShow = around.filter((top) => !isInOwnFolder(top));
     const programPlacesOn = remembered((searchPath) => programPlaces(searchPath, realHome));
@@ -956,7 +968,9 @@ export function wrapContainedCommand(
       const hasProtected = [...coveredSensitiveTargets, ...postRwRoBindPaths]
         .some((path) => isStrictlyInsideAnyRoot(path, writableBoundRoots) && pathEntryLstat(path) !== null);
       const mountHelper = replacedFolders.length > 0 || boundGitFolders.length > 0 || hasProtected ? detectMountHelper(bwrap) : null;
-      const standIns = replacedFolders.length > 0 || mountHelper?.canWatch
+      const worktrees = boundGitFolders.length > 0 ? findWorktrees() : null;
+      const areChecked = worktrees !== null && !mountHelper?.canWatch && !options.noOtherPrograms;
+      const standIns = replacedFolders.length > 0 || mountHelper?.canWatch || areChecked
         ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir }] : [])))
         : null;
       for (const folder of foldersOnTheWay) {
@@ -1130,6 +1144,9 @@ export function wrapContainedCommand(
         .filter((path) => !notThereYet.has(path));
       const helper = standIns ? mountHelper : null;
       const gitViews = helper?.canWatch ? boundGitFolders.map(gitFolderView) : [];
+      const othersIn = (folder: string): readonly KnownWorktree[] => worktrees?.all.filter((one) => one.isOfAnother && dirname(one.folder) === folder) ?? [];
+      // Git takes a worktree for left over when it doesn't find its files, and deletes what it keeps for it.
+      const pointers = mountsOf(worktrees?.all.flatMap(({ isOfAnother, pointer }) => (isOfAnother && pointer ? ['--ro-bind', pointer, pointer] : [])) ?? []);
       const boundFolders = [
         ...mountsOf([...preRwRoBinds, ...extraRwBindsArgs]),
         ...(helper?.canWatch
@@ -1137,7 +1154,7 @@ export function wrapContainedCommand(
           // As a mount of its own, a folder can't be moved away with what is fixed in it.
           : mountsOf(boundGitFolders.flatMap((git) => [
               ...[git.path, ...git.onTheWay].flatMap((path) => ['--bind', path, path]),
-              ...git.fixed.flatMap((path) => ['--ro-bind', path, path]),
+              ...[...git.fixed, ...(git.rebase && existsSync(git.rebase) ? [git.rebase] : []), ...othersIn(worktreesOf(git)).flatMap(filesOfWorktree)].flatMap((path) => ['--ro-bind', path, path]),
             ]))),
         ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
       ];
@@ -1158,7 +1175,8 @@ export function wrapContainedCommand(
       const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...gitIdentityMounts];
+      const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...pointers, ...gitIdentityMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       let sessionArgs: readonly string[] = [];
       if (sessionFolder || helper) {
@@ -1168,8 +1186,10 @@ export function wrapContainedCommand(
           ...gitSettings,
           ...overlayMounts,
           ...covers,
+          ...pointers,
           ...gitIdentityMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
+          ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
           ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
         ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
@@ -1186,6 +1206,11 @@ export function wrapContainedCommand(
           // Where the home folder isn't there, programs that can't do without a cache get one for the session.
           ...(hasCache ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),
         ];
+      }
+      if (areChecked) {
+        // A `config.worktree` that isn't there can't be closed, and what is mounted couldn't be deleted along with a worktree.
+        standIns?.watchWorktrees(new WorktreeCheck(worktrees.folders, worktrees.all, ({ isOwn, isOfAnother, texts }) =>
+          ((isOwn || isOfAnother) && texts['config.worktree'] !== null ? 'all' : 'nothing')));
       }
       mounts = standIns?.begin(mounts, protectedPaths, helper?.canWatch) ?? mounts;
       const networkAndGroup = [
@@ -1253,17 +1278,25 @@ export function wrapContainedCommand(
       );
     }
     const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
+    // Git gives up when it can't open the person's own settings, so it gets others in their place.
+    const gitSettingsFile = gitIdentity ? join(gitIdentity, '0') : '/dev/null';
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
     const writableGitFolders = isOfSession && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
-    const gitCopies = writableGitFolders.length > 0 ? StandInFolders.open(rawHome, []) : null;
     const hasHelper = !seatbelt && Boolean(landlockHelper);
+    // Where no helper decides what a command does with the worktrees of its repositories, GoodVibes looks after them.
+    const worktrees = !hasHelper && gitFolders.some((git) => git.writable) ? findWorktrees() : null;
+    const gitCopies = writableGitFolders.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
+    if (worktrees && !options.noOtherPrograms) {
+      gitCopies?.watchWorktrees(new WorktreeCheck(worktrees.folders, worktrees.all, ({ isOwn, isOfAnother }) => (!seatbelt ? 'nothing' : isOwn || isOfAnother ? 'all' : 'settings')));
+    }
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
     const gitCommand = hasHelper ? undefined : gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
-    })));
+    })), gitSettingsFile);
+    const command = gitCommand ? withNamedGits(argv, gitCommand) : argv;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1297,6 +1330,7 @@ export function wrapContainedCommand(
               extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
               extraRwBinds: options.extraRwBinds,
               writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
+              worktrees: worktrees?.all,
               around,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
@@ -1308,9 +1342,9 @@ export function wrapContainedCommand(
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
-            ...seatbeltStart(gitIdentity ? join(gitIdentity, '0') : '/dev/null', gitCommand?.folder, seatbeltRoFiles),
+            ...seatbeltStart({ GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
             ...before,
-            ...argv,
+            ...command,
           ],
           ...release,
           sandboxedWithBwrap: false,
@@ -1326,7 +1360,7 @@ export function wrapContainedCommand(
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       return applyPostWrapResourceLimits(
         {
-          cmd: buildLandlockWrappedCommand(argv, {
+          cmd: buildLandlockWrappedCommand(command, {
             launcherPath: landlock.launcherPath,
             abiVersion: landlock.abiVersion,
             cwd: realCwd,
@@ -1337,9 +1371,10 @@ export function wrapContainedCommand(
             // in the folder of the worktree. A repository without one can be read but not committed to.
             extraRoBinds: [
               ...(options.extraRoBinds ?? []),
-              ...gitFolders.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : git.fixed.filter((path) => dirname(path) === git.path))),
+              ...gitFolders.flatMap((git) => (landlockHelper ? (git.isInFixed ? [] : closedIn(git)) : [...git.fixed, ...(git.rebase ? [git.rebase] : [])].filter((path) => dirname(path) === git.path))),
             ],
             helper: landlockHelper,
+            worktrees: new Map(landlockHelper ? gitFolders.filter((git) => git.writable).map((git) => [worktreesOf(git), ownWorktreeIn(git)] as const) : []),
             gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
             gitCommand,
             gitSettings,

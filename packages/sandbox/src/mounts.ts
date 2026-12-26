@@ -5,10 +5,10 @@ import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper
 /** One thing a command sees in its sandbox. */
 export interface Mount {
   /**
-   * `bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where the kernel (before
-   * 5.2) or bubblewrap can't do that, the file itself is there, read-only.
+   * `bind-try` and `ro-bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where
+   * the kernel (before 5.2) or bubblewrap can't do that, the file itself is there, read-only.
    */
-  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink' | 'link';
+  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'ro-bind-try' | 'tmpfs' | 'symlink' | 'link';
   /** The real path, or where a link leads. Empty for `tmpfs`. For `link`, the path of the link. */
   readonly source: string;
   /** Where the command sees it. */
@@ -17,7 +17,7 @@ export interface Mount {
   readonly folder?: boolean | undefined;
 }
 
-const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'tmpfs', 'symlink'];
+const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'ro-bind-try', 'tmpfs', 'symlink'];
 const isKind = (kind: string): kind is Mount['kind'] => KINDS.includes(kind);
 
 /** Bubblewrap's arguments for a mount. */
@@ -49,6 +49,8 @@ export interface WatchedFolder {
   readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
   /** Names that stay as they are, whether there is something or not. */
   readonly never: readonly string[];
+  /** For a Git folder with a `worktrees` in it: the name of the one the command works in, or nothing. */
+  readonly ownWorktree?: string | undefined;
 }
 
 /**
@@ -100,7 +102,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
       kill: 62, fcntl: 72, flock: 73, truncate: 76, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, fchown: 93, umask: 95, setpgid: 109, getppid: 110,
       capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, clock_gettime: 228, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
       renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
-      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, execveat: 322, copy_file_range: 326, statx: 332,
+      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, memfd_create: 319, execveat: 322, copy_file_range: 326, statx: 332,
     },
   },
   arm64: {
@@ -110,7 +112,7 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
       llistxattr: 12, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
       truncate: 45, ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, fchown: 55, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
       capset: 91, exit_group: 94, unshare: 97, clock_gettime: 113, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socket: 198, socketpair: 199, bind: 200,
-      connect: 203, getsockname: 204, getsockopt: 209, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, execveat: 281, copy_file_range: 285, statx: 291,
+      connect: 203, getsockname: 204, getsockopt: 209, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, memfd_create: 279, execveat: 281, copy_file_range: 285, statx: 291,
     },
   },
 };
@@ -319,14 +321,15 @@ export function helperList(
       aboveOthers.add(above);
     }
   }
-  const watching = watched.flatMap(({ seenAt, target, standIn, never }) => [
+  const watching = watched.flatMap(({ seenAt, target, standIn, never, ownWorktree }) => [
     ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
     ...never.flatMap((name) => ['never', name, '']),
+    ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),
   ]);
   const fields = mounts.flatMap(({ kind, source, path }) => {
     if (kind === 'symlink') return [kind, source, path];
     if (source === '/dev/null') return ['bind', CLOSED_FILE, path];
-    if (kind !== 'tmpfs') return [kind === 'ro-bind' ? 'ro' : kind, real(source), path];
+    if (kind !== 'tmpfs') return [kind.replace('ro-bind', 'ro'), real(source), path];
     // A `tmpfs` takes five times as long as a bind, so all folders that stay empty are the same one.
     return !aboveOthers.has(path) && toClose.delete(path) ? ['bind', EMPTY_FOLDER, path] : [kind, source, path];
   });

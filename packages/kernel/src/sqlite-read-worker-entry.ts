@@ -47,6 +47,7 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+import { rowsAsText } from './table-reads.ts';
 import { wordsOf } from './word-index.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
@@ -564,6 +565,10 @@ if (isWorkerRuntime) {
             ok: true,
             result,
           });
+          break;
+        }
+        case 'rows': {
+          workerPostMessage({ kind: 'rows', id: req.id, ok: true, text: rowsAsText(queryAllFinalize(db, req.sql, req.params)) });
           break;
         }
         case 'quickCheck': {

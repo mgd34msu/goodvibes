@@ -106,7 +106,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     db.close();
   });
 
-  test('reads Chromium SQLite history safely, with whole links', () => {
+  test('reads Chromium SQLite history safely, with whole links', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-browser-hist-'));
     try {
       const chromePath = join(dir, 'History');
@@ -139,8 +139,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const ingested = store.ingestBrowserEntries(chromeEntries, 'default');
       expect(ingested.ingestedEntries).toBe(1);
       expect(ingested.space).toBe('browser-history:default');
-      expect(store.search('Bun SQLite', 'default', 5)).toHaveLength(0);
-      expect(store.search('Bun SQLite', 'browser-history:default', 5).length).toBe(1);
+      expect(await store.hybridSearch('Bun SQLite', { space: 'default', mode: 'lexical' })).toHaveLength(0);
+      expect(await store.hybridSearch('Bun SQLite', { space: 'browser-history:default', mode: 'lexical' })).toHaveLength(1);
       kdb.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -2119,7 +2119,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       expect(injected.promptBlock).not.toContain('a'.repeat(421));
 
       // 2. buildPacket
-      const packet = store.buildPacket({ task: 'r7 boundary knowledge', space: 'default', budgetTokens: 2_000 });
+      const packet = await store.buildPacket({ task: 'r7 boundary knowledge', space: 'default', budgetTokens: 2_000 });
       expect(packet.items).toHaveLength(1);
       const item = packet.items[0]!;
       expect(item.snippet).toStartWith(`r7 boundary knowledge ${password}`);
@@ -2800,7 +2800,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
     }
   });
 
-  test('regression: getGraph({ space }) queries edges restricted to returned nodeIds so >1000 newer edges in other spaces never drop target edges', () => {
+  test('regression: getGraph({ space }) queries edges restricted to returned nodeIds so >1000 newer edges in other spaces never drop target edges', async () => {
     const db = new Database(':memory:');
     try {
       const store = new KnowledgeGraphStore(db);
@@ -2820,11 +2820,11 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
         }
       })();
 
-      const graph = store.getGraph({ space: 'target' });
+      const graph = await store.getGraph({ space: 'target' });
       expect(graph.nodes.map((n) => n.id).sort()).toEqual([targetA.id, targetB.id].sort());
       expect(graph.edges.map((e) => e.id)).toEqual([targetEdge.id]);
 
-      const empty = store.getGraph({ space: 'nonexistent-space' });
+      const empty = await store.getGraph({ space: 'nonexistent-space' });
       expect(empty.nodes).toHaveLength(0);
       expect(empty.edges).toHaveLength(0);
     } finally {
@@ -2935,7 +2935,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const store2 = new KnowledgeGraphStore(db);
       const changesAfter = db.query<{ c: number }, []>('SELECT total_changes() AS c').get()!.c;
       expect(changesAfter).toBe(changesBefore);
-      expect(store2.search('checkpoint intervals', 'project:alpha').map((r) => r.id)).toEqual([n.id]);
+      const again = await store2.hybridSearch('checkpoint intervals', { space: 'project:alpha', mode: 'lexical' });
+      expect(again.map(({ node }) => node.id)).toEqual([n.id]);
     } finally {
       db.close();
     }
@@ -2961,7 +2962,8 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       ).run('kn_legacy_fts', 'default', 'legacy-doc', 'Legacy Knowledge', 'Preexisting obsidian graph document', null, Date.now());
 
       const migrated = new KnowledgeGraphStore(legacyDb);
-      expect(migrated.search('obsidian graph', 'default').map((r) => r.id)).toEqual(['kn_legacy_fts']);
+      const legacy = await migrated.hybridSearch('obsidian graph', { space: 'default', mode: 'lexical' });
+      expect(legacy.map(({ node }) => node.id)).toEqual(['kn_legacy_fts']);
     } finally {
       legacyDb.close();
     }
@@ -3150,7 +3152,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       expect(unfilteredHits.some((h) => h.node.id === externalWriterNeighbor.id)).toBe(false);
 
       // 3. buildPacket also performs 1-hop traversal and attaches viaEdge provenance while respecting space & taint boundaries
-      const packet = store.buildPacket({ task: 'hyperion router', space: 'project:atlas', budgetTokens: 2_000 });
+      const packet = await store.buildPacket({ task: 'hyperion router', space: 'project:atlas', budgetTokens: 2_000 });
       const packetOut = packet.items.find((it) => it.id === outNeighbor.id);
       const packetIn = packet.items.find((it) => it.id === inNeighbor.id);
       expect(packet.items.some((it) => it.id === seed.id)).toBe(true);

@@ -677,6 +677,8 @@ export function populateOptInCatalog(deps: {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,

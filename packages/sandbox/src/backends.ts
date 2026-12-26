@@ -218,12 +218,12 @@ export function detectSeatbeltPath(): string | null {
 }
 
 /**
- * Settings of Linux that forbid user namespaces, without which bubblewrap can't do anything. For the last one, the file is
- * that of Ubuntu's release notes for 24.04.
+ * Settings of Linux that forbid user namespaces, without which bubblewrap can't do anything. Each has a file of its own,
+ * so that allowing one doesn't take back another. For the last one, it is that of Ubuntu's release notes for 24.04.
  */
 const FORBIDS_NAMESPACES: ReadonlyArray<readonly [name: string, forbids: string, allows: string, who: string, file: string]> = [
   ['kernel.unprivileged_userns_clone', '0', '1', 'this system', '60-user-namespaces.conf'],
-  ['user.max_user_namespaces', '0', '15000', 'this system', '60-user-namespaces.conf'],
+  ['user.max_user_namespaces', '0', '15000', 'this system', '60-max-user-namespaces.conf'],
   ['kernel.apparmor_restrict_unprivileged_userns', '1', '0', 'AppArmor', '60-apparmor-namespace.conf'],
 ];
 

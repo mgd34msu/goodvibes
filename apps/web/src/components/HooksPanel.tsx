@@ -143,9 +143,11 @@ function NewHook({ onMake }: {
   );
 }
 
-export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
+export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
+  /** Another number whenever a hook came, changed or went. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
@@ -173,7 +175,7 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
   };
   useEffect(() => {
     if (isConnected) void load();
-  }, [client, isConnected]);
+  }, [client, isConnected, changes]);
 
   return (
     <div className="gv-dest-grid">

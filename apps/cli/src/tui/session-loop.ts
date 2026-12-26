@@ -70,6 +70,7 @@ import { openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS,
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
+import { followList } from './follow-list.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
@@ -3037,6 +3038,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
+    followList(tui, actions, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {

@@ -2,6 +2,7 @@ import type {
   AgentRunRecord,
   ApprovalRecord,
   AutonomyLevel,
+  ChangingList,
   CheckpointRecord,
   DriverId,
   DriverStatusRecord,
@@ -106,6 +107,8 @@ export interface ClientRuntimeState {
   readonly skillProposalChanges?: number | undefined;
   /** The same for the connections to proxies and model servers. */
   readonly connectionChanges?: number | undefined;
+  /** The same for each list of a module. */
+  readonly listChanges?: Readonly<Partial<Record<ChangingList, number>>> | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -1119,6 +1122,8 @@ export function applySessionEvent(
       return { ...state, skillProposalChanges: (state.skillProposalChanges ?? 0) + 1 };
     case 'connections.updated':
       return { ...state, connectionChanges: (state.connectionChanges ?? 0) + 1 };
+    case 'list.updated':
+      return { ...state, listChanges: { ...state.listChanges, [ev.list]: (state.listChanges?.[ev.list] ?? 0) + 1 } };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.

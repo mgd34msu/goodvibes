@@ -162,13 +162,16 @@ export function LibraryView(props: {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
   const isConnected = state.connection === 'connected';
-  const memories = useListReading<MemoryItem>(client, isConnected && tab === 'memory', undefined, async (call, { query, ...page }) => {
+  /** For each list another number whenever the agent, another app or the service changed something in it. */
+  const news: NonNullable<ClientRuntimeState['listChanges']> = state.listChanges ?? {};
+  const knowledgeChanges = knowledgeNonce + (news.knowledge ?? 0);
+  const memories = useListReading<MemoryItem>(client, isConnected && tab === 'memory', news.memory, async (call, { query, ...page }) => {
     const res = await (query ? call('memory.search', { query, ...page }) : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
     // A daemon up to 4.4.0 gives no total: of the list always the first 500, of a search the 100 best
     return { items: res.memories, total: res.total ?? res.memories.length };
   });
   const memoryList = memories.list;
-  const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', undefined, async (call, page) => {
+  const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', news.knowledge, async (call, page) => {
     const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
   });
@@ -176,7 +179,7 @@ export function LibraryView(props: {
   const bookmarks = useListReading<BookmarkItem>(
     client,
     isConnected && tab === 'bookmarks',
-    undefined,
+    news.bookmarks,
     async (call, { query, ...page }) => {
       const res = await (query ? call('bookmarks.search', { query, ...page }) : call('bookmarks.list', page)) as {
         readonly bookmarks: readonly BookmarkItem[];
@@ -293,7 +296,7 @@ export function LibraryView(props: {
     if (tab !== 'skills') setHistorySkillId(null);
   }, [tab, state.connection, activeCwd, client]);
   // The other tabs show one list, which reads itself
-  useReadingByItself(client, isConnected, undefined, (why) => {
+  useReadingByItself(client, isConnected, news[tab], (why) => {
     if (tab === 'skills') void loadSkills(why);
     else if (tab === 'templates') void readTemplates(why);
     else if (tab === 'knowledge') void readTitles(why);
@@ -410,6 +413,7 @@ export function LibraryView(props: {
                 <ConsolidationReceipts
                   client={client}
                   isConnected={isConnected}
+                  changes={news.memory}
                   onChanged={() => void loadActive()}
                   onNotify={onNotify}
                 />
@@ -483,7 +487,7 @@ export function LibraryView(props: {
                         <ArrowLeft size={13} /> Back
                       </button>
                     </div>
-                    <KnowledgeEntry key={openedEntry} client={client} isConnected={isConnected} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
+                    <KnowledgeEntry key={openedEntry} client={client} isConnected={isConnected} id={openedEntry} changes={knowledgeChanges} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
                   </>
                 )}
                 <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>
@@ -528,7 +532,7 @@ export function LibraryView(props: {
                   <KnowledgeMap
                     client={client}
                     isConnected={isConnected}
-                    refreshNonce={knowledgeNonce}
+                    refreshNonce={knowledgeChanges}
                   />
                   <KnowledgePacketPanel
                     client={client}
@@ -693,6 +697,7 @@ export function LibraryView(props: {
                         {isHistoryOpen && (
                           <SkillHistory
                             client={client}
+                            news={news.skills}
                             skillId={s.id}
                             project={project}
                             name={s.name}

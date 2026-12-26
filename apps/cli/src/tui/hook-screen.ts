@@ -30,7 +30,7 @@ const PROBLEM_HERE = 'Seconds are written as a number, such as 30.';
 
 const whatItDoes = ({ command, url, message }: ListedHook): string => command ?? url ?? message;
 
-class HookScreen extends PagesScreen<HookPage> {
+export class HookScreen extends PagesScreen<HookPage> {
   readonly name = 'Hooks';
   private draft: HookDraft = EMPTY_HOOK;
   private isMaking = false;

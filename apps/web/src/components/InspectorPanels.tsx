@@ -51,6 +51,7 @@ import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeListRows } from './ForgeListRows.tsx';
+import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
@@ -67,9 +68,6 @@ const XtermTerminal = lazy(() =>
 );
 const SessionOpsPanel = lazy(() =>
   import('./SessionOpsPanel.tsx').then((m) => ({ default: m.SessionOpsPanel })),
-);
-const McpAppFrame = lazy(() =>
-  import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })),
 );
 
 export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'plugins' | 'ops';
@@ -236,9 +234,6 @@ export function InspectorPanels(props: {
   // Plugin Panels state
   const [selectedPluginPanelKey, setSelectedPluginPanelKey] = useState<string>(() => initialPluginPanelKey ?? '');
   const [confirmPluginAction, setConfirmPluginAction] = useState<PluginPanelDangerRequest | null>(null);
-  const [mcpAppServerId, setMcpAppServerId] = useState('');
-  const [mcpAppUri, setMcpAppUri] = useState('');
-  const [mcpAppOpen, setMcpAppOpen] = useState(false);
   const activeCwdRef = useRef(activeCwd);
   activeCwdRef.current = activeCwd;
   const prevCwdRef = useRef(activeCwd);
@@ -1943,47 +1938,12 @@ export function InspectorPanels(props: {
                 )}
               </>
             )}
-            <div className="gv-card">
-              <strong>MCP Apps (`ui://` Sandbox)</strong>
-              <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
-                <input
-                  className="gv-input gv-mono"
-                  style={{ width: 120 }}
-                  placeholder="MCP server ID"
-                  value={mcpAppServerId}
-                  onChange={(e) => setMcpAppServerId(e.target.value)}
-                />
-                <input
-                  className="gv-input gv-mono"
-                  style={{ flex: 1 }}
-                  placeholder="ui://app/view"
-                  value={mcpAppUri}
-                  onChange={(e) => setMcpAppUri(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn"
-                  disabled={!mcpAppServerId.trim() || !mcpAppUri.trim().startsWith('ui://')}
-                  onClick={() => setMcpAppOpen((v) => !v)}
-                >
-                  {mcpAppOpen ? 'Close App' : 'Open App'}
-                </button>
-              </div>
-              {mcpAppOpen && mcpAppServerId.trim() && mcpAppUri.trim().startsWith('ui://') && (
-                <div style={{ marginTop: 8 }}>
-                  <Suspense fallback={<div className="gv-card gv-muted">Loading MCP App…</div>}>
-                    <McpAppFrame
-                      client={client}
-                      serverId={mcpAppServerId.trim()}
-                      resourceUri={mcpAppUri.trim()}
-                      sessionId={activeSessionId}
-                      httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
-                      onNotify={onNotify}
-                    />
-                  </Suspense>
-                </div>
-              )}
-            </div>
+            <McpServerPages
+              client={client}
+              isConnected={state.connection === 'connected'}
+              sessionId={activeSessionId}
+              httpBaseUrl={normalizeHttpBaseUrl(client.getActiveRoute?.()?.httpBaseUrl ?? client.getActiveRoute?.()?.url ?? '') || undefined}
+            />
           </>
         )}
 

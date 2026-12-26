@@ -61,6 +61,8 @@ import {
   extractMcpToolUiResourceUri,
   isMcpInputSchemaDeclarable,
   MAX_MCP_RESOURCE_BYTES,
+  MCP_APPS_EXTENSION,
+  mcpToolCallers,
   parseMcpReadResourceResult,
   validateMcpResourceUri,
   type McpReadResourceOptions,
@@ -207,6 +209,11 @@ function refuseTooLarge(serverId: string, pending: ReadonlyMap<number, PendingRp
 export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
 
 const CLIENT_INFO = { name: 'GoodVibes', version: GOODVIBES_VERSION } as const;
+
+const clientCapabilities = ({ onElicitation }: McpServerConfig) => ({
+  ...(onElicitation ? { elicitation: {} } : {}),
+  extensions: MCP_APPS_EXTENSION,
+});
 
 function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   const canonical = [...tools]
@@ -794,6 +801,7 @@ function buildCoreTools(
         : { declarable: true as const };
     const exposure: McpToolExposure = declarability.declarable ? 'direct' : 'codemode';
     const uiResourceUri = extractMcpToolUiResourceUri(t._meta);
+    const isForPagesOnly = !mcpToolCallers(t._meta).model;
     return {
       name: formatMcpToolName(serverId, t.name),
       riskClass,
@@ -803,12 +811,15 @@ function buildCoreTools(
       exposure,
       ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
+      ...(isForPagesOnly ? { isForPagesOnly } : {}),
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
       execute: async (input, ctx) => {
         assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
         // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
         ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
-        const { isError, text, images, files } = readMcpToolResult(t.name, await callTool(t.name, input, ctx));
+        const answer = await callTool(t.name, input, ctx);
+        ctx.passMcpResult?.(answer);
+        const { isError, text, images, files } = readMcpToolResult(t.name, answer);
         ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
         const given = {
           ...(images.length > 0 ? { images } : {}),
@@ -1083,7 +1094,7 @@ export class McpStdioPluginClient extends McpClientBase {
       await this.request('initialize', {
         protocolVersion: this.config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION,
         clientInfo: CLIENT_INFO,
-        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+        capabilities: clientCapabilities(this.config),
       });
       await this.notify('notifications/initialized', {});
     } catch (err) {
@@ -1461,7 +1472,7 @@ export class McpHttpSseClient extends McpClientBase {
       await this.request('initialize', {
         protocolVersion: '2024-11-05',
         clientInfo: CLIENT_INFO,
-        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+        capabilities: clientCapabilities(this.config),
       });
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
         throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
@@ -2067,7 +2078,7 @@ export class McpHttpClient extends McpClientBase {
               ...buildStatelessClientMeta({
                 protocolVersion: LATEST_MCP_PROTOCOL_VERSION,
                 clientInfo: CLIENT_INFO,
-                clientCapabilities: this.config.onElicitation ? { elicitation: {} } : {},
+                clientCapabilities: clientCapabilities(this.config),
               }),
             },
           }
@@ -2217,7 +2228,7 @@ export class McpHttpClient extends McpClientBase {
       {
         protocolVersion: this.negotiatedVersion,
         clientInfo: CLIENT_INFO,
-        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+        capabilities: clientCapabilities(this.config),
       },
       { isInitialize: true, allowSessionRenew: false },
     )) as { protocolVersion?: string; capabilities?: { tools?: { listChanged?: unknown } | null } | null } | undefined;

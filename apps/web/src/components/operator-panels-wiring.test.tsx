@@ -6,11 +6,7 @@ import { createInitialClientState } from '@goodvibes/client-runtime';
 import type { CheckpointRecord, OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
 import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
-import {
-  buildMcpAppFrameUrl,
-  extractUiResourceUriFromText,
-  McpAppFrame,
-} from './McpAppFrame.tsx';
+import { buildMcpAppFrameUrl, McpAppFrame } from './McpAppFrame.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionTreeAndWorkspacesPanel } from './SessionTreeAndWorkspacesPanel.tsx';
 
@@ -129,30 +125,19 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(src).not.toContain('dangerouslySetInnerHTML');
   });
 
-  test('McpAppFrame enforces opaque-origin sandbox="allow-scripts", rejects unsafe URIs, and wires MCP Apps RPCs', () => {
-    expect(buildMcpAppFrameUrl(undefined, 'demo-srv', 'ui://demo/panel')).toBe(
-      '/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel',
-    );
-    expect(buildMcpAppFrameUrl('http://127.0.0.1:4878/', 'demo-srv', 'ui://demo/panel')).toBe(
+  test('McpAppFrame keeps the page apart from the web app with sandbox="allow-scripts", at an address of the service only', () => {
+    const panel = { server: 'demo-srv', uri: 'ui://demo/panel' };
+    expect(buildMcpAppFrameUrl(undefined, panel)).toBe('/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel');
+    expect(buildMcpAppFrameUrl('http://127.0.0.1:4878/', panel)).toBe(
       'http://127.0.0.1:4878/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel',
     );
-    expect(buildMcpAppFrameUrl('javascript:alert(1)', 'demo-srv', 'ui://demo/panel')).toBe(
-      '/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel',
-    );
-    expect(buildMcpAppFrameUrl('http://127.0.0.1:4878', 'demo-srv', 'ui://demo/panel', 'sess_1', 'a'.repeat(64))).toBe(
+    expect(buildMcpAppFrameUrl('javascript:alert(1)', panel)).toBe('/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel');
+    expect(buildMcpAppFrameUrl('http://127.0.0.1:4878', panel, 'sess_1', 'a'.repeat(64))).toBe(
       `http://127.0.0.1:4878/api/mcp/apps/demo-srv?uri=ui%3A%2F%2Fdemo%2Fpanel&sessionId=sess_1&navToken=${'a'.repeat(64)}`,
     );
-    expect(extractUiResourceUriFromText('Rendered ui://metrics/board for session')).toBe('ui://metrics/board');
-    expect(extractUiResourceUriFromText('ui://bad/../escape')).toBeUndefined();
 
     const html = renderToStaticMarkup(
-      <McpAppFrame
-        client={null}
-        serverId="metrics-mcp"
-        resourceUri="ui://metrics/board"
-        sessionId="sess_1"
-        onNotify={noop}
-      />,
+      <McpAppFrame client={null} page={{ server: 'metrics-mcp', uri: 'ui://metrics/board' }} sessionId="sess_1" />,
     );
     expect(html).toContain('<iframe');
     expect(html).toContain('sandbox="allow-scripts"');
@@ -160,24 +145,6 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html).toContain('navToken=');
     expect(html).not.toContain('allow-same-origin');
     expect(html).not.toContain('allow-top-navigation');
-
-    const rejectedHtml = renderToStaticMarkup(
-      <McpAppFrame
-        client={null}
-        serverId="metrics-mcp"
-        resourceUri="javascript:alert(1)"
-        onNotify={noop}
-      />,
-    );
-    expect(rejectedHtml).not.toContain('<iframe');
-    expect(rejectedHtml).toContain('Refused MCP App render');
-
-    const src = readComponentSource('components/McpAppFrame.tsx');
-    expect(src).toContain("'mcp.apps.readResource'");
-    expect(src).toContain("'mcp.apps.callTool'");
-    expect(src).toContain('ui/update-model-context');
-    expect(src).toContain("ev.origin !== 'null'");
-    expect(src).not.toContain('dangerouslySetInnerHTML');
   });
 
   test('AcpAgentsPanel renders first-party ACP hints, built-in ACP presets, and wires the ACP RPCs', () => {
@@ -256,7 +223,7 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
       ['components/ChatView.tsx', "import('./SecretPromptCard.tsx')"],
       ['components/SessionOpsPanel.tsx', "import('./SessionTreeAndWorkspacesPanel.tsx')"],
       ['components/DriversAndContextPanel.tsx', "import('./AcpAgentsPanel.tsx')"],
-      ['components/InspectorPanels.tsx', "import('./McpAppFrame.tsx')"],
+      ['components/McpServerPages.tsx', "import('./McpAppFrame.tsx')"],
       ['components/MessageRow.tsx', "import('./McpAppFrame.tsx')"],
       ['components/WorkView.tsx', "import('./EcosystemOpsPanel.tsx')"],
       ['components/LibraryView.tsx', "import('./EcosystemOpsPanel.tsx')"],

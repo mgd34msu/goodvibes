@@ -635,6 +635,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.tree',
   'session.branch.switch',
   'session.branch.summarize',
+  'mcp.apps.ofCall',
   'mcp.apps.updateModelContext',
   'session.detail',
   'session.file',

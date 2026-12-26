@@ -1,5 +1,5 @@
 import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
-import { MCP_APP_NOTE, type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
+import { type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
 import {
@@ -13,10 +13,6 @@ import { deleteLastCodePoint } from './width.ts';
 // ---------------------------------------------------------------------------
 // Masked Hidden-Echo Secret Prompt Handler
 // ---------------------------------------------------------------------------
-
-export interface SecretPromptRpcClient {
-  call<TResult = unknown>(method: string, params?: Record<string, unknown>): Promise<TResult>;
-}
 
 interface SecretField {
   readonly prompt: OneUseSecretPromptRecord;
@@ -155,100 +151,6 @@ export function getActiveTuiSecretPrompt(tui: TuiSessionState): {
 }
 
 // ---------------------------------------------------------------------------
-// MCP Apps `ui://` Text Fallback for CLI / TUI
-// ---------------------------------------------------------------------------
-
-/**
- * Parse an MCP server name from a registered daemon tool name:
- * supports `mcp:<serverName>:<tool>`, `mcp__<serverName>__<tool>`, and `mcp_<serverName>_<tool>`.
- */
-export function parseMcpServerNameFromToolName(toolName: string): string {
-  const trimmed = toolName.trim();
-  const colonMatch = /^mcp:([^:]+):/.exec(trimmed);
-  if (colonMatch?.[1]) return colonMatch[1];
-  const doubleUnderscoreMatch = /^mcp__([^_]+)__/.exec(trimmed);
-  if (doubleUnderscoreMatch?.[1]) return doubleUnderscoreMatch[1];
-  const singleUnderscoreMatch = /^mcp_([^_]+)_/.exec(trimmed);
-  if (singleUnderscoreMatch?.[1]) return singleUnderscoreMatch[1];
-  return trimmed;
-}
-
-/**
- * Extract a valid `ui://...` MCP App resource URI from tool result text.
- */
-export function extractMcpAppUiUri(text: string | undefined): string | undefined {
-  if (!text) return undefined;
-  const match = /\b(ui:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)\b/.exec(text);
-  const uri = match?.[1]?.trim();
-  if (!uri || uri.includes('..') || /[\x00-\x1f\x7f\s]/.test(uri)) return undefined;
-  return uri;
-}
-
-/**
- * Strip HTML/script markup and ANSI sequences into clean bounded plain text for terminal display.
- */
-export function stripHtmlToPlainText(raw: string, maxChars = 1_200): string {
-  const withoutScripts = raw
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return sanitizeDisplayText(withoutScripts).slice(0, maxChars);
-}
-
-/**
- * Format a concise CLI/TUI text fallback block for MCP tools referencing `ui://` resources.
- */
-export function formatMcpAppTextFallback(opts: {
-  readonly serverId: string;
-  readonly resourceUri: string;
-  readonly previewText?: string | undefined;
-}): string {
-  const safeServer = sanitizeDisplayText(opts.serverId);
-  const safeUri = sanitizeDisplayText(opts.resourceUri);
-  const lines = [
-    `${MCP_APP_NOTE} server=${safeServer} uri=${safeUri}`,
-    '  Interactive ui:// sandboxed iframe is available in WebUI/Desktop; terminal shows read-only text fallback.',
-  ];
-  if (opts.previewText) {
-    const cleanPreview = stripHtmlToPlainText(opts.previewText, 600);
-    if (cleanPreview) {
-      lines.push(`  Preview: ${cleanPreview}`);
-    }
-  }
-  return lines.join('\n');
-}
-
-/**
- * Fetch an MCP App `ui://` resource via `mcp.apps.readResource` and render a clean plain-text fallback.
- */
-export async function inspectMcpAppResourceFallback(
-  client: SecretPromptRpcClient,
-  opts: {
-    readonly serverId: string;
-    readonly resourceUri: string;
-    readonly sessionId?: string | undefined;
-  },
-): Promise<string> {
-  const res = await client.call<{
-    readonly contents?: ReadonlyArray<{ readonly text?: string | undefined; readonly mimeType?: string | undefined }>;
-  }>('mcp.apps.readResource', {
-    serverName: opts.serverId,
-    uri: opts.resourceUri,
-    ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-  });
-  const firstText = Array.isArray(res?.contents)
-    ? res.contents.map((c) => c.text).find((t): t is string => typeof t === 'string' && t.trim().length > 0)
-    : undefined;
-  return formatMcpAppTextFallback({
-    serverId: opts.serverId,
-    resourceUri: opts.resourceUri,
-    previewText: firstText,
-  });
-}
-
-// ---------------------------------------------------------------------------
 // TUI Session Loop Integration Hooks
 // ---------------------------------------------------------------------------
 
@@ -340,7 +242,6 @@ export function handleTuiSecretPromptInput(
  * Handle interactive session-control daemon events in TUI:
  * - `secret_prompt.requested` / `secret_prompt.resolved`
  * - `turn.suspended` / `turn.resumed` / `signal.delivered`
- * - `turn.tool_result` containing an MCP Apps `ui://` URI (appends clean text fallback notice)
  */
 export function handleTuiSessionControlEvent(
   tui: TuiSessionState,
@@ -397,17 +298,6 @@ export function handleTuiSessionControlEvent(
       actions.renderNow();
     }
     return true;
-  }
-
-  // Non-blocking observation: append clean text fallback when a tool result contains an MCP Apps `ui://` URI
-  if (event.type === 'turn.tool_result' && event.sessionId === tui.activeSessionId && event.detail) {
-    const uiUri = extractMcpAppUiUri(event.detail);
-    if (uiUri) {
-      const calls = tui.client.getState().messagesBySession[event.sessionId]?.flatMap((m) => m.tools ?? []) ?? [];
-      const rawName = calls.findLast((t) => t.callId === event.callId)?.toolName ?? event.callId;
-      const serverId = parseMcpServerNameFromToolName(rawName);
-      showNote(tui, formatMcpAppTextFallback({ serverId, resourceUri: uiUri }), false, noteId);
-    }
   }
 
   return false;

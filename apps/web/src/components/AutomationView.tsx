@@ -21,6 +21,7 @@ import { CI_WATCH_NODE_PREFIX, type ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient, type Asker } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
@@ -217,6 +218,7 @@ export function AutomationView(props: {
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const wfRows = useRowKeys(wfSteps.length);
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -513,7 +515,7 @@ export function AutomationView(props: {
                     setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
                   };
                   return (
-                    <div key={idx} className="gv-card" style={{ padding: 10, gap: 6 }}>
+                    <div key={wfRows.keys[idx]} className="gv-card" style={{ padding: 10, gap: 6 }}>
                       <div className="gv-row-between">
                         <strong style={{ fontSize: 12 }}>Step {idx + 1}</strong>
                         {wfSteps.length > 1 && (
@@ -523,6 +525,7 @@ export function AutomationView(props: {
                             aria-label={`Remove step ${step.id || idx + 1}`}
                             onClick={() => {
                               const removedId = step.id.trim();
+                              wfRows.drop(idx);
                               setWfSteps((prev) => prev
                                 .filter((_, i) => i !== idx)
                                 .map((s) => ({ ...s, dependsOn: s.dependsOn.filter((d) => d !== removedId) })));

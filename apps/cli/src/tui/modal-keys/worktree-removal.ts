@@ -44,6 +44,8 @@ export async function removeWorktree(
   const known = wm.readFrom === undefined ? undefined : shownLoss.get(wm);
   const confirmed = known?.path === item.id ? known : undefined;
   shownLoss.delete(wm);
+  // The press that asks for what is lost doesn't remove it as well, and the one that removes it asks for no other.
+  const spendAgain = tui.onePress.spend();
   setModalInFlight(wm, opKey, true);
   wm.statusNotice = confirmed ? 'Removing it…' : 'Checking what is in it…';
   actions.renderNow();
@@ -67,6 +69,7 @@ export async function removeWorktree(
     if (isShown()) wm.statusNotice = failure(err);
   } finally {
     setModalInFlight(wm, opKey, false);
+    spendAgain();
     if (isShown()) actions.renderNow();
   }
 }

@@ -285,7 +285,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       expect(initialScreen).toContain('Ctrl+T: toggle on/off');
 
       // Enter previews disabled/draft skill using allowUnapproved: true
-      ctrl!.feedInput('\r');
+      ctrl!.feedInput('\x1b[20~\r'); // F9 in between: a press of its own, not the Enter that opened this
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.read' && c.params['id'] === 'draft-ops' && c.params['allowUnapproved'] === true)).toBe(true);
       expect(gridText(ctrl!)).toContain('Body for draft-ops');

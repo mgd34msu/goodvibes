@@ -1129,7 +1129,7 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
       expect(doc.activeElement).toBe(revokeBtn);
 
       // Open ConfirmDialog again, remove trigger (simulating confirmed deletion), close ConfirmDialog ->
-      // focus MUST stay inside parent modal (NOT drop to document.body)!
+      // focus MUST stay inside parent modal (NOT drop to document.body), on none of its buttons!
       act(() => {
         setShowConfirm(true);
       });
@@ -1137,8 +1137,7 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
         setShowTrigger(false);
         setShowConfirm(false);
       });
-      const parentFirst = doc.getElementById('parent-first-btn')!;
-      expect(doc.activeElement).toBe(parentFirst);
+      expect(doc.activeElement.getAttribute('aria-label')).toBe('Parent Settings');
 
       // Finally close parent modal -> focus returns to appBtn in #root
       act(() => {

@@ -308,12 +308,11 @@ export class PowerManager {
     }
     if (this.stopped) return;
 
-    try {
-      this.seamAvailable = await this.seam.isAvailable();
-    } catch {
-      this.seamAvailable = null;
-    }
-    if (this.stopped) return;
+    // Only the status tells it, so nothing waits until the system has answered.
+    void this.seam.isAvailable().then((isAvailable) => {
+      this.seamAvailable = isAvailable;
+      if (!this.stopped) this.emitState();
+    }, () => {});
 
     await this.refreshPowerSource();
     if (this.stopped) return;

@@ -1268,7 +1268,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         { path: 'src/new.ts', oldPath: 'src/old.ts', indexStatus: 'R', worktreeStatus: ' ' },
       ]))).toBe('Rename src/old.ts to src/new.ts');
 
-      // 2. Non-Git directory: `:wq` exits immediately without calling git RPCs
+      // 2. Non-Git directory: `:wq` exits and commits nothing, also when only Git can tell
       const nonGitCalls: string[] = [];
       let nonGitExited = false;
       await executeWriteQuit({
@@ -1276,11 +1276,15 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         write: () => {},
         exit: () => { nonGitExited = true; },
         client: {
-          call: async (method: string) => { nonGitCalls.push(method); return {}; },
+          call: async (method: string) => {
+            nonGitCalls.push(method);
+            throw new Error('git status failed: fatal: not a git repository (or any of the parent directories): .git');
+          },
+          getActiveRoute: () => ({ kind: 'lan' }),
         } as unknown as GoodVibesClient,
       });
       expect(nonGitExited).toBe(true);
-      expect(nonGitCalls).toEqual([]);
+      expect(nonGitCalls).toEqual(['git.status']);
 
       // 3. Git directory with dirty files: `:wq` stages -> commits with generated message -> waits -> exits!
       const gitCalls: Array<{ method: string; params: Record<string, unknown> }> = [];

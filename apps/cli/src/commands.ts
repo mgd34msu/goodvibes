@@ -81,7 +81,7 @@ import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-import { listChangedFiles } from './tui/git-changes.ts';
+import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
@@ -1374,9 +1374,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd, newFiles: true });
-        const safeDiff = stripAllAnsi(res.diff);
-        ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
+        ctx.write(await readChangesAsText((method, params) => ctx.client.call(method, params), ctx.cwd));
       },
     }),
     defineCommand({
@@ -2530,17 +2528,9 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    const pathsToStage = Array.from(
-      new Set(
-        files
-          .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
-          // After `git mv` Git no longer knows the old name and would refuse it.
-          .flatMap((f) => (f.oldPath && f.worktreeStatus === 'R' ? [f.oldPath, f.path] : [f.path])),
-      ),
-    );
-    if (pathsToStage.length > 0) {
+    if (files.some((f) => f.worktreeStatus !== ' ')) {
       ctx.write(`[wq] Staging changes in ${sanitizeDisplayText(ctx.cwd)}...\n`);
-      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: pathsToStage });
+      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
     }
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);

@@ -164,6 +164,9 @@ export async function findNameBytes(cwd: string, paths: readonly string[], c: Vc
   });
 }
 
+/** A program can be started with about 2 MB of arguments. More names than this go through a file. */
+const NAME_ARGUMENT_BYTES = 256 * 1024;
+
 /** Runs a Git command on files of these names, whatever they are. `where` belongs at the end of its arguments. */
 export async function onNames<T>(
   cwd: string,
@@ -172,7 +175,8 @@ export async function onNames<T>(
   run: (where: readonly string[], opts: GitExecOptions) => Promise<T>,
 ): Promise<T> {
   const texts = names.map((name) => name.toString('utf8'));
-  if (texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
+  const isShort = names.reduce((bytes, name) => bytes + name.length, 0) <= NAME_ARGUMENT_BYTES;
+  if (isShort && texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
   const dir = createTempCheckpointIndexDir(cwd);
   try {
     const list = join(dir, 'names');

@@ -10,7 +10,7 @@ import {
   createWorktree,
   diffWorktree,
   getGitChanges,
-  getGitDiff,
+  getGitDiff as readGitDiff,
   getGitStatus,
   isMarkedProductWorktree,
   listGitBranches,
@@ -25,6 +25,8 @@ import {
   stageHunkChanges,
   unstageHunkChanges,
 } from './index.ts';
+
+const getGitDiff = async (...args: Parameters<typeof readGitDiff>): Promise<string> => (await readGitDiff(...args)).diff;
 
 describe('vcs-git', () => {
   test('supports status, diff, per-thread worktrees, and hidden-ref checkpoints with synchronized rollback', async () => {

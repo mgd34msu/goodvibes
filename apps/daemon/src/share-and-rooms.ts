@@ -644,21 +644,23 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         sessionId: z.string().trim().min(1).max(256).optional(),
         roomId: z.string().trim().min(1).max(256).optional(),
         includeRevoked: z.boolean().optional(),
-        limit: z.number().int().min(1).max(500).optional(),
+        limit: z.number().int().min(1).max(1_000).optional(),
+        offset: z.number().int().min(0).optional(),
       }).optional(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
         if (caller && !isAdminPrincipal(caller) && !isWorkspaceScopedAdminPrincipal(caller)) {
           throw new Error('Forbidden: only owner or admin principals may list share links');
         }
-        const rawLinks = (await getShareStore()).listShareLinks(p);
+        const all = (await getShareStore()).listShareLinks(p);
         const links = caller?.kind === 'user' && caller.workspaceIds !== undefined
-          ? rawLinks.filter((l) => {
+          ? all.filter((l) => {
               const s = daemon.sink.getSession(l.sessionId);
               return Boolean(s && isPrincipalAllowedSession(caller, s));
             })
-          : rawLinks;
-        return { links };
+          : all;
+        const offset = p?.offset ?? 0;
+        return { links: links.slice(offset, offset + (p?.limit ?? 100)), total: links.length };
       },
     });
 
@@ -788,38 +790,42 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       description: 'List collaborative rooms visible to the caller',
       inputSchema: z.object({
         projectId: z.string().trim().min(1).max(256).optional(),
-        limit: z.number().int().min(1).max(200).optional(),
+        limit: z.number().int().min(1).max(1_000).optional(),
+        offset: z.number().int().min(0).optional(),
       }).optional(),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
-        const limit = Math.max(1, Math.min(200, p?.limit ?? 100));
-        const rows = p?.projectId
-          ? daemon.sink.db
-              .query<RoomRow, [string, number]>(
-                'SELECT * FROM rooms WHERE project_id = ? ORDER BY updated_at DESC LIMIT ?',
-              )
-              .all(p.projectId, limit)
-          : daemon.sink.db
-              .query<RoomRow, [number]>('SELECT * FROM rooms ORDER BY updated_at DESC LIMIT ?')
-              .all(limit);
+        const offset = p?.offset ?? 0;
+        const end = offset + (p?.limit ?? 100);
+        const seesAll = !caller || isOwnerPrincipal(caller) || isAdminPrincipal(caller);
+        const rows = daemon.sink.db
+          .query<{ readonly id: string }, [string | null]>(
+            'SELECT id FROM rooms WHERE ?1 IS NULL OR project_id = ?1 ORDER BY updated_at DESC, rowid DESC',
+          )
+          .all(p?.projectId ?? null);
         const rooms: RoomRecord[] = [];
-        for (const r of rows) {
-          const loaded = loadRoomRecord(r.id);
-          if (!loaded) continue;
-          if (!canPrincipalAccessRoom(caller, loaded.room)) continue;
-          rooms.push(loaded.room);
+        let total = 0;
+        for (const { id } of rows) {
+          const isOnPage = total >= offset && total < end;
+          if (isOnPage || !seesAll) {
+            const loaded = loadRoomRecord(id);
+            if (!loaded || !canPrincipalAccessRoom(caller, loaded.room)) continue;
+            if (isOnPage) rooms.push(loaded.room);
+          }
+          total += 1;
         }
-        return sanitizeRoomOutput({ rooms }, caller);
+        return sanitizeRoomOutput({ rooms, total }, caller);
       },
     });
 
     ctx.registerRpc({
       method: 'rooms.get',
       riskClass: 'read',
-      description: 'Get room metadata, participants, and message history',
+      description: 'Get a room with who is in it, the chats of its agents, and its newest messages or those before one of them',
       inputSchema: z.object({
         roomId: z.string().trim().min(1).max(256),
         limit: z.number().int().min(1).max(MAX_ROOM_MESSAGES_RETURNED).optional(),
+        beforeMessageId: z.string().trim().min(1).max(256).optional(),
       }),
       handler: async (p) => {
         const caller = requestPrincipalStorage.getStore();
@@ -828,17 +834,28 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         if (!canPrincipalAccessRoom(caller, loaded.room)) {
           throw new Error(`Forbidden: principal cannot access room "${p.roomId}"`);
         }
-        const limit = Math.max(1, Math.min(MAX_ROOM_MESSAGES_RETURNED, p.limit ?? 200));
-        const rows = daemon.sink.db
-          .query<RoomMessageRow, [string, number]>(
-            'SELECT * FROM room_messages WHERE room_id = ? ORDER BY created_at ASC LIMIT ?',
-          )
-          .all(p.roomId, limit);
-        const messages = rows.map(mapMessageRow);
+        const limit = p.limit ?? 200;
+        const newestFirst = daemon.sink.db
+          .query<RoomMessageRow, [string, string | null, number]>(`
+            SELECT * FROM room_messages
+            WHERE room_id = ?1
+              AND (?2 IS NULL OR (created_at, rowid) < (SELECT created_at, rowid FROM room_messages WHERE id = ?2 AND room_id = ?1))
+            ORDER BY created_at DESC, rowid DESC LIMIT ?3
+          `)
+          .all(p.roomId, p.beforeMessageId ?? null, limit + 1);
+        const messages = newestFirst.slice(0, limit).reverse().map(mapMessageRow);
+        /** An agent answers in its own chat, not in the room. By the agent. */
+        const agentChats: Record<string, string> = {};
+        for (const { id, kind, sessionId } of loaded.participantsWithSessions) {
+          const session = kind === 'agent' && sessionId ? daemon.sink.getSession(sessionId) : undefined;
+          if (session && isPrincipalAllowedSession(caller, session)) agentChats[id] = session.id;
+        }
         return sanitizeRoomOutput(
           {
             room: loaded.room,
+            agentChats,
             messages,
+            hasOlder: newestFirst.length > limit,
             ...(loaded.permissionCeiling ? { permissionCeiling: loaded.permissionCeiling } : {}),
           },
           caller,

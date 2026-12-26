@@ -455,16 +455,18 @@ fn starts_the_newest_of_the_installed_versions() {
     let not_released = put("not-released", "9999.0.0-rc.1");
     let same = put("same", env!("CARGO_PKG_VERSION"));
     let silent = put("silent", "");
+    let hangs = put("hangs", "");
+    fs::write(hangs.with_file_name("goodvibes"), "#!/bin/sh\nsleep 1000\n").expect("write program");
     let link = dir.join("goodvibes-daemon");
     std::os::unix::fs::symlink(&newer, &link).expect("link");
 
-    let found = [&silent, &older, &own, &same, &not_released, &newer, &link];
+    let found = [&hangs, &silent, &older, &own, &same, &not_released, &newer, &link];
     let candidates = found.iter().map(|path| (path.to_path_buf(), false)).collect();
     let order: Vec<PathBuf> = newest_first(candidates, Some(&own))
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    assert_eq!(order, [newer, not_released, own, same, older, silent]);
+    assert_eq!(order, [newer, not_released, own, same, older, hangs, silent]);
 
     let _ = fs::remove_dir_all(&dir);
 }

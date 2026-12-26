@@ -122,6 +122,7 @@ import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -923,7 +924,7 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
-  const pluginSlashSuggestions = usePluginSlashSuggestions(client, connection);
+  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(client, connection);
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
     () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
@@ -936,6 +937,7 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return allSlashSuggestions.filter((s) => s.command.toLowerCase().startsWith(lower)).slice(0, 8);
   }, [allSlashSuggestions, composer]);
+  const arePluginCommandsMissing = pluginCommands?.waits !== undefined && /^\s*\/\S*$/.test(composer);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -2017,7 +2019,7 @@ export function ChatView(props: {
           </div>
         )}
         <div className="gv-composer">
-          {slashMatches.length > 0 && (
+          {(slashMatches.length > 0 || arePluginCommandsMissing) && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
               {slashMatches.map((item, i) => (
                 <button
@@ -2043,6 +2045,7 @@ export function ChatView(props: {
                   <span className="gv-muted">{item.description}</span>
                 </button>
               ))}
+              {arePluginCommandsMissing && <ReadingLine reading={pluginCommands} what="The commands of your plugins" onLoad={loadPluginCommands} />}
             </div>
           )}
 

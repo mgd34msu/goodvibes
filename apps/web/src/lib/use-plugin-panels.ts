@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
+import { unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 const SLOTS: ReadonlySet<string> = new Set<PluginPanelSlot>(['inspector', 'page', 'work', 'places']);
 const NONE: readonly PluginPanelDescriptor[] = [];
@@ -46,7 +47,7 @@ async function loadPanels(client: GoodVibesClient): Promise<readonly PluginPanel
     (answer) => answer?.panels,
     async (err: unknown) => {
       if (!isRpcNotFound(err)) throw err;
-      return (await client.call<{ readonly surfaces?: { readonly panels?: readonly ListedPanel[] } }>('plugins.list', {}))?.surfaces?.panels;
+      return (await unwrapStepUpRawClient(client).call<{ readonly surfaces?: { readonly panels?: readonly ListedPanel[] } }>('plugins.list', {}))?.surfaces?.panels;
     },
   );
   return Array.isArray(list) ? list.map(panelOf) : [];

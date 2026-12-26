@@ -188,7 +188,6 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const troubles = isShown ? troublesOf(parts) : [];
   const needsSignIn = isElsewhere || troubles.some(({ reading }) => reading.code === 'SIGN_IN_NEEDED');
   const isSigningIn = isSignInOpen ?? needsSignIn;
-  const [pullRequests] = lists;
 
   if (isElsewhere ? isModuleOff : all.every(({ reading }) => reading?.isOff)) {
     return (
@@ -270,7 +269,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
         />
       ))}
       {isShown && readChecks && !isMissingThere(checks.reading) && !isStillOut(checks) && <Checks list={checks} branch={branch} />}
-      {isShown && lists.map(({ label, list, reading }, i) => !isMissingThere(reading) && (
+      {isShown && lists.map(({ label, list, reading, load: loadList }, i) => !isMissingThere(reading) && (
         <div key={label} className="gv-dest-stack" style={{ gap: 6 }}>
           {!isStillOut(list) && (
             <>
@@ -292,24 +291,24 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
               onNotify={onNotify}
             />
           )}
+          {i === 0 && (!isStillOut(list) || typed['title']) && (
+            <PullRequestForm
+              name={`${hostId}:${formName}:new`}
+              typed={typed}
+              type={type}
+              from={branchFor(at, first, remotes?.branch)}
+              into={at?.mainBranch ?? 'main'}
+              forge={forge}
+              onSend={client ? async (pullRequest) => {
+                const created = await sending(forge.createPullRequest(callOf(client), repository, pullRequest));
+                void loadList({ isChanged: true });
+                return created;
+              } : undefined}
+              onNotify={onNotify}
+            />
+          )}
         </div>
       ))}
-      {isShown && (
-        <PullRequestForm
-          name={`${hostId}:${formName}:new`}
-          typed={typed}
-          type={type}
-          from={branchFor(at, first, remotes?.branch)}
-          into={at?.mainBranch ?? 'main'}
-          forge={forge}
-          onSend={client ? async (pullRequest) => {
-            const created = await sending(forge.createPullRequest(callOf(client), repository, pullRequest));
-            void pullRequests?.load({ isChanged: true });
-            return created;
-          } : undefined}
-          onNotify={onNotify}
-        />
-      )}
       <details ref={signInPart} open={isSigningIn}>
         <summary
           onClick={(event) => {

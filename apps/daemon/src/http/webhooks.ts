@@ -31,6 +31,7 @@ import {
   MAX_RPC_BODY_BYTES,
   MAX_WEBHOOK_BODY_BYTES,
   readBoundedRequestText,
+  tryAgainIn,
   type HttpRequestHelpers,
 } from './shared.ts';
 
@@ -141,7 +142,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     if (!rateCheck.allowed) {
       return withCors(
         Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: 'Too many GitHub webhook requests; retry later' },
+          { ok: false, code: 'RATE_LIMITED', message: `Too many GitHub webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
           {
             status: 429,
             headers: {
@@ -405,7 +406,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
       if (!rateCheck.allowed) {
         return withCors(
           Response.json(
-            { ok: false, code: 'RATE_LIMITED', message: 'Too many public webhook requests; retry later' },
+            { ok: false, code: 'RATE_LIMITED', message: `Too many public webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
             {
               status: 429,
               headers: {
@@ -713,7 +714,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
     if (!rateCheck.allowed) {
       return withCors(
         Response.json(
-          { ok: false, code: 'RATE_LIMITED', message: 'Too many plugin channel webhook requests; retry later' },
+          { ok: false, code: 'RATE_LIMITED', message: `Too many plugin channel webhook requests. ${tryAgainIn(rateCheck.retryAfterSec)}` },
           {
             status: 429,
             headers: {

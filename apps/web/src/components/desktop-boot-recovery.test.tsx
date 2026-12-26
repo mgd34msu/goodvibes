@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { act, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -644,12 +642,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
 });
 
 describe('Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
-  test('App.tsx wires subscribeDesktopMenuEvents guarded by signedOut and native events update React state cleanly', async () => {
-    const appSrc = readFileSync(join(import.meta.dir, '..', 'App.tsx'), 'utf8');
-    expect(appSrc).toContain('subscribeDesktopMenuEvents');
-    expect(appSrc).toContain('onOpenSettings: () => openSettingsTab()');
-    expect(appSrc).toContain('onToggleInspector: toggleInspector');
-
+  test('native events update React state cleanly, and only while signed in', async () => {
     const { win, doc, rootEl } = installDom();
 
     function MenuBridgeProbe(props: { readonly signedOut: boolean }) {

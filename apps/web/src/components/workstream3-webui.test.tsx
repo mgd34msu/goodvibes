@@ -161,14 +161,14 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(html).toContain('signs out existing OIDC sessions');
   });
 
-  test('WorkView approvals tab renders Interrupted Side-Effect Recovery panel and PersonalView renders Calendar ICS Subscriptions', () => {
+  test('WorkView approvals tab renders the actions cut off by a restart and PersonalView renders Calendar ICS Subscriptions', () => {
     const state = createInitialClientState();
     const workHtml = renderToStaticMarkup(
       <WorkView
         client={null} state={state} initialTab="approvals" onSelectSession={noop} usageMachines={[]} onOpenConversation={noop} onNotify={noop}
       />,
     );
-    expect(workHtml).toContain('Interrupted Side-Effect Recovery');
+    expect(workHtml).toContain('Cut off by a restart');
 
     const personalHtml = renderToStaticMarkup(
       <PersonalView client={null} state={state} onNotify={noop} />,

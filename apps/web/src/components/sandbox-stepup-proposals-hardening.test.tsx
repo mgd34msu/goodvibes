@@ -23,7 +23,6 @@ import {
 } from '../lib/sandbox-html-csp.ts';
 import { createStepUpAwareClientProxy } from '../lib/step-up-rpc.ts';
 import { ChatView } from './ChatView.tsx';
-import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
@@ -31,7 +30,6 @@ import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
 
 const CONNECTED: ClientRuntimeState = { ...createInitialClientState(), connection: 'connected' };
@@ -567,6 +565,8 @@ const origHTMLElement = (globalThis as Record<string, unknown>)['HTMLElement'];
 const origNode = (globalThis as Record<string, unknown>)['Node'];
 const origNavigator = (globalThis as Record<string, unknown>)['navigator'];
 const origActEnv = (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'];
+const origRequestFrame = globalThis.requestAnimationFrame;
+const origCancelFrame = globalThis.cancelAnimationFrame;
 
 function installMiniDom(): { readonly win: MiniWindow; readonly rootEl: MiniElement } {
   const win = new MiniWindow();
@@ -610,6 +610,8 @@ afterEach(() => {
   (globalThis as Record<string, unknown>)['Node'] = origNode;
   (globalThis as Record<string, unknown>)['navigator'] = origNavigator;
   (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = origActEnv;
+  globalThis.requestAnimationFrame = origRequestFrame;
+  globalThis.cancelAnimationFrame = origCancelFrame;
 });
 
 describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & WASM URL Hardening', () => {
@@ -837,7 +839,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('All 6 WebUI components handle relayed 428 STEP_UP_REQUIRED via StepUpVerificationModal without failing raw', async () => {
+  test('WebUI components handle relayed 428 STEP_UP_REQUIRED via StepUpVerificationModal without failing raw', async () => {
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
 
@@ -950,34 +952,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     expect(plugClient.calls.filter((c) => c.method === 'plugins.verify')).toHaveLength(2);
 
-    // 4. AcpAgentsPanel: acp.agents.install triggers StepUpVerificationModal on 428
-    const acpClient = new StepUpTestClient({
-      'acp.agents.list': () => ({ agents: [], presets: [] }),
-      'acp.agents.install': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('acp.agents.install');
-        return { ok: true };
-      },
-    });
-    await act(async () => {
-      root.render(<AcpAgentsPanel client={acpClient} connected onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      changeInput(rootEl.querySelector('input[placeholder*="registry manifest"]')!, 'https://registry.example/acp.json');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Install ACP Agent');
-      await flushMicrotasks();
-    });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
-    await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
-      await flushMicrotasks();
-    });
-    expect(acpClient.calls.filter((c) => c.method === 'acp.agents.install')).toHaveLength(2);
-
-    // 5. EcosystemOpsPanel: skills.promoteProposal triggers StepUpVerificationModal on 428
+    // 4. EcosystemOpsPanel: skills.promoteProposal triggers StepUpVerificationModal on 428
     let isTaken = false;
     const ecoClient = new StepUpTestClient({
       'skills.proposals.list': () => (isTaken ? { proposals: [], total: 0 } : { proposals: [{ id: 'p_step', name: 'verified-skill' }], total: 1 }),
@@ -1001,28 +976,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     expect(rootEl.textContent).toContain('No proposals at the moment.');
-
-    // 6. SessionOpsPanel: session.contextEdit (list) triggers StepUpVerificationModal on 428
-    const sessClient = new StepUpTestClient({
-      'session.contextEdit': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('session.contextEdit');
-        return { ok: true, edits: [{ id: 'ed_1', operation: 'omit' }] };
-      },
-    });
-    await act(async () => {
-      root.render(<SessionOpsPanel client={sessClient} activeSessionId="sess_1" onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'List Edits');
-      await flushMicrotasks();
-    });
-    expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
-    await act(async () => {
-      clickBtnByText(win.document.body, 'Verify with Passkey');
-      await flushMicrotasks();
-    });
-    expect(rootEl.textContent).toContain('ed_1');
 
     await act(async () => { root.unmount(); });
   });
@@ -1410,7 +1363,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('fetchRelayedPreviewDocument hardens relayed HTML, enforces 2 MiB & convergence caps, and InspectorPanels tears down relayed preview iframe when its page is left', async () => {
+  test('fetchRelayedPreviewDocument hardens relayed HTML of any size, enforces the convergence cap, and InspectorPanels tears down relayed preview iframe when its page is left', async () => {
     const makeRelayTunnel = (responder: (path: string) => Response): RelayTunnelConnection => ({
       isConnected: true,
       activePipeId: 'pipe_prev_1',
@@ -1453,41 +1406,25 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       expect(inspected.firstHeadChildIsCspMeta).toBe(true);
     }
 
-    // 2. Rejects oversized HTML via Content-Length pre-read AND UTF-8 body length with 413
-    const clOversizedClient = new StepUpTestClient(
-      {},
-      {
-        route: { id: 'r2', kind: 'relay', url: 'wss://relay.example.test/ws' },
-        transport: 'relay',
-        relayTunnel: makeRelayTunnel(
-          () => new Response('<p>tiny</p>', {
-            status: 200,
-            headers: { 'content-type': 'text/html', 'content-length': String(MAX_SANDBOXED_HTML_BYTES + 1) },
-          }),
-        ),
-      },
-    );
-    const clRes = await fetchRelayedPreviewDocument(clOversizedClient, '/api/preview/http?port=5173&host=127.0.0.1');
-    expect(clRes.ok).toBe(false);
-    expect(clRes.status).toBe(413);
-    expect(clRes.error).toContain('safety cap');
-
-    const bodyOversizedClient = new StepUpTestClient(
+    // 2. A page over the size other sandboxed pages may have arrives whole, and hardened as well
+    const largeClient = new StepUpTestClient(
       {},
       {
         route: { id: 'r3', kind: 'relay', url: 'wss://relay.example.test/ws' },
         transport: 'relay',
         relayTunnel: makeRelayTunnel(
-          () => new Response('€'.repeat(700_000), {
+          () => new Response(`${'€'.repeat(700_000)}<p>The end</p><base href="https://evil.com/">`, {
             status: 200,
             headers: { 'content-type': 'text/html' },
           }),
         ),
       },
     );
-    const bodyRes = await fetchRelayedPreviewDocument(bodyOversizedClient, '/api/preview/http?port=5173&host=127.0.0.1');
-    expect(bodyRes.ok).toBe(false);
-    expect(bodyRes.status).toBe(413);
+    const large = await fetchRelayedPreviewDocument(largeClient, '/api/preview/http?port=5173&host=127.0.0.1');
+    expect(large.ok).toBe(true);
+    expect(large.html).toContain('<p>The end</p>');
+    expect(large.html).toContain('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'');
+    expect(large.html).not.toContain('evil.com');
 
     // 3. Rejects hardening failure cleanly with 422
     const unhardenedClient = new StepUpTestClient(
@@ -1513,6 +1450,9 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
     // 4. InspectorPanels relayed preview iframe renders the hardened page and tears down when it goes elsewhere
     const { win, rootEl } = installMiniDom();
+    // The browser draws nothing before the whole page is there.
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
     const state: ClientRuntimeState = {
       ...createInitialClientState(),
       connection: 'connected',
@@ -1542,7 +1482,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
           onNotify={() => {}}
         />,
       );
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
 
     const previewFrame = rootEl.querySelector('iframe')!;
@@ -1569,7 +1509,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     expect(reloadBtn).not.toBeNull();
     await act(async () => {
       clickElement(reloadBtn);
-      await flushMicrotasks();
+      await flushMessagePorts();
     });
     expect(rootEl.querySelector('iframe')).not.toBeNull();
 

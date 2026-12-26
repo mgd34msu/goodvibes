@@ -4,7 +4,7 @@
  * heartbeat that it takes parts; one with 4.4.0 takes a message only as a whole and only up to a size.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { freemem } from 'node:os';
+import { freeMemory } from '@goodvibes/sandbox';
 import type { FrameSender, MeshExecutionFrame, sendMeshExecutionFrame } from './job-lease.ts';
 import { pack, unpack } from './long-texts.ts';
 import { MAX_DATAGRAM_SKEW_MS } from './protocol-envelope.ts';
@@ -200,7 +200,7 @@ export class LongFrames {
       this.answer(group, senderId, { kind: 'mesh.frame.next', id, at: length });
       return;
     }
-    if (2 * length > freemem() / 2) {
+    if (2 * length > freeMemory() / 2) {
       this.incoming.delete(key);
       this.answer(group, senderId, { kind: 'mesh.frame.next', id, at, isTooMuch: true });
       return;

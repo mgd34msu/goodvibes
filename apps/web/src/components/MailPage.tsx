@@ -3,6 +3,7 @@ import { ArrowLeft, PenLine, Reply, Trash2 } from 'lucide-react';
 import {
   deleteDraft,
   draftToWrite,
+  loadAwaitedMails,
   loadMailAccounts,
   MAIL_SEARCH_PAUSE_MS,
   mailSenders,
@@ -13,6 +14,7 @@ import {
   saveDraft,
   senderOfAccount,
   sendMail,
+  type AwaitedMail,
   type GoodVibesClient,
   type MailAccounts,
   type MailOnServer,
@@ -30,7 +32,7 @@ import { useStableCallback } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm, type MailBusy } from './MailForm.tsx';
-import { MailSetup, type MailExpectation } from './MailSetup.tsx';
+import { MailSetup } from './MailSetup.tsx';
 import { OlderMail } from './OlderMail.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -136,9 +138,9 @@ export function MailPage(props: {
   const { client, hostId, isConnected, onNotify } = props;
   /** The folder that was chosen last. The one before it is shown until its mails are there. */
   const [chosen, setChosen] = useState<MailFolder>('inbox');
-  const [setup, setSetup] = useState<{ readonly accounts: MailAccounts; readonly expectations: readonly MailExpectation[] }>({
+  const [setup, setSetup] = useState<{ readonly accounts: MailAccounts; readonly awaited: readonly AwaitedMail[] }>({
     accounts: { accounts: [] },
-    expectations: [],
+    awaited: [],
   });
   const [opened, setOpened] = useState<Opened>();
   const [written, setWritten] = useState<UnsentMail>();
@@ -158,7 +160,7 @@ export function MailPage(props: {
   const { run } = useClientCalls(client, onNotify, () => {
     chosenRef.current = 'inbox';
     setChosen('inbox');
-    setSetup({ accounts: { accounts: [] }, expectations: [] });
+    setSetup({ accounts: { accounts: [] }, awaited: [] });
     back();
     setBusy(undefined);
     setToDelete(undefined);
@@ -218,12 +220,9 @@ export function MailPage(props: {
 
   const { readings: { setup: setupReading }, load } = useReadings(client);
   const loadSetup = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => load('setup', async (from, isNewest) => {
-    const [accounts, { expectations }] = await Promise.all([
-      loadMailAccounts(from),
-      from.call<{ expectations: MailExpectation[] }>('email.expectations.list', { includeMatched: true }),
-    ]);
+    const [accounts, awaited] = await Promise.all([loadMailAccounts(from), loadAwaitedMails(from)]);
     if (!isNewest()) return false;
-    setSetup({ accounts, expectations });
+    setSetup({ accounts, awaited });
     return true;
   }, why);
   useReadingByItself(client, isConnected, props.changes, (why) => void loadSetup(why));

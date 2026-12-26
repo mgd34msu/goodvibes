@@ -116,7 +116,8 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
+export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
+export { endRestOfUnit, freeEndedUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
@@ -521,6 +522,8 @@ export interface DriverTurnPoint {
   readonly messageId: string;
   /** What the program calls the turn, or the message it begins or ends with. Only its driver reads it. */
   readonly nativeId: string;
+  /** Messages of the turn that GoodVibes or the program itself wrote, where the program does not tell who did. */
+  readonly writtenIds?: readonly string[] | undefined;
 }
 
 export interface DriverUsageWindow {

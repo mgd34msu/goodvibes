@@ -1,3 +1,4 @@
+import type { DriverTurnPoint } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { messagePages } from './message-pages.ts';
 import {
@@ -14,6 +15,12 @@ export interface RewoundCopy {
   readonly sessionId: string;
   /** From the ids of the kept messages to those of their copies. */
   readonly messageIds: ReadonlyMap<string, string>;
+}
+
+/** Turns under the ids their messages have in a copy. */
+export function pointsInCopy<Point extends DriverTurnPoint>(points: readonly Point[], messageIds: ReadonlyMap<string, string>): readonly Point[] {
+  const inCopy = (id: string): string => messageIds.get(id) ?? id;
+  return points.map((point) => ({ ...point, nativeId: inCopy(point.nativeId), writtenIds: point.writtenIds?.map(inCopy) }));
 }
 
 /**

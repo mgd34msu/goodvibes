@@ -16,6 +16,7 @@ import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } fr
 import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandbox';
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
+import type { TornText } from './torn-texts.ts';
 
 export interface SearchSessionsAndMessagesResult {
   readonly sessions: SessionRecord[];
@@ -83,7 +84,7 @@ export type ReadWorkerRequest =
       readonly sessionId: string;
       readonly part: SessionPart | undefined;
     }
-  | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck'; readonly id: number; readonly dbPath: string };
+  | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck' | 'tornTexts'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
   | {
@@ -131,6 +132,12 @@ export type ReadWorkerResponse =
       readonly id: number;
       readonly ok: true;
       readonly result: string;
+    }
+  | {
+      readonly kind: 'tornTexts';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: readonly TornText[];
     }
   | {
       readonly kind: 'closed';
@@ -484,6 +491,14 @@ export class SqliteReadWorkerClient {
   async quickCheck(): Promise<string> {
     const resp = await this.dispatch((id) => ({ kind: 'quickCheck', id, dbPath: this.dbPath }));
     if (resp.kind !== 'quickCheck') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
+  }
+
+  async tornTexts(): Promise<readonly TornText[]> {
+    const resp = await this.dispatch((id) => ({ kind: 'tornTexts', id, dbPath: this.dbPath }));
+    if (resp.kind !== 'tornTexts') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
     return resp.result;

@@ -1,12 +1,12 @@
 import { existsSync, readFileSync, rmSync, type FSWatcher } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
-import { remainsEnded, type DriverRegistry } from '@goodvibes/driver-core';
+import { endRestOfUnit, remainsEnded, type DriverRegistry } from '@goodvibes/driver-core';
 import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { EventSink, HeldHomeLock, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
 import type { RelayReachabilityController } from '@goodvibes/mod-remote-access';
-import type { WrittenFolders } from '@goodvibes/sandbox';
+import { commandsEnded, type WrittenFolders } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   stopAllBackgroundProcesses,
@@ -30,6 +30,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { ProjectPlaces } from './project-places.ts';
+import { SYSTEMD_UNIT } from './service-entry.ts';
 import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
@@ -329,8 +330,11 @@ export function createDaemonStopper(deps: {
       await runBoundedPhase([Promise.resolve(cleanupRefs.execution?.dispose())]);
       try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
       try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
-      // One that does not end must not keep the rest from being stored, which may take any time.
-      await runBoundedPhase([registry.disposeAll()], MODULES_END_WITHIN_MS);
+      await Promise.all([
+        runBoundedPhase([commandsEnded()]),
+        // One that does not end must not keep the rest from being stored, which may take any time.
+        runBoundedPhase([registry.disposeAll()], MODULES_END_WITHIN_MS),
+      ]);
       try { server.stop(true); } catch { /* ignore */ }
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
@@ -338,6 +342,8 @@ export function createDaemonStopper(deps: {
       cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
+      // Last, because everything is stored now, however long this takes.
+      await endRestOfUnit(SYSTEMD_UNIT).catch(() => {});
       // Unlink discovery file BEFORE releasing `homeLock` so a replacement daemon cannot race and lose its new `daemon.json`
       if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
         try {
@@ -476,6 +482,7 @@ export async function cleanupFailedStartup(deps: {
   try { cleanupRefs.universalHttpMcp?.close(); } catch { /* ignore */ }
   try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
   try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
+  await commandsEnded();
   try { cleanupRefs.hub?.dispose(); } catch { /* ignore */ }
   try { await cleanupRefs.registry?.disposeAll(); } catch { /* ignore */ }
   try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
@@ -485,5 +492,6 @@ export async function cleanupFailedStartup(deps: {
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
   try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
+  await endRestOfUnit(SYSTEMD_UNIT).catch(() => {});
   try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
 }

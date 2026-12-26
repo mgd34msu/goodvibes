@@ -4,31 +4,46 @@ import type { OpenCodeServer } from './session-controls.ts';
 import { takeBack } from './take-back.ts';
 
 describe('OpenCodeAgentDriver steer and rewind', () => {
-  test('takes back a message and what came after it, the newest first, and nothing when the message is unknown', async () => {
-    const stored = Array.from({ length: 25 }, (_, at) => `msg_${at}`);
+  test('takes back a message and what came after it, the newest first, but nothing the user wrote in OpenCode', async () => {
+    const stored = new Map([['oc_1', Array.from({ length: 25 }, (_, at) => `msg_${at}`)]]);
+    const own = stored.get('oc_1')!;
     const server: OpenCodeServer = {
       baseClean: 'http://127.0.0.1:41904',
       headers: {},
       fetchImpl: async (input, init) => {
         const url = new URL(String(input));
+        const [, , sessionId, what, id] = url.pathname.split('/');
+        const messages = stored.get(sessionId!)!;
         if (init?.method === 'DELETE') {
-          const id = url.pathname.split('/').at(-1);
-          expect(id).toBe(stored.at(-1));
-          stored.pop();
+          expect(id).toBe(messages.at(-1));
+          messages.pop();
           return Response.json(true);
         }
-        const end = Number(url.searchParams.get('before') ?? stored.length);
-        const begin = Math.max(0, end - Number(url.searchParams.get('limit')));
-        const messages = stored.slice(begin, end).map((id) => ({ info: { id }, parts: [] }));
-        return Response.json(messages, begin > 0 ? { headers: { 'x-next-cursor': String(begin) } } : {});
+        if (what === 'fork') {
+          const { messageID } = JSON.parse(String(init?.body)) as { readonly messageID: string };
+          stored.set('oc_copy', messages.slice(0, messages.indexOf(messageID)).map((copied) => `${copied}_copy`));
+          return Response.json({ id: 'oc_copy' });
+        }
+        if (init?.method === 'PATCH') return Response.json({});
+        const end = Number(url.searchParams.get('before') ?? messages.length);
+        const begin = Math.max(0, end - Number(url.searchParams.get('limit') ?? end));
+        const page = messages.slice(begin, end).map((stood) => ({ info: { id: stood, role: 'user' }, parts: [] }));
+        return Response.json(page, begin > 0 ? { headers: { 'x-next-cursor': String(begin) } } : {});
       },
     };
-    const from = (messageId: string) => takeBack(server, { remoteSessionId: 'oc_1', messageId, permission: [] });
+    const from = (messageId: string) => takeBack(server, {
+      remoteSessionId: 'oc_1', messageId, permission: [], isKnown: ({ info }) => info['id'] !== 'msg_24',
+    });
 
     expect(await from('msg_other')).toBeUndefined();
-    expect(stored).toHaveLength(25);
+    const copy = await from('msg_3');
+    expect(copy?.sessionId).toBe('oc_copy');
+    expect(copy?.messageIds.get('msg_2')).toBe('msg_2_copy');
+    expect(own).toHaveLength(25);
+
+    own.pop();
     expect((await from('msg_3'))?.sessionId).toBe('oc_1');
-    expect(stored).toEqual(['msg_0', 'msg_1', 'msg_2']);
+    expect(own).toEqual(['msg_0', 'msg_1', 'msg_2']);
   });
 
   test('steers through prompt_async, and rewinds by forking at the message where OpenCode cannot delete one', async () => {

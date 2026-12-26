@@ -117,6 +117,10 @@ goodvibes service stop       # Stop the service
 goodvibes service uninstall  # Remove the user service
 ```
 
+Before it ends, GoodVibes stores everything and ends the commands, shells and servers it has started, which get a moment to finish. A program that hangs in the system, for example on a network folder that doesn't answer, can't be ended: it is left behind and does not keep the service from stopping or starting again. `stop`, `restart` and `refresh` say what they wait for when it takes longer than a moment.
+
+For this the systemd unit has the lines `TimeoutStopSec=infinity` and `KillMode=mixed`. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set one of them yourself, yours stays.
+
 ---
 
 ## Building the WebUI & Desktop App

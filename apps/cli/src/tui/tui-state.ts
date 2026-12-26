@@ -54,6 +54,7 @@ import type {
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
+import type { EarlierPrompt } from '../prompt-history.ts';
 import { arrivedMessages, rememberUnanswered, unansweredMessage, type FilesOnTheWay, type MessageHooks } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
@@ -78,7 +79,7 @@ import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type { McpForm } from './mcp-form.ts';
-import { JUST_SHOWN_MS, OnePress } from './one-press.ts';
+import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -502,7 +503,7 @@ export interface FullScreenTuiDeps {
   readonly sshActive?: boolean | undefined;
   readonly toolCount: number;
   readonly lastSessionId?: string | undefined;
-  readonly initialHistory: readonly string[];
+  readonly initialHistory: readonly EarlierPrompt[];
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly initialPluginCommands?: readonly PluginSlashCommandEntry[] | undefined;
@@ -638,12 +639,13 @@ export interface TuiSessionState {
   pasteTimeoutTimer: ReturnType<typeof setTimeout> | null;
   pendingYoloConfirmUntil: number;
 
-  readonly liveHistory: string[];
+  readonly liveHistory: EarlierPrompt[];
   readonly composer: ComposerBuffer;
   readonly decoder: TerminalInputDecoder;
   readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly approvalPasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly onePress: OnePress;
+  readonly rowsOnScreen: RowsOnScreen;
   readonly syntaxHighlighter: SyntaxHighlighter;
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
@@ -989,6 +991,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pasteGuard,
     approvalPasteGuard,
     onePress: new OnePress(),
+    rowsOnScreen: new RowsOnScreen(),
     syntaxHighlighter,
     selection,
     kbSelCursor: null,

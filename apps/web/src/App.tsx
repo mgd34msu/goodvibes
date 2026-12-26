@@ -468,6 +468,7 @@ export function App() {
   }, [resetPluginUiState]);
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
+    setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
@@ -761,6 +762,14 @@ export function App() {
     if (panelKey) setActivePluginPageKey(panelKey);
   }, []);
 
+  /** What a link leads to is not to come up behind the settings or the search. */
+  const showLinked = useCallback((next: Destination): void => {
+    setDestination(next);
+    setSettingsOpen(false);
+    setPaletteOpen(false);
+    setShortcutsOpen(false);
+  }, []);
+
   useDeepLinks({
     rawClientRef,
     clientRef,
@@ -772,7 +781,7 @@ export function App() {
     pendingApprovalAction,
     setPendingApprovalAction,
     setConfirmDenyApproval,
-    setDestination,
+    setDestination: showLinked,
     setActiveSessionId,
     setSidebarOpen,
     setPlacesInitialTab,

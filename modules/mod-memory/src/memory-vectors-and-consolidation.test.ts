@@ -857,8 +857,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     }
   });
 
-  test('Round-6 audit regressions: reconcileVectorSpace backfills empty vec0 on reopen and consolidateAsync partitions neighbors by scope', async () => {
-    // 1. Finding #2: opening a pure-TS-populated DB with sqlite-vec available backfills mod_memory_vec0
+  test('a search goes by what the entries say now, also after another program changed them, and consolidateAsync partitions neighbors by scope', async () => {
     const dbVec = new Database(':memory:');
     try {
       const store1 = new MemoryStore(dbVec);
@@ -870,25 +869,16 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         content: 'Calibrate flux capacitor telemetry with 1.21 gigawatt harmonic damping.',
       });
       await store1.reindexStale();
-      expect(store1.vectorStats().indexedCount).toBe(1);
+      const found = async (words: string): Promise<boolean> => (
+        (await store1.hybridSearch(words, { mode: 'semantic', limit: 5 })).some((h) => h.record.id === saved.id)
+      );
+      expect(await found('flux capacitor harmonic damping')).toBe(true);
 
-      if (store1.vectorStats().backend === 'sqlite-vec') {
-        // Simulate a DB populated while sqlite-vec was unavailable (mod_memory_vectors populated, mod_memory_vec0 empty)
-        dbVec.exec('DELETE FROM mod_memory_vec0');
-        const beforeCount = dbVec.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM mod_memory_vec0').get()!.n;
-        expect(beforeCount).toBe(0);
-
-        // Reopening with the same embedding space MUST backfill mod_memory_vec0 automatically
-        const store2 = new MemoryStore(dbVec);
-        const afterCount = dbVec.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM mod_memory_vec0').get()!.n;
-        expect(afterCount).toBe(1);
-
-        const hits = await store2.hybridSearch('flux capacitor harmonic damping', {
-          mode: 'semantic',
-          limit: 5,
-        });
-        expect(hits.some((h) => h.record.id === saved.id)).toBe(true);
-      }
+      // Another program writes a new text with its vector, past this store.
+      dbVec.query("UPDATE mod_memories SET title = 'Bread', content = 'sourdough starter hydration overnight', revision = revision + 1 WHERE id = ?").run(saved.id);
+      await new MemoryStore(dbVec).reindexStale();
+      expect(await found('flux capacitor harmonic damping')).toBe(false);
+      expect(await found('sourdough starter hydration')).toBe(true);
     } finally {
       dbVec.close();
     }
@@ -1405,7 +1395,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         return v;
       };
 
-      // 1. indexRecords racing setEmbeddingProvider must NOT poison mod_memory_vectors or vec0 with stale-space embeddings
+      // 1. indexRecords racing setEmbeddingProvider must NOT poison mod_memory_vectors with stale-space embeddings
       let enteredResolve!: () => void;
       const enteredA = new Promise<void>((r) => { enteredResolve = r; });
       let releaseA!: () => void;
@@ -1451,10 +1441,6 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       expect(store.vectorStats().spaceId).toContain('r8-mem-prov-b');
       const vecRows = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_memory_vectors').get()!.c;
       expect(vecRows).toBe(0);
-      if (store.vectorStats().backend === 'sqlite-vec') {
-        const vec0Rows = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_memory_vec0').get()!.c;
-        expect(vec0Rows).toBe(0);
-      }
 
       // 2. hybridSearch racing setEmbeddingProvider (single switch A -> B):
       //    queryProviderA returns [1,0,...] which would falsely match B's stored [1,0,...] with sim 1.0,
@@ -2715,7 +2701,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     }
   });
 
-  test('secondary indexes, conditional FTS5 rebuild, filtered vec0 KNN + batched hydration, BM25 score preservation, and semanticRetrievalAvailable', async () => {
+  test('secondary indexes, conditional FTS5 rebuild, vector search within a scope + batched hydration, BM25 score preservation, and semanticRetrievalAvailable', async () => {
     // 1. Secondary indexes exist & re-opening an already-synced DB does NOT rebuild FTS5 unconditionally
     const db = new Database(':memory:');
     try {
@@ -2771,7 +2757,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       legacyDb.close();
     }
 
-    // 3. Filtered vec0 KNN path, zero N+1 this.get(id) calls, high-selectivity fallback, BM25 magnitude preservation, and custom EmbeddingProvider
+    // 3. Vector search within a scope, zero N+1 this.get(id) calls, BM25 magnitude preservation, and custom EmbeddingProvider
     const vecDb = new Database(':memory:');
     try {
       const customProvider: EmbeddingProvider = {
@@ -2842,48 +2828,33 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       expect(filteredHits.every((h) => h.record.id !== otherProj.id)).toBe(true);
       expect(filteredHits.every((h) => h.retrievalMode === 'semantic')).toBe(true);
 
-      // If sqlite-vec is active, prove filtered vec0 KNN actually served the filtered query
-      // (even if mod_memory_vectors blobs are absent for those rows, vec0 returns the exact filtered hits!)
-      if (store.vectorStats().backend === 'sqlite-vec') {
-        // Test filtered vec0 path directly on a scoped query where vec0 holds the vectors
-        const knnOnlyHits = await store.hybridSearch('TARGET_CLUSTER', {
-          scope: 'project',
-          scopeId: 'proj-target',
-          mode: 'semantic',
-          limit: 2,
-        });
-        expect(knnOnlyHits).toHaveLength(2);
-        expect(singleGetCalls).toBe(0);
-
-        // Also verify high-selectivity filtered fallback: add 260 decoys in another scope that rank closer in vec0
-        // than a rare target record so oversampleK (256) fills with decoys, and confirm filtered search still finds rareTarget!
-        const rareTarget = store.save({
-          scope: 'project',
-          scopeId: 'proj-rare',
-          title: 'Rare Slice Entry',
-          content: 'RARE_SLICE specialized note',
-        });
-        const decoyRecords = [];
-        for (let i = 0; i < 260; i += 1) {
-          decoyRecords.push(
-            store.save({
-              scope: 'global',
-              title: `Decoy ${i}`,
-              content: `DECOY_CLUSTER filler ${i}`,
-            }),
-          );
-        }
-        await store.indexRecords([rareTarget, ...decoyRecords]);
-        singleGetCalls = 0;
-        const rareHits = await store.hybridSearch('TARGET_CLUSTER', {
-          scope: 'project',
-          scopeId: 'proj-rare',
-          mode: 'semantic',
-          limit: 3,
-        });
-        expect(rareHits.map((h) => h.record.id)).toEqual([rareTarget.id]);
-        expect(singleGetCalls).toBe(0);
+      // The only one of its scope is found behind 560 closer ones of another: past where they are asked for one by one.
+      const rareTarget = store.save({
+        scope: 'project',
+        scopeId: 'proj-rare',
+        title: 'Rare Slice Entry',
+        content: 'RARE_SLICE specialized note',
+      });
+      const decoyRecords = [];
+      for (let i = 0; i < 560; i += 1) {
+        decoyRecords.push(
+          store.save({
+            scope: 'global',
+            title: `Decoy ${i}`,
+            content: `DECOY_CLUSTER filler ${i}`,
+          }),
+        );
       }
+      await store.indexRecords([rareTarget, ...decoyRecords]);
+      singleGetCalls = 0;
+      const rareHits = await store.hybridSearch('TARGET_CLUSTER', {
+        scope: 'project',
+        scopeId: 'proj-rare',
+        mode: 'semantic',
+        limit: 3,
+      });
+      expect(rareHits.map((h) => h.record.id)).toEqual([rareTarget.id]);
+      expect(singleGetCalls).toBe(0);
 
       // Restore get and verify setEmbeddingProvider toggles semanticRetrievalAvailable back to false with HASHED_EMBEDDING_PROVIDER
       store.get = origGet;

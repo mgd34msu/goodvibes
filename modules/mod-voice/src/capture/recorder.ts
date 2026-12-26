@@ -1,7 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildSanitizedEnv, spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { buildSanitizedEnv, removeTreeSync, spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import {
   CAPTURE_SAMPLE_RATE,
   SPEEX_BLOCK_SAMPLES,
@@ -298,7 +298,7 @@ export class PushToTalkSession {
     const dir = this.ephemeralCwd;
     this.ephemeralCwd = null;
     if (dir) {
-      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(dir); } catch { /* ignore */ }
     }
   }
 

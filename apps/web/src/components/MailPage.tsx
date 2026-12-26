@@ -276,7 +276,7 @@ export function MailPage(props: {
       body: mail.body,
       ...(from?.id ? { accountId: from.id } : {}),
       ...(mail.answers ? { repliesTo: mail.answers.id } : {}),
-    }, { timeoutMs: 0 }), async () => {
+    }), async () => {
       dropLatest.current(id);
       onNotify('Sent email', 'success');
       await loadMails();
@@ -288,7 +288,6 @@ export function MailPage(props: {
     await run((c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>; goesOn: boolean }>(
       'email.sync',
       { limit: 15 },
-      { timeoutMs: 0 },
     ), async ({ synced, mailboxes, failed, goesOn }) => {
       await loadMails();
       if (mailboxes === 0) {

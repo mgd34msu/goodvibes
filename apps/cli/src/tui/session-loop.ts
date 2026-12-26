@@ -58,13 +58,15 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
+import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
+import { failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
-import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
+import { followHooks } from './hook-screen.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
@@ -192,7 +194,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
-  const renderNow = (): void => scheduleRender('immediate');
+  // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
+  // frames drawn for it would be seen, so those share one.
+  const renderNow = (): void => scheduleRender(frameScheduler.isBatching() ? 'immediate' : 'frame');
 
   // Re-render markdown blocks whenever async `web-tree-sitter` WASM finishes parsing!
   // A session opened with many pieces of code finishes them one by one, so those that come together are drawn together.
@@ -277,6 +281,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
   };
 
+  let waitingInterval: ReturnType<typeof setInterval> | undefined;
   const syncSpinner = (): void => {
     const yoloModalAnimating =
       (tui.activeWorkspaceModal?.kind === 'autonomy' && tui.activeWorkspaceModal.selectedIndex === AUTONOMY_LEVELS.indexOf('yolo'))
@@ -292,6 +297,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     } else if (!running && tui.spinnerInterval) {
       clearInterval(tui.spinnerInterval);
       tui.spinnerInterval = null;
+    }
+    // The line about what takes long counts the seconds
+    if (!tui.client.getState().waitingCalls || running || tui.closed) {
+      clearInterval(waitingInterval);
+      waitingInterval = undefined;
+    } else if (!waitingInterval) {
+      waitingInterval = setInterval(() => scheduleRender('frame'), 1_000);
+      unrefTimer(waitingInterval);
     }
   };
 
@@ -1792,6 +1805,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       renderNow();
       if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (kind === 'hooks') followHooks(tui, { renderNow }, tui.activeWorkspaceModal);
       if (data.nextCursor !== undefined) void showContracts(tui, { renderNow }, tui.activeWorkspaceModal, data);
       return;
     }
@@ -2422,11 +2436,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.composer.setValue(`/${cmdName} `);
         renderNow();
       } else {
-        tui.lineChain = tui.lineChain
-          .then(() => deps.executeLine(`/${cmdName}`, ioHooks))
+        void tui.lines
+          .add(() => deps.executeLine(`/${cmdName}`, ioHooks))
           .catch((err) => {
             if (tui.closed) return;
-            showNote(tui, `Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
+            showNote(tui, failureText(err), true);
             renderNow();
           });
       }
@@ -2525,12 +2539,20 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const messageHooksFor = (draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
     const sessionId = tui.activeSessionId;
     return {
+      onFiles: (files) => {
+        tui.sentFiles = files && { sessionId, files };
+        if (!tui.closed) scheduleRender();
+      },
       onFailed: (err) => {
         if (draft) putBackDraft(sessionId, draft, sent);
         if (tui.closed) return;
+        if (err instanceof SendingStoppedError) {
+          setTransientStatus('Stopped. The message was not sent.');
+          return;
+        }
         const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
         if (sessionId === tui.activeSessionId) {
-          showNote(tui, `Error: ${reason}`, true);
+          showNote(tui, failureText(err), true);
         } else {
           const title = tui.client.getState().sessions.find((session) => session.id === sessionId)?.title;
           setTransientStatus(`A message was not sent${title ? ` in ${sanitizeDisplayText(title)}` : ''}: ${reason}`);
@@ -2629,8 +2651,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (isVimQuitShortcut(trimmed)) {
       const targetLine = trimmed === ':wq' ? ':wq' : '/quit';
-      tui.lineChain = tui.lineChain
-        .then(() => deps.executeLine(targetLine, ioHooks))
+      void tui.lines
+        .add(() => deps.executeLine(targetLine, ioHooks))
         .catch((err) => {
           if (trimmed === ':wq') {
             showNote(tui, `[wq] Commit failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`, true);
@@ -2652,8 +2674,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const isMessage = sending !== undefined || command === 'steer' || (command !== undefined && !tui.slashMap.has(command));
     const messageHooks = messageHooksFor(isMessage ? draft : undefined, sending?.sent);
     renderNow();
-    tui.lineChain = tui.lineChain
-      .then(() => deps.executeLine(trimmed, { ...ioHooks, ...(sending ? { onSend: sending.onSend } : {}), messageHooks }, images))
+    void tui.lines
+      .add(() => deps.executeLine(trimmed, { ...ioHooks, ...(sending ? { onSend: sending.onSend } : {}), messageHooks }, images))
       .catch(messageHooks.onFailed);
   };
 
@@ -2757,9 +2779,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
-    const t = rawEnv.event.type;
-    const isStreamToken = t === 'turn.delta' || t === 'turn.thinking_delta' || t === 'turn.usage';
-    frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), isStreamToken ? 'frame' : 'immediate');
+    frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), 'frame');
   });
 
   let prevObservedState = tui.client.getState();
@@ -2803,6 +2823,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     scheduleRender('frame');
   });
 
+  /** What came in together is drawn once, right away. */
+  const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
+    frameScheduler.batch(() => {
+      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    });
+  };
+
   const schedulePendingEscapeFlush = (syncFlushStandaloneEsc: boolean, rawChunk: string): void => {
     if (tui.escapeFlushTimer) {
       clearTimeout(tui.escapeFlushTimer);
@@ -2818,9 +2845,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (tui.closed) return;
         tui.pasteTrackerState.inPaste = false;
         tui.pasteTrackerState.tail = '';
-        for (const ev of tui.decoder.flushStalePaste()) {
-          handleTerminalEvent(tui, actions, ev);
-        }
+        takeInput(tui.decoder.flushStalePaste());
       }, PASTE_INACTIVITY_TIMEOUT_MS);
       unrefTimer(tui.pasteTimeoutTimer);
       return;
@@ -2831,15 +2856,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     );
     if (flushDelay === null) return;
     if (syncFlushStandaloneEsc && rawChunk === '\x1b') {
-      for (const ev of tui.decoder.flushEscape()) handleTerminalEvent(tui, actions, ev);
+      takeInput(tui.decoder.flushEscape());
       return;
     }
     tui.escapeFlushTimer = setTimeout(() => {
       tui.escapeFlushTimer = null;
       if (tui.closed) return;
-      if (tui.decoder.hasPendingEscape()) {
-        for (const ev of tui.decoder.flushEscape()) handleTerminalEvent(tui, actions, ev);
-      }
+      if (tui.decoder.hasPendingEscape()) takeInput(tui.decoder.flushEscape());
     }, flushDelay);
     unrefTimer(tui.escapeFlushTimer);
   };
@@ -2860,9 +2883,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (ev.kind === 'key') keyEventCount += 1;
     }
     const isBurstBatch = keyEventCount > 1;
-    frameScheduler.batch(() => {
-      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch, isTypedAhead });
-    });
+    takeInput(decodedEvents, { isBurstBatch, isTypedAhead });
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;
       tui.pasteTrackerState.tail = '';
@@ -3021,8 +3042,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       // Route CLI positional `initialPrompt` directly as a plain user prompt (`turn.send`),
       // NEVER through `executeLine` (preventing `!cmd` shell execution, `/slash` invocation,
       // `:wq` git commits, or accidental `y`/`a`/`w`/`n` approval resolution).
-      tui.lineChain = tui.lineChain
-        .then(async () => {
+      void tui.lines
+        .add(async () => {
           if (tui.closed) return;
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
@@ -3061,6 +3082,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resolvePendingModal(null);
     }
     if (tui.spinnerInterval) { clearInterval(tui.spinnerInterval); tui.spinnerInterval = null; }
+    clearInterval(waitingInterval);
     if (tui.statusClearTimer) { clearTimeout(tui.statusClearTimer); tui.statusClearTimer = null; }
     while (tui.pendingPluginPrompts.length > 0) {
       const unanswered = tui.pendingPluginPrompts.shift()!;
@@ -3087,7 +3109,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.compositor.leave();
     keepSessionView(tui);
     try { saveCliHistory(tui.dataDir, tui.liveHistory, tui.slashMap); } catch { /* ignore */ }
-    await tui.lineChain.catch(() => {});
+    await tui.lines.settled();
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     keepSessionView(tui);

@@ -64,7 +64,7 @@ export function ProgramAccountModels(props: {
     if (!id) return;
     const thinking = typedLevels(typed.levels);
     const model = { id, ...(typed.name.trim() ? { name: typed.name.trim() } : {}), ...(thinking.length > 0 ? { thinking } : {}) };
-    if (await save({ own: [...(wanted.own ?? []), model] })) setTyped({ id: '', name: '', levels: '' });
+    if (await save({ own: [...(wanted.own ?? []), model] })) setTyped((now) => (now === typed ? { id: '', name: '', levels: '' } : now));
   };
 
   const needle = search.trim().toLowerCase();

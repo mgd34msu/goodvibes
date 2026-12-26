@@ -1,20 +1,25 @@
 /** The one stream in which an OpenCode server names what happens in all of its sessions. */
+import { unrefTimer } from '@goodvibes/contracts';
 import { discardBody, refusalOf, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 
-/** A longer event is dropped: a picture a tool gave back can come inside one. */
-const MAX_EVENT_CHARS = 32 * 1024 * 1024;
-
 export interface OpenCodeEvent {
+  readonly id?: string | undefined;
   readonly type: string;
   /** What OpenCode 1 calls the `properties` of an event. */
   readonly data: Readonly<Record<string, unknown>>;
 }
 
 const EVENT_ROUTES: Record<OpenCodeGeneration, string> = { v1: '/event', v2: '/api/event' };
+/**
+ * OpenCode 1 sends a sign of life every 10 seconds, and 2 every 15. A network that is gone does not end the
+ * connection; without this it would look like a server that has nothing to say.
+ */
+export const QUIET_LIMIT_MS = 60_000;
 
 /**
  * Opens the stream and hands on each event as it comes. Resolves once the server sends to it; `ended`
- * resolves when it does no longer. Nothing sent before or between two streams comes again.
+ * resolves when it does no longer. Nothing sent before or between two streams comes again: `onOpened`
+ * reads what that was, once the stream has begun and before the first of its events is handed on.
  */
 export async function openOpenCodeEvents(
   server: OpenCodeServer,
@@ -22,6 +27,7 @@ export async function openOpenCodeEvents(
   onEvent: (event: OpenCodeEvent) => void,
   opening: AbortSignal,
   closing: AbortSignal,
+  onOpened?: () => Promise<void>,
 ): Promise<{ readonly ended: Promise<void> }> {
   // Bun would end a stream that is quiet for five minutes.
   const request: RequestInit & { readonly timeout: false } = {
@@ -39,11 +45,12 @@ export async function openOpenCodeEvents(
     await discardBody(response);
     throw new Error('OpenCode did not open its stream of events.');
   }
-  return { ended: readData(body, (text) => readEvent(text, onEvent)).catch(() => {}) };
+  const reading = readData(body, (text) => readEvent(text, onEvent), { onBegin: onOpened, quietLimitMs: QUIET_LIMIT_MS });
+  return { ended: reading.catch(() => {}) };
 }
 
 /** The answer, unless `signal` is aborted first; a stream that opens later is closed again. */
-async function orAborted(answer: Promise<Response>, signal: AbortSignal): Promise<Response> {
+export async function orAborted(answer: Promise<Response>, signal: AbortSignal): Promise<Response> {
   signal.throwIfAborted();
   const aborted = Promise.withResolvers<never>();
   const onAbort = (): void => { aborted.reject(signal.reason); };
@@ -58,23 +65,68 @@ async function orAborted(answer: Promise<Response>, signal: AbortSignal): Promis
   }
 }
 
-/** Hands on what stands in each `data:` line of a stream of events. */
-export async function readData(body: ReadableStream<Uint8Array>, onData: (text: string) => void): Promise<void> {
+export interface ReadDataOptions {
+  /** What it returns is awaited before the first line. */
+  readonly onBegin?: (() => Promise<void> | undefined) | undefined;
+  /** Ends the reading, without an error. */
+  readonly closing?: AbortSignal | undefined;
+  /** How long nothing may come before the connection counts as broken. */
+  readonly quietLimitMs?: number | undefined;
+}
+
+/** Hands on what stands in each `data:` line of a stream of events, however long the line is. */
+export async function readData(
+  body: ReadableStream<Uint8Array>,
+  onData: (text: string) => void,
+  { onBegin, closing, quietLimitMs }: ReadDataOptions = {},
+): Promise<void> {
   const decoder = new TextDecoder();
-  let line = '';
-  let isTooLong = false;
   const reader = body.getReader();
-  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-    const parts = decoder.decode(chunk.value, { stream: true }).split('\n');
-    for (const [index, part] of parts.entries()) {
-      if (index > 0) {
-        if (!isTooLong && line.startsWith('data:')) onData(line.slice('data:'.length));
-        line = '';
-        isTooLong = false;
-      }
-      isTooLong ||= line.length + part.length > MAX_EVENT_CHARS;
-      line = isTooLong ? '' : line + part;
+  const close = (): void => { void reader.cancel().catch(() => {}); };
+  const isClosed = (): boolean => closing?.aborted === true;
+  const readNext = async (): ReturnType<typeof reader.read> => {
+    if (quietLimitMs === undefined) return reader.read();
+    const quiet = setTimeout(close, quietLimitMs);
+    unrefTimer(quiet);
+    try {
+      return await reader.read();
+    } finally {
+      clearTimeout(quiet);
     }
+  };
+  let line = '';
+  let hasBegun = onBegin === undefined;
+  /** What has come is handed on at once: with a pause between the lines, the end could come first. */
+  const readLine = (): Promise<void> | undefined => {
+    const whole = line;
+    line = '';
+    if (!whole.startsWith('data:')) return undefined;
+    const handOn = (): void => { onData(whole.slice('data:'.length)); };
+    const beginning = hasBegun ? undefined : onBegin?.();
+    hasBegun = true;
+    if (beginning) return beginning.then(() => { if (!isClosed()) handOn(); });
+    handOn();
+    return undefined;
+  };
+  closing?.addEventListener('abort', close, { once: true });
+  if (isClosed()) close();
+  try {
+    for (let chunk = await readNext(); !chunk.done && !isClosed(); chunk = await readNext()) {
+      const [first = '', ...rest] = decoder.decode(chunk.value, { stream: true }).split('\n');
+      line += first;
+      for (const part of rest) {
+        const beginning = readLine();
+        if (beginning) await beginning;
+        if (isClosed()) return;
+        line = part;
+      }
+    }
+    if (!isClosed()) await readLine();
+  } catch (err) {
+    if (!isClosed()) throw err;
+  } finally {
+    closing?.removeEventListener('abort', close);
+    close();
   }
 }
 
@@ -89,5 +141,6 @@ function readEvent(text: string, onEvent: (event: OpenCodeEvent) => void): void 
   const { type } = event;
   const data = 'data' in event ? event.data : 'properties' in event ? event.properties : undefined;
   if (typeof type !== 'string' || typeof data !== 'object' || data === null) return;
-  onEvent({ type, data: data as Readonly<Record<string, unknown>> });
+  const id = 'id' in event && typeof event.id === 'string' ? event.id : undefined;
+  onEvent({ id, type, data: data as Readonly<Record<string, unknown>> });
 }

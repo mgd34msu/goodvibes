@@ -4,7 +4,7 @@
  * otherwise goes by exit codes and by what `claude auth status` says.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isSignInOver, isThisComputer, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
@@ -17,7 +17,7 @@ import {
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { removeTreeSync, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { asPlainRecord } from './approval-guard.ts';
 import { buildClaudeCodeEnv, type ClaudeEnv } from './claude-settings.ts';
 import { answeredWithin } from './launch.ts';
@@ -408,7 +408,7 @@ class SignIn {
 
 function removeFolder(folder: string): void {
   try {
-    rmSync(folder, { recursive: true, force: true });
+    removeTreeSync(folder);
   } catch {
     // It holds at most a link that is no longer good for anything.
   }

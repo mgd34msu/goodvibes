@@ -1,6 +1,7 @@
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import { askGit, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
 
 /**
@@ -526,7 +527,7 @@ export class GitReports {
         if (codeOf(err) === 'EEXIST' && !isLast) continue;
         if (codeOf(err) === 'EEXIST') this.notes.add('What a Git has set for a branch could not be saved: another program is changing the settings.');
       }
-      rmSync(path, { recursive: true, force: true });
+      removeTreeSync(path);
     }
   }
 
@@ -567,7 +568,7 @@ export class GitReports {
         this.closeGate();
       }
     }
-    for (const path of [this.folder, this.gate]) rmSync(path, { recursive: true, force: true });
+    for (const path of [this.folder, this.gate]) removeTreeSync(path);
     return [...this.notes];
   }
 }

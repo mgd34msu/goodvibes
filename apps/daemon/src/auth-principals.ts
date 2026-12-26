@@ -486,6 +486,7 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.fork',
   'session.rewind',
   'session.delete',
+  'session.addFile',
   'turn.send',
   'turn.cancel',
   'turn.steer',
@@ -627,6 +628,7 @@ function findForeignSessionIdInParams(
 }
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
+  'session.addFile',
   'session.agentRuns',
   'session.attachedPdf',
   'session.attachedPicture',
@@ -677,6 +679,9 @@ const SESSION_SCOPED_FILTERED_READ_METHODS = new Set<string>([
   'models.catalog',
   'daemon.health',
   'stepup.challenge.mint',
+  // Everyone asks only after calls of their own
+  'calls.follow',
+  'calls.stop',
 ]);
 
 const SESSION_SCOPED_FLEET_CONTROL_METHODS = new Set<string>([

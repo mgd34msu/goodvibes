@@ -243,7 +243,7 @@ export class SshService {
       const res = await runContained(['ssh', ...args], {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh'),
         timeoutMs,
-        maxOutputBytes: 512 * 1024,
+        longOutput: { shown: 512 * 1024 },
         ...(signal ? { signal } : {}),
       });
       return {

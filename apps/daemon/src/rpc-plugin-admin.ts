@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -8,6 +8,7 @@ import type { ManagedPolicy } from '@goodvibes/policy';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  removeTreeSync,
   resolveSafePublicDestination,
 } from '@goodvibes/sandbox';
 import {
@@ -224,7 +225,7 @@ function verifyUnpackedManifestSignature(
     }
     return validatePluginSignature(stageRoot, publicKeyPem, { requireCodeDigests });
   } finally {
-    rmSync(stageRoot, { recursive: true, force: true });
+    removeTreeSync(stageRoot);
   }
 }
 

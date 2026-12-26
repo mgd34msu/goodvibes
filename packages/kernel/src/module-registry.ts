@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  CallFate,
   EventDomain,
   EventEnvelope,
   GoodVibesModule,
@@ -13,7 +14,9 @@ import type {
   ModuleToolRegistration,
   OutboxReplayClass,
   RiskClass,
+  RpcCall,
   RpcMethodRegistration,
+  RpcOutcome,
   ShellSnapshot,
   WsClientFrame,
   WsServerFrame,
@@ -32,6 +35,7 @@ import {
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
+import { CallBook, DONE_ALREADY } from './call-book.ts';
 import type { EventSink } from './event-sink.ts';
 import {
   buildModuleStorageNamespace,
@@ -380,7 +384,8 @@ export class ModuleRegistry {
   private readonly moduleHttpRoutes = new Map<string, InternalHttpRouteEntry>();
   private readonly storageOwnership = createModuleStorageOwnershipRegistry();
   /** Calls with a key that are under way, and for a while those whose answer is not written down. */
-  private readonly keyedCalls = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
+  private readonly keyedCalls = new Map<string, Promise<RpcOutcome>>();
+  private readonly calls = new CallBook();
   private readonly rpcLatency = new RpcLatencyTracker();
   private readonly sink: EventSink;
   private readonly toolBridge?: ModuleToolBridge | undefined;
@@ -848,16 +853,28 @@ export class ModuleRegistry {
     idempotencyKey?: string,
     authorize?: (method: string, riskClass: RiskClass) => string | null,
     principalScope = 'owner',
-  ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
+    callId?: string,
+  ): Promise<RpcOutcome> {
     const startedAt = performance.now();
     let isError = true;
     try {
-      const outcome = await this.invokeInternal(method, rawParams, idempotencyKey, authorize, principalScope);
+      const outcome = await this.invokeInternal(method, rawParams, idempotencyKey, authorize, principalScope, callId);
       isError = !outcome.ok;
       return outcome;
     } finally {
-      this.rpcLatency.record(method, performance.now() - startedAt, isError);
+      // How long somebody waited for another call says nothing about the service
+      if (method !== 'calls.follow') this.rpcLatency.record(method, performance.now() - startedAt, isError);
     }
+  }
+
+  /** What became of a call that a client gave an id. Waits for its end up to `waitMs`. */
+  followCall(principalScope: string, callId: string, method: string, waitMs: number): Promise<CallFate> {
+    return this.calls.follow(principalScope, callId, this.rpcMethods.get(method)?.riskClass, waitMs);
+  }
+
+  /** Stops a call that a client gave an id. False when there is no such call, or its method can't be stopped. */
+  stopCall(principalScope: string, callId: string): boolean {
+    return this.calls.stop(principalScope, callId);
   }
 
   private async invokeInternal(
@@ -866,7 +883,8 @@ export class ModuleRegistry {
     idempotencyKey?: string,
     authorize?: (method: string, riskClass: RiskClass) => string | null,
     principalScope = 'owner',
-  ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
+    callId?: string,
+  ): Promise<RpcOutcome> {
     const reg = this.rpcMethods.get(method);
     if (!reg) {
       return { ok: false, code: 'METHOD_NOT_FOUND', message: `Unknown RPC method: ${method}`, status: 404 };
@@ -889,14 +907,17 @@ export class ModuleRegistry {
     const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
       ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
       : undefined;
+    return this.calls.run(principalScope, callId, reg.riskClass, (call) => this.handle(reg, parsed.data, call, scopedIdemKey));
+  }
+
+  private async handle(reg: RpcMethodRegistration, params: unknown, call: RpcCall, scopedIdemKey: string | undefined): Promise<RpcOutcome> {
+    const { method } = reg;
     if (scopedIdemKey) {
       const here = this.keyedCalls.get(`${method}\0${scopedIdemKey}`);
       if (here) return here;
       try {
         const saved = this.sink.getIdempotentResponse(scopedIdemKey, method);
-        if (saved === '') {
-          return { ok: false, code: 'DONE_ALREADY', message: 'This was done already. GoodVibes no longer has the answer to it.', status: 409 };
-        }
+        if (saved === '') return DONE_ALREADY;
         if (saved !== undefined) return { ok: true, result: JSON.parse(saved) as unknown };
       } catch (error) {
         return {
@@ -908,9 +929,9 @@ export class ModuleRegistry {
       }
     }
     let isSaved = true;
-    const run = (async (): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> => {
+    const run = (async (): Promise<RpcOutcome> => {
       try {
-        const result = await reg.handler(parsed.data);
+        const result = await reg.handler(params, call);
         if (scopedIdemKey) isSaved = this.saveAnswer(scopedIdemKey, reg, result);
         return { ok: true, result };
       } catch (error) {
@@ -1481,8 +1502,9 @@ export class KernelWsHub {
           frame.idempotencyKey,
           client.adapter.authorize,
           resolvePrincipalScope(),
+          frame.callId,
         );
-        let res: { readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number };
+        let res: RpcOutcome;
         try {
           res = client.adapter.runRpc
             ? await client.adapter.runRpc(invokeRpc)

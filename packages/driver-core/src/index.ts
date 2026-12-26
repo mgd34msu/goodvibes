@@ -310,8 +310,10 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  /** Where the user's attachments to this session are kept as files. */
+  /** Where the user's attachments to this session are kept as files. Up to version 4.4.0 messages named these. */
   readonly attachmentsDir?: string | undefined;
+  /** Where the copies of them are that the agent can work with, outside of GoodVibes' own data. */
+  readonly workingCopiesDir?: string | undefined;
   readonly acpAgentId?: string | undefined;
   readonly model?: string | undefined;
   readonly permissionMode?: PermissionMode | undefined;

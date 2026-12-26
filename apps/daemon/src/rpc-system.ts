@@ -50,6 +50,7 @@ import {
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
   SESSION_CEILING_SETTING_PREFIX,
+  toPrincipalIdempotencyScope,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -238,6 +239,29 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     })) as T;
+
+  ctx.registerRpc({
+    method: 'calls.follow',
+    riskClass: 'read',
+    description: 'Tell a client what became of a call of its own: still under way, done with its answer, or unknown',
+    inputSchema: z.object({
+      callId: z.string().min(1).max(256),
+      method: z.string().min(1).max(256),
+      waitMs: z.number().int().min(0).max(30_000).default(0),
+    }),
+    handler: ({ callId, method, waitMs }) =>
+      registry.followCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId, method, waitMs),
+  });
+
+  ctx.registerRpc({
+    method: 'calls.stop',
+    riskClass: 'read',
+    description: 'Stop a call of the same client that is under way, where its method can be stopped',
+    inputSchema: z.object({ callId: z.string().min(1).max(256) }),
+    handler: ({ callId }) => ({
+      stopped: registry.stopCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId),
+    }),
+  });
 
   ctx.registerRpc({
     method: 'shell.snapshot',

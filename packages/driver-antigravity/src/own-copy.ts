@@ -22,6 +22,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acpInitializeParams, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import type { FetchOptions } from '@goodvibes/driver-core';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import { antigravitySetupEnvironment } from './environment.ts';
 import { AntigravityError } from './error.ts';
@@ -315,7 +316,7 @@ async function requireStart(program: string, version: string, start: Antigravity
     clearTimeout(timer);
     signal.removeEventListener('abort', stop);
     if (proc) await stopProgram(proc);
-    rmSync(home, { recursive: true, force: true });
+    removeTreeSync(home);
   }
   signal.throwIfAborted();
   if (!answer) {
@@ -382,13 +383,13 @@ export class AntigravityOwnCopy {
       options.onProgress(`Checking that Antigravity ${release.version} starts.`);
       await requireStart(program, release.version, this.start, options.signal);
       const folder = join(this.dir, release.version);
-      rmSync(folder, { recursive: true, force: true });
+      removeTreeSync(folder);
       renameSync(fresh, folder);
       const before = this.version();
       this.use(release.version);
       this.removeOthers([release.version, before]);
     } finally {
-      rmSync(fresh, { recursive: true, force: true });
+      removeTreeSync(fresh);
     }
   }
 
@@ -404,11 +405,11 @@ export class AntigravityOwnCopy {
       const isOld = /^\d+\.\d+\.\d+$/.test(name) && !kept.includes(name);
       // What a stopped daemon left of a download; a running one is younger.
       const isLeft = name.startsWith('new-') && Date.now() - statSync(join(this.dir, name)).mtimeMs > DOWNLOAD_LIMIT_MS;
-      if (isOld || isLeft) rmSync(join(this.dir, name), { recursive: true, force: true });
+      if (isOld || isLeft) removeTreeSync(join(this.dir, name));
     }
   }
 
   remove(): void {
-    rmSync(this.dir, { recursive: true, force: true });
+    removeTreeSync(this.dir);
   }
 }

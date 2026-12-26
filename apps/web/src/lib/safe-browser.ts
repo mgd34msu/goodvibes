@@ -94,6 +94,20 @@ export function withBrowserStore<T>(
   });
 }
 
+/** The contents of a file, or of a part of it. `name` is for the message when it can't be read. */
+export function blobAsBase64(blob: Blob, name: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`"${name}" can't be read any more. It was moved, changed or deleted.`));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function safeAtob(encoded: string): string | null {
   try {
     const clean = encoded.replace(/\s+/g, '');

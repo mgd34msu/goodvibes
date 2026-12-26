@@ -86,6 +86,7 @@ export interface ExecuteToolCallRoundInput {
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   /** Read for each call, as the user can change the level while the reply runs. */
   readonly isReadOnlySession?: (() => boolean) | undefined;
+  readonly workingCopiesDir?: string | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -133,6 +134,7 @@ export async function executeToolCallRound(
     additionalWorkspaceRoots,
     readOnlyWorkspaceRoots,
     isReadOnlySession,
+    workingCopiesDir,
     maxParallelToolCalls,
     activeRepairContext,
     signal,
@@ -563,6 +565,7 @@ export async function executeToolCallRound(
                   ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
                   ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
+                  workingCopiesDir,
                   signal,
                   onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
                   passMcpResult: (result) => safeOnMcpCall(item.callId, { toolName: tool.name, arguments: effectiveData, result }),

@@ -17,7 +17,7 @@ type Client = GoodVibesClient | null | undefined;
 
 /** A large file from a slow mail account, or with many pages on a slow computer, takes as long as it takes. */
 const askAbout = (client: Client, method: string, which: Readonly<Record<string, string>>): AskAboutPdf | undefined =>
-  client ? (question) => client.call(method, { ...which, ...question }, { timeoutMs: 0 }) : undefined;
+  client ? (question) => client.call(method, { ...which, ...question }) : undefined;
 
 export const pdfOfMessage = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): ShownPdf => ({
   id: `${messageId} ${file.id}`,
@@ -25,6 +25,23 @@ export const pdfOfMessage = (client: Client, sessionId: string, messageId: strin
   file,
   ask: askAbout(client, 'session.attachedPdf', { sessionId, messageId, attachmentId: file.id }),
 });
+
+/** An attached file that is too large to stand in its message. */
+export interface StoredFile {
+  readonly id: string;
+  readonly sizeBytes: number;
+  readonly load: (signal: AbortSignal) => Promise<Uint8Array>;
+}
+
+export const storedFileOf = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): StoredFile | undefined =>
+  client && file.storedAs !== undefined ? {
+    id: file.storedAs,
+    sizeBytes: file.sizeBytes,
+    load: async (signal) => {
+      const { getLargeFile } = await import('./large-files.ts');
+      return new Uint8Array(await (await getLargeFile(client, { sessionId, messageId, fileId: file.id }, { signal })).arrayBuffer());
+    },
+  } : undefined;
 
 export const pdfOfMail = (client: Client, file: { readonly id: string; readonly filename: string }): ShownPdf => ({
   id: file.id,

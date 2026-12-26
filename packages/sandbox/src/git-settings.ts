@@ -17,6 +17,7 @@ import {
 import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import type { Mount } from './mounts.ts';
 
 /**
@@ -218,7 +219,7 @@ export class GitSettingsCopy {
         return index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
       } catch {
         // The command never started.
-        rmSync(join(dir, name), { recursive: true, force: true });
+        removeTreeSync(join(dir, name));
         return [];
       }
     });
@@ -307,7 +308,7 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) rmSync(`${this.folder}${ending}`, { recursive: true, force: true });
+    for (const ending of ['', '.of', '.before', '.link', '.next', '.never', '.hooks']) removeTreeSync(`${this.folder}${ending}`);
   }
 
   private save(): void {

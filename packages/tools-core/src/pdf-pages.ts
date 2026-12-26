@@ -8,7 +8,8 @@ export const PICTURE_TOKENS = 1_600;
 const CHINESE_JAPANESE_KOREAN = /[\u1100-\u11ff\u2e80-\ud7ff\uf900-\ufaff\uff00-\uffef]/g;
 const NOT_LATIN = /[^\u0000-\u024f]/g;
 
-function tokensOfText(text: string): number {
+/** About how much of a model's window a text takes. */
+export function tokensOfText(text: string): number {
   const wide = text.match(CHINESE_JAPANESE_KOREAN)?.length ?? 0;
   const other = (text.match(NOT_LATIN)?.length ?? 0) - wide;
   return Math.ceil(wide + other / 2.5 + (text.length - wide - other) / 4);
@@ -22,6 +23,25 @@ export interface PageRange {
   /** The first page is 1. */
   readonly first: number;
   readonly last?: number | undefined;
+}
+
+/** A PDF, or some pages of one as a PDF of their own. */
+export interface PdfOrPart {
+  readonly pages?: PageRange | undefined;
+  /** How many pages the whole PDF has, when only `pages` of it are here. */
+  readonly partOf?: number | undefined;
+}
+
+/** How many pages of the whole PDF come before the first one that is here. */
+export const pagesBefore = ({ pages, partOf }: PdfOrPart): number => (partOf === undefined ? 0 : (pages?.first ?? 1) - 1);
+
+/** The pages of the whole PDF, so that each has its number in there. Those that are not here are empty. */
+export function pagesOfWhole(read: readonly PdfPage[], file: PdfOrPart): readonly PdfPage[] {
+  if (file.partOf === undefined) return read;
+  const nothing: PdfPage = { text: '', isDrawn: false };
+  const before = pagesBefore(file);
+  const after = Math.max(0, file.partOf - before - read.length);
+  return [...new Array<PdfPage>(before).fill(nothing), ...read, ...new Array<PdfPage>(after).fill(nothing)];
 }
 
 export interface PageLimits {

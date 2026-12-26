@@ -13,8 +13,6 @@ import { programKey, type ProgramRef } from '@goodvibes/contracts/programs';
 import { programParams, type ProgramRpcCall } from './program-models.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 
-/** A program may have to start first, and an agent may take a minute for that. */
-const LIST_TIMEOUT_MS = 2 * 60_000;
 const TYPING_PAUSE_MS = 250;
 const MAX_PER_IMPORT = 1_000;
 
@@ -179,7 +177,7 @@ export class ConversationList {
         const answer = await this.call('conversations.import', {
           ...programParams(source),
           conversations: picked.map(pickedConversation),
-        }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() }) as ConversationImport;
+        }, { idempotencyKey: newIdempotencyKey() }) as ConversationImport;
         for (const row of picked) {
           const sessionId = answer.imported.find(({ id }) => id === row.id)?.sessionId;
           if (sessionId) imported.push({ row, sessionId });
@@ -196,7 +194,7 @@ export class ConversationList {
 
   /** Deletes a conversation in the program that has it. */
   async delete(row: ConversationRow): Promise<void> {
-    await this.call('conversations.delete', { ...programParams(row.source), id: row.id }, { timeoutMs: LIST_TIMEOUT_MS });
+    await this.call('conversations.delete', { ...programParams(row.source), id: row.id });
     this.changeRows((known) => (known.key === row.key ? undefined : known));
   }
 
@@ -285,7 +283,7 @@ export class ConversationList {
         ...(cwd ? { cwd } : {}),
         ...(search ? { search } : {}),
         ...(reading.cursor === undefined ? {} : { cursor: reading.cursor }),
-      }, { timeoutMs: LIST_TIMEOUT_MS }) as ConversationPage;
+      }) as ConversationPage;
       const known = new Set(reading.rows.map(({ id }) => id));
       next = page.problem ? { ...reading, isAsking: false, problem: page.problem } : {
         rows: [...reading.rows, ...page.conversations.filter(({ id }) => !known.has(id)).map((conversation) => ({

@@ -706,7 +706,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   /** Has the checks watched of what a command of a session has pushed. */
   const watchPushes = ({ sessionId, ...command }: EndedCommand): void => {
-    void live.ciWatchService?.pushes.after(command, {
+    if (!live.ciWatchService) return;
+    const folders = command.pushes ? null : daemon.execution?.getSessionWorkspaceContext(sessionId);
+    const otherFolders = folders ? [folders.primaryCwd, ...folders.additionalWorkspaceRoots] : [];
+    void live.ciWatchService.pushes.after({ ...command, session: sessionId, otherFolders }, {
       /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
       projectOf: (pushedFolder) =>
         projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
@@ -2701,6 +2704,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           throw err;
         }
       } finally {
+        void live.ciWatchService?.pushes.replyEnded(ctx.session.id).catch(() => {});
         // GoodVibes' own agent has no program to close.
         const idleEntry = activeDriverSessions.get(ctx.session.id);
         if (idleEntry && idleEntry.session.driverId !== 'native' && !live.daemonStopped) {

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   MAX_SPOKEN_DELTA_CHARS,
@@ -15,7 +16,6 @@ import {
   buildRecorderCommand,
   createSpeexNoiseSuppression,
   createVoiceModule,
-  diagnoseRecorderFailure,
   noiseSuppressionSupport,
   stripMarkdownForSpeech,
   type VoiceFetchLike,
@@ -74,7 +74,7 @@ describe('mod-voice', () => {
     expect(buildRecorderCommand('ffmpeg', { platform: 'darwin' }).command).toContain('avfoundation');
     expect(buildRecorderCommand('sox').command[0]).toBe('sox');
     expect(diagnoseRecorderFailure('EACCES: microphone permission denied').cause).toBe('permission_denied');
-    expect(diagnoseRecorderFailure('Device or resource busy').cause).toBe('device_busy');
+    expect(diagnoseRecorderFailure('[alsa @ 0x55] cannot open audio device default (Device or resource busy)').cause).toBe('device_busy');
     expect(diagnoseRecorderFailure('arecord: main:850: audio open error: No such file or directory').cause).toBe('device_missing');
     const removed = new PushToTalkSession({
       enableNoiseSuppression: false,

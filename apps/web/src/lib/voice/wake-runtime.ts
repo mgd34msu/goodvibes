@@ -1,3 +1,4 @@
+import { errMsg } from '../rpc-helpers.ts';
 import { microphoneProblem } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
@@ -381,6 +382,14 @@ export class WakeWordController {
     }
   }
 
+  private async openMicrophone(): Promise<MediaStream> {
+    try {
+      return await (this.options.getUserMedia ?? ((constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints)))({ audio: true });
+    } catch (err) {
+      throw new Error(microphoneProblem(err), { cause: err });
+    }
+  }
+
   private failFatally(detail: string): void {
     this.teardown(false);
     this.options.onStateChange('error', detail);
@@ -443,7 +452,11 @@ export class WakeWordController {
           return;
         }
         if (ev.error === 'audio-capture') {
-          this.failFatally('No microphone was found');
+          // It doesn't say why. If the browser gives the microphone after all, `onend` begins again
+          void this.openMicrophone().then(
+            (stream) => { for (const track of stream.getTracks()) track.stop(); },
+            (err: unknown) => { if (this.running && this.runGen === gen) this.failFatally(errMsg(err)); },
+          );
           return;
         }
         // Transient errors are accounted for once in `onend` (never double-counted here).
@@ -511,12 +524,7 @@ export class WakeWordController {
     };
 
     try {
-      const getUserMedia =
-        this.options.getUserMedia ??
-        ((c: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(c));
-      const stream = await getUserMedia({ audio: true }).catch((err: unknown) => {
-        throw new Error(microphoneProblem(err), { cause: err });
-      });
+      const stream = await this.openMicrophone();
       if (!this.running || this.runGen !== gen) {
         if (this.runGen === gen) this.capturing = false;
         for (const t of stream.getTracks()) t.stop();

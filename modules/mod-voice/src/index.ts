@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type KeptRecording, speechLanguage, speechRequests, spokenText } from '@goodvibes/contracts';
+import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -17,7 +18,6 @@ import {
 import { noiseSuppressionSupport } from './capture/noise-suppression.ts';
 import {
   PushToTalkSession,
-  diagnoseRecorderFailure,
   discoverRecorderBackends,
   validateAudioCaptureDevice,
   type PushToTalkResult,

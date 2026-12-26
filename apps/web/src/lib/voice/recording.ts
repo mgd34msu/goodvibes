@@ -25,14 +25,16 @@ const REMEMBERED_MS = 10_000;
 /** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
 const STEADY_MS = 3_000;
 
-/** Waits for the connection, however long it is gone. */
-const untilConnected = (client: GoodVibesClient): Promise<void> => new Promise((resolve) => {
+/** Waits for the connection, however long it is gone, or until `stop`. */
+export const untilConnected = (client: GoodVibesClient, stop?: AbortSignal): Promise<void> => new Promise((resolve) => {
   const look = (): void => {
-    if (client.getState().connection !== 'connected') return;
+    if (client.getState().connection !== 'connected' && !stop?.aborted) return;
     drop();
+    stop?.removeEventListener('abort', look);
     resolve();
   };
   const drop = client.subscribeState(look);
+  stop?.addEventListener('abort', look);
   look();
 });
 

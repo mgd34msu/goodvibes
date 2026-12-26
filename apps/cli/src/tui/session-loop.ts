@@ -1886,8 +1886,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       tui.activeWorkspaceModal = nextProvModal;
       showProgramAccounts(tui, actions, nextProvModal, opts?.signInTo);
+      // The search finds a name also inside of others.
+      const named = providers.find(({ id }) => id.toLowerCase() === initialQuery.trim().toLowerCase());
+      if (named) reconcileProviderSelection(nextProvModal, named.id);
+      if (opts?.opensConnection && named?.connection) {
+        openConnection(tui, actions, nextProvModal, named.connection);
+        return;
+      }
       if (opts?.autoConfigure && initialQuery) {
-        const matched = filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
+        const matched = named ?? filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];
         if (matched?.connection) {
           openConnection(tui, actions, nextProvModal, matched.connection);

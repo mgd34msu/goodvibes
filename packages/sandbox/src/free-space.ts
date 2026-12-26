@@ -92,18 +92,23 @@ export function whyDiskFull(err: unknown, folder: string, needed?: number): stri
   return `there is not enough space on the disk: ${freeText(free)} are free in ${folder}${more}`;
 }
 
-/** Linux: has the disk keep room for a file without writing it. Gives the number of what is wrong. */
-let reserve: ((file: number, bytes: number) => number) | null | undefined;
+/**
+ * Linux: has the disk keep room for a file without writing it. Gives the number of what is wrong, and nothing on a disk that
+ * can't do it, such as NFS or exFAT.
+ */
+let reserve: ((file: number, bytes: number) => number | undefined) | null | undefined;
 
 function reserveCall(): typeof reserve {
   if (reserve !== undefined) return reserve;
   reserve = null;
   for (const library of process.platform === 'linux' ? LIBRARIES : []) {
     try {
-      const { posix_fallocate } = dlopen(library, {
+      const { fallocate, posix_fallocate } = dlopen(library, {
+        fallocate: { args: [FFIType.i32, FFIType.i32, FFIType.i64, FFIType.i64], returns: FFIType.i32 },
         posix_fallocate: { args: [FFIType.i32, FFIType.i64, FFIType.i64], returns: FFIType.i32 },
       }).symbols;
-      reserve = (file, bytes) => posix_fallocate(file, 0, bytes);
+      // Only the second one says what is wrong, but on a disk that can't do it, it writes the whole file.
+      reserve = (file, bytes) => (fallocate(file, 0, 0, 1) === 0 ? posix_fallocate(file, 0, bytes) : undefined);
       break;
     } catch {
       // Not the library of this system.
@@ -115,6 +120,8 @@ function reserveCall(): typeof reserve {
 /**
  * Why a folder doesn't take `bytes` and a few files more at the moment, within a sentence. It is tried, as no file system
  * tells what is left of the user's share of it, and some don't tell how many files more they can keep. Nothing of that stays.
+ * On a disk that can't keep room without writing, only a small part is tried: whether the share is too small for the rest
+ * shows when it is written.
  */
 export function whyNoRoom(folder: string, bytes = SMALL_FILES): string | undefined {
   // One that could not even be made would lie on the disk of the one above it.

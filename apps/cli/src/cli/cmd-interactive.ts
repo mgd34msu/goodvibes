@@ -284,7 +284,20 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     );
     try {
       await sshClient.start();
-      installSshToolOverrides(embeddedDaemon.tools, sshClient);
+      const { tools, policy, dataDir } = embeddedDaemon;
+      // At the lowest level no model is asked, and what isn't simply allowed there is what a user or a model may be asked about.
+      installSshToolOverrides(tools, sshClient, async (toolName, path) => (await policy.evaluate({
+        sessionId: state.activeSessionId,
+        workspaceRoot: cwd,
+        toolName,
+        riskClass: 'read',
+        summary: `Reading ${path}`,
+        targetPaths: [path],
+        rawInput: { path },
+        turnInputParty: { party: 'owner' },
+        goodvibesHomes: [dataDir],
+        mode: 'ask',
+      })).action === 'ask');
     } catch (err) {
       await sshClient.close().catch(() => {});
       sshClient = undefined;

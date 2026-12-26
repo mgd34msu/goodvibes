@@ -2028,6 +2028,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       managedPolicy,
       allowThirdPartyPlugins,
       sink,
+      policy,
       engine,
       registry,
       drivers,

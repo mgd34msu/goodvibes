@@ -20,7 +20,7 @@ import {
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
-import { createRemoteReader, PYTHON_SSH_FILES, throughLinks, type JudgedCall } from './ssh-files.ts';
+import { createRemoteReader, placeThere, PYTHON_SSH_FILES, throughLinks, type JudgedCall, type PlaceThere } from './ssh-files.ts';
 import {
   PYTHON_SSH_COMMANDS,
   readRemoteCommand,
@@ -383,6 +383,8 @@ def handle(req):
     if method == "end_run":
       send({"jsonrpc": "2.0", "id": rid, "result": end_run(params["runId"], int(params["pid"]), params["requests"], float(params["seconds"]))})
       return
+    if method == "place":
+      raise Behind(look_behind(params["path"]))
     if method == "read":
       THIS_READ.rid = rid
       try:
@@ -1063,7 +1065,8 @@ class LostLineError extends Error {}
 
 /**
  * Local-policy-gated SSH JSON-RPC 2.0 remote tool transport.
- * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin.
+ * Every remote call MUST pass `authorize(...)` locally BEFORE any frame is written to SSH stdin. Only `placeOf` comes
+ * earlier: it says what the call is about.
  */
 export class SshToolShimClient {
   private line?: Line | undefined;
@@ -1433,6 +1436,11 @@ export class SshToolShimClient {
     return await this.callRaw(tool, safeParams, callTimeout, signal);
   }
 
+  /** Where a path leads there. It is asked before a call is judged, and nothing is read or changed by it. */
+  async placeOf(path: string, signal?: AbortSignal): Promise<PlaceThere | undefined> {
+    return placeThere(path, await this.callRaw('place', { path }, undefined, signal));
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const p of this.pending.values()) {
@@ -1491,13 +1499,18 @@ const SSH_SAFE_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
  * Override daemon `ToolRegistry` workspace/shell tools (`read`, `write`, `edit`, `multi_edit`,
  * `exec`, `glob`, `grep`) so EVERY LLM turn routes through `sshClient` on the remote host
  * and removes local-only disk/shell tools so `--ssh` can NEVER silently fall back to local execution.
+ * `isAskedAbout`: whether the user or the decision model has a say in a call that only reads this path.
  */
-export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshToolShimClient): readonly string[] {
+export function installSshToolOverrides(
+  registry: ToolRegistry,
+  sshClient: SshToolShimClient,
+  isAskedAbout: (toolName: string, path: string) => Promise<boolean> = async () => false,
+): readonly string[] {
   const overridden: string[] = [];
   const wrapTool = (
     name: string,
     handler: (input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
-    differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description' | 'describeActivity'>> = {},
+    differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description' | 'beforeJudging' | 'describeActivity'>> = {},
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
@@ -1519,8 +1532,8 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     overridden.push(name);
   };
 
-  /** Where paths with a link in them led on the other computer the last time. Only that computer can say it. */
-  const places = new Map<string, string>();
+  /** Where paths led on the other computer the last time; `undefined` for one without a link. Only that computer can say it. */
+  const places = new Map<string, PlaceThere | undefined>();
   const pathOf = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
   /** A tool for a file. The user is asked about the file that is really read or changed, as on this computer. */
   const wrapFileTool = (
@@ -1529,30 +1542,36 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
-    const describe = (input: unknown, ctx: ToolActivityContext | undefined, place: string | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
-      const said = existing.describeActivity(input, { ...ctx, placeOf: () => place });
-      return place === undefined ? said : { ...said, targetPaths: [...(said.targetPaths ?? []), place] };
+    const describe = (input: unknown, ctx: ToolActivityContext | undefined, there: PlaceThere | undefined): ReturnType<CoreToolDefinition['describeActivity']> => {
+      const said = existing.describeActivity(input, { ...ctx, placeOf: () => there?.place });
+      return there ? { ...said, targetPaths: [...(said.targetPaths ?? []), there.place], placesThere: there.placesThere } : said;
     };
-    wrapTool(name, (input, _signal, ctx) => {
+    wrapTool(name, async (input, _signal, ctx) => {
       const path = pathOf(input);
       const judgedPaths = new Set(ctx.judged?.targetPaths);
       const known = places.get(path);
-      return handler(input, {
-        place: known !== undefined && judgedPaths.has(known) ? known : undefined,
-        found: async (place) => {
-          if (place === undefined) {
-            places.delete(path);
-            return;
-          }
-          places.set(path, place);
-          if (judgedPaths.has(place)) return;
-          const { label, targetPaths = [] } = describe(input, ctx, place);
-          const { allowed, reason } = await ctx.judged?.again({ label, targetPaths }) ?? { allowed: false, reason: 'Name that path itself.' };
-          if (!allowed) throw new Error(`"${path}" leads through a symbolic link to "${place}". ${reason ?? 'That was not allowed.'}`);
-          judgedPaths.add(place);
+      const done = await handler(input, {
+        place: known && known.why === undefined && judgedPaths.has(known.place) ? known.place : undefined,
+        found: async (there) => {
+          places.set(path, there);
+          if (!there || judgedPaths.has(there.place)) return;
+          const { label, targetPaths = [], placesThere } = describe(input, ctx, there);
+          const { allowed, reason } = await ctx.judged?.again({ label, targetPaths, placesThere }) ?? { allowed: false, reason: 'Name that path itself.' };
+          if (!allowed) throw new Error(`"${path}" leads through a symbolic link to "${there.place}". ${reason ?? 'That was not allowed.'}`);
+          judgedPaths.add(there.place);
         },
       }, ctx);
-    }, { describeActivity: (input, ctx) => describe(input, ctx, places.get(pathOf(input))) });
+      if (done.ok && !places.has(path)) places.set(path, undefined);
+      return done;
+    }, {
+      beforeJudging: async (input, signal) => {
+        const path = pathOf(input);
+        // Nobody is asked about most readings, and those don't wait for this.
+        if (!path || places.has(path) || (existing.riskClass === 'read' && !await isAskedAbout(name, path))) return;
+        places.set(path, await sshClient.placeOf(path, signal));
+      },
+      describeActivity: (input, ctx) => describe(input, ctx, places.get(pathOf(input))),
+    });
   };
 
   const readHere = registry.get('read');
@@ -1654,6 +1673,9 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     } catch (err) {
       if (!(err instanceof RemoteCommandError)) throw err;
       return { ok: false, output: asText(err), error: err.message, summary: signal?.aborted ? 'cancelled' : 'connection lost' };
+    } finally {
+      // It may have made links or changed them.
+      places.clear();
     }
     const { exitCode, signal: endedBy, timedOut, stillRuns, unsure = [] } = result;
     const how = timedOut ? `ended after its ${timeoutMs} ms` : endedBy ? `ended by ${endedBy}` : `exit ${exitCode ?? 'unknown'}`;

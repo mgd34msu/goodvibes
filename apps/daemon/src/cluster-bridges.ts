@@ -518,8 +518,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const node = svc.coordinator.listNodes().find(({ id }) => id === nodeId);
     if (!node) return `There is no machine "${nodeId}" in the group`;
     if (!canReach(nodeId)) return `${node.label} is not connected`;
-    if (node.draining) return `${node.label} takes no new work`;
-    return isClusterNodeAwake(node) ? undefined : `${node.label} is off or asleep`;
+    if (!node.online || node.powerState === 'sleeping') return `${node.label} is off or asleep`;
+    return isClusterNodeAwake(node) ? undefined : `${node.label} takes no new work`;
   };
 
   /** The id of a machine that was named by it or by its name. */

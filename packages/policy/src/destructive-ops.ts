@@ -562,6 +562,7 @@ export function hasCatastrophicRmInPrograms(
 }
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
+  if (!command.includes('rm')) return false;
   const homeDir = process.env['HOME']?.trim() || homedir();
   const savedParams: string[] = [];
   const withSavedParams = command.includes('${') && command.includes('}')
@@ -576,6 +577,7 @@ export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): 
     .replace(/[()`{}]/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+    if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
     if (rmIdx < 0) continue;
@@ -838,6 +840,7 @@ function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
 }
 
 export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
+  if (!command.includes('chmod')) return undefined;
   const homeDir = process.env['HOME']?.trim() || homedir();
   const savedParams: string[] = [];
   const withSavedParams = command.includes('${') && command.includes('}')
@@ -852,6 +855,7 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
     .replace(/[()`{}]/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+    if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');
     if (chmodIdx < 0) continue;

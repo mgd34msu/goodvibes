@@ -53,6 +53,7 @@ import {
   SAFE_SHELL_BUILTINS_FOR_PATH,
   stripArraySubscript,
   taintChangedFunctions,
+  WrittenPaths,
   type CommandWalkOptions,
   type CommandWalkSummary,
   type CommandWalkVisitor,
@@ -64,6 +65,7 @@ import {
   type WalkState,
 } from './walk-types.ts';
 import { createPathWalkHelpers } from './walk-paths.ts';
+import { remembered } from './remembered.ts';
 import {
   createWrapperHelpers,
   handleWrapperSpec,
@@ -107,6 +109,38 @@ export function walkShellCommand(
   options: CommandWalkOptions,
   visitor?: CommandWalkVisitor,
 ): CommandWalkSummary {
+  const { cwd, env, maxDepth } = options;
+  // The same command is asked about again and again while it is judged.
+  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth]);
+  const walks = remembered<Walk[]>(question, command, () => []);
+  let walk = walks.find(({ isAboutScripts, options: { readScripts, knownFolders, maxScriptBytes } }) => !isAboutScripts
+    || (readScripts === options.readScripts && knownFolders === options.knownFolders && maxScriptBytes === options.maxScriptBytes));
+  if (!walk) {
+    walk = walkOnce(command, options);
+    walks.push(walk);
+  }
+  if (visitor) for (const tell of walk.told) tell(visitor);
+  return walk.summary;
+}
+
+interface Walk {
+  readonly options: CommandWalkOptions;
+  readonly summary: CommandWalkSummary;
+  /** What a visitor is told, in its order. */
+  readonly told: ReadonlyArray<(visitor: CommandWalkVisitor) => void>;
+  readonly isAboutScripts: boolean;
+}
+
+function walkOnce(command: string, options: CommandWalkOptions): Walk {
+  const told: Array<(visitor: CommandWalkVisitor) => void> = [];
+  const visitor: Required<CommandWalkVisitor> = {
+    onProgram: (prog) => { told.push((to) => to.onProgram?.(prog)); },
+    onCode: (info) => { told.push((to) => to.onCode?.(info)); },
+    onStdinCode: (info) => { told.push((to) => to.onStdinCode?.(info)); },
+    onUnread: (reason) => { told.push((to) => to.onUnread?.(reason)); },
+    onScriptTooLarge: (path, bytes) => { told.push((to) => to.onScriptTooLarge?.(path, bytes)); },
+    onTooDeep: (reason) => { told.push((to) => to.onTooDeep?.(reason)); },
+  };
   const maxDepth = Math.max(2, options.maxDepth ?? MAX_WALK_DEPTH);
   const maxScriptBytes = Math.max(1_024, options.maxScriptBytes ?? MAX_SCRIPT_BYTES);
   const readScripts = options.readScripts !== false;
@@ -161,6 +195,7 @@ export function walkShellCommand(
     budgetExhausted: false,
     tooDeep: false,
     scriptTooLarge: false,
+    isAboutScripts: false,
     noteUnread,
     noteTooDeep,
     consumeWalkStep,
@@ -1741,20 +1776,24 @@ export function walkShellCommand(
       varTrackingOverflowed: false,
       exportedVars: new Set(),
       allexport: false,
-      writtenPaths: new Set(),
+      writtenPaths: new WrittenPaths(),
       opaqueWrite: false,
     },
     0,
   );
 
-
   return {
-    programs,
-    unreadReasons,
-    tooDeep: ctx.tooDeep,
-    scriptTooLarge: ctx.scriptTooLarge,
-    reconstructedCommands: [...new Set(reconstructedCommands)],
-    assignments: [...new Set(allAssignments)],
-    binaryExecutables,
+    options,
+    told,
+    isAboutScripts: ctx.isAboutScripts,
+    summary: {
+      programs,
+      unreadReasons,
+      tooDeep: ctx.tooDeep,
+      scriptTooLarge: ctx.scriptTooLarge,
+      reconstructedCommands: [...new Set(reconstructedCommands)],
+      assignments: [...new Set(allAssignments)],
+      binaryExecutables,
+    },
   };
 }

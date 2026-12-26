@@ -1,6 +1,6 @@
 /** A workflow as pages of the terminal app, opened from their list: starting it, its steps, its runs with what they wait for, and the question before it is deleted. */
 import { stateWords } from '@goodvibes/client-runtime';
-import { aboutDeletingWorkflow, firstChars, type WorkflowUse } from '@goodvibes/contracts';
+import { aboutDeletingWorkflow, firstChars, RUNS_KEPT, type WorkflowUse } from '@goodvibes/contracts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
@@ -226,7 +226,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
         { id: 'start', label: 'Run it now', decides: true, run: () => this.start() },
         { id: 'steps', label: 'Steps', right: String(steps.length), run: () => this.open({ at: 'steps' }) },
         { id: 'delete', label: 'Delete it…', isDanger: true, run: () => this.askToDelete() },
-        ...headed(total === 1 ? '1 run' : `${total.toLocaleString()} runs`, (rows ?? []).map((run): Row => {
+        ...headed(`${total === 1 ? '1 run' : `${total.toLocaleString()} runs`}, the newest ${RUNS_KEPT} are kept`, (rows ?? []).map((run): Row => {
           const failed = run.results?.find(({ status, error }) => status === 'failed' && error);
           return {
             id: run.runId,

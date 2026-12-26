@@ -463,124 +463,27 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
     }
   });
 
-  test('regressions: interpolateWorkflowPrompt caps amplified prompts and same-ms listRuns tie-breaks by rowid DESC', async () => {
+  test('what is given for a run fills in the names of any script, and of two runs begun at once the later one comes first', async () => {
     const db = new Database(':memory:');
     try {
       const engine = new WorkflowEngine(db);
       engine.define({
-        id: 'wf_prompt_cap',
-        name: 'Prompt Cap Workflow',
-        steps: [{ id: 's1', name: 'Amplified step', prompt: '{{x}}'.repeat(60) }],
+        id: 'names',
+        name: 'Names',
+        steps: [{ id: 's1', name: 'S1', prompt: '{{größe}}|{{ inputs.名前 }}|{{a-b.c}}|{{unknown}}|{{constructor}}' }],
       });
+      const asked: string[] = [];
+      const runner = async (step: { readonly prompt: string }): Promise<string> => {
+        asked.push(step.prompt);
+        return 'ok';
+      };
+      const first = await engine.run('names', runner, { inputs: { ['größe'.normalize('NFD')]: 'L', 名前: '花', 'a-b.c': '{{größe}}' } });
+      const second = await engine.run('names', runner);
+      expect(asked).toEqual(['L|花|{{größe}}|{{unknown}}|{{constructor}}', '{{größe}}|{{ inputs.名前 }}|{{a-b.c}}|{{unknown}}|{{constructor}}']);
 
-      // 1. Input amplification exceeding 262_144 chars fails cleanly without invoking runner
-      let runnerInvoked = false;
-      const failedRun = await engine.run(
-        'wf_prompt_cap',
-        async () => {
-          runnerInvoked = true;
-          return 'unexpected';
-        },
-        { inputs: { x: 'a'.repeat(5_000) } },
-      );
-      expect(runnerInvoked).toBe(false);
-      expect(failedRun.status).toBe('failed');
-      expect(failedRun.results[0]!.status).toBe('failed');
-      expect(failedRun.results[0]!.error).toMatch(/maximum size/i);
-
-      // 2. Within-cap interpolation succeeds cleanly
-      let receivedLen = 0;
-      const okRun = await engine.run(
-        'wf_prompt_cap',
-        async (step) => {
-          receivedLen = step.prompt.length;
-          return 'ok';
-        },
-        { inputs: { x: 'b'.repeat(4_000) } },
-      );
-      expect(okRun.status).toBe('completed');
-      expect(receivedLen).toBe(240_000);
-
-      // 3. Same-millisecond started_at tie-breaker returns later-inserted run first
-      db.query('UPDATE mod_workflow_runs SET started_at = ? WHERE run_id IN (?, ?)').run(
-        1_700_000_000_000,
-        failedRun.runId,
-        okRun.runId,
-      );
-      const byWf = engine.listRuns('wf_prompt_cap', 10);
-      expect(byWf[0]!.runId).toBe(okRun.runId);
-      expect(byWf[1]!.runId).toBe(failedRun.runId);
-      const allRuns = engine.listRuns(undefined, 10);
-      expect(allRuns[0]!.runId).toBe(okRun.runId);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('regression: WorkflowEngine.define() and workflows.define RPC reject step prompt exceeding MAX_WORKFLOW_PROMPT_CHARS', async () => {
-    const db = new Database(':memory:');
-    try {
-      const engine = new WorkflowEngine(db);
-      const oversizedPrompt = 'x'.repeat(262_145);
-      const maxPrompt = 'x'.repeat(262_144);
-
-      // 1. Direct define() rejects oversized raw prompt
-      expect(() =>
-        engine.define({
-          id: 'wf_too_big_raw',
-          name: 'Oversized Raw Prompt',
-          steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
-        }),
-      ).toThrow(/maximum size/i);
-      expect(engine.list().some((w) => w.id === 'wf_too_big_raw')).toBe(false);
-
-      // 2. Direct define() accepts exact 262,144-char prompt
-      const okDef = engine.define({
-        id: 'wf_exact_cap',
-        name: 'Exact Cap Prompt',
-        steps: [{ id: 's1', name: 'S1', prompt: maxPrompt }],
-      });
-      expect(okDef.steps[0]!.prompt.length).toBe(262_144);
-
-      // 4. workflows.define RPC inputSchema rejects > 262,144 chars and accepts 262,144 chars
-      const rpcSchemas = new Map<string, { safeParse: (input: unknown) => { success: boolean } }>();
-      const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>();
-      const mod = createWorkflowsModule(engine);
-      mod.setup({
-        registerRpc: (def) => {
-          if (def.inputSchema) {
-            rpcSchemas.set(def.method, def.inputSchema);
-          }
-          rpcHandlers.set(def.method, def.handler as (input: unknown) => Promise<unknown>);
-        },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-
-      const defineSchema = rpcSchemas.get('workflows.define')!;
-      expect(defineSchema).toBeDefined();
-      const rejectedParse = defineSchema.safeParse({
-        id: 'wf_rpc_oversized',
-        name: 'RPC Oversized',
-        steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
-      });
-      expect(rejectedParse.success).toBe(false);
-
-      const acceptedParse = defineSchema.safeParse({
-        id: 'wf_rpc_ok',
-        name: 'RPC Exact Cap',
-        steps: [{ id: 's1', name: 'S1', prompt: maxPrompt }],
-      });
-      expect(acceptedParse.success).toBe(true);
-
-      await expect(
-        rpcHandlers.get('workflows.define')!({
-          id: 'wf_rpc_oversized_handler',
-          name: 'RPC Oversized Handler',
-          steps: [{ id: 's1', name: 'S1', prompt: oversizedPrompt }],
-        }),
-      ).rejects.toThrow(/maximum size/i);
-
-      mod.dispose?.();
+      db.query('UPDATE mod_workflow_runs SET started_at = ?').run(1_700_000_000_000);
+      expect(engine.listRuns('names', 10).map(({ runId }) => runId)).toEqual([second.runId, first.runId]);
+      expect(engine.listRuns(undefined, 10)[0]!.runId).toBe(second.runId);
     } finally {
       db.close();
     }

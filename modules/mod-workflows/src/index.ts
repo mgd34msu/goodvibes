@@ -11,6 +11,7 @@ import {
   failureInWords,
   firstChars,
   projectAskedOrFrom,
+  RUNS_KEPT,
   shortTitle,
   StartedFromSchema,
   textPiece,
@@ -352,10 +353,8 @@ export interface WorkflowEngineOptions {
 
 /** What a step wrote is a large write above it. */
 const LARGE_WRITE_CHARS = 100_000;
-const MAX_RETAINED_RUNS = 500;
 const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
-const MAX_WORKFLOW_PROMPT_CHARS = 262_144;
 const MAX_REPORTED_ERROR_CHARS = 2_000;
 const AT_WORK_IN_BACKUP =
   'It was at work when the backup was made and may have ended since, so it does not go on by itself. Run the workflow again if it still has to be done.';
@@ -364,7 +363,7 @@ export const WorkflowStepSchema = z.object({
   id: z.string().trim().min(1),
   name: z.string().trim().min(1),
   kind: z.enum(['prompt', 'tool', 'approval']).optional(),
-  prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
+  prompt: z.string().trim().min(1),
   toolName: z.string().trim().min(1).optional(),
   toolInput: z.record(z.unknown()).optional(),
   choices: z.array(z.string().trim().min(1)).optional(),
@@ -412,23 +411,12 @@ function effectiveDependencies(ordered: readonly WorkflowStepDef[]): Map<string,
   return effDeps;
 }
 
-function interpolateWorkflowPrompt(
-  prompt: string,
-  inputs?: Readonly<Record<string, string>>,
-): string {
-  if (prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
-    throw new Error(`Interpolated workflow prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
-  }
-  if (!inputs || Object.keys(inputs).length === 0) return prompt;
-  let outputChars = prompt.length;
-  return prompt.replace(/\{\{\s*(?:inputs\.)?([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, key: string) => {
-    const replacement = Object.prototype.hasOwnProperty.call(inputs, key) ? inputs[key]! : match;
-    outputChars += replacement.length - match.length;
-    if (outputChars > MAX_WORKFLOW_PROMPT_CHARS) {
-      throw new Error(`Interpolated workflow prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
-    }
-    return replacement;
-  });
+/** Puts what was given for a run in the place of `{{name}}` or `{{inputs.name}}`. A name nothing was given for stays as it is. */
+function interpolateWorkflowPrompt(prompt: string, inputs: Readonly<Record<string, string>> = {}): string {
+  // The same letter can be written in two ways, such as an umlaut.
+  const values = new Map(Object.entries(inputs).map(([name, value]) => [name.normalize(), value]));
+  if (values.size === 0) return prompt;
+  return prompt.replace(/\{\{([^{}]*)\}\}/g, (match, name: string) => values.get(name.trim().replace(/^inputs\./, '').normalize()) ?? match);
 }
 
 /** The same text for the same inputs, in whatever order they were given. */
@@ -694,9 +682,6 @@ export class WorkflowEngine {
     }
     sortWorkflowSteps(def.steps);
     for (const step of def.steps) {
-      if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
-        throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
-      }
       if (step.timeoutMs !== undefined) {
         if (
           !Number.isInteger(step.timeoutMs)
@@ -714,11 +699,6 @@ export class WorkflowEngine {
         } catch (err) {
           throw new Error(`Workflow step "${step.id}": ${err instanceof Error ? err.message : String(err)}`);
         }
-      }
-    }
-    for (const step of def.steps) {
-      if (step.prompt.length > MAX_WORKFLOW_PROMPT_CHARS) {
-        throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
       }
     }
     this.loadFromDb();
@@ -931,18 +911,10 @@ export class WorkflowEngine {
     inputs: Readonly<Record<string, string>> | undefined,
     fallbackRequestedAt: number,
   ): WorkflowPendingApproval {
-    let promptText = `Approve step ${stepRes.stepId}`;
-    if (stepDef) {
-      try {
-        promptText = interpolateWorkflowPrompt(stepDef.prompt, inputs);
-      } catch {
-        promptText = stepDef.prompt;
-      }
-    }
     return {
       stepId: stepRes.stepId,
       stepName: stepDef?.name ?? stepRes.stepId,
-      prompt: promptText,
+      prompt: stepDef ? interpolateWorkflowPrompt(stepDef.prompt, inputs) : `Approve step ${stepRes.stepId}`,
       ...(stepDef?.choices && stepDef.choices.length > 0 ? { choices: [...stepDef.choices] } : {}),
       requestedAt: stepRes.startedAt ?? stepRes.finishedAt ?? fallbackRequestedAt,
     };
@@ -1333,7 +1305,7 @@ export class WorkflowEngine {
       const entry = this.runs[i]!;
       if (isTerminalWorkflowRunStatus(entry.status)) {
         terminalSeen += 1;
-        if (terminalSeen > MAX_RETAINED_RUNS) {
+        if (terminalSeen > RUNS_KEPT) {
           this.runs.splice(i, 1);
           if (!this.activeRunPromises.has(entry.runId) && !this.activeControllers.has(entry.runId)) {
             this.runDefinitions.delete(entry.runId);
@@ -1401,7 +1373,7 @@ export class WorkflowEngine {
               AND status IN ('completed', 'failed', 'cancelled')
             ORDER BY started_at DESC, rowid DESC LIMIT ?
           )
-      `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
+      `).all(record.workflowId, record.workflowId, RUNS_KEPT);
       if (pruned.length > 0) {
         const tx = this.db.transaction(() => {
           for (const p of pruned) this.deleteRunRows(p.run_id);
@@ -3139,7 +3111,7 @@ export function createWorkflowsModule(
           stepId: z.string().trim().min(1).max(128),
           stepName: z.string().trim().min(1).max(256).optional(),
           kind: z.enum(['prompt', 'tool']).optional(),
-          prompt: z.string().trim().min(1).max(MAX_WORKFLOW_PROMPT_CHARS),
+          prompt: z.string().trim().min(1),
           toolName: z.string().trim().min(1).max(128).optional(),
           toolInput: z.record(z.unknown()).optional(),
           priorOutputs: z.record(z.string()).optional(),

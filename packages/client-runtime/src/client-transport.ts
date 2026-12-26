@@ -1,4 +1,5 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
+import { StepQueue } from './in-steps.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   WS_READY_STATE_CONNECTING,
@@ -37,8 +38,8 @@ import {
   detachRelayTunnel,
   endOldStream,
   eventSeqIn,
+  PendingChunkStream,
   reassembleIncomingWsMessage,
-  resetChunkState,
   stopHeartbeat,
   withWireParams,
   type ClientTransportContext,
@@ -122,7 +123,6 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       ctx.ws = null;
       ctx.snapshotResyncInFlight = false;
       resolvePendingPongWaiters(ctx, false);
-      resetChunkState(ctx.chunkState);
       for (const p of ctx.pendingRpc.values()) {
         p.reject(new NotReachedError());
       }
@@ -201,7 +201,6 @@ export function cleanupActiveTransport(
     for (const tunnel of ctx.leftTunnels) tunnel.close('cleanup');
   }
   resolvePendingPongWaiters(ctx, false);
-  resetChunkState(ctx.chunkState);
   if (ctx.openReject) {
     const rej = ctx.openReject;
     ctx.openResolve = null;
@@ -455,6 +454,39 @@ export async function dialWsRoute(
   });
 }
 
+/** Takes in what the connection's socket brings, one after the other, and calls `onClosed` when it has ended behind the last of it. */
+function takeMessages(ctx: ClientTransportContext, ws: WebSocket, onClosed: () => void): void {
+  const chunks = new PendingChunkStream();
+  /** The pieces of a long message, which arrive many at once, and whatever comes behind them. */
+  const arrived = new StepQueue();
+  const take = (raw: string): void => {
+    if (ctx.ws !== ws) return;
+    const frame = reassembleIncomingWsMessage(chunks, raw);
+    if (!frame || typeof frame !== 'object') return;
+    try {
+      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
+    } catch {
+      // A malformed or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(frame));
+    }
+  };
+  ws.addEventListener('message', (ev) => {
+    if (ctx.ws !== ws) return;
+    ctx.lastHeardAt = Date.now();
+    const raw = typeof ev.data === 'string' ? ev.data : '';
+    if (!raw) return;
+    if (arrived.isBusy || raw.startsWith('{"type":"chunk"')) arrived.add(() => take(raw));
+    else take(raw);
+  });
+  const end = (): void => {
+    if (ctx.ws === ws) onClosed();
+  };
+  ws.addEventListener('close', () => {
+    if (arrived.isBusy) arrived.add(end);
+    else end();
+  });
+}
+
 /** Asks for the events after the last one that is here. */
 export function subscribeFrame(ctx: ClientTransportContext): WsClientFrame {
   return {
@@ -508,27 +540,11 @@ export function adoptConnectedWebSocket(
   ctx.activeRoute = route;
   ctx.activeTransport = 'ws';
   ctx.ws = ws;
-  ws.addEventListener('message', (ev) => {
-    if (ctx.ws !== ws) return;
-    ctx.lastHeardAt = Date.now();
-    const raw = typeof ev.data === 'string' ? ev.data : '';
-    if (!raw) return;
-    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!frame || typeof frame !== 'object') return;
-    try {
-      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
-    } catch {
-      // A malformed or excessively nested server frame
-      ctx.skipEvent(eventSeqIn(frame));
-    }
-  });
-  ws.addEventListener('close', () => {
-    if (ctx.ws !== ws) return;
+  takeMessages(ctx, ws, () => {
     ctx.ws = null;
     ctx.snapshotResyncInFlight = false;
     stopHeartbeat(ctx);
     resolvePendingPongWaiters(ctx, false);
-    resetChunkState(ctx.chunkState);
     for (const p of ctx.pendingRpc.values()) {
       p.reject(new NotReachedError());
     }
@@ -1099,7 +1115,6 @@ function attachSocket(
         ctx.snapshotResyncInFlight = false;
         stopHeartbeat(ctx);
         resolvePendingPongWaiters(ctx, false);
-        resetChunkState(ctx.chunkState);
       }
       try { ws.close(); } catch { /* ignore */ }
       if (ctx.openReject) {
@@ -1164,28 +1179,11 @@ function attachSocket(
     }
   });
 
-  ws.addEventListener('message', (ev) => {
-    if (ctx.ws !== ws) return;
-    ctx.lastHeardAt = Date.now();
-    const raw = typeof ev.data === 'string' ? ev.data : '';
-    if (!raw) return;
-    const frame = reassembleIncomingWsMessage(ctx.chunkState, raw);
-    if (!frame || typeof frame !== 'object') return;
-    try {
-      ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
-    } catch {
-      // A malformed or excessively nested server frame. The listener never throws.
-      ctx.skipEvent(eventSeqIn(frame));
-    }
-  });
-
-  ws.addEventListener('close', () => {
-    if (ctx.ws !== ws) return;
+  takeMessages(ctx, ws, () => {
     ctx.ws = null;
     ctx.snapshotResyncInFlight = false;
     stopHeartbeat(ctx);
     resolvePendingPongWaiters(ctx, false);
-    resetChunkState(ctx.chunkState);
     for (const p of ctx.pendingRpc.values()) {
       p.reject(new NotReachedError());
     }

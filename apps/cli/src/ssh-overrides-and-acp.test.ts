@@ -310,7 +310,7 @@ describe('ssh overrides and acp', () => {
 
       const fifoEditRes = await editTool.execute(editTool.inputSchema.parse({ path: 'hang.fifo', target: 'a', replacement: 'b' }), ctx);
       expect(fifoEditRes.ok).toBe(false);
-      expect(fifoEditRes.error).toMatch(/non-regular/i);
+      expect(fifoEditRes.error).toMatch(/not a regular file/i);
 
       // Grep across root dir containing hang.fifo must skip FIFO without hanging!
       const grepWithFifo = await grepTool.execute(grepTool.inputSchema.parse({ query: 'line2' }), ctx);

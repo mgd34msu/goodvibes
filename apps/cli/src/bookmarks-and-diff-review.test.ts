@@ -377,7 +377,7 @@ describe('All 12 Findings', () => {
     }
   });
 
-  test('the program sent over SSH: native grep respects .goodvibes/ and symlinks, caps edit at 2 MiB, and installSshToolOverrides routes grep to native method (not exec)', async () => {
+  test('the program sent over SSH: native grep respects .goodvibes/ and symlinks, edit takes files of any size, and installSshToolOverrides routes grep to native method (not exec)', async () => {
     const remoteDir = makeTmp('gv-ssh-r2-remote-');
     const localDir = makeTmp('gv-ssh-r2-local-');
     writeFileSync(join(remoteDir, 'app.ts'), 'export const needle = "found-it";\n', 'utf8');
@@ -386,8 +386,9 @@ describe('All 12 Findings', () => {
     const outsideFile = join(localDir, 'outside.txt');
     writeFileSync(outsideFile, 'needle outside via symlink\n', 'utf8');
     symlinkSync(outsideFile, join(remoteDir, 'escape-link.txt'));
-    // Oversize file (> 2 MiB) for edit cap test
-    writeFileSync(join(remoteDir, 'huge.txt'), 'A'.repeat(2 * 1024 * 1024 + 64), 'utf8');
+    // Larger than what is fetched at once, and with a byte that is no text in UTF-8
+    const huge = Buffer.concat([Buffer.alloc(1024 * 1024 + 64, 'A'), Buffer.from([0xe9]), Buffer.from('needed'), Buffer.alloc(1024 * 1024, 'B')]);
+    writeFileSync(join(remoteDir, 'huge.txt'), huge);
 
     const authorizedCalls: string[] = [];
     const sshClient = new SshToolShimClient(
@@ -433,10 +434,15 @@ describe('All 12 Findings', () => {
       await expect(sshClient.invokeTool('grep', { pattern: 'needle', path: '.goodvibes' })).rejects.toThrow(/\.goodvibes/i);
       await expect(sshClient.invokeTool('grep', { pattern: 'needle', path: 'escape-link.txt' })).rejects.toThrow(/symlink/i);
 
-      // Edit on file > 2 MiB must fail closed instead of unbounded read
-      await expect(
-        sshClient.invokeTool('edit', { path: 'huge.txt', oldString: 'AAA', newString: 'BBB' }),
-      ).rejects.toThrow(/limit/i);
+      const edited = await registry.get('edit')!.execute({ path: 'huge.txt', target: 'needed', replacement: 'ünneeded' }, {
+        sessionId: 's-ssh',
+        workspaceRoot: localDir,
+        signal: new AbortController().signal,
+      });
+      expect(edited.ok).toBe(true);
+      const at = huge.indexOf('needed');
+      const wanted = Buffer.concat([huge.subarray(0, at), Buffer.from('ünneeded', 'latin1'), huge.subarray(at + 'needed'.length)]);
+      expect(readFileSync(join(remoteDir, 'huge.txt')).equals(wanted)).toBe(true);
     } finally {
       await sshClient.close();
     }

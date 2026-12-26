@@ -279,7 +279,17 @@ class SelectedText {
   }
 }
 
-export type CopyOutcome = 'copied' | 'sent' | 'failed';
+/** `replaced`: something else was copied before this was on the clipboard. */
+export type CopyOutcome = 'copied' | 'sent' | 'failed' | 'replaced';
+
+/** What became of copying `what`: its name, or how many characters it has. */
+export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
+  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
+  if (outcome === 'copied') return `Copied ${named}`;
+  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
+  if (outcome === 'replaced') return `Did not copy ${named}: something else was copied after it`;
+  return `Could not copy ${named}: this computer has no program for the clipboard`;
+}
 
 export function clipboardWritePrograms(
   platform: NodeJS.Platform = process.platform,
@@ -310,21 +320,44 @@ const COPY_PART_CHARS = 1024 * 1024;
 /** One that hangs takes nothing more, or doesn't end. Then the next way to copy is tried. */
 const TAKES_NOTHING_MS = 10_000;
 
+interface CopyOptions {
+  readonly writeTerminal?: ((seq: string) => void) | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly whichImpl?: ((bin: string) => string | null) | undefined;
+  readonly cwd?: string | undefined;
+}
+
+/** The copy that was begun last. */
+let latest: { readonly stopper: AbortController; readonly ended: Promise<unknown> } | undefined;
+
 /**
  * Copy text to the native OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, `clip.exe`),
- * falling back to bare OSC 52 (including automatically on SSH sessions).
+ * falling back to bare OSC 52 (including automatically on SSH sessions). A copy that is still going on
+ * is stopped first: a slow program for it would put the older text on the clipboard afterwards.
  */
-export async function copyToClipboard(
-  text: string,
-  options?: {
-    readonly writeTerminal?: ((seq: string) => void) | undefined;
-    readonly platform?: NodeJS.Platform | undefined;
-    readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-    readonly whichImpl?: ((bin: string) => string | null) | undefined;
-    readonly cwd?: string | undefined;
-  },
-): Promise<CopyOutcome> {
+export async function copyToClipboard(text: string, options?: CopyOptions): Promise<CopyOutcome> {
   if (!text) return 'failed';
+  const before = latest;
+  before?.stopper.abort();
+  const stopper = new AbortController();
+  const outcome = Promise.resolve(before?.ended).then(() => copyUnlessStopped(text, stopper.signal, options));
+  const own = { stopper, ended: outcome.catch(() => {}) };
+  latest = own;
+  try {
+    return await outcome;
+  } finally {
+    if (latest === own) latest = undefined;
+  }
+}
+
+/** Resolves once the program that something is copied with has all of it. */
+export const copyEnded = async (): Promise<void> => {
+  await latest?.ended;
+};
+
+async function copyUnlessStopped(text: string, signal: AbortSignal, options: CopyOptions | undefined): Promise<CopyOutcome> {
+  if (signal.aborted) return 'replaced';
   const env = options?.env ?? process.env;
   const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
   const platform = options?.platform ?? process.platform;
@@ -342,8 +375,10 @@ export async function copyToClipboard(
         stdout: 'ignore',
         stderr: 'ignore',
       });
-      const timer = setTimeout(() => child.kill('SIGKILL'), TAKES_NOTHING_MS);
+      const end = (): void => child.kill('SIGKILL');
+      const timer = setTimeout(end, TAKES_NOTHING_MS);
       unrefTimer(timer);
+      signal.addEventListener('abort', end);
       try {
         // One that has ended already takes no more, and that is thrown here.
         for (let from = 0, to = 0; from < text.length; from = to) {
@@ -356,10 +391,13 @@ export async function copyToClipboard(
         if ((await child.exited) === 0) return 'copied';
       } finally {
         clearTimeout(timer);
+        signal.removeEventListener('abort', end);
+        if (signal.aborted) await child.exited;
       }
     } catch {
       // Try next backend
     }
+    if (signal.aborted) return 'replaced';
   }
 
   if (options?.writeTerminal) {

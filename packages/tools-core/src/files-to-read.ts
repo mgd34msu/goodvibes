@@ -29,6 +29,8 @@ export const throughLink = (label: string, action: string): string => `"${label}
 /** Without the call to the system and the path it was made with. */
 export const notOpened = (label: string, err: unknown): string => `Unable to open "${label}": ${err instanceof Error ? err.message.replace(/, \w+ '[^]*'$/, '') : String(err)}`;
 
+export const notFound = (label: string): string => `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`;
+
 export const notAttached = (path: string): string => `Nothing with the path "${path}" is attached to this conversation.`;
 
 /**
@@ -62,7 +64,7 @@ export function openRegularFile(at: PlaceOfFile, label: string, action = 'read')
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return { ok: false, reason: 'missing', error: `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.` };
+      return { ok: false, reason: 'missing', error: notFound(label) };
     }
     if (code === 'ELOOP') return { ok: false, reason: 'symlink', error: throughLink(label, action) };
     if (code === 'EISDIR') return { ok: false, reason: 'directory', error: `"${label}" is a directory, not a file.` };

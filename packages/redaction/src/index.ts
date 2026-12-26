@@ -1,5 +1,5 @@
 import { types as utilTypes } from 'node:util';
-import { redactPayloadBearingAnsiEscapes, stripAnsiSequences } from './ansi.ts';
+import { openEscapeIn, redactPayloadBearingAnsiEscapes, stripAnsiSequences } from './ansi.ts';
 import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
 import { collectCommandSpans } from './commands.ts';
@@ -12,6 +12,7 @@ import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { collectStatementSpans } from './statements.ts';
+import { TextCleaner } from './text-cleaner.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
@@ -479,13 +480,35 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
   if (redactedStripped !== stripped) {
     return redactedStripped;
   }
-  let out = redactPayloadBearingAnsiEscapes(text, hideIn);
-  const hasAnsiExportValue =
-    Boolean(ctx.homeDirectory?.includes('\x1b'))
-    || Boolean(ctx.userName?.includes('\x1b'))
-    || Boolean(ctx.profileValues?.some((v) => v.includes('\x1b')));
-  if (hasAnsiExportValue) {
-    out = hideIn(out);
+  const out = redactPayloadBearingAnsiEscapes(text, hideIn);
+  return hasAnsiExportValue(ctx) ? hideIn(out) : out;
+}
+
+const hasAnsiExportValue = ({ homeDirectory, userName, profileValues = [] }: ExportRedactionContext): boolean =>
+  [homeDirectory, userName, ...profileValues].some((value) => value?.includes('\x1b'));
+
+/** So much of a text `redactExportInSteps` goes through in one step, which takes a few milliseconds. */
+export const REDACTION_STEP_CHARS = 64 * 1024;
+
+/** `redactExportText` for a text that may be very long: something else can be done after each step. */
+export function* redactExportInSteps(text: string, ctx: ExportRedactionContext = {}): Generator<void, string> {
+  if (text.length <= REDACTION_STEP_CHARS || hasAnsiExportValue(ctx)) return redactExportText(text, ctx);
+  const cleaner = new TextCleaner();
+  let cleaned = '';
+  for (let at = 0; at < text.length; at += REDACTION_STEP_CHARS) {
+    cleaned += cleaner.next(text.slice(at, at + REDACTION_STEP_CHARS), ctx);
+    yield;
+  }
+  cleaned += cleaner.rest(ctx);
+  if (cleaner.hasHidden || !text.includes('\x1b')) return cleaned;
+  // Nothing is hidden in what can be read, so the escape sequences stay, without what is hidden inside them.
+  let out = '';
+  for (let at = 0; at < text.length;) {
+    const piece = text.slice(at, at + REDACTION_STEP_CHARS);
+    const end = at + piece.length === text.length ? piece.length : openEscapeIn(piece);
+    out += redactPayloadBearingAnsiEscapes(piece.slice(0, end), (payload) => redactExportText(payload, ctx));
+    at += end;
+    yield;
   }
   return out;
 }

@@ -123,7 +123,7 @@ describe('mod-channels', () => {
     expect(typed.reply).toContain('turn off lights');
     await expect(
       ha.handleTurn({ conversationId, deviceId: 'phone-app', messageId: 'm3', text: 'turn on lights', inputMode: 'typed' }),
-    ).rejects.toThrow(/bound to another device/);
+    ).rejects.toThrow(/began on another device/);
   });
 
   test('Durable Telegram offsets, delegated quarantine, payment-reply interception, DLQ destination-changed guard, and cross-channel health watcher', async () => {
@@ -184,7 +184,7 @@ describe('mod-channels', () => {
     // Change destination target -> DLQ replay refuses without `toCurrent: true`
     const dlqId = mgr.dlq.list('queued')[0]!.id;
     mgr.upsertProfile({ id: 'ch_tg', kind: 'telegram', label: 'Owner Telegram', target: '1000' });
-    await expect(mgr.replayDeadLetter(dlqId)).rejects.toThrow(/changed since original failure/i);
+    await expect(mgr.replayDeadLetter(dlqId)).rejects.toMatchObject({ code: 'CHANNEL_MOVED' });
 
     // Succeed replay with `toCurrent: true` -> triggers recovery alert
     shouldFailPrimary = false;
@@ -376,14 +376,14 @@ describe('mod-channels', () => {
         fetchImpl: (async () => Response.json({ ok: true, url: 'wss://169.254.169.254/link' })) as unknown as typeof fetch,
         onEvent: () => {},
       });
-      await expect(slackSsrf.openSocketUrl()).rejects.toThrow(/restricted host/i);
+      await expect(slackSsrf.openSocketUrl()).rejects.toThrow(/inside your own network/);
 
       const discordSsrf = new DiscordGatewayClient({
         botToken: 'bot-test',
         fetchImpl: (async () => Response.json({ url: 'wss://127.0.0.1:8443' })) as unknown as typeof fetch,
         onMessage: () => {},
       });
-      await expect(discordSsrf.resolveGatewayUrl()).rejects.toThrow(/restricted host/i);
+      await expect(discordSsrf.resolveGatewayUrl()).rejects.toThrow(/inside your own network/);
 
       // 2. Home Assistant supports HOME_ASSISTANT_URL + HA_TOKEN aliases
       const haRequests: Array<{ url: string; auth?: string | undefined }> = [];
@@ -1496,7 +1496,7 @@ describe('mod-channels', () => {
       expect(await turn('conv-tablet', 'spoken')).toMatchObject({ conversationId: 'ha:conv-tablet', reply: 'Done: dim office lights' });
       activeCaller = { kind: 'device', deviceId: 'dev-phone' };
       await turn('conv-phone', 'typed');
-      await expect(turn('conv-tablet', 'typed')).rejects.toThrow(/bound to another device/);
+      await expect(turn('conv-tablet', 'typed')).rejects.toThrow(/began on another device/);
 
       // 2. A caller without a sign-in never lends its named device
       activeCaller = undefined;
@@ -1726,7 +1726,7 @@ describe('mod-channels', () => {
         },
         onMessage: () => {},
       });
-      await expect(evilDiscord.start()).rejects.toThrow(/non-Discord gateway hostname/i);
+      await expect(evilDiscord.start()).rejects.toThrow(/Discord gave an address that is not its own/);
       expect(wsOpened).toBe(false);
 
       // READY event with evil resume_gateway_url discards it and falls back to /gateway/bot instead of connecting to evil.example
@@ -1755,7 +1755,7 @@ describe('mod-channels', () => {
         },
         onEvent: () => {},
       });
-      await expect(evilSlack.start()).rejects.toThrow(/non-Slack Socket Mode hostname/i);
+      await expect(evilSlack.start()).rejects.toThrow(/Slack gave an address that is not its own/);
       expect(wsOpened).toBe(false);
 
       // Positive controls: valid pinned vendor hostnames are accepted
@@ -1957,7 +1957,7 @@ describe('mod-channels', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toMatch(/Refused channel_send/);
+      expect(denied.output).toMatch(/led by messages from a channel/);
       expect(sent.length).toBe(0);
 
       // Positive control: owner session delivers message
@@ -2138,31 +2138,31 @@ describe('mod-channels', () => {
       })) as { id: string };
       await expect(rpcs.get('channels.receiveInbound')!({
         channelId: wh.id, sender: 'bob', content: 'hi', sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.pollTelegram')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.delegated.list')!({
         sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.delegated.resolve')!({
         id: 'drev_missing', decision: 'denied', sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.telegram.startPolling')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.slack.startSocket')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.discord.startGateway')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.ntfy.startSubscriber')!({
         channelId: wh.id, sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
       await expect(rpcs.get('channels.whatsapp.ingestWebhook')!({
         channelId: wh.id, rawBody: '{}', signatureHeader: 'sha256=deadbeef', sessionId: 'sess-peer-r33',
-      })).rejects.toThrow(/non-owner/i);
+      })).rejects.toThrow(/led by messages from a channel/);
 
       // 3. P2-2: send() error scrubbing strips embedded URL path/query AND target token segments in thrown error, DLQ, and health
       let thrownMsg = '';
@@ -2191,7 +2191,7 @@ describe('mod-channels', () => {
         onEvent: () => {},
         fetchImpl: (async () => Response.json({ ok: true, url: slackUserinfoUrl.toString() })) as unknown as typeof fetch,
       });
-      await expect(slackClient.openSocketUrl()).rejects.toThrow(/embedded credentials/i);
+      await expect(slackClient.openSocketUrl()).rejects.toThrow(/a user name or a password/);
 
       const discordUserinfoUrl = new URL('wss://gateway.discord.gg/');
       discordUserinfoUrl.username = 'u';
@@ -2201,7 +2201,7 @@ describe('mod-channels', () => {
         onMessage: () => {},
         fetchImpl: (async () => Response.json({ url: discordUserinfoUrl.toString() })) as unknown as typeof fetch,
       });
-      await expect(discordClient.resolveGatewayUrl()).rejects.toThrow(/embedded credentials/i);
+      await expect(discordClient.resolveGatewayUrl()).rejects.toThrow(/a user name or a password/);
 
       await mod.dispose?.();
     } finally {
@@ -2537,7 +2537,7 @@ describe('mod-channels', () => {
       const waSig = `sha256=${createHmac('sha256', 'wa-op-app-secret-01').update(rawWaPayload).digest('hex')}`;
 
       // 1. Sync ingestWhatsAppWebhook fails closed on unresolved op:// ref (never computes HMAC against literal "op://...")
-      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/external secret reference/i);
+      expect(() => mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig)).toThrow(/an entry in a password manager/);
 
       // 2. Sync ingestWhatsAppWebhook succeeds when caller passes pre-resolved resolvedAppSecret
       const viaPreResolved = mgr.ingestWhatsAppWebhook(waProf.id, rawWaPayload, waSig, undefined, {

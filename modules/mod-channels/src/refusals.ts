@@ -31,6 +31,8 @@ const SERVICES: Readonly<Record<string, string>> = {
 
 export const serviceName = (kind: string): string => SERVICES[kind] ?? 'The webhook';
 
+export const noneSaved = (what: string, name: string): string => `No ${what} is saved (${name}).`;
+
 const SENTENCES: Readonly<Record<Reason, string>> = {
   token: 'did not accept the token',
   address: 'does not know the address of this channel',

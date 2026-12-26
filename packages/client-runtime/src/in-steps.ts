@@ -25,3 +25,38 @@ export async function inSteps<T>(items: Iterable<T>, take: (item: T) => void): P
     from = performance.now();
   }
 }
+
+/** Does one job after the other, and lets the program do its other work in between. */
+export class StepQueue {
+  private readonly jobs: (() => void)[] = [];
+  private isGoing = false;
+
+  /** Whether something is still to be done, so that what comes now has to wait behind it. */
+  get isBusy(): boolean {
+    return this.isGoing;
+  }
+
+  add(job: () => void): void {
+    this.jobs.push(job);
+    if (!this.isGoing) void this.go();
+  }
+
+  private async go(): Promise<void> {
+    this.isGoing = true;
+    // Many can come at once, all before the program gets to anything else.
+    await nextTask();
+    await inSteps(this.rest(), (job) => {
+      try {
+        job();
+      } catch (err) {
+        // As from a listener of an event: the next one goes on.
+        queueMicrotask(() => { throw err; });
+      }
+    });
+    this.isGoing = false;
+  }
+
+  private *rest(): Generator<() => void> {
+    for (let job = this.jobs.shift(); job; job = this.jobs.shift()) yield job;
+  }
+}

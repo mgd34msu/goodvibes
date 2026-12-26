@@ -78,6 +78,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { createRepositoryFinder, forgeAddresses } from './forge-addresses.ts';
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
@@ -542,6 +543,7 @@ export function populateOptInCatalog(deps: {
     resolveCallerSessionId: () => requestPrincipalStorage.getStore()?.sessionId,
     getSessionProjectId: (sid) => sink.getSession(sid)?.projectId,
     githubForge: github,
+    findRepository: createRepositoryFinder(secrets, { requireOsContainment: () => policy.requiresOsContainment() }),
     taintLedger: policy.taintLedger,
     judgmentPort: () => live.currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
@@ -1265,6 +1267,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
     },
     isSandboxOff: daemonCtx.isSandboxOff,
+    forgeAddresses: () => forgeAddresses(secrets),
   });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(

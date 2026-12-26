@@ -42,7 +42,7 @@ import {
   type ModalNav,
 } from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { copyNotice, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -471,8 +471,8 @@ export function cancelShownSignIn(tui: TuiSessionState, actions: Actions, screen
   void cancelProgramSignIn(visit.call, shown.signIn.id).catch(visit.sayError);
 }
 
-function copy(tui: TuiSessionState, visit: SignInVisit, text: string, said: string): void {
-  void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }).then(() => visit.say(said)).catch(() => {});
+function copy(tui: TuiSessionState, visit: SignInVisit, text: string, what: string): void {
+  void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }).then((outcome) => visit.say(copyNotice(outcome, what))).catch(visit.sayError);
 }
 
 /** The keys of a sign-in that is on screen. */
@@ -484,9 +484,9 @@ export function handleSignInKey(tui: TuiSessionState, actions: Actions, screen: 
   const agree = (): void => visit.answer({ kind: 'consent', agrees: true });
 
   if (ev.ctrl && ev.name === 'y') {
-    if (step.kind === 'code') copy(tui, visit, step.code, doneNotice('Copied the code'));
+    if (step.kind === 'code') copy(tui, visit, step.code, 'the code');
     if (step.kind === 'page' && isSignInLink(step.url)) {
-      copy(tui, visit, step.url, doneNotice('Copied the link'));
+      copy(tui, visit, step.url, 'the link');
       if (step.needsConsent) agree();
     }
     return;

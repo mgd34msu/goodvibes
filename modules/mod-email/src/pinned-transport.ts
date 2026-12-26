@@ -310,7 +310,6 @@ export function createLineSocketReader(
   },
 ): {
   readSmtpResponse: () => Promise<{ code: number; lines: string[] }>;
-  readImapUntilTag: (tag: string) => Promise<string[]>;
   readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
   readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
@@ -635,19 +634,6 @@ export function createLineSocketReader(
         }
         chunks.push({ line });
       }
-    },
-    async readImapUntilTag(tag: string) {
-      const chunks = await this.readImapChunksUntilTag(tag);
-      const lines: string[] = [];
-      for (const c of chunks) {
-        lines.push(c.line);
-        if (c.literal !== undefined && c.literal.length > 0) {
-          for (const sub of c.literal.replace(/\r\n/g, '\n').split('\n')) {
-            lines.push(sub);
-          }
-        }
-      }
-      return lines;
     },
     async readImapUntilContinuationOrTag(tag: string) {
       const lines: string[] = [];

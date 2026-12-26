@@ -1,7 +1,7 @@
 /** Mails that were fetched from an IMAP server before, looked at again wherever their account has them now. */
 import { isWrittenInAscii } from '@goodvibes/contracts';
-import { redactKnownValues, redactLocalText } from '@goodvibes/redaction';
-import { assertSignInIsRead, sanitizeInboundHeader } from './headers-and-attachments.ts';
+import { redactLocalText } from '@goodvibes/redaction';
+import { sanitizeInboundHeader } from './headers-and-attachments.ts';
 import {
   inlineImapListChunks,
   parseImapFetchItems,
@@ -9,26 +9,14 @@ import {
   parseListedMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
-import {
-  mailDate,
-  NO_SIGN_IN,
-  parseHeaderBlock,
-  readSectionPiece,
-  refusedByServer,
-  shownHeaders,
-  type ImapMailbox,
-} from './imap.ts';
+import { signIn, type ImapSession } from './imap-session.ts';
+import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
 import { decodeFile, joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { MAX_TEXT_BYTES } from './mail-text.ts';
 import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
 import type { FoundMail, MailAnswer } from './old-mails.ts';
-import {
-  connectPinnedMailSocket,
-  createLineSocketReader,
-  resolveSafeMailDestination,
-  type ImapResponseChunk,
-} from './pinned-transport.ts';
+import type { ImapResponseChunk } from './pinned-transport.ts';
 import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
 
 export interface KnownMail {
@@ -36,14 +24,6 @@ export interface KnownMail {
   readonly uid: number;
   readonly isNumberedBy: (uidValidity: number) => boolean;
   readonly messageId: string | null;
-}
-
-interface Connection {
-  /** Send a command and return the tag its answer ends with. */
-  readonly send: (command: string) => string;
-  /** `status`: `OK done`, `NO not now`. */
-  readonly answerTo: (tag: string) => Promise<{ readonly isOk: boolean; readonly status: string; readonly chunks: readonly ImapResponseChunk[] }>;
-  readonly end: () => void;
 }
 
 /** The mail server answered that it does not send something; the message is its reason. */
@@ -63,47 +43,6 @@ interface LookedFor<M, T> {
 
 /** An answer about a mailbox that is listed but not there, or not for this user (RFC 5530 and what older servers say). */
 const IS_CLOSED_TO_USER = /\[(?:NOPERM|NONEXISTENT|CANNOT)\]|permission denied|access denied|not (?:permitted|authori[sz]ed)|(?:does not|doesn't) exist|no such/i;
-
-async function signIn(mailbox: ImapMailbox): Promise<Connection> {
-  const { user, pass, signal } = mailbox;
-  const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
-    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn, signal)
-    : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
-  assertSignInIsRead(user, pass);
-  const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));
-  const sock = mailbox.socketFactory
-    ? await mailbox.socketFactory(host, port)
-    : await connectPinnedMailSocket({ host, port, addresses, implicitTls: true, label: 'IMAP', signal });
-  const io = createLineSocketReader(sock, { signal });
-  let sent = 0;
-  const connection: Connection = {
-    send: (command) => {
-      sent += 1;
-      io.sendLine(`M${sent} ${command}`);
-      return `M${sent}`;
-    },
-    answerTo: async (tag) => {
-      const chunks = await io.readImapChunksUntilTag(tag);
-      const status = redactKnownValues(chunks[chunks.length - 1]?.line ?? '', [pass]).replace(/^\S+\s+/, '');
-      return { isOk: /^OK\b/i.test(status), status, chunks };
-    },
-    end: () => {
-      if (!sock.destroyed && !io.isClosed()) {
-        try { io.sendLine('M0 LOGOUT'); } catch { /* ignore */ }
-      }
-      io.detach();
-      sock.destroy();
-    },
-  };
-  try {
-    const { isOk, status } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
-    if (!isOk) throw new Error(refusedByServer(NO_SIGN_IN, status));
-    return connection;
-  } catch (err) {
-    connection.end();
-    throw err;
-  }
-}
 
 /** The mailboxes besides the inbox in which a mail can be, the most likely first and the bin last. */
 function otherMailboxes(listLines: readonly string[]): string[] {
@@ -130,7 +69,7 @@ function otherMailboxes(listLines: readonly string[]): string[] {
 async function readKnownMails<M extends KnownMail, T>(
   mailbox: ImapMailbox,
   mails: readonly M[],
-  read: (connection: Connection, uid: number, mail: M) => Promise<T | undefined>,
+  read: (connection: ImapSession, uid: number, mail: M) => Promise<T | undefined>,
 ): Promise<LookedFor<M, T>> {
   const found = new Map<M, T>();
   const refused = new Map<M, string>();
@@ -216,7 +155,7 @@ const PIECE_BYTES = 200 * 1024;
 const PIECES_AHEAD = 4;
 
 /** A part of a mail; of one that is longer than `enough` bytes at least so many. */
-async function readSection({ send, answerTo }: Connection, uid: number, section: string, enough = Infinity): Promise<Buffer | undefined> {
+async function readSection({ send, answerTo }: ImapSession, uid: number, section: string, enough = Infinity): Promise<Buffer | undefined> {
   const pieces: Buffer[] = [];
   const asked: Array<{ readonly tag: string; readonly from: number }> = [];
   let next = 0;

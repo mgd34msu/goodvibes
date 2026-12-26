@@ -2275,7 +2275,7 @@ describe('mod-email', () => {
           buf = buf.slice(idx + 2);
           if (line.startsWith('A1 LOGIN')) {
             socket.write('A1 OK logged in\r\n');
-          } else if (line.startsWith('A3 APPEND')) {
+          } else if (line.startsWith('A2 APPEND')) {
             const flood = Array.from({ length: 2020 }, (_, i) => `* OK keepalive ${i}`).join('\r\n') + '\r\n';
             socket.write(flood);
           }
@@ -2390,15 +2390,15 @@ describe('mod-email', () => {
           if (awaitingBody) {
             if (line === 'Body') {
               awaitingBody = false;
-              socket.write(`A3 NO [SERVERBUG] APPEND failed for pass=${secretPass} auth=${synthBearer}\r\n`);
+              socket.write(`A2 NO [SERVERBUG] APPEND failed for pass=${secretPass} auth=${synthBearer}\r\n`);
             }
             continue;
           }
           if (line.startsWith('A1 LOGIN')) {
             socket.write('A1 OK LOGIN completed\r\n');
-          } else if (line.startsWith('A3 APPEND')) {
+          } else if (line.startsWith('A2 APPEND')) {
             if (mode === 'reject-cont') {
-              socket.write(`A3 NO [TRYCREATE] Rejected pass=${secretPass} auth=${synthBearer}\r\n`);
+              socket.write(`A2 NO [TRYCREATE] Rejected pass=${secretPass} auth=${synthBearer}\r\n`);
             } else {
               awaitingBody = true;
               socket.write('+ Ready for literal data\r\n');

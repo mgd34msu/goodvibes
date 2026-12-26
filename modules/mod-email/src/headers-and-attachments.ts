@@ -52,6 +52,10 @@ export interface EmailMessageRecord {
   readonly attachments?: readonly ListedAttachment[] | undefined;
   /** Only of a mail that is read: whether its mail server has not sent all of its text or said what is attached. */
   readonly isIncomplete?: boolean | undefined;
+  /** Of a draft: it was sent, and it is not known whether it went out. */
+  readonly mayBeOut?: boolean | undefined;
+  /** Of a sent mail: why its mail account could not get a copy of it yet. */
+  readonly noCopyBecause?: string | undefined;
 }
 
 export interface StoredEmailAttachment extends ListedAttachment {

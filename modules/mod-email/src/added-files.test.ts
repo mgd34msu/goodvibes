@@ -46,3 +46,35 @@ test('files added to a mail are still there after it could not be sent, stay wit
     db.close();
   }
 });
+
+test('a draft that is changed while it is being sent stays, with its file', async () => {
+  const db = new Database(':memory:');
+  const mail = { subject: 'Plan', body: 'What goes out' };
+  let whileSending: () => Promise<unknown> = async () => {};
+  const service = new EmailService(db, undefined, async () => {
+    await whileSending();
+    return { messageId: '<1@example.test>' };
+  });
+  try {
+    const bytes = Buffer.from('the plan');
+    await service.addFilePiece({ fileId: 'att_plan0001', name: 'plan.txt', sizeBytes: bytes.length, offset: 0, bytes });
+    const draft = await service.saveDraftAndSync({ ...mail, toAddr: 'bo@example.test', files: [{ id: 'att_plan0001', name: 'plan.txt' }] });
+    const contentOf = async (id: string): Promise<string[]> => Promise.all(
+      service.listEmailAttachments(id).map(async (file) => Buffer.from((await service.getAttachment(file.id)).contentBase64, 'base64').toString()),
+    );
+    whileSending = () => service.saveDraftAndSync({ ...mail, id: draft.id, toAddr: 'bo@example.test', body: 'What was written since' });
+
+    const first = await service.send({ ...mail, to: 'bo@example.test', draftId: draft.id, draftSavedAt: draft.receivedAt });
+    expect(first.draftStays).toBe(true);
+    const [kept] = service.list('drafts');
+    expect(kept!.body).toBe('What was written since');
+    expect([await contentOf(first.id), await contentOf(kept!.id)]).toEqual([['the plan'], ['the plan']]);
+
+    whileSending = async () => {};
+    await service.send({ ...mail, to: 'bo@example.test', draftId: kept!.id, draftSavedAt: kept!.receivedAt });
+    expect(service.list('drafts')).toEqual([]);
+  } finally {
+    service.dispose();
+    db.close();
+  }
+});

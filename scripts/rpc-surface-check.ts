@@ -70,6 +70,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'azdo.prs.list': 'ui',
   'azdo.webhooks.verify': 'webhook',
   'azdo.workItems.list': 'ui',
+  'bitbucket.checks.get': 'agent',
   'bitbucket.configure': 'ui',
   'bitbucket.issues.list': 'ui',
   'bitbucket.prs.create': 'ui',

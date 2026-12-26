@@ -110,6 +110,11 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'git_push',
   'git_pull',
   // Opt-in first-party module tools
+  'azdo_prs',
+  'azdo_work_items',
+  'bitbucket_checks',
+  'bitbucket_issues',
+  'bitbucket_prs',
   'bookmarks_save',
   'bookmarks_search',
   'browser_act',

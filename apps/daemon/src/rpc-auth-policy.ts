@@ -832,6 +832,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'azdo.prs.list': SCOPED_NETWORK_FORBIDDEN,
   'azdo.webhooks.verify': ADMIN_FORBIDDEN,
   'azdo.workItems.list': SCOPED_NETWORK_FORBIDDEN,
+  'bitbucket.checks.get': SCOPED_NETWORK_FORBIDDEN,
   'bitbucket.configure': ADMIN_FORBIDDEN,
   'bitbucket.issues.list': SCOPED_NETWORK_FORBIDDEN,
   'bitbucket.prs.create': SCOPED_NETWORK_FORBIDDEN,

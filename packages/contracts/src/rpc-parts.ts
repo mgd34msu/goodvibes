@@ -56,6 +56,7 @@ export type RefusalCode =
   | 'FORBIDDEN'
   | 'NO_ADDRESS'
   | 'NO_TAILSCALE'
+  | 'NOT_ON_THIS_SERVER'
   | 'ONLY_LASTING'
   | 'SERVICE_REFUSED'
   | 'SESSION_NOT_FOUND'

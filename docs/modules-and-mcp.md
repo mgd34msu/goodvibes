@@ -15,7 +15,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `forge-gitlab` | `@goodvibes/forge-gitlab` | GitLab projects, issues, merge requests, pipelines |
 | `forge-forgejo` | `@goodvibes/forge-forgejo` | Forgejo / Gitea repositories, issues, pull requests |
 | `forge-azure-devops` | `@goodvibes/forge-azure-devops` | Azure DevOps repositories, work items, pull requests, pipelines |
-| `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket repositories, issues, pull requests, pipelines |
+| `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket pull requests, checks of a branch, and issues, at bitbucket.org or on a Bitbucket Data Center, which has no issues |
 | `tracker-linear` | `@goodvibes/tracker-linear` | Linear teams, cycles, issues, state updates |
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira projects, JQL search, issue transitions |
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |

@@ -209,6 +209,8 @@ function refuseTooLarge(serverId: string, pending: ReadonlyMap<number, PendingRp
 }
 
 export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
+/** Of what a program wrote on its error output before it ended, in characters. */
+const MAX_SAID_AT_END = 2_000;
 
 const CLIENT_INFO = { name: 'GoodVibes', version: GOODVIBES_VERSION } as const;
 
@@ -801,6 +803,31 @@ function isValidJsonRpcResponse(msg: JsonRpcMessage): boolean {
   return msg.jsonrpc === '2.0' && (hasError || Object.hasOwn(msg, 'result'));
 }
 
+/** What a command is given by name: `--api-key x`, `--api-key=x`, `API_KEY=x` after `-e`, `Authorization: x` after `--header`. */
+function namedArguments(command: readonly string[]): Readonly<Record<string, string>>[] {
+  return command.flatMap((arg, i) => {
+    const [, name, value] = /^-*([A-Za-z_][\w.-]*)(?:=|:\s+)(\S[\s\S]*)$/.exec(arg) ?? [];
+    if (name !== undefined && value !== undefined) return [{ [name]: value }];
+    const before = /^-{1,2}([A-Za-z][\w.-]*)$/.exec(command[i - 1] ?? '')?.[1];
+    // An address alone can have a password in it too.
+    return [{ [before && !arg.startsWith('-') ? before : 'argument']: arg }];
+  });
+}
+
+/** What a server said, without the keys GoodVibes itself calls that server with. */
+function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpServerConfig, token?: McpOAuthTokenRecord): string {
+  return redactKnownValues(said, [
+    ...secretValuesIn({ ...env, ...headers }, url),
+    ...namedArguments(command).flatMap((named) => secretValuesIn(named)),
+    token?.accessToken, token?.refreshToken, token?.clientSecret,
+  ]);
+}
+
+function refusedRedirect(config: McpServerConfig, resp: Response, token: McpOAuthTokenRecord | undefined): McpHttpRedirectError {
+  const to = resp.headers.get('location');
+  return new McpHttpRedirectError(config.id, resp.status, to === null ? undefined : withoutOwnKeys(to, config, token));
+}
+
 /** The error a server answers with, without the keys GoodVibes itself calls that server with. */
 function extractJsonRpcError(
   error: unknown,
@@ -812,8 +839,7 @@ function extractJsonRpcError(
   const rawMessage = typeof errObj?.['message'] === 'string' && errObj['message'].length > 0
     ? errObj['message']
     : fallback;
-  const own = [...secretValuesIn({ ...config.env, ...config.headers }, config.url), token?.accessToken, token?.refreshToken, token?.clientSecret];
-  const err = new Error(redactKnownValues(rawMessage, own)) as Error & { code?: number };
+  const err = new Error(withoutOwnKeys(rawMessage, config, token)) as Error & { code?: number };
   const rawCode = errObj?.['code'];
   if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
     err.code = rawCode;
@@ -909,11 +935,12 @@ async function resolveSseEndpointDestination(
   try {
     resolved = new URL(advertisedEndpoint.trim(), base);
   } catch {
-    throw new Error(`Invalid SSE endpoint URL: "${advertisedEndpoint}"`);
+    throw new Error(`Invalid SSE endpoint URL: "${advertisedEndpoint.replace(/\?.*/s, '')}"`);
   }
   if (resolved.origin !== base.origin) {
+    // What follows the "?" can be a key.
     throw new Error(
-      `Refused cross-origin MCP SSE endpoint "${resolved.toString()}" (expected origin "${base.origin}")`,
+      `Refused cross-origin MCP SSE endpoint "${resolved.origin}${resolved.pathname}" (expected origin "${base.origin}")`,
     );
   }
   return resolveSafeServiceDestination(resolved.toString(), 'MCP SSE message endpoint', {
@@ -1149,7 +1176,8 @@ export class McpStdioPluginClient extends McpClientBase {
       while (!this.closed) {
         const { value, done } = await reader.read();
         if (done) break;
-        this.lastErrorOutput = (this.lastErrorOutput + decoder.decode(value, { stream: true })).slice(-2_000);
+        // More than is said of it, so that no key at its start is cut in half and then not known as one.
+        this.lastErrorOutput = (this.lastErrorOutput + decoder.decode(value, { stream: true })).slice(-4 * MAX_SAID_AT_END);
       }
     } catch { /* ignore */ } finally {
       reader.releaseLock();
@@ -1170,7 +1198,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;
-    const said = this.lastErrorOutput.trim().split('\n').slice(-3).join(' ').trim();
+    const said = withoutOwnKeys(this.lastErrorOutput, this.config).slice(-MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
     return said ? `${how}: ${said}` : how;
   }
 
@@ -1441,9 +1469,8 @@ export class McpHttpSseClient extends McpClientBase {
         isOpenEnded: true,
       });
       if (r.status >= 300 && r.status < 400) {
-        const loc = r.headers.get('location') ?? undefined;
         await cancelResponseBody(r);
-        throw new McpHttpRedirectError(this.config.id, r.status, loc);
+        throw refusedRedirect(this.config, r, this.oauthToken);
       }
       if (r.status === 401) {
         const challenge = parseWwwAuthenticateBearer(r.headers.get('www-authenticate') ?? '');
@@ -1687,9 +1714,8 @@ export class McpHttpSseClient extends McpClientBase {
       isOpenEnded: true,
     });
     if (resp.status >= 300 && resp.status < 400) {
-      const loc = resp.headers.get('location') ?? undefined;
       await cancelResponseBody(resp);
-      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
+      throw refusedRedirect(this.config, resp, this.oauthToken);
     }
     if (resp.status === 401) {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
@@ -2066,9 +2092,8 @@ export class McpHttpClient extends McpClientBase {
         throw this.refused(parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
       }
       if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location') ?? undefined;
         await cancelResponseBody(resp);
-        throw new McpHttpRedirectError(this.config.id, resp.status, loc);
+        throw refusedRedirect(this.config, resp, this.oauthToken);
       }
       if (!resp.ok || !(resp.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
         await cancelResponseBody(resp);
@@ -2157,9 +2182,8 @@ export class McpHttpClient extends McpClientBase {
     else this.heard();
 
     if (resp.status >= 300 && resp.status < 400) {
-      const loc = resp.headers.get('location') ?? undefined;
       await cancelResponseBody(resp);
-      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
+      throw refusedRedirect(this.config, resp, this.oauthToken);
     }
 
     if (resp.status === 401) {
@@ -2256,9 +2280,8 @@ export class McpHttpClient extends McpClientBase {
       body: JSON.stringify({ jsonrpc: '2.0', method, params }),
     }));
     if (resp.status >= 300 && resp.status < 400) {
-      const loc = resp.headers.get('location') ?? undefined;
       await cancelResponseBody(resp);
-      throw new McpHttpRedirectError(this.config.id, resp.status, loc);
+      throw refusedRedirect(this.config, resp, this.oauthToken);
     }
     await cancelResponseBody(resp);
   }

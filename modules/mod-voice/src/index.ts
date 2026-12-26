@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, speechLanguage, spokenText, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, speechLanguage, speechRequests, spokenText, unrefTimer } from '@goodvibes/contracts';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
-  readBoundedBytesStrict,
+  readBoundedTextStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -23,11 +24,10 @@ import {
   type RecorderBackendKind,
   type RecorderCommandSpec,
 } from './capture/recorder.ts';
+import { assertDone, PIPER, readSound, readTranscript, WHISPER, type SpokenSound } from './providers/answers.ts';
 import {
-  MAX_WAV_BYTES,
   SAFE_VOICE_AUDIO_MIME_RE,
   audioFilenameForMimeType,
-  sanitizeTtsResponseMimeType,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
   synthesizeGemini,
@@ -37,9 +37,9 @@ import {
   transcribeGoogleCloud,
   whisperLanguage,
 } from './providers/cloud-providers.ts';
-import { synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
+import { OPENAI_SPEECH_MODEL, synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
 import { piperVoiceFor, readPiperVoices, type PiperVoices } from './providers/piper-voices.ts';
-import { NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
+import { NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import {
   MAX_SPOKEN_DELTA_CHARS,
   MAX_SPOKEN_SESSION_CHARS,
@@ -75,10 +75,15 @@ interface ServiceRequestInit {
   readonly body?: string | Uint8Array<ArrayBuffer> | undefined;
   readonly formData?: FormData | undefined;
   readonly signal: AbortSignal;
+  /** For a computer that may need long before its answer begins: waits for as long as the connection stands. */
+  readonly isOpenEnded?: boolean | undefined;
 }
 
-const MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024;
+/** What Piper says of its voices. */
+const MAX_VOICE_LIST_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_RESPONSE_BYTES = 256 * 1024;
+/** Google takes 5,000 bytes at once, which can be less than 1,700 characters, and Azure speaks for ten minutes at most. */
+const REQUEST_CHARS = 1_600;
 const MAX_AUDIO_INPUT_B64_CHARS = 5_500_000;
 const MAX_CONCURRENT_CAPTURES = 4;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -141,6 +146,20 @@ const TTS_PROVIDERS: readonly VoiceTtsProvider[] = ['local-piper', 'elevenlabs',
 
 /** Also its addresses for one part of the world ("eu.api.openai.com"). */
 const isOpenAiItself = (url: URL): boolean => /(?:^|\.)api\.openai\.com$/.test(url.hostname);
+
+/** Another server at the address for OpenAI goes by its host. */
+const OPENAI = 'OpenAI';
+
+const textOf = (answer: { readonly text?: unknown }): unknown => answer.text;
+
+/** Speaks a text in as many requests as the service needs for it. The sounds are MP3, of which one may follow the other. */
+async function inRequests(text: string, speak: (part: string) => Promise<SpokenSound>): Promise<SpokenSound> {
+  const parts = speechRequests(text, REQUEST_CHARS);
+  if (parts.length <= 1) return speak(text);
+  const sounds: SpokenSound[] = [];
+  for (const part of parts) sounds.push(await speak(part));
+  return { mimeType: sounds[0]!.mimeType, audioBase64: Buffer.concat(sounds.map((sound) => Buffer.from(sound.audioBase64, 'base64'))).toString('base64') };
+}
 
 function normalizeVoiceTtsProvider(raw?: string): VoiceTtsProvider | undefined {
   const trimmed = raw?.trim().toLowerCase();
@@ -219,12 +238,6 @@ export class VoiceService {
     if (this.disposed) {
       throw new Error('VoiceService has been disposed');
     }
-  }
-
-  private requestSignal(extraSignal?: AbortSignal): AbortSignal {
-    const signals: AbortSignal[] = [this.disposeController.signal, AbortSignal.timeout(30_000)];
-    if (extraSignal) signals.push(extraSignal);
-    return AbortSignal.any(signals);
   }
 
   /** Re-arm a reused VoiceService instance when mod-voice is re-enabled after dispose(). */
@@ -376,10 +389,11 @@ export class VoiceService {
         headers,
         ...(body !== undefined ? { body } : {}),
         signal: init.signal,
+        isOpenEnded: init.isOpenEnded,
       });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Voice provider redirect rejected (HTTP ${resp.status})`);
+        throw new Error(`${dest.url.origin} sends on to another address, which GoodVibes does not follow.`);
       }
       return resp;
     }
@@ -462,8 +476,9 @@ export class VoiceService {
     }
 
     const chosen = input.provider === 'auto' ? undefined : input.provider;
-    const service = chosen ?? await this.firstSetUpAsync(TTS_PROVIDERS) ?? 'openai';
+    const service = chosen ?? await this.firstSetUpAsync(TTS_PROVIDERS);
     this.assertNotDisposed();
+    if (!service) throw new NoSpeechServiceError('reading aloud');
     if (opSignal.aborted) {
       throw new Error('Voice synthesis aborted');
     }
@@ -524,8 +539,8 @@ export class VoiceService {
     // Not asked yet, or a voice may have been added since.
     const dest = await resolveProviderDestination(url, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
     const read = async (name: string): Promise<unknown> => {
-      const resp = await this.requestService('GET', new URL(name, dest.url), dest, { signal: this.requestSignal(signal) });
-      const answer = new TextDecoder().decode(await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Piper voices'));
+      const resp = await requestUntilSilent(PIPER, (within) => this.requestService('GET', new URL(name, dest.url), dest, { signal: within }), signal);
+      const answer = await readBoundedTextStrict(resp, MAX_VOICE_LIST_BYTES, 'The list of voices');
       try {
         return resp.ok ? JSON.parse(answer) : undefined;
       } catch {
@@ -549,7 +564,7 @@ export class VoiceService {
     voice: ServiceVoice,
     text: string,
     opSignal: AbortSignal,
-  ): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  ): Promise<SpokenSound> {
     if (provider === 'elevenlabs') {
       const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
       this.assertNotDisposed();
@@ -582,15 +597,15 @@ export class VoiceService {
         return synthesizeGemini({ apiKey: ofGemini, model: voice.model, text, fetchImpl, dnsLookupFn, signal: opSignal });
       }
       try {
-        return await synthesizeGoogleCloud({
+        return await inRequests(text, (part) => synthesizeGoogleCloud({
           apiKey,
-          text,
+          text: part,
           voiceName: voice.name,
           languageCode: voice.languageCode,
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
-        });
+        }));
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -603,15 +618,15 @@ export class VoiceService {
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech TTS');
       try {
-        return await synthesizeAzureSpeech({
+        return await inRequests(text, (part) => synthesizeAzureSpeech({
           apiKey,
           region,
-          text,
+          text: part,
           voiceName: voice.name,
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
-        });
+        }));
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -628,18 +643,11 @@ export class VoiceService {
       try {
         const resp = await this.postServiceEndpoint(dest, '', {
           headers: { 'content-type': 'application/json' },
-          signal: this.requestSignal(opSignal),
+          signal: opSignal,
+          isOpenEnded: true,
           body: JSON.stringify({ text, voice: voice.name ?? 'default' }),
         });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Local Piper TTS failed: HTTP ${resp.status}`);
-        }
-        const bytes = await readBoundedBytesStrict(resp, MAX_WAV_BYTES, 'Voice provider response');
-        return {
-          mimeType: sanitizeTtsResponseMimeType(resp.headers.get('content-type'), 'audio/wav'),
-          audioBase64: Buffer.from(bytes).toString('base64'),
-        };
+        return await readSound(PIPER, resp, 'audio/wav', text);
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
@@ -653,23 +661,37 @@ export class VoiceService {
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     try {
       if (isOpenAiItself(openaiDest.url)) {
-        const { url } = openaiDest;
-        return await synthesizeOpenAiSpeech({ apiKey, baseUrl: url, text, voiceName: voice.name, signal: opSignal, socketFactory: this.socketFactory });
+        return await synthesizeOpenAiSpeech({
+          apiKey,
+          baseUrl: openaiDest.url,
+          text,
+          voiceName: voice.name,
+          signal: opSignal,
+          socketFactory: this.socketFactory,
+          whyRefused: () => this.whyNoSpeech(openaiDest, apiKey, opSignal),
+        });
       }
-      const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
+      const { host } = openaiDest.url;
+      const resp = await requestUntilSilent(host, (within) => this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        signal: this.requestSignal(opSignal),
+        signal: within,
         body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: voice.name ?? 'alloy', input: text }),
-      });
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`OpenAI TTS failed: HTTP ${resp.status}`);
-      }
-      const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
-      return { mimeType: 'audio/mpeg', audioBase64: Buffer.from(bytes).toString('base64') };
+      }), opSignal);
+      return await readSound(host, resp, 'audio/mpeg', text);
     } catch (err) {
       throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
     }
+  }
+
+  /** OpenAI refused the connection it speaks over. That says nothing more; a plain question with the same key for the same model does. */
+  private async whyNoSpeech(dest: ResolvedDestination, apiKey: string, signal: AbortSignal): Promise<Error> {
+    const url = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}/models/${OPENAI_SPEECH_MODEL}`);
+    const resp = await requestUntilSilent(OPENAI, (within) => (
+      this.requestService('GET', url, dest, { headers: { authorization: `Bearer ${apiKey}` }, signal: within })
+    ), signal);
+    await assertDone(OPENAI, resp);
+    await resp.body?.cancel().catch(() => {});
+    return new Error('OpenAI takes the key and has the model, but refused the connection it speaks over. Try again later.');
   }
 
   /** The language this computer is set to. */
@@ -689,8 +711,10 @@ export class VoiceService {
     readonly mimeType?: string | undefined;
     readonly provider?: 'auto' | 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
     readonly language?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly text: string }> {
     this.assertNotDisposed();
+    const signal = AbortSignal.any([this.disposeController.signal, ...(input.signal ? [input.signal] : [])]);
     const cleanB64 = input.audioBase64.replace(/\s+/g, '');
     if (!cleanB64 || cleanB64.length > MAX_AUDIO_INPUT_B64_CHARS || cleanB64.length % 4 !== 0 || !BASE64_RE.test(cleanB64)) {
       throw new Error('Invalid or oversized base64 audio payload');
@@ -712,6 +736,7 @@ export class VoiceService {
       else if (await this.lookupAsync('OPENAI_API_KEY')) provider = 'openai';
     }
     this.assertNotDisposed();
+    if (!provider) throw new NoSpeechServiceError('dictation');
     const chosen = speechLanguage(this.chosenLanguage?.());
     const language = this.languagesOfPerson(input.language)[0] ?? 'en-US';
     // OpenAI and Whisper hear by themselves which language it is, so they are only told a chosen one.
@@ -729,7 +754,7 @@ export class VoiceService {
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
-          signal: this.disposeController.signal,
+          signal,
         });
         return { text: res.text };
       } catch (err) {
@@ -751,7 +776,7 @@ export class VoiceService {
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
-          signal: this.disposeController.signal,
+          signal,
         });
         return { text: res.text };
       } catch (err) {
@@ -771,7 +796,7 @@ export class VoiceService {
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
-          signal: this.disposeController.signal,
+          signal,
         });
         return { text: res.text };
       } catch (err) {
@@ -788,24 +813,15 @@ export class VoiceService {
       try {
         const resp = await this.postServiceEndpoint(whisperDest, '', {
           headers: { 'content-type': 'application/json' },
-          signal: this.requestSignal(),
+          signal,
+          isOpenEnded: true,
           body: JSON.stringify({
             audioBase64: cleanB64,
             mimeType: input.mimeType ?? 'audio/wav',
             ...(toWhisper ? { language: toWhisper } : {}),
           }),
         });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Local Whisper STT failed: HTTP ${resp.status}`);
-        }
-        const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
-        const text = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          && typeof (parsed as { text?: unknown }).text === 'string'
-          ? (parsed as { text: string }).text
-          : '';
-        return { text };
+        return { text: await readTranscript(WHISPER, resp, MAX_JSON_RESPONSE_BYTES, textOf) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err)));
       }
@@ -828,22 +844,13 @@ export class VoiceService {
         audioFilenameForMimeType(uploadMime),
       );
       try {
-        const resp = await this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
+        const who = isOpenAi ? OPENAI : openaiDest.url.host;
+        const resp = await requestUntilSilent(who, (within) => this.postServiceEndpoint(openaiDest, '/audio/transcriptions', {
           headers: { authorization: `Bearer ${apiKey}` },
-          signal: this.requestSignal(),
+          signal: within,
           formData: form,
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`OpenAI STT failed: HTTP ${resp.status}`);
-        }
-        const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
-        const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
-        const text = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          && typeof (parsed as { text?: unknown }).text === 'string'
-          ? (parsed as { text: string }).text
-          : '';
-        return { text };
+        }), signal);
+        return { text: await readTranscript(who, resp, MAX_JSON_RESPONSE_BYTES, textOf) };
       } catch (err) {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
@@ -1079,7 +1086,7 @@ export function createVoiceModule(
           provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
           language: z.string().trim().max(64).optional(),
         }),
-        handler: async (p) => getService().synthesize(p),
+        handler: async (p, call) => getService().synthesize({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'voice.transcribe',
@@ -1091,7 +1098,7 @@ export function createVoiceModule(
           provider: z.enum(['auto', 'openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
           language: z.string().trim().max(64).optional(),
         }),
-        handler: async (p) => getService().transcribe(p),
+        handler: async (p, call) => getService().transcribe({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'voice.capture.start',

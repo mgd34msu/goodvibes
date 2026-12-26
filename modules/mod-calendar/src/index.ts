@@ -10,18 +10,18 @@ import {
   assertSafeServiceBaseUrlResolved,
   readBoundedJsonStrict,
   readBoundedTextStream,
-  requestUntilSilent,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import {
   assertSafeCalendarPathSegment,
   CalendarAccountRegistry,
   isSafeCalendarPathSegment,
-  NEW_TOKEN,
+  CONNECT_WITH_TOKENS,
   type CalendarAccountCredentials,
   type CalendarAccountProvider,
   type CalendarAccountRecord,
   type CalendarSecretStorePort,
+  type SignedRequest,
 } from './accounts.ts';
 import { CalendarKeeper, hasPassed, SYNC_EVERY_MS, type SyncSource } from './calendar-keeper.ts';
 import {
@@ -52,7 +52,7 @@ import {
   type IcsSurvey,
 } from './ics-parts.ts';
 import { createIcsTimeReader, type IcsTime, type IcsTimeReader } from './ics-times.ts';
-import { asSyncError, refusedSync } from './sync-errors.ts';
+import { asSyncError, CalendarSyncError, refusedSync } from './sync-errors.ts';
 import { FIRST_CALENDAR, FROM_ENVIRONMENT, SyncMarks, syncKey, type SyncedCalendar } from './sync-marks.ts';
 import {
   isValidCalendarDate,
@@ -2851,33 +2851,37 @@ export class CalendarStore {
     return this.keeper.run(syncKey({ source, calendarId: safeCalendarId, address: '' }), () => this.readGoogleCalendar(safeCalendarId, accountId));
   }
 
+  /** Asks Google with the token set up without an account. Nothing is known to renew it with. */
+  private async withConfiguredToken(): Promise<SignedRequest> {
+    const token = await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
+    if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
+    return async (url, init) => {
+      const resp = await this.accounts.askUntilSilent('Google', url, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
+      if (resp.status !== 401) return resp;
+      await resp.body?.cancel().catch(() => {});
+      throw new CalendarSyncError('refused', 'The access token of Google stored as GOOGLE_CALENDAR_ACCESS_TOKEN has run out. Connect the calendar as an account with a refresh token and its client ID: they keep it signed in.');
+    };
+  }
+
   /** One answer of Google to a question about the events of a calendar. `null`: what was asked is too long ago for Google. */
   private async askGoogle<T>(calendarId: string, accountId: string | undefined, query: string): Promise<{ readonly data: T; readonly at: number | undefined } | null> {
     this.assertNotDisposed();
-    const token = accountId
-      ? await this.accounts.resolveFreshAccessToken(accountId, Date.now(), 'google-oauth')
-      : await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
+    const request = accountId ? await this.accounts.signedIn(accountId, 'google-oauth') : await this.withConfiguredToken();
     this.assertNotDisposed();
-    if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
     const path = `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`;
     const url = `https://www.googleapis.com${path}?${query}`;
     if (new URL(url).pathname !== path) {
       throw new Error('Invalid Google Calendar calendarId: resolved URL pathname escaped events endpoint');
     }
-    const headers = { authorization: `Bearer ${token}`, accept: 'application/json' };
-    const resp = await requestUntilSilent(
-      'Google',
-      (signal) => this.accounts.publicRequest(url, { requireHttps: true, headers, signal }),
-      this.disposeController.signal,
-    );
+    const resp = await request(url, { headers: { accept: 'application/json' } });
     if (resp.status === 410) {
       await resp.body?.cancel().catch(() => {});
       return null;
     }
     if (!resp.ok) {
       const { text } = await readBoundedTextStream(resp, 64 * 1024);
-      if (resp.status === 403 && /rateLimitExceeded|quotaExceeded/i.test(text)) throw refusedSync('Google', 429, NEW_TOKEN);
-      throw refusedSync('Google', resp.status, NEW_TOKEN);
+      if (resp.status === 403 && /rateLimitExceeded|quotaExceeded/i.test(text)) throw refusedSync('Google', 429, CONNECT_WITH_TOKENS);
+      throw refusedSync('Google', resp.status, CONNECT_WITH_TOKENS);
     }
     const at = Date.parse(resp.headers.get('date') ?? '');
     const data = await readBoundedJsonStrict(resp, 8 * 1024 * 1024, 'Google Calendar') as T;

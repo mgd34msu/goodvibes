@@ -641,7 +641,8 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: opts.uiPromptWaitTimeoutMs } : {}),
       ...(opts.memoryBytes !== undefined ? { memoryBytes: opts.memoryBytes } : {}),
-      prebundledCode: opts.code,
+      ...(opts.snapshot !== undefined ? { snapshot: opts.snapshot } : {}),
+      onStart: () => post({ type: 'started' }),
       interruptBuf: msg.interruptBuf,
       host: hostCallbacks,
     })
@@ -651,6 +652,8 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           type: 'init-res',
           ok: true,
           grantedCapabilities: loaded.grantedCapabilities,
+          css: loaded.css,
+          leftOut: loaded.leftOut,
         });
       })
       .catch((err: unknown) => {

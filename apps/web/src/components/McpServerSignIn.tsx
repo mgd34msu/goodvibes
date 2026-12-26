@@ -43,7 +43,7 @@ export function McpServerSignIn(props: {
   };
 
   // That it needs a key is said above the field for one.
-  const line =isShown || isSigningIn(server) || (server.needsKey && !offersSignIn(server)) ? undefined : mcpServerSignInLine(server);
+  const line = isShown || isSigningIn(server) || (server.needsKey && !offersSignIn(server)) ? undefined : mcpServerSignInLine(server);
   if (!line && !isShown && !flow.problem) return null;
   const hasFailed = signIn?.state === 'failed';
   return (

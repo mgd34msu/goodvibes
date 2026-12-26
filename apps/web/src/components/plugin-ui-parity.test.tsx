@@ -1328,8 +1328,8 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
         return { ok: true, activeVmCount: 1, plugins: [{ id: 'a', state: 'active' }, { id: 'b', state: 'quarantined' }] } as TResult;
       },
       ensureSession: async () => undefined,
-      setActiveSessionId: () => {},
       handleNewChat: async () => {},
+      forkSession: async () => {},
       navigate: () => {},
       openInspector: () => {},
       openSettingsTab: () => {},

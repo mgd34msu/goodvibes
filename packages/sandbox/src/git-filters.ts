@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import {
@@ -232,15 +232,15 @@ function outOfSight(paths: readonly string[]): readonly string[] {
   return paths.filter((path) => !inSight.some((folder) => isPathAtOrInside(path, folder)));
 }
 
-/** The filter as a command for Git that starts it in the sandbox. */
-function sandboxedCommand(
+/** A script that starts the filter in the sandbox. */
+function sandboxedScript(
   key: 'clean' | 'smudge' | 'process',
   program: FilterProgram,
   worktree: string,
   commonDir: string,
   isolateNetwork: boolean,
   sessionFolder: string,
-): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly line: string } {
+): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
   const onDisk = join(sessionFolder, 'tmp');
   const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
@@ -257,8 +257,8 @@ function sandboxedCommand(
     privateTmpDir: onDisk,
     sessionFolder,
   });
-  const line = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
-  return { line: key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`, release: wrapped.release, keepFor: wrapped.keepFor };
+  const script = `${wrapped.sandboxBackend === 'landlock' ? 'export BUN_BE_BUN=1\n' : ''}exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;
+  return { script, release: wrapped.release, keepFor: wrapped.keepFor };
 }
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
@@ -306,6 +306,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
   };
   let active = false;
+  let files = 0;
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
   const isolateNetwork = hasNetworkIsolationBackend();
@@ -344,10 +345,14 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
             for (const shown of outOfSight(program.shown)) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            const { line, release, keepFor } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
-            started = line;
+            const { script, release, keepFor } = sandboxedScript(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
             if (release) releases.push(release);
             if (keepFor) keeps.push(keepFor);
+            // Git hands on all settings together as one variable, and what starts a sandbox is too long for several of them.
+            const file = join(ownFolder.path, `filter-${files += 1}`);
+            writeFileSync(file, script, { mode: 0o600, flag: 'wx' });
+            const line = `/bin/sh ${quote(file)}`;
+            started = key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError

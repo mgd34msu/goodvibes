@@ -5,6 +5,22 @@ import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, wrapContainedCommand } from './index.ts';
 import { shownArgs } from './mounts.testing.ts';
 import { detectMountHelper } from './mounts.ts';
+import { expectWorktreesToStay } from './worktrees.testing.ts';
+
+test('a command uses git worktree, and no worktree of another session or of the person is changed or lost', async () => {
+  const bwrap = detectBubblewrapPath();
+  if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+  const before = process.env['HOME'];
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-worktrees-')));
+  try {
+    process.env['HOME'] = home;
+    await expectWorktreesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString());
+  } finally {
+    if (before === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = before;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('Git works in a subfolder of a repository, whose other files can not be changed, and never opens the home folder', async () => {
   if (detectBubblewrapPath() === null) return;

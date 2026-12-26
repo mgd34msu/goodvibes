@@ -334,9 +334,7 @@ export class EmailAccountRegistry {
       if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
       if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
       if (changed.length > 0) {
-        throw new Error(
-          `Refused updating email account "${id}": changing credential-bearing destination (${changed.join(', ')}) requires explicitly re-supplying credentials.`,
-        );
+        throw new Error(`To change ${changed.join(', ')} of "${existing.label}", enter its sign-in again.`);
       }
     }
 
@@ -624,7 +622,7 @@ export class EmailAccountRegistry {
 
   private assertAccountProvider(accountId: string, expectedProvider: EmailAccountProvider): EmailAccountRecord {
     const account = this.getAccount(accountId);
-    if (!account) throw new Error(`Unknown email account: ${accountId}`);
+    if (!account) throw new Error('This mailbox is not connected.');
     if (account.provider !== expectedProvider) {
       throw new Error(
         `Email account "${accountId}" has provider "${account.provider}", expected "${expectedProvider}"`,
@@ -766,7 +764,7 @@ export class EmailAccountRegistry {
   }> {
     const gen = this.accountGen.get(accountId) ?? 0;
     const account = this.getAccount(accountId);
-    if (!account) throw new Error(`Unknown email account: ${accountId}`);
+    if (!account) throw new Error('This mailbox is not connected.');
     const { provider } = account;
     if (provider !== 'gmail-oauth' && provider !== 'msgraph-oauth') {
       throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${provider}")`);

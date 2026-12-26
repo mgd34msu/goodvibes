@@ -44,6 +44,7 @@ import {
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
 import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
+import { LongEvents } from './long-events.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
@@ -264,6 +265,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly keepers: ((event: SessionEvent) => void)[] = [];
   private readonly fanoutQueue: EventEnvelope[] = [];
+  private readonly longEvents = new LongEvents();
   private fanningOut = false;
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
@@ -2765,7 +2767,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
     try {
-      return await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      const page = await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      return { ...page, events: page.events.map((envelope) => this.longEvents.shared(envelope)) };
     } catch (err) {
       if (this.closed) throw err;
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);

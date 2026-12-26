@@ -12,11 +12,27 @@ export interface AppOnDisk {
   readonly isAnother: boolean;
 }
 
-export const appOnDisk = (): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
+const STILL_KEEPING = 'Files you have attached are still being stored. The app starts again when that is done. To start it at once, press "Update" at the top. The files may be missing then.';
 
-/** Ends the app and starts the version that is in its place now, with the same windows and all that is written in them. */
-export async function restartDesktopApp(): Promise<void> {
-  await untilFilesAreKept();
+export const appOnDisk =(): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
+
+/** Whoever waits for less than this needs no explanation. */
+const SAY_AFTER_MS = 1_000;
+let isWaiting = false;
+
+/**
+ * Ends the app and starts the version that is in its place now, with the same windows and all that is written in them. It
+ * waits until the attached files are kept, but no longer when it is asked again meanwhile.
+ * @param say hears why it takes long
+ */
+export async function restartDesktopApp(say?: (why: string) => void): Promise<void> {
+  if (!isWaiting) {
+    isWaiting = true;
+    const timer = setTimeout(() => say?.(STILL_KEEPING), SAY_AFTER_MS);
+    await untilFilesAreKept();
+    clearTimeout(timer);
+    isWaiting = false;
+  }
   await invokeTauri('restart_desktop_app');
 }
 

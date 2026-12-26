@@ -1,4 +1,5 @@
 import type { AttachmentRecord } from '@goodvibes/contracts';
+import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { drawPdf, readPdf } from '@goodvibes/documents/pdf';
 import { encodedPictures, pictureTypeOf, type EncodedPicture } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
@@ -74,7 +75,13 @@ export async function mcpFiles(
     const isPdf = mimeType === 'application/pdf';
     if (!isPdf && !mimeType.startsWith('image/')) return [];
     try {
-      if (!isPdf) return (await encodedPictures(dataBase64, { alsoTakes: ['image/webp', 'image/gif'] }, signal)).map(mcpPicture);
+      if (!isPdf) {
+        const pages = await encodedPictures(dataBase64, { alsoTakes: ['image/webp', 'image/gif'] }, signal);
+        return [
+          ...pages.flatMap((page) => (isLost(page) ? [] : [mcpPicture(page)])),
+          ...notesOnLostPages(path ?? 'the picture', pages).map((note) => ({ type: 'text', text: `[${note}]` })),
+        ];
+      }
       const brought = files?.find((file) => file.dataBase64 === dataBase64);
       const keptAt = brought ? await keep?.(brought) : undefined;
       const howToRead = keptAt !== undefined ? () => `The whole file is at "${keptAt}".` : brought || path === undefined ? undefined : readWithTool(path);

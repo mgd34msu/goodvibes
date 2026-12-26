@@ -1,4 +1,4 @@
-import { errorTextIn, readableErrorBody } from '@goodvibes/contracts';
+import { errorTextIn, readableErrorBody, refusal } from '@goodvibes/contracts';
 import { readBoundedBytesStrict, readBoundedTextStream } from '@goodvibes/sandbox';
 
 /** Reads what a speech service answers. When it did not do what it was asked, the error is a sentence with its own reason. */
@@ -22,17 +22,6 @@ const BYTES_PER_SECOND = 48_000;
 
 /** Nobody speaks slower than this: a second for each character, and a minute for pauses. More sound never belongs to the text. */
 export const roomForSound = (text: string): number => (60 + text.length) * BYTES_PER_SECOND;
-
-/** Some services answer 401 when the money is used up. */
-const NOT_THE_KEY = /quota|credit|limit|billing|balance|payment/i;
-
-export function refusal(who: string, status: number, said?: string): Error {
-  const because = said ? `: ${said}` : '';
-  if (status === 429) return new Error(`${who} takes no more requests at the moment${because || '. Try again later.'}`);
-  if (status >= 500) return new Error(`${who} has a fault of its own at the moment${because || ` (HTTP ${status}). Try again later.`}`);
-  if ((status === 401 || status === 403) && !NOT_THE_KEY.test(because)) return new Error(`${who} refused the key${because || '. Check the key of this service.'}`);
-  return new Error(`${who} refused the request${because || ` (HTTP ${status})`}`);
-}
 
 /** The servers of the person's own get no key from GoodVibes. */
 export const PIPER = 'The Piper server';

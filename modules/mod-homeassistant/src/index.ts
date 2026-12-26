@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, ledFromChannel, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -544,7 +544,7 @@ export class HomeAssistantClient {
       || ((domain === 'homeassistant' || INDIRECT_HA_ENTITY_DOMAINS.has(domain)) && (service === 'reload' || service.startsWith('reload_')))
     ) {
       throw new Error(
-        `Refused dangerous Home Assistant service "${key}": actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked`,
+        `GoodVibes doesn't use "${key}" of Home Assistant: actions that run programs on its computer, change its backups, or reload, stop or restart it are blocked.`,
       );
     }
     const isPhysicalSecurityCall =
@@ -554,7 +554,7 @@ export class HomeAssistantClient {
       || (GENERIC_ACTUATION_HA_SERVICES.has(key) && targetsPhysicalSecurityEntity(data));
     if (isPhysicalSecurityCall && ownerConfirmedPhysicalSecurity !== true) {
       throw new Error(
-        `Refused Home Assistant physical-security/indirect-actuation service "${key}": requires explicit owner confirmation or allowlist entry`,
+        `"${key}" of Home Assistant can open, unlock or switch off something that protects the home, directly or through what it starts. It only runs once you confirm it.`,
       );
     }
   }
@@ -564,7 +564,7 @@ export class HomeAssistantClient {
     if (allowed?.includes(eventType)) return;
     if (RESERVED_HA_CORE_EVENTS.has(eventType) || eventType.startsWith('homeassistant_')) {
       throw new Error(
-        `Refused reserved Home Assistant core bus event "${eventType}": internal event injection is blocked unless explicitly allowlisted`,
+        `"${eventType}" is an event that only Home Assistant itself may send.`,
       );
     }
   }
@@ -1119,39 +1119,11 @@ export function createHomeAssistantModule(
       const gen = generation;
       getClient(gen);
       const activeClient = (): HomeAssistantClient => getClient(gen);
-      const hasSessionVerifier = (): boolean =>
-        options?.isKnownSession !== undefined || activeClient().hasSessionsTable();
-      const isVerifiedSession = (sid: string): boolean => {
-        if (options?.isKnownSession) {
-          return Boolean(options.isKnownSession(sid));
-        }
-        if (activeClient().hasSessionsTable()) {
-          return activeClient().isKnownSessionInDb(sid);
-        }
-        return false;
-      };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access private owner Home Assistant.`,
-          );
-        }
-        if (effectiveSessionId && hasSessionVerifier() && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const YOUR_HOME = 'your Home Assistant';
+      const chats = chatsOf({
+        ...options,
+        isKnownSession: options?.isKnownSession ?? ((id) => !activeClient().hasSessionsTable() || activeClient().isKnownSessionInDb(id)),
+      }, YOUR_HOME);
       ctx.registerRpc({
         method: 'ha.configure',
         riskClass: 'admin',
@@ -1162,7 +1134,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('ha.configure', p.sessionId);
+          chats.ofCall(p.sessionId);
           activeClient().configure(p.baseUrl, p.token);
           return { ok: true };
         },
@@ -1173,7 +1145,7 @@ export function createHomeAssistantModule(
         description: 'List Home Assistant entity states, and tell whether its address and token were entered at all',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.states', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           try {
             return { states: await activeClient().listStates(sid), isConfigured: true };
           } catch (err) {
@@ -1188,7 +1160,7 @@ export function createHomeAssistantModule(
         description: 'Tell which room each Home Assistant entity is in, which takes the token of an administrator there',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.rooms', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           return { rooms: Object.fromEntries(await activeClient().listRooms(sid)) };
         },
       });
@@ -1198,7 +1170,7 @@ export function createHomeAssistantModule(
         description: 'Fetch a single Home Assistant entity state by entity_id',
         inputSchema: z.object({ entityId: z.string().min(1).max(128), sessionId: z.string().trim().min(1).max(256).optional() }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.getState', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return { state: await activeClient().getState(p.entityId, sid) };
         },
       });
@@ -1208,7 +1180,7 @@ export function createHomeAssistantModule(
         description: 'List available Home Assistant domains and services',
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.listServices', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           return { services: await activeClient().listServices(sid) };
         },
       });
@@ -1225,7 +1197,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('ha.callService', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return {
             result: await activeClient().callService(
               p.domain,
@@ -1251,7 +1223,7 @@ export function createHomeAssistantModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sid = assertOwnerSession('ha.fireEvent', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return { result: await activeClient().fireEvent(p.eventType, p.eventData ?? {}, sid) };
         },
       });
@@ -1267,10 +1239,7 @@ export function createHomeAssistantModule(
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Refused ha_list_states: non-owner / peer-exposed session cannot access owner Home Assistant.',
-              isError: true,
-            };
+            return { output: ledFromChannel(YOUR_HOME), isError: true };
           }
           const [states, rooms] = await Promise.all([
             active.listStates(toolCtx.sessionId),
@@ -1297,10 +1266,7 @@ export function createHomeAssistantModule(
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Refused ha_call_service: non-owner / peer-exposed session cannot control owner Home Assistant.',
-              isError: true,
-            };
+            return { output: ledFromChannel(YOUR_HOME), isError: true };
           }
           const p = i as { domain: string; service: string; data?: Record<string, unknown>; returnResponse?: boolean };
           // LLM tool calls can never self-confirm physical-security actuation; only explicit allowlist or owner RPC can.

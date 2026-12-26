@@ -248,7 +248,7 @@ export class VoiceService {
       const normalized = normalizeVoiceTtsProvider(trimmed);
       if (!normalized) {
         throw new Error(
-          `Unsupported voice TTS provider "${raw}" (expected one of: auto, openai, elevenlabs, google, azure, local-piper)`,
+          `GoodVibes can't read aloud with "${raw}". It can with openai, elevenlabs, google, azure and local-piper; auto takes the first one that is set up.`,
         );
       }
       return normalized;
@@ -505,7 +505,7 @@ export class VoiceService {
     if (input.voice !== undefined) {
       const trimmedVoice = input.voice.trim();
       if (!trimmedVoice || trimmedVoice.length > 128 || !SAFE_VOICE_NAME_RE.test(trimmedVoice)) {
-        throw new Error('Invalid voice parameter: must be 1-128 safe characters');
+        throw new Error('This is not the name of a voice');
       }
     }
 
@@ -784,7 +784,7 @@ export class VoiceService {
     if (input.mimeType !== undefined) {
       const trimmedMime = input.mimeType.trim();
       if (!trimmedMime || trimmedMime.length > 128 || /[\r\n\0]/.test(trimmedMime) || !SAFE_VOICE_AUDIO_MIME_RE.test(trimmedMime)) {
-        throw new Error('Invalid audio mimeType parameter');
+        throw new Error('This is not a kind of sound');
       }
     }
 
@@ -920,7 +920,7 @@ export class VoiceService {
         throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));
       }
     }
-    throw new Error('Configure GOODVIBES_WHISPER_URL, DEEPGRAM_API_KEY, GOOGLE_CLOUD_SPEECH_API_KEY/GOOGLE_API_KEY, AZURE_SPEECH_KEY+AZURE_SPEECH_REGION, or OPENAI_API_KEY for speech transcription');
+    throw new NoSpeechServiceError('dictation');
   }
 
   private activeCaptures(): [string, Capture][] {
@@ -944,9 +944,7 @@ export class VoiceService {
       throw new Error('Capture cancelled');
     }
     if (this.activeCaptures().length >= MAX_CONCURRENT_CAPTURES) {
-      throw new Error(
-        `Maximum concurrent voice capture sessions (${MAX_CONCURRENT_CAPTURES}) reached; stop or cancel an active capture first.`,
-      );
+      throw new Error(`${MAX_CONCURRENT_CAPTURES} recordings run already. End one of them first.`);
     }
     const captureId = `vcap_${randomUUID().slice(0, 10)}`;
     const { promise: hasSound, resolve: isHeard, reject: hasNone } = Promise.withResolvers<void>();
@@ -1006,7 +1004,7 @@ export class VoiceService {
   /** Closes the microphone. What was recorded is a kept recording from then on. */
   private async endCapture(captureId: string): Promise<PushToTalkResult> {
     const capture = this.captures.get(captureId);
-    if (!capture) throw new Error(`Unknown voice capture session: ${captureId}`);
+    if (!capture) throw new Error('This recording has ended already');
     capture.result ??= capture.session.finish().then((result) => {
       capture.sound?.end();
       this.recordings.end(captureId);

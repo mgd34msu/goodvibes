@@ -58,11 +58,11 @@ export const PASSKEY_NOT_USED = "The passkey wasn't used. Try again.";
 /** Why the passkey is asked for. What the service says about it is meant for programs. */
 export function whyPasskey({ nextAction }: Pick<StepUpChallengePrompt, 'nextAction'>): string {
   if (nextAction === 'register-locally') {
-    return 'You are using GoodVibes from elsewhere, so this needs a passkey, and you have none yet. Add one in Places, Remote Access, on the computer GoodVibes runs on, then try again.';
+    return 'On a device other than the computer GoodVibes runs on, this needs a passkey, and you have none yet. Add one there in Places, Remote Access, then try again.';
   }
   if (nextAction === 'mint-again') return 'That took too long. Use your passkey once more.';
   if (nextAction === 're-sign') return "That passkey wasn't accepted. Use one you have added to GoodVibes.";
-  return 'You are using GoodVibes from elsewhere, so this needs your passkey.';
+  return 'On a device other than the computer GoodVibes runs on, this needs your passkey.';
 }
 
 let stepUpPromptSeq = 0;

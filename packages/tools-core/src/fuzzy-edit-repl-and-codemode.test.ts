@@ -1906,7 +1906,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       // Non-canonical variants must resolve to the same canonical path with zero duplicate rows
       expect(await store1.indexSingleFile('./src/../src/app.ts')).toBe('unchanged');
       expect(await store1.indexSingleFile('src//app.ts')).toBe('unchanged');
-      expect(store1.status().fileCount).toBe(1);
+      expect((await store1.status()).fileCount).toBe(1);
 
       // ALWAYS_IGNORE_DIRS and root/nested .gitignore rules must skip
       expect(await store1.indexSingleFile('node_modules/pkg/index.ts')).toBe('skipped');
@@ -1917,7 +1917,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       // Updating .gitignore to ignore an already-indexed file must remove its existing chunks
       writeFileSync(join(ws1, '.gitignore'), 'ignored_dir/\n*.secret.ts\nsrc/app.ts\n');
       expect(await store1.indexSingleFile('src/app.ts')).toBe('skipped');
-      expect(store1.status().fileCount).toBe(0);
+      expect((await store1.status()).fileCount).toBe(0);
     } finally {
       store1.close();
     }
@@ -2838,24 +2838,23 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     const idxStore = new CodeIndexStore({ workspaceRoot: idxWs, dbPath: ':memory:' });
     try {
       expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('indexed');
-      expect(idxStore.status().fileCount).toBe(1);
+      expect((await idxStore.status()).fileCount).toBe(1);
 
       // Overwrite with binary content -> indexSingleFile must remove stale chunks
       writeFileSync(join(idxWs, 'src', 'morph.ts'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
       expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('skipped');
-      expect(idxStore.status().fileCount).toBe(0);
-      expect(idxStore.status().chunkCount).toBe(0);
+      expect(await idxStore.status()).toMatchObject({ fileCount: 0, chunkCount: 0 });
 
       // Same via buildFull()
       writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4BuildFullFn() { return 3; }\n', 'utf8');
       const b1 = await idxStore.buildFull();
       expect(b1.indexedFiles).toBe(1);
-      expect(idxStore.status().fileCount).toBe(1);
+      expect((await idxStore.status()).fileCount).toBe(1);
       writeFileSync(join(idxWs, 'src', 'morph.ts'), Buffer.from([0x00, 0xff, 0x00, 0xaa]));
       const b2 = await idxStore.buildFull();
       expect(b2.skipped.binary).toBe(1);
       expect(b2.removedFiles).toBe(1);
-      expect(idxStore.status().fileCount).toBe(0);
+      expect((await idxStore.status()).fileCount).toBe(0);
     } finally {
       idxStore.close();
     }

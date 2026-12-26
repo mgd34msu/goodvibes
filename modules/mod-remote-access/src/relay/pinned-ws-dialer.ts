@@ -3,6 +3,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
+import { whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { redactLocalText } from '@goodvibes/redaction';
 import { isRestrictedHost, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
@@ -21,6 +22,17 @@ const MAX_TLS_WS_FRAGMENTS = 1024;
 const DEFAULT_TLS_WS_CLOSE_DESTROY_GRACE_MS = 1_000;
 const TLS_WS_RX_SLAB_BYTES = 64 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/** Why there is no connection to a relay, in a sentence. */
+function noConnection(address: string, hostname: string, fault: unknown): Error {
+  const code = fault instanceof Error && 'code' in fault ? fault.code : fault;
+  if (typeof code === 'string') return new Error(whyNoAnswer(code, { origin: address, hostname, protocol: 'https:' }, false));
+  return new Error(`${address} can't be reached${fault instanceof Error && fault.message ? `: ${fault.message}` : '.'}`);
+}
+const noAnswer = (address: string): Error => new Error(`${address} did not answer.`);
+const brokenOff = (address: string, code: number, reason: string): Error =>
+  new Error(`${address} broke the connection off at once (${reason || code}).`);
+const notARelay = (address: string, said = ''): Error => new Error(`What answers at ${address} is not a relay${said ? ` (${said})` : ''}.`);
 
 /**
  * Validate and normalize a pinned IP address to a bare IPv4 or IPv6 literal (`net.isIP`).
@@ -283,7 +295,7 @@ function dialSinglePinnedTlsRelayWebSocket(
       settled = true;
       clearCloseDestroyTimer();
       tlsSocket.destroy();
-      reject(new Error(`WebSocket connection timed out after ${timeoutMs}ms for ${safeDisplayUrl}`));
+      reject(noAnswer(safeDisplayUrl));
     }, timeoutMs);
     unrefTimer(timer);
 
@@ -325,7 +337,7 @@ function dialSinglePinnedTlsRelayWebSocket(
       if (!settled) {
         settled = true;
         closedInfo = { code, reason: safeReason };
-        reject(new Error(`WebSocket closed before open for ${safeDisplayUrl} (code=${code}${safeReason ? `, reason=${safeReason}` : ''})`));
+        reject(brokenOff(safeDisplayUrl, code, safeReason));
         return;
       }
       if (!opened || closedInfo !== null) return;
@@ -588,16 +600,13 @@ function dialSinglePinnedTlsRelayWebSocket(
         return;
       }
       if (!tlsSocket.authorized) {
-        const authErr = tlsSocket.authorizationError instanceof Error
-          ? tlsSocket.authorizationError.message
-          : String(tlsSocket.authorizationError ?? 'unauthorized');
-        failConnect(new Error(`TLS verification failed for ${safeDisplayUrl}: ${authErr}`));
+        failConnect(noConnection(safeDisplayUrl, bareOriginalHost, tlsSocket.authorizationError));
         return;
       }
       const peerCert = verifiedPeerCert ?? tlsSocket.getPeerCertificate(false);
       const idErr = tls.checkServerIdentity(bareOriginalHost, peerCert);
       if (idErr) {
-        failConnect(new Error(`TLS hostname verification failed for ${safeDisplayUrl}: ${idErr.message}`));
+        failConnect(noConnection(safeDisplayUrl, bareOriginalHost, 'ERR_TLS_CERT_ALTNAME_INVALID'));
         return;
       }
       const upgradeReq =
@@ -633,7 +642,7 @@ function dialSinglePinnedTlsRelayWebSocket(
           upgradeBytes += chunk.byteLength;
           if (!foundHeaderEnd) {
             if (upgradeBytes > MAX_TLS_WS_UPGRADE_HEADER_BYTES) {
-              failConnect(new Error(`WebSocket upgrade response headers too large for ${safeDisplayUrl}`));
+              failConnect(notARelay(safeDisplayUrl));
               return;
             }
             if (chunk.byteLength >= 3) {
@@ -657,7 +666,7 @@ function dialSinglePinnedTlsRelayWebSocket(
         upgradeTail = Buffer.alloc(0);
         const sepIdx = combinedUpgrade.indexOf('\r\n\r\n');
         if (sepIdx === -1 || sepIdx > MAX_TLS_WS_UPGRADE_HEADER_BYTES) {
-          failConnect(new Error(`WebSocket upgrade response headers too large for ${safeDisplayUrl}`));
+          failConnect(notARelay(safeDisplayUrl));
           return;
         }
         const headerText = combinedUpgrade.subarray(0, sepIdx).toString('latin1');
@@ -665,7 +674,7 @@ function dialSinglePinnedTlsRelayWebSocket(
         const lines = headerText.split('\r\n');
         const statusLine = lines[0] ?? '';
         if (!/^HTTP\/1\.1\s+101(?:\s|$)/i.test(statusLine)) {
-          failConnect(new Error(`WebSocket upgrade rejected for ${safeDisplayUrl} (${statusLine.trim() || 'invalid status'})`));
+          failConnect(notARelay(safeDisplayUrl, statusLine.trim()));
           return;
         }
         const headers = new Map<string, string>();
@@ -683,7 +692,7 @@ function dialSinglePinnedTlsRelayWebSocket(
         const acceptHdr = headers.get('sec-websocket-accept') ?? '';
         const hasUpgradeToken = connectionHdr.split(',').some((t) => t.trim() === 'upgrade');
         if (upgradeHdr !== 'websocket' || !hasUpgradeToken || acceptHdr !== expectedAccept) {
-          failConnect(new Error(`Invalid WebSocket upgrade response headers for ${safeDisplayUrl}`));
+          failConnect(notARelay(safeDisplayUrl));
           return;
         }
         upgradeDone = true;
@@ -709,7 +718,7 @@ function dialSinglePinnedTlsRelayWebSocket(
     tlsSocket.on('error', (err) => {
       clearCloseDestroyTimer();
       if (!settled) {
-        failConnect(new Error(`WebSocket connection failed for ${safeDisplayUrl}: ${err.message}`));
+        failConnect(noConnection(safeDisplayUrl, bareOriginalHost, err));
         return;
       }
       emitClose(1006, err.message);
@@ -771,7 +780,7 @@ function dialSinglePinnedRelayWebSocket(
       if (settled) return;
       settled = true;
       try { ws.close(1000, 'connect-timeout'); } catch { /* ignore */ }
-      reject(new Error(`WebSocket connection timed out after ${timeoutMs}ms for ${safeDisplayUrl}`));
+      reject(noAnswer(safeDisplayUrl));
     }, timeoutMs);
     unrefTimer(timer);
 
@@ -850,7 +859,7 @@ function dialSinglePinnedRelayWebSocket(
       clearConnectTimer();
       if (!settled) {
         settled = true;
-        reject(new Error(`WebSocket connection failed for ${safeDisplayUrl}`));
+        reject(noConnection(safeDisplayUrl, parsed.hostname, undefined));
       }
     });
     ws.addEventListener('message', (ev) => {
@@ -896,7 +905,7 @@ function dialSinglePinnedRelayWebSocket(
       if (!settled) {
         settled = true;
         closedInfo = { code: ev.code, reason: safeReason };
-        reject(new Error(`WebSocket closed before open for ${safeDisplayUrl} (code=${ev.code}${safeReason ? `, reason=${safeReason}` : ''})`));
+        reject(brokenOff(safeDisplayUrl, ev.code, safeReason));
         return;
       }
       if (!opened || closedInfo !== null) return;
@@ -993,7 +1002,7 @@ export async function connectRelayWebSocket(
     const addr = uniqueAddresses[i]!;
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
-      lastErr = lastErr ?? new Error(`WebSocket connection timed out after ${totalTimeoutMs}ms for ${safeDisplayUrl}`);
+      lastErr = lastErr ?? noAnswer(safeDisplayUrl);
       break;
     }
     const remainingAttempts = uniqueAddresses.length - i;
@@ -1014,5 +1023,5 @@ export async function connectRelayWebSocket(
       lastErr = err;
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(`WebSocket connection failed for ${safeDisplayUrl}`);
+  throw lastErr instanceof Error ? lastErr : noConnection(safeDisplayUrl, parsed.hostname, undefined);
 }

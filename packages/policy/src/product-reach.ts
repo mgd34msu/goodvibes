@@ -1398,6 +1398,17 @@ export function reachesProductPastGate(
   asWritten: ProductReachInput,
   expandedCommands?: readonly string[],
 ): ProductReachResult {
+  const unclear = new Set<string>();
+  const result = findReach(asWritten, expandedCommands, unclear);
+  const path = [...unclear].find((one) => result.reason?.includes(`"${one}"`));
+  return path === undefined ? result : { ...result, reason: `Nobody can tell where "${path}" leads.` };
+}
+
+function findReach(
+  asWritten: ProductReachInput,
+  expandedCommands: readonly string[] | undefined,
+  unclear: Set<string>,
+): ProductReachResult {
   const input = {
     ...asWritten,
     command: asWritten.command === undefined ? undefined : inPlainLetters(asWritten.command),
@@ -1414,7 +1425,7 @@ export function reachesProductPastGate(
       ? { ...trustedEnv, ...rawInputEnv, HOME: trustedEnv['HOME'] }
       : trustedEnv;
   const unsandboxed = input.sandboxed !== true;
-  const gvHomes = stateHomesFor(
+  const homes = stateHomesFor(
     input.workspaceRoot,
     input.goodvibesHomes && input.goodvibesHomes.length > 0
       ? [...new Set([
@@ -1430,6 +1441,7 @@ export function reachesProductPastGate(
     homeDir,
     input.sessionId,
   );
+  const gvHomes: StateHomes = Object.assign(homes, { unclear });
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
   const baseToolName = normalizedToolName.includes(':')
@@ -1619,7 +1631,7 @@ export function reachesProductPastGate(
       let reachingScriptPath: string | undefined;
       const walked = walkShellCommand(
         trimmed,
-        { cwd: startBase, env, readScripts: true },
+        { cwd: startBase, env, readScripts: true, knownFolders: input.knownFolders },
         {
           onCode: (info) => {
             if (!info.code.trim()) return;

@@ -1701,6 +1701,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       updateTierModels,
       runPreSessionHooks,
       runPreTurnHooksForSteer,
+      getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
       syncClusterSetting: authoritySync.syncClusterSetting,
       syncClusterNeverRunRules: authoritySync.syncClusterNeverRunRules,
       syncClusterDevices: authoritySync.syncClusterDevices,

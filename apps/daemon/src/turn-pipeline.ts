@@ -1075,7 +1075,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
-      readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
+      readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -1310,6 +1310,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(desc.command !== undefined ? { command: desc.command } : {}),
             ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
             placesThere: desc.placesThere,
+            temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
@@ -1511,14 +1512,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         projectId: turnCtx.projectId,
         ownerPrivateAllowed: !isNonOwner,
         searchMemories: memHandle
-          ? async (q, opts) => {
-              const hits = await memHandle.store.hybridSearch(q, {
-                scope: opts.scope,
-                scopeId: opts.scopeId,
-                limit: opts.limit,
-              });
-              return hits.map((h) => ({ record: h.record, score: h.score }));
-            }
+          ? (q, opts) => memHandle.store.hybridSearch(q, { scope: opts.scope, scopeId: opts.scopeId, limit: opts.limit })
           : undefined,
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,
@@ -1920,8 +1914,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel)) }
-            : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session));
+            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal) }
+            : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal);
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let startedPlace: string | undefined;
@@ -2351,6 +2345,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               command: effectiveCommand,
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
               placesThere: req.placesThere,
+              temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
@@ -2429,19 +2424,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Also instructions that have changed since its conversation began.
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(hasMissedMessage
-                ? await earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session))
+                ? await earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal)
                 : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
-            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);
+            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments, ctx.signal);
             userRequest = current.text;
-            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments)));
+            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments, ctx.signal)));
             attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
-            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel));
+            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal);
             userRequest = message.content;
             attachments = message.attachments;
           }
@@ -3135,6 +3130,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.command !== undefined ? { command: desc.command } : {}),
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
+      temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),

@@ -17,6 +17,9 @@ export const OFFICE_ARCHIVE: ArchiveOptions = {
   wants: (path) => /\.(?:xml|rels)$/i.test(path), maxEntries: 20_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024,
 };
 
+/** JavaScript has no text that is longer. */
+const LONGEST_TEXT = 2 ** 29;
+
 const LIMITS: OfficeLimits = {
   maxBlocks: 10_000,
   maxRows: 10_000,
@@ -69,9 +72,10 @@ async function sectionsOf(kind: OfficeKind, bytes: Uint8Array, limits: OfficeLim
   };
 }
 
-/** Throws when the file is not what its name says, unpacks to more than 64 MB, or holds no text. `inBackground`: see `ArchiveOptions`. */
-export async function officeText(kind: OfficeKind, bytes: Uint8Array, inBackground?: ArchiveOptions['inBackground']): Promise<string> {
-  const { sections, isCut, remarks } = await sectionsOf(kind, bytes, { ...LIMITS, archive: { ...OFFICE_ARCHIVE, inBackground } });
+/** Throws when the file is not what its name says, unpacks to more than there is room for, or holds no text. */
+export async function officeText(kind: OfficeKind, bytes: Uint8Array, maxUnpackedBytes = LONGEST_TEXT): Promise<string> {
+  const archive = { ...OFFICE_ARCHIVE, maxEntryBytes: Math.min(maxUnpackedBytes, LONGEST_TEXT), maxTotalBytes: maxUnpackedBytes };
+  const { sections, isCut, remarks } = await sectionsOf(kind, bytes, { ...LIMITS, archive });
   const text = sections.join('\n\n').trimEnd();
   if (!text.trim()) throw new Error('There is no text in this file.');
   const isLong = text.length > MAX_OUTPUT_CHARS;

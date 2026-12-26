@@ -146,16 +146,16 @@ export async function runCodebaseSearchForContext(
   };
 }
 
-export function getCodebaseStatusForContext(
+export async function getCodebaseStatusForContext(
   storeOrResolver: CodeIndexStore | ((workspaceRoot: string) => CodeIndexStore),
   ctx: MultiWorkspaceContextLike,
-): { readonly status: CodeIndexStatus | (CodeIndexStatus & { readonly attachedRoots: readonly CodeIndexStatus[] }); readonly summary: string } {
+): Promise<{ readonly status: CodeIndexStatus | (CodeIndexStatus & { readonly attachedRoots: readonly CodeIndexStatus[] }); readonly summary: string }> {
   const { allRoots } = resolveWorkspaceRoots(ctx);
   const resolveStore = (root: string): CodeIndexStore =>
     typeof storeOrResolver === 'function' ? storeOrResolver(root) : storeOrResolver;
-  const primary = resolveStore(ctx.workspaceRoot).status();
+  const primary = await resolveStore(ctx.workspaceRoot).status();
   if (typeof storeOrResolver === 'function' && allRoots.length > 1) {
-    const attached = allRoots.slice(1).map((r) => resolveStore(r).status());
+    const attached = await Promise.all(allRoots.slice(1).map((r) => resolveStore(r).status()));
     const totalFiles = primary.fileCount + attached.reduce((sum, s) => sum + s.fileCount, 0);
     const totalChunks = primary.chunkCount + attached.reduce((sum, s) => sum + s.chunkCount, 0);
     return {

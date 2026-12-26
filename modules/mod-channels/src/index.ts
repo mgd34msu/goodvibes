@@ -33,7 +33,10 @@ import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, ty
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
-import { extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget, type ExtendedChannelKind, type ExtendedChannelSecretStorePort } from './extended-adapters.ts';
+import {
+  extendedRoute, isExtendedChannelKind, noTokenSaved, ownToken, registerExtendedChannelRpcs, validateExtendedChannelTarget,
+  type ExtendedChannelKind, type ExtendedChannelSecretStorePort, type SavedSecrets,
+} from './extended-adapters.ts';
 import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
@@ -48,8 +51,10 @@ export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'whatsapp' | 'ntfy'
 
 export interface ChannelSecretStorePort {
   get(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  set(key: string, value: string): void;
   delete(key: string): boolean;
+  /** The server that a token was saved for. Undefined where that isn't noted. */
+  savedFor?(key: string): string | undefined;
 }
 
 export interface ChannelProfile {
@@ -557,6 +562,16 @@ export class ChannelManager implements MessageTaker {
     if (!syncVal) return undefined;
     return this.resolveExternalRefOrThrow(key, syncVal);
   }
+
+  private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
+    const isFor = this.options?.secretStore?.savedFor?.(key);
+    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : undefined;
+  }
+
+  readonly savedSecrets: SavedSecrets = {
+    lookupVaultSecretAsync: (key) => this.lookupVaultSecretAsync(key),
+    savedForAsync: (key, serverKey) => this.savedForAsync(key, serverKey),
+  };
 
   private async lookupEnvSecretAsync(key: string): Promise<string | undefined> {
     const envVal = this.lookupEnvSecret(key);
@@ -2339,26 +2354,34 @@ export class ChannelManager implements MessageTaker {
     topicUrl: string,
     token: string | undefined,
     configuredServerUrl: string | undefined,
+    isFor?: string,
   ): string | undefined {
     if (!token || !configuredServerUrl) return undefined;
+    // GoodVibes up to 4.4 also saved a name alone, such as ntfy.example.com.
+    const server = /^[a-z][a-z0-9+.-]*:\/\//i.test(configuredServerUrl) ? configuredServerUrl : `https://${configuredServerUrl}`;
     try {
       const targetParsed = new URL(topicUrl);
       if (targetParsed.protocol !== 'https:') return undefined;
       const targetOrigin = assertSafePublicHttpsUrl(topicUrl).origin;
-      const pinnedOrigin = assertSafePublicHttpsUrl(configuredServerUrl).origin;
-      return targetOrigin === pinnedOrigin ? token : undefined;
+      const pinnedOrigin = assertSafePublicHttpsUrl(server).origin;
+      if (targetOrigin !== pinnedOrigin) return undefined;
     } catch {
       return undefined;
     }
+    const { problem } = ownToken('ntfy', true, { token, server, isFor });
+    if (problem !== undefined) throw new Error(problem);
+    return token;
   }
 
   private resolvePinnedNtfyAccessTokenSync(topicUrl: string): string | undefined {
     const vaultToken = this.lookupVaultSecret('NTFY_ACCESS_TOKEN');
     let token: string | undefined;
     let configuredServerUrl: string | undefined;
+    let isFor: string | undefined;
     if (vaultToken) {
       token = vaultToken;
       configuredServerUrl = this.lookupVaultSecret('NTFY_SERVER_URL');
+      isFor = this.options?.secretStore?.savedFor?.('NTFY_ACCESS_TOKEN');
     } else {
       token = this.lookupEnvSecret('NTFY_ACCESS_TOKEN');
       configuredServerUrl = this.lookupEnvSecret('NTFY_SERVER_URL');
@@ -2366,19 +2389,21 @@ export class ChannelManager implements MessageTaker {
     if (token && isUnresolvedSecretRef(token)) {
       throw notReadFromManager('NTFY_ACCESS_TOKEN');
     }
-    if (configuredServerUrl && isUnresolvedSecretRef(configuredServerUrl, true)) {
+    if ([configuredServerUrl, isFor].some((server) => server && isUnresolvedSecretRef(server, true))) {
       throw notReadFromManager('NTFY_SERVER_URL');
     }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
+    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
   }
 
   private async resolvePinnedNtfyAccessTokenAsync(topicUrl: string): Promise<string | undefined> {
     const vaultToken = await this.lookupVaultSecretAsync('NTFY_ACCESS_TOKEN');
     let token: string | undefined;
     let configuredServerUrl: string | undefined;
+    let isFor: string | undefined;
     if (vaultToken) {
       token = vaultToken;
       configuredServerUrl = await this.lookupVaultSecretAsync('NTFY_SERVER_URL');
+      isFor = await this.savedForAsync('NTFY_ACCESS_TOKEN', 'NTFY_SERVER_URL');
     } else if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
       const resolvedTok = (await this.options.secretResolverAsync('NTFY_ACCESS_TOKEN'))?.trim();
       if (resolvedTok) {
@@ -2393,7 +2418,7 @@ export class ChannelManager implements MessageTaker {
       token = await this.lookupEnvSecretAsync('NTFY_ACCESS_TOKEN');
       configuredServerUrl = await this.lookupEnvSecretAsync('NTFY_SERVER_URL');
     }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
+    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
   }
 
   /**
@@ -2942,7 +2967,7 @@ export class ChannelManager implements MessageTaker {
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
           ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
           : undefined;
-        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
+        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? this.savedSecrets : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
         const requireHttps = requiresHttpsUrlTarget(profile.kind);
@@ -3489,7 +3514,12 @@ export function createChannelsModule(
           };
         },
       });
-      registerExtendedChannelRpcs(ctx, { assertOwnerSession, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
+      registerExtendedChannelRpcs(ctx, {
+        assertOwnerSession,
+        secretStore: options?.secretStore,
+        lookupSecretAsync: (k) => getManager().lookupSecretAsync(k),
+        savedSecrets: () => getManager().savedSecrets,
+      });
       ctx.registerTool?.({
         name: 'channel_send',
         description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',

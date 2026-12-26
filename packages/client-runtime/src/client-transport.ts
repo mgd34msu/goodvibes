@@ -31,6 +31,7 @@ import {
   type ClientRoute,
 } from './routes.ts';
 import { shareSubprotocols } from './share-sign-in.ts';
+import { tellReads } from './socket-reads.ts';
 import {
   buildRelativeSsePath,
   computeReconnectDelayMs,
@@ -38,11 +39,11 @@ import {
   detachRelayTunnel,
   endOldStream,
   eventSeqIn,
-  PendingChunkStream,
   reassembleIncomingWsMessage,
   stopHeartbeat,
   withWireParams,
   type ClientTransportContext,
+  type PendingMessages,
 } from './ws-framing.ts';
 
 function buildWsUrl(ctx: ClientTransportContext): string {
@@ -413,6 +414,7 @@ export async function dialWsRoute(
         : protocols && protocols.length > 0
           ? new WsCtor(targetUrl, protocols)
           : new WsCtor(targetUrl);
+      tellReads(ws);
     } catch (err) {
       reject(err instanceof Error ? err : new Error(String(err)));
       return;
@@ -456,12 +458,14 @@ export async function dialWsRoute(
 
 /** Takes in what the connection's socket brings, one after the other, and calls `onClosed` when it has ended behind the last of it. */
 function takeMessages(ctx: ClientTransportContext, ws: WebSocket, onClosed: () => void): void {
-  const chunks = new PendingChunkStream();
+  const pending: PendingMessages = new Map();
   /** The pieces of a long message, which arrive many at once, and whatever comes behind them. */
   const arrived = new StepQueue();
+  let pieces = 0;
+  ctx.larger = () => ({ pieces, isUnfinished: pending.size > 0 || arrived.isBusy });
   const take = (raw: string): void => {
     if (ctx.ws !== ws) return;
-    const frame = reassembleIncomingWsMessage(chunks, raw);
+    const frame = reassembleIncomingWsMessage(pending, raw);
     if (!frame || typeof frame !== 'object') return;
     try {
       ctx.handleFrame(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
@@ -475,7 +479,9 @@ function takeMessages(ctx: ClientTransportContext, ws: WebSocket, onClosed: () =
     ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
-    if (arrived.isBusy || raw.startsWith('{"type":"chunk"')) arrived.add(() => take(raw));
+    const isPiece = raw.startsWith('{"type":"chunk"');
+    if (isPiece) pieces += 1;
+    if (arrived.isBusy || isPiece) arrived.add(() => take(raw));
     else take(raw);
   });
   const end = (): void => {
@@ -494,6 +500,7 @@ export function subscribeFrame(ctx: ClientTransportContext): WsClientFrame {
     ...(ctx.options.sessionId ? { sessionId: ctx.options.sessionId } : {}),
     ...(ctx.options.domains && ctx.options.domains.length > 0 ? { domains: [...ctx.options.domains] } : {}),
     sinceSeq: ctx.state.cursor,
+    readReports: true,
   };
 }
 
@@ -1044,6 +1051,7 @@ function attachSocket(
       : protocols && protocols.length > 0
         ? new WsCtor(buildWsUrl(ctx), protocols)
         : new WsCtor(buildWsUrl(ctx));
+    tellReads(ws);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const transportPref = ctx.options.transport ?? 'ws';

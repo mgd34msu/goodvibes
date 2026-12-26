@@ -7,15 +7,14 @@ import type { FoundFile, ModuleToolRegistration, RiskClass, ToolOutput } from '@
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
-  assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
   buildSanitizedEnv,
   carryOverNewFiles,
   ContainmentUnavailableError,
+  detectBubblewrapPath,
   endCommand,
-  fetchSafePublicText,
   hasFinished,
   hasOsContainmentBackend,
   JoinedOutput,
@@ -24,12 +23,9 @@ import {
   openFolder,
   openSafePublic,
   OUT_OF_MEMORY,
-  pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
   readPieces,
   removeIfUnfinished,
-  resolveSafePublicDestination,
-  resolveSafeServiceDestination, resolveShellCommandArgv,
+  resolveShellCommandArgv,
   runContained,
   sessionFolder,
   startExpendable,
@@ -41,7 +37,6 @@ import {
   type DnsLookupFn,
   type GitPush,
   type ProgramMark,
-  type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
@@ -75,6 +70,7 @@ import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-fi
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
 import type { UndoEntry } from './undo-change.ts';
 import { WebPages } from './web-page.ts';
+import { searchServiceFor, searchWeb } from './web-search.ts';
 
 export {
   assertSafeWorkspaceRoots,
@@ -119,6 +115,7 @@ export * from './code-index/embeddings.ts';
 export * from './code-index/chunking.ts';
 export * from './code-index/store.ts';
 export * from './code-index/multi-root.ts';
+export * from './code-index/entry-vectors.ts';
 import {
   assertNoUnconsumedSecretRefs,
   createRequestUserSecretTool,
@@ -139,7 +136,6 @@ export * from './plugins/runtime-host.ts';
 export {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
-  fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
   readBoundedTextStream,
@@ -196,7 +192,8 @@ export const remoteExecInput = z.object({
   timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
 });
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
-const WEB_SEARCH_TIMEOUT_MS = 20_000;
+/** The results of a search that are longer than this are asked for again. */
+const MAX_KEPT_SEARCH_CHARS = 256 * 1024;
 
 export interface ReadImage {
   readonly mimeType: string;
@@ -353,6 +350,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   /**
    * Human-readable activity label shown live in WebUI/Desktop/CLI.
    * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   * `temporaryFolders`: what the command finds in TMPDIR, TEMP and TMP, an empty text for one that isn't set. Nothing where that
+   * isn't known.
    */
   describeActivity(input: TInput, context?: ToolActivityContext): {
     readonly label: string;
@@ -360,6 +359,7 @@ export interface CoreToolDefinition<TInput = unknown> {
     readonly command?: string | undefined;
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
+    readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
   };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
@@ -515,99 +515,6 @@ export function stopAllBackgroundProcesses(): void {
   activeBgProcessesGlobal.clear();
 }
 
-function stripHtmlTagsLinear(html: string): string {
-  let out = '';
-  let inTag = false;
-  for (let i = 0; i < html.length; i += 1) {
-    const ch = html[i]!;
-    if (ch === '<') inTag = true;
-    else if (ch === '>') { inTag = false; out += ' '; }
-    else if (!inTag) out += ch;
-  }
-  return out.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
-}
-
-/**
- * Strictly O(N) linear DuckDuckGo HTML anchor extractor (eliminates cubic regex backtracking).
- */
-function extractDuckDuckGoResultsLinear(
-  html: string,
-  limit: number,
-): Array<{ readonly title: string; readonly href: string }> {
-  const results: Array<{ readonly title: string; readonly href: string }> = [];
-  const lower = html.toLowerCase();
-  let pos = 0;
-  while (pos < html.length && results.length < limit) {
-    const openIdx = lower.indexOf('<a', pos);
-    if (openIdx === -1) break;
-    const afterTag = html[openIdx + 2];
-    if (afterTag !== ' ' && afterTag !== '\t' && afterTag !== '\n' && afterTag !== '\r' && afterTag !== '\f') {
-      pos = openIdx + 2;
-      continue;
-    }
-    const tagEnd = html.indexOf('>', openIdx + 2);
-    if (tagEnd === -1) break;
-    const closeIdx = lower.indexOf('</a>', tagEnd + 1);
-    if (closeIdx === -1) break;
-    pos = closeIdx + 4;
-
-    // Parse attributes linearly within html[openIdx + 2 .. tagEnd)
-    let isResultClass = false;
-    let href: string | undefined;
-    let i = openIdx + 2;
-    while (i < tagEnd) {
-      while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
-      if (i >= tagEnd) break;
-      if (html[i] === '/') {
-        i += 1;
-        continue;
-      }
-      const iterStart = i;
-      const nameStart = i;
-      while (i < tagEnd && !/[\s=/>]/.test(html[i]!)) i += 1;
-      const attrName = lower.slice(nameStart, i);
-      while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
-      let attrVal = '';
-      if (i < tagEnd && html[i] === '=') {
-        i += 1;
-        while (i < tagEnd && /\s/.test(html[i]!)) i += 1;
-        if (i < tagEnd && (html[i] === '"' || html[i] === "'")) {
-          const quote = html[i]!;
-          i += 1;
-          const valStart = i;
-          const valEnd = html.indexOf(quote, i);
-          if (valEnd === -1 || valEnd > tagEnd) {
-            attrVal = html.slice(valStart, tagEnd);
-            i = tagEnd;
-          } else {
-            attrVal = html.slice(valStart, valEnd);
-            i = valEnd + 1;
-          }
-        } else {
-          const valStart = i;
-          while (i < tagEnd && !/[\s>]/.test(html[i]!)) i += 1;
-          attrVal = html.slice(valStart, i);
-        }
-      }
-      if (attrName === 'class') {
-        const classes = attrVal.split(/\s+/);
-        if (classes.includes('result__a')) isResultClass = true;
-      } else if (attrName === 'href' && attrVal.length > 0) {
-        href = attrVal;
-      }
-      if (i <= iterStart) {
-        i = iterStart + 1;
-      }
-    }
-
-    if (isResultClass && href) {
-      const title = stripHtmlTagsLinear(html.slice(tagEnd + 1, closeIdx));
-      results.push({ title, href });
-    }
-  }
-  return results;
-}
-
 export interface DelegateToolPlacement {
   readonly nodeId?: string | undefined;
   readonly requiredCapabilities?: readonly string[] | undefined;
@@ -669,7 +576,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string, signal: AbortSignal | undefined) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
   /** Whether somebody wants to hear of a command that starts now, once it has ended. */
@@ -702,6 +609,24 @@ export function createBuiltinCoreTools(options?: {
   const undoStacks = sessionState.undoStacks;
   const todoLists = sessionState.todoLists;
   const bgProcesses = sessionState.bgProcesses;
+
+  /** For `describeActivity` of a command. Without the sandbox only one in the background gets the session's folder. */
+  const temporaryFoldersFor = (
+    { requireSandbox, isolateNetwork }: { readonly requireSandbox?: boolean | undefined; readonly isolateNetwork?: boolean | undefined },
+    sessionId: string | undefined,
+    isBackground: boolean,
+  ) => (isSandboxed: boolean): Readonly<Record<string, string>> | undefined => {
+    const isInSandbox = isSandboxed || requireSandbox === true || isolateNetwork === true;
+    if (!isInSandbox && !isBackground) {
+      const { TMPDIR = '', TEMP = '', TMP = '' } = process.env;
+      return { TMPDIR, TEMP, TMP };
+    }
+    const folder = sessionId && sessionState.folderOf(sessionId);
+    if (!folder) return undefined;
+    // With Bubblewrap that folder is `/tmp`.
+    const given = isInSandbox && detectBubblewrapPath() ? '/tmp' : temporaryPath(folder);
+    return { TMPDIR: given, TEMP: given, TMP: given };
+  };
 
   type BoundedNoFollowReadResult =
     | { readonly ok: true; readonly bytes: Buffer }
@@ -821,7 +746,7 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
-        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
+        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length), ctx.signal);
         if (!file) return { ok: false, output: '', error: notAttached(input.path) };
         return 'file' in file
           ? showFile(input, largeFile(file, rangeOf(input), ctx.signal), ctx.signal)
@@ -1062,9 +987,14 @@ export function createBuiltinCoreTools(options?: {
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
       verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
-    describeActivity(input) {
+    describeActivity(input, context) {
       const command = input.command.replace(/\s+/g, ' ').trim();
-      return { label: `Running ${shortCommand(command)}`, detail: command, command: input.command };
+      return {
+        label: `Running ${shortCommand(command)}`,
+        detail: command,
+        command: input.command,
+        temporaryFolders: temporaryFoldersFor(input, context?.sessionId, false),
+      };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'exec tool input');
@@ -1251,239 +1181,42 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'web_search tool input');
       const limit = input.maxResults ?? 6;
-      const braveKey = lookupSecret('BRAVE_API_KEY') ?? lookupSecret('BRAVE_SEARCH_API_KEY');
-      const tavilyKey = lookupSecret('TAVILY_API_KEY');
-      const exaKey = lookupSecret('EXA_API_KEY');
-      const firecrawlKey = lookupSecret('FIRECRAWL_API_KEY');
-      const perplexityKey = lookupSecret('PERPLEXITY_API_KEY');
-      const searxngUrl = lookupSecret('SEARXNG_URL');
-      const activeProvider = braveKey ? 'brave' : tavilyKey ? 'tavily' : exaKey ? 'exa' : firecrawlKey ? 'firecrawl' : perplexityKey ? 'perplexity' : searxngUrl ? `searxng:${searxngUrl}` : 'ddg';
-      const cacheKey = `${activeProvider}::${input.query.toLowerCase()}::${limit}`;
+      const { kind, service } = searchServiceFor(lookupSecret, input.query, limit);
+      const cacheKey = `${kind}::${input.query.toLowerCase()}::${limit}`;
       const cached = searchCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', cached.origin);
         ctx.taintLedger?.recordRead(ctx.sessionId, 'web-search', cached.origin, cached.output);
         return { ok: true, output: cached.output, summary: `${cached.summary} (cached)` };
       }
-      const saveCache = (origin: string, output: string, summary: string): ToolRunOutput => {
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'web-search', origin, output);
-        if (searchCache.size >= 64) {
-          const oldest = searchCache.keys().next().value as string | undefined;
-          if (oldest) searchCache.delete(oldest);
-        }
-        searchCache.set(cacheKey, { origin, output, summary, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
-        return { ok: true, output, summary };
-      };
-
-      const parseSearchJson = <T>(
-        provider: string,
-        rawText: string,
-      ): { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: string } => {
-        try {
-          const parsed: unknown = JSON.parse(rawText || '{}');
-          if (parsed === null || typeof parsed !== 'object') {
-            return { ok: false, error: `${provider} returned non-object JSON response` };
+      let origin: string | undefined;
+      const noteRead = (text: string): void => { if (origin !== undefined) ctx.taintLedger?.recordRead(ctx.sessionId, 'web-search', origin, text); };
+      try {
+        const { text, summary } = await searchWeb(service, {
+          signal: ctx.signal,
+          fetchImpl,
+          dnsLookupFn,
+          onServer: (from) => {
+            origin = from;
+            ctx.exposure?.record(ctx.sessionId, 'web-search', from);
+          },
+        });
+        noteRead(text);
+        if (origin !== undefined && text.length <= MAX_KEPT_SEARCH_CHARS) {
+          if (searchCache.size >= 64) {
+            const oldest = searchCache.keys().next().value;
+            if (oldest !== undefined) searchCache.delete(oldest);
           }
-          return { ok: true, data: parsed as T };
-        } catch {
-          return { ok: false, error: `${provider} returned invalid non-JSON response` };
+          searchCache.set(cacheKey, { origin, output: text, summary, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
         }
-      };
-
-      const useRealSearchTransport = fetchImpl === fetch;
-      const searchSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(WEB_SEARCH_TIMEOUT_MS)]);
-      const requestPublicSearch = async (
-        rawUrl: string,
-        init: {
-          readonly method?: string | undefined;
-          readonly headers: Record<string, string>;
-          readonly body?: string | undefined;
-          readonly signal?: AbortSignal | undefined;
-        },
-      ): Promise<Response> => {
-        const effectiveSignal = init.signal ?? searchSignal;
-        const dest: ResolvedDestination = !useRealSearchTransport && !dnsLookupFn
-          ? { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] }
-          : await resolveSafePublicDestination(rawUrl, dnsLookupFn, { requireHttps: true });
-        const resp = useRealSearchTransport
-          ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-              method: init.method ?? 'GET',
-              headers: init.headers,
-              ...(init.body !== undefined ? { body: init.body } : {}),
-              signal: effectiveSignal,
-            })
-          : await fetchImpl(dest.url.toString(), {
-              method: init.method ?? 'GET',
-              redirect: 'error',
-              headers: init.headers,
-              ...(init.body !== undefined ? { body: init.body } : {}),
-              signal: effectiveSignal,
-            });
-        if (resp.status >= 300 && resp.status < 400) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Search endpoint refused HTTP redirect (${resp.status})`);
-        }
-        return resp;
-      };
-
-      if (braveKey) {
-        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
-        const resp = await requestPublicSearch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(input.query)}&count=${limit}`, {
-          headers: { 'X-Subscription-Token': braveKey, accept: 'application/json' },
-          signal: searchSignal,
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `Brave Search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ web?: { results?: Array<{ title?: string; url?: string; description?: string }> } }>('Brave Search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
-        return saveCache('api.search.brave.com', rows.join('\n\n') || '(no results)', `${rows.length} results`);
+        return { ok: true, output: text, summary };
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+        const error = err instanceof Error ? err.message : String(err);
+        // It can hold the reason that the service gives itself.
+        noteRead(error);
+        return { ok: false, output: '', error };
       }
-
-      if (tavilyKey) {
-        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.tavily.com');
-        const resp = await requestPublicSearch('https://api.tavily.com/search', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          signal: searchSignal,
-          body: JSON.stringify({ api_key: tavilyKey, query: input.query, max_results: limit }),
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `Tavily Search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('Tavily Search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
-        return saveCache('api.tavily.com', rows.join('\n\n') || '(no results)', `${rows.length} results`);
-      }
-
-      if (exaKey) {
-        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.exa.ai');
-        const resp = await requestPublicSearch('https://api.exa.ai/search', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-api-key': exaKey },
-          signal: searchSignal,
-          body: JSON.stringify({ query: input.query, numResults: limit, contents: { text: { maxCharacters: 400 } } }),
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `Exa Search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; text?: string }> }>('Exa Search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.text ?? ''}`);
-        return saveCache('api.exa.ai', rows.join('\n\n') || '(no results)', `${rows.length} results`);
-      }
-
-      if (firecrawlKey) {
-        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.firecrawl.dev');
-        const resp = await requestPublicSearch('https://api.firecrawl.dev/v1/search', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${firecrawlKey}` },
-          signal: searchSignal,
-          body: JSON.stringify({ query: input.query, limit }),
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `Firecrawl Search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${firstChars(r.description ?? r.markdown ?? '', 400)}`);
-        return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
-      }
-
-      if (perplexityKey) {
-        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.perplexity.ai');
-        const resp = await requestPublicSearch('https://api.perplexity.ai/chat/completions', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${perplexityKey}` },
-          signal: searchSignal,
-          body: JSON.stringify({
-            model: 'sonar',
-            messages: [{ role: 'user', content: input.query }],
-          }),
-        });
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `Perplexity Search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ choices?: Array<{ message?: { content?: string } }>; citations?: string[] }>('Perplexity Search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const answer = parsedRes.data.choices?.[0]?.message?.content ?? '(no answer)';
-        const cites = (parsedRes.data.citations ?? []).slice(0, limit).map((u, i) => `[${i + 1}] ${u}`).join('\n');
-        const text = cites ? `${answer}\n\nSources:\n${cites}` : answer;
-        return saveCache('api.perplexity.ai', text, 'Perplexity answer');
-      }
-
-      if (searxngUrl) {
-        let searxDest: ResolvedDestination;
-        try {
-          searxDest = await resolveSafeServiceDestination(searxngUrl, 'SEARXNG_URL', {
-            allowQuery: true,
-            preserveTrailingSlash: true,
-            ...(dnsLookupFn
-              ? { dnsLookupFn }
-              : !useRealSearchTransport
-                ? { dnsLookupFn: async () => [], allowUnresolvedDns: true }
-                : {}),
-          });
-        } catch (err) {
-          return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
-        }
-        const parsedBase = searxDest.url;
-        const endpointUrl = new URL(parsedBase.href);
-        const cleanPath = endpointUrl.pathname.replace(/\/+$/, '');
-        endpointUrl.pathname = cleanPath.endsWith('/search') ? cleanPath : `${cleanPath}/search`;
-        endpointUrl.searchParams.set('q', input.query);
-        endpointUrl.searchParams.set('format', 'json');
-        ctx.exposure?.record(ctx.sessionId, 'web-search', parsedBase.origin);
-        const resp = useRealSearchTransport
-          ? await pinnedHttpRequestAnyAddress(endpointUrl, searxDest.addresses, {
-              method: 'GET',
-              headers: { accept: 'application/json' },
-              signal: searchSignal,
-            })
-          : await fetchImpl(endpointUrl.toString(), {
-              redirect: 'error',
-              headers: { accept: 'application/json' },
-              signal: searchSignal,
-            });
-        if (resp.status >= 300 && resp.status < 400) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `SearXNG search refused HTTP redirect (${resp.status})` };
-        }
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return { ok: false, output: '', error: `SearXNG search failed: HTTP ${resp.status}` };
-        }
-        const body = await readBoundedTextStream(resp, 256 * 1024);
-        const parsedRes = parseSearchJson<{ results?: Array<{ title?: string; url?: string; content?: string }> }>('SearXNG search', body.text);
-        if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
-        return saveCache(parsedBase.origin, rows.join('\n\n') || '(no results)', `${rows.length} results`);
-      }
-
-      // Default zero-key DuckDuckGo HTML fallback
-      const ddg = await fetchSafePublicText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(input.query)}`, {
-        signal: searchSignal,
-        maxBytes: 256 * 1024,
-        fetchImpl,
-        dnsLookupFn,
-        onAnswer: () => ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com'),
-      });
-      if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
-      const extracted = extractDuckDuckGoResultsLinear(ddg.text, limit);
-      const hits = extracted.map((r, i) => `${i + 1}. ${r.title}\n   ${r.href}`);
-      return saveCache('html.duckduckgo.com', hits.join('\n\n') || '(no results)', `${hits.length} results`);
     },
   };
 
@@ -1621,10 +1354,11 @@ export function createBuiltinCoreTools(options?: {
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
-    describeActivity(input) {
+    describeActivity(input, context) {
       return {
         label: input.action === 'start' ? `Starting background: ${shortCommand((input.command ?? '').replace(/\s+/g, ' ').trim())}` : `Background process: ${input.action}`,
         ...(input.command ? { command: input.command } : {}),
+        temporaryFolders: temporaryFoldersFor(input, context?.sessionId, true),
       };
     },
     async execute(input, ctx) {

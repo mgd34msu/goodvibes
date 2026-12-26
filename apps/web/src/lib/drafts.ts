@@ -4,6 +4,7 @@ import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
 import {
   alsoForget,
   EDITED_PREFIX,
+  FILES_PREFIX,
   forgetDraft,
   hasSignedOutSince,
   SENT_PREFIX,
@@ -131,8 +132,14 @@ function draftOf(key: string): Draft {
     edited: editedIn(key),
   };
   drafts.set(key, draft);
-  const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((files) => {
-    if (files?.length && loads.get(key) === load) change(key, (now) => ({ ...now, files: [...files, ...now.files] }));
+  const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((files = []) => {
+    if (loads.get(key) !== load) return;
+    const failure = missingOf(key, files);
+    if (files.length === 0 && failure === undefined) return;
+    const withThem = (now: Draft): Draft => ({ ...now, files: [...files, ...now.files], failure: failure ?? now.failure });
+    // They need not be written again.
+    if (allFiles(draftOf(key)).length === 0) put(key, withThem(draftOf(key)));
+    else change(key, withThem);
   });
   loads.set(key, load);
   return draft;
@@ -143,6 +150,27 @@ function keep(name: string, text: string): void {
   if (text === '' || !safeSetLocalStorage(name, text)) safeRemoveLocalStorage(name);
 }
 
+const areSame = (some: readonly DraftFile[], others: readonly DraftFile[]): boolean =>
+  some.length === others.length && some.every((file, i) => file === others[i]);
+
+/** Their names stay noted until the browser has kept them, as there may be no room, or the page may be closed before that. */
+function keepFiles(key: string, files: readonly DraftFile[]): void {
+  keep(FILES_PREFIX + key, files.length > 0 ? JSON.stringify(files.map(({ id, name }) => ({ id, name }))) : '');
+  if (files.length === 0) return void withFiles('readwrite', (store) => store.delete(key));
+  void withFiles('readwrite', (store) => store.put(files, key)).then((kept) => {
+    if (kept !== undefined && areSame(files, allFiles(drafts.get(key) ?? NOTHING))) keep(FILES_PREFIX + key, '');
+  });
+}
+
+/** Says once which files of a draft are not among those that were kept. */
+function missingOf(key: string, kept: readonly DraftFile[]): string | undefined {
+  const there = [...kept, ...allFiles(draftOf(key))];
+  const noted = JSON.parse(safeGetLocalStorage(FILES_PREFIX + key) ?? '[]') as readonly Pick<DraftFile, 'id' | 'name'>[];
+  const missing = noted.filter(({ id }) => !there.some((file) => file.id === id)).map(({ name }) => `"${name}"`);
+  if (noted.length > 0) keep(FILES_PREFIX + key, '');
+  return missing.length > 0 ? `${missing.join(', ')} could not be kept. Attach ${missing.length === 1 ? 'it' : 'them'} again.` : undefined;
+}
+
 function change(key: string, next: (now: Draft) => Draft): void {
   const before = draftOf(key);
   const draft = next(before);
@@ -151,10 +179,7 @@ function change(key: string, next: (now: Draft) => Draft): void {
   if (draft.edited !== before.edited) keep(EDITED_PREFIX + key, Object.keys(draft.edited).length > 0 ? JSON.stringify(draft.edited) : '');
   const files = allFiles(draft);
   const kept = allFiles(before);
-  if (files.length !== kept.length || files.some((file, i) => file !== kept[i])) {
-    if (files.length > 0) void withFiles('readwrite', (store) => store.put(files, key));
-    else void withFiles('readwrite', (store) => store.delete(key));
-  }
+  if (!areSame(files, kept)) keepFiles(key, files);
   // With another text in the box, the same words typed later are a message of their own
   if (draft.sending.length === 0 && !draft.text.startsWith(unanswered.get(key)?.text ?? '')) forgetUnanswered(key);
   put(key, draft);
@@ -328,7 +353,7 @@ function noteService(sessionId: string, service: string | undefined): void {
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
-  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
+  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
   for (const sessionId of storedIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) noteService(sessionId, undefined);
   try {
     const all = [...kept].map((sessionId) => ({ sessionId, service: serviceOf(sessionId) }));

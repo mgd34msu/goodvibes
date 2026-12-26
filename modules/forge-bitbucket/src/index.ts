@@ -4,6 +4,7 @@ import {
   BranchNotThereError,
   cantBe,
   cantBeRead,
+  chatsOf,
   defineModule,
   type EnteredKeys,
   type GoodVibesModule,
@@ -12,7 +13,6 @@ import {
   isBranchName,
   KEEPS_NO_KEYS,
   type ListPage,
-  type ModuleToolRegistration,
   nameRepository,
   notEncrypted,
   readEntered,
@@ -394,8 +394,6 @@ const labelOf = (what: string, input: unknown): string => {
 const sayCheck = ({ name, state, description, url }: BitbucketCheck): string =>
   `${name} [${state}]${description ? ` ${description}` : ''}${url ? ` ${url}` : ''}`;
 
-type ToolContext = Parameters<ModuleToolRegistration['execute']>[1];
-
 export function createBitbucketForgeModule(
   service = new BitbucketForgeService(),
   options?: BitbucketModuleOptions,
@@ -417,51 +415,13 @@ export function createBitbucketForgeModule(
       ],
     },
     setup(ctx) {
-      const isVerifiedSession = (sid: string): boolean => Boolean(options?.isKnownSession?.(sid));
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId || '(unattributed)'}" cannot access owner Bitbucket credentials.`,
-          );
-        }
-        if (effectiveSessionId && options?.isKnownSession && !isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'your Bitbucket account');
       const recordRead = (sessionId: string | undefined, origin: string, text: string): void => {
         const sid = sessionId?.trim();
         if (!sid || !text) return;
-        if (options?.isKnownSession && !isVerifiedSession(sid)) return;
+        if (options?.isKnownSession?.(sid) === false) return;
         options?.exposure?.record(sid, 'bitbucket', origin);
         options?.taintLedger?.recordRead(sid, 'bitbucket', origin, text);
-      };
-      /** The session that a tool is called from, or why it may not use the user's Bitbucket. */
-      const sessionOf = (tool: string, toolCtx: ToolContext): { readonly sessionId: string } | { readonly refusal: string } => {
-        const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
-        if (callerSessionId && toolSessionId && toolSessionId !== callerSessionId) {
-          return { refusal: `Refused ${tool}: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".` };
-        }
-        const sessionId = toolSessionId || callerSessionId;
-        if (options?.isNonOwnerSession?.(sessionId)) {
-          return { refusal: `Refused ${tool}: non-owner / peer-exposed session cannot access owner Bitbucket credentials.` };
-        }
-        if (sessionId && options?.isKnownSession && !isVerifiedSession(sessionId)) {
-          return { refusal: `Refused ${tool}: unknown or closed sessionId "${sessionId}".` };
-        }
-        return { sessionId };
       };
 
       ctx.registerRpc({
@@ -476,7 +436,7 @@ export function createBitbucketForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('bitbucket.prs.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
@@ -502,7 +462,7 @@ export function createBitbucketForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('bitbucket.prs.create', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.createPullRequest(p);
         },
       });
@@ -518,7 +478,7 @@ export function createBitbucketForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('bitbucket.checks.get', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const checks = await service.until(call?.signal).getChecks(p.workspace, p.repoSlug, p.ref);
           recordRead(sid, `bitbucket:checks:${p.workspace.trim()}/${p.repoSlug.trim()}`, checks.map(sayCheck).join('\n'));
           return { checks };
@@ -537,7 +497,7 @@ export function createBitbucketForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p, call) => {
-          const sid = assertOwnerSession('bitbucket.issues.list', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
@@ -558,7 +518,7 @@ export function createBitbucketForgeModule(
           signatureHeader: z.string().min(1),
         }),
         handler: async (p) => {
-          assertOwnerSession('bitbucket.webhooks.verify');
+          chats.ofCall();
           return { valid: service.verifyWebhook(p.rawBody, p.signatureHeader) };
         },
       });
@@ -574,7 +534,7 @@ export function createBitbucketForgeModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('bitbucket.configure', p.sessionId);
+          chats.ofCall(p.sessionId);
           return service.configure(p);
         },
       });
@@ -591,8 +551,8 @@ export function createBitbucketForgeModule(
         }),
         activityLabel: (i) => labelOf('PRs', i),
         execute: async (i, toolCtx) => {
-          const from = sessionOf('bitbucket_prs', toolCtx);
-          if ('refusal' in from) return { output: from.refusal, isError: true };
+          const from = chats.ofTool(toolCtx.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; state?: BitbucketPullRequestState; cursor?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfPullRequests(workspace, repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
@@ -614,8 +574,8 @@ export function createBitbucketForgeModule(
         }),
         activityLabel: (i) => labelOf('checks', i),
         execute: async (i, toolCtx) => {
-          const from = sessionOf('bitbucket_checks', toolCtx);
-          if ('refusal' in from) return { output: from.refusal, isError: true };
+          const from = chats.ofTool(toolCtx.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; ref?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
           const checks = await service.until(toolCtx.signal).getChecks(workspace, repoSlug, p.ref);
@@ -637,8 +597,8 @@ export function createBitbucketForgeModule(
         }),
         activityLabel: (i) => labelOf('issues', i),
         execute: async (i, toolCtx) => {
-          const from = sessionOf('bitbucket_issues', toolCtx);
-          if ('refusal' in from) return { output: from.refusal, isError: true };
+          const from = chats.ofTool(toolCtx.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; state?: string; cursor?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
           const page = await service.until(toolCtx.signal).pageOfIssues(workspace, repoSlug, p.state ?? 'open', p.cursor ?? '');

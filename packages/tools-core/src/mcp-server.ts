@@ -565,6 +565,7 @@ export class OperatorMcpServer {
             ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
             ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
             ...(resolvedProjectId !== undefined ? { projectId: resolvedProjectId } : {}),
+            temporaryFolders: tool.describeActivity(parsed.data, { sessionId, workspaceRoot: resolvedWorkspaceRoot }).temporaryFolders,
           });
           if (!decision.allowed) {
             return this.ok(id, {

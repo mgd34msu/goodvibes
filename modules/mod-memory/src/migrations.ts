@@ -132,6 +132,25 @@ const MOD_MEMORY_V6_COMPARED_DDL = `
   ALTER TABLE mod_memory_consolidation_runs ADD COLUMN problem TEXT;
 `;
 
+/** A memory had one vector, made from the first 2,000 characters of its text. One with several pieces gets its vectors anew. */
+const MOD_MEMORY_V7_PIECES_SQL = `
+  CREATE TABLE mod_memory_vectors_by_piece (
+    record_id TEXT NOT NULL REFERENCES mod_memories(id) ON DELETE CASCADE,
+    piece INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    space_id TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (record_id, piece)
+  );
+  INSERT INTO mod_memory_vectors_by_piece (record_id, piece, embedding, space_id, source_revision, updated_at)
+    SELECT v.record_id, 0, v.embedding, v.space_id, v.source_revision, v.updated_at
+    FROM mod_memory_vectors v JOIN mod_memories m ON m.id = v.record_id
+    WHERE LENGTH(CAST(m.content AS BLOB)) <= 800;
+  DROP TABLE mod_memory_vectors;
+  ALTER TABLE mod_memory_vectors_by_piece RENAME TO mod_memory_vectors;
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -236,6 +255,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V6_COMPARED_DDL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V6_COMPARED_DDL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_memory_v7_vectors_of_pieces',
+    checksumSource: MOD_MEMORY_V7_PIECES_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V7_PIECES_SQL);
     },
   },
 ];

@@ -1,6 +1,7 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { officeKindOf } from '@goodvibes/documents';
+import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
 import { officeTextIn } from '@goodvibes/documents/text-file';
@@ -55,10 +56,10 @@ async function pagesOf(bytes: Uint8Array, first: number, last: number, signal: A
   }
 }
 
-/** The text of a Word, Excel or PowerPoint file, unless it is something else or has none. */
-async function officeTextOf(path: string, { head, fitsWhole, whole }: FileToShow): Promise<string | undefined> {
+/** The text of a Word, Excel or PowerPoint file, unless it is something else. */
+async function officeTextOf(path: string, { head, fitsWhole, whole }: FileToShow, signal: AbortSignal | undefined): Promise<string | undefined> {
   const isOffice = fitsWhole && officeKindOf(path) !== undefined && head[0] === 0x50 && head[1] === 0x4b;
-  return isOffice ? officeTextIn(path, await whole()) : undefined;
+  return isOffice ? officeTextIn(path, await whole(), signal) : undefined;
 }
 
 /** A PDF or a picture that is too large for one result: some of its pages, or a smaller one; or else why there is none. */
@@ -69,8 +70,9 @@ async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: Pag
   if (!isPdf) {
     const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
     return {
-      output: `Attached the picture "${path}" (${size}), made smaller for you.`,
-      images: pictures.map((picture): ReadImage => ({ mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64'), path })),
+      output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...notesOnLostPages(path, pictures)].join(' '),
+      images: pictures.flatMap((picture): ReadImage[] =>
+        (isLost(picture) ? [] : [{ mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64'), path }])),
       summary: `${path} (${size})`,
     };
   }
@@ -98,7 +100,7 @@ export async function showFile(input: ReadInput, file: FileToShow, signal?: Abor
     const holdsPdf = Buffer.from(head.buffer, head.byteOffset, head.byteLength).includes('%PDF-');
     const type = mediaTypeOf(head) ?? (holdsPdf && /\.pdf$/i.test(path) ? PDF : undefined);
     if (type === undefined) {
-      const text = await officeTextOf(path, file);
+      const text = await officeTextOf(path, file, signal);
       const lines = text === undefined ? await file.lines() : linesOfText(text, rangeOf(input));
       if (lines) return showLines(input, lines, notes);
       if (!holdsPdf) return refused(`"${path}" (${fileSizeText(sizeBytes)}) holds no text that can be read. Use commands for it.`);

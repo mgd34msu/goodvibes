@@ -499,15 +499,11 @@ export function LibraryView(props: {
                       type="button"
                       className="gv-btn"
                       onClick={() => void runGuardedMutation(
-                        (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
-                        async (res) => {
+                        (c) => c.call<{ merged: number }>('knowledge.consolidate', {}),
+                        async ({ merged }) => {
                           setKnowledgeNonce((n) => n + 1);
                           await loadActive();
-                          const tooLong = res.tooLong ?? 0;
-                          onNotify([
-                            ...(res.merged > 0 ? [`Merged ${res.merged} duplicate${res.merged === 1 ? '' : 's'}`] : []),
-                            ...(tooLong > 0 ? [`${tooLong} left as they are: too long to merge into one entry`] : []),
-                          ].join('. ') || 'No duplicates found', 'info');
+                          onNotify(merged > 0 ? `Merged ${merged} duplicate${merged === 1 ? '' : 's'}` : 'No duplicates found', 'info');
                         },
                       )}
                     >

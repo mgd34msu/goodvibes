@@ -1,20 +1,33 @@
-/** Reads pictures and PDFs, in the process that `media-worker.ts` starts for it. */
+/** Reads pictures, PDFs and Office files, in the process that `media-worker.ts` starts for it. */
+import { NoRoomError } from './archive.ts';
+import { officeText } from './office-text.ts';
+import type { OfficeKind } from './office.ts';
 import { takePart } from './packed-files.ts';
 import type { PagePictures, PdfPage, PdfPagePart, PdfWords } from './pdf.ts';
 import { pagesOfPdf, partOfPdf, picturesOfPdf } from './pdf-reader.ts';
 import { pageSizesOfPdf, pictureOfPart, wordsOfPdf } from './pdf-view-reader.ts';
 import { decodePictures } from './picture-decoders.ts';
-import type { Picture } from './pictures.ts';
+import type { Picture, PicturePage } from './pictures.ts';
 
 /** What it can do: what it is given for it, and what comes of it. */
 export interface MediaTasks {
-  readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array }; readonly result: readonly Picture[] };
+  readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array }; readonly result: readonly PicturePage[] };
   readonly pdfPages: { readonly given: { readonly bytes: Uint8Array }; readonly result: readonly PdfPage[] };
   readonly pdfPictures: { readonly given: PagePictures & { readonly bytes: Uint8Array }; readonly result: ReadonlyMap<number, Picture> };
   readonly pdfCut: { readonly given: { readonly bytes: Uint8Array; readonly first: number; readonly last: number }; readonly result: Uint8Array };
   readonly pdfSizes: { readonly given: { readonly path: string } | { readonly bytes: Uint8Array }; readonly result: ReadonlyArray<readonly [number, number]> };
   readonly pdfPart: { readonly given: PdfPagePart & { readonly path: string }; readonly result: Picture };
   readonly pdfWords: { readonly given: { readonly path: string; readonly first: number; readonly last: number }; readonly result: ReadonlyArray<readonly PdfWords[]> };
+  readonly officeText: {
+    readonly given: {
+      readonly kind: OfficeKind;
+      /** Where the file is, or the file itself. */
+      readonly file: string | Uint8Array;
+      readonly maxUnpackedBytes: number;
+    };
+    /** `problem`: the file itself is at fault, so another try gives the same. */
+    readonly result: { readonly text: string } | { readonly problem: string };
+  };
 }
 
 export type MediaTask = keyof MediaTasks;
@@ -38,6 +51,14 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
     case 'pdfSizes': return pageSizesOfPdf('bytes' in request.given ? request.given.bytes : await fileAt(request.given.path));
     case 'pdfPart': return pictureOfPart(await fileAt(request.given.path), request.given);
     case 'pdfWords': return wordsOfPdf(await fileAt(request.given.path), request.given.first, request.given.last);
+    case 'officeText': {
+      const { kind, file, maxUnpackedBytes } = request.given;
+      return officeText(kind, typeof file === 'string' ? await fileAt(file) : file, maxUnpackedBytes)
+        .then((text) => ({ text }), (err: unknown) => {
+          if (err instanceof NoRoomError) throw err;
+          return { problem: err instanceof Error ? err.message : String(err) };
+        });
+    }
   }
 }
 

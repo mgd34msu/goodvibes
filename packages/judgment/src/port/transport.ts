@@ -80,9 +80,9 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
     : reason === 'no-credential' ? 'has no key' : undefined;
   if (what === undefined) return DECISION_MODELS_UNAVAILABLE_NOTICE;
   const next = reason === 'no-credential' ? 'Add one under Settings → Permissions → Decision model.'
-    : reason === 'unreachable' ? 'Check that the decision endpoint is running and its address is right, then retry.'
-    : 'Retry in a moment.';
-  return targets === 1 ? `The decision endpoint ${what}. ${next}` : `None of the ${targets} decision targets answered; the last ${what}. ${next}`;
+    : reason === 'unreachable' ? 'Check that it is running and that its address is right.'
+    : 'Try again in a moment.';
+  return targets === 1 ? `The decision model's server ${what}. ${next}` : `None of the ${targets} decision models answered. The server of the last one ${what}. ${next}`;
 }
 
 /** Says of a server that let nobody in whether it was given a key. */

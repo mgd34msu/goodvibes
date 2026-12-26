@@ -3,7 +3,7 @@ import avifWasm from '@jsquash/avif/codec/dec/avif_dec.wasm' with { type: 'file'
 import heifWasm from 'libheif-js/libheif-wasm/libheif.wasm' with { type: 'file' };
 import { avifOrientation } from './avif-orientation.ts';
 import { partOfProgram } from './packed-files.ts';
-import type { Picture } from './pictures.ts';
+import type { Picture, PicturePage } from './pictures.ts';
 import { latin1 } from './picture-types.ts';
 import { checkSize, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
 import { tiffPages } from './tiff-pages.ts';
@@ -109,12 +109,21 @@ async function avif(bytes: Uint8Array): Promise<Picture[]> {
   return [await pictureOf({ width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }, true, avifOrientation(bytes))];
 }
 
-async function tiff(bytes: Uint8Array): Promise<Picture[]> {
+const reasonOf = (err: unknown): string => (err instanceof UnreadablePicture ? err.message : 'It is damaged.');
+
+/** One page after another, since a page can be large. */
+async function tiff(bytes: Uint8Array): Promise<PicturePage[]> {
   const { default: UTIF } = await import('utif2');
-  const made: Picture[] = [];
-  for (const { pixels, isPhoto, orientation } of tiffPages(UTIF, bytes)) made.push(await pictureOf(pixels, isPhoto, orientation));
-  if (made.length === 0) throw new UnreadablePicture('There is no picture in it.');
-  return made;
+  const made: PicturePage[] = [];
+  for (const read of tiffPages(UTIF, bytes)) {
+    made.push(await read().then(({ pixels, isPhoto, orientation }) => pictureOf(pixels, isPhoto, orientation)).catch((err: unknown) => ({ problem: reasonOf(err) })));
+  }
+  const [first] = made;
+  if (!first) throw new UnreadablePicture('There is no picture in it.');
+  if (!('problem' in first)) return made;
+  // macOS and Windows perhaps read it.
+  const image = await new Bun.Image(bytes).png().bytes().catch(() => undefined);
+  return image ? [{ mimeType: 'image/png', bytes: image }, ...made.slice(1)] : made;
 }
 
 async function icon(bytes: Uint8Array): Promise<Picture[]> {
@@ -145,7 +154,7 @@ async function movingWebp(bytes: Uint8Array): Promise<Picture[]> {
   throw new UnreadablePicture('It is damaged.');
 }
 
-const DECODERS: Readonly<Record<string, (bytes: Uint8Array) => Promise<Picture[]>>> = {
+const DECODERS: Readonly<Record<string, (bytes: Uint8Array) => Promise<PicturePage[]>>> = {
   'image/heic': heic,
   'image/avif': avif,
   'image/tiff': tiff,
@@ -154,8 +163,8 @@ const DECODERS: Readonly<Record<string, (bytes: Uint8Array) => Promise<Picture[]
   'image/webp': movingWebp,
 };
 
-/** The pictures in a file, as PNG or JPEG: more than one when it has pages. */
-export async function decodePictures(mimeType: string, bytes: Uint8Array): Promise<Picture[]> {
+/** The pictures in a file, as PNG or JPEG: more than one when it has pages, with the reason in the place of one that can't be read. */
+export async function decodePictures(mimeType: string, bytes: Uint8Array): Promise<PicturePage[]> {
   try {
     const decode = DECODERS[mimeType];
     if (!decode) throw ofUnknownKind();

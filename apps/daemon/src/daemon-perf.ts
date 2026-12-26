@@ -290,7 +290,6 @@ export function buildTransportMetricsSnapshot(daemon: DaemonContext): Record<str
     },
     sseClients: daemon.auth.activeSseClients.size,
     wsOutboxes: daemon.auth.activeWsOutboxes.size,
-    wsEventsDropped: daemon.auth.getWsEventsDropped(),
     outboxWorker: daemon.engine.getOutboxWorkerStats(),
     bootTiming: daemon.getBootTiming(),
     rpcLatency: registryRpcLatency ?? {

@@ -106,6 +106,7 @@ export {
   startIn,
 } from './paths.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
+export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
@@ -165,7 +166,7 @@ export {
 } from './loopback-peer.ts';
 export { markWhatIsStarted } from './connection-holder.ts';
 export { shortenCrashFile } from './crash-file.ts';
-export { getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
+export { closeRunningBrowsers, getReadyToFindHolders, isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';

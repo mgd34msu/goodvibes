@@ -50,6 +50,7 @@ import {
   ensurePrivateDir,
   hasOsContainmentBackend,
   isDiskFull,
+  keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
   sessionFolder,
@@ -262,6 +263,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  keepBrowserFoldersIn(join(dataDir, 'browser-folders', 'list'));
   shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');

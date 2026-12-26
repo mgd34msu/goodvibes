@@ -19,13 +19,13 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveToFreeName } from './move-entry.ts';
-import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
+import { isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
 import { WorktreeCheck } from './worktree-check.ts';
@@ -438,19 +438,18 @@ export class StandInFolders {
         isDirect = false;
       }
     }
+    // What is protected in each folder, by its path there. There are many of those, so it goes up from each of them.
+    const protectedIn = new Map(this.folders.flatMap((f) => [this.seenAt.get(f.path) ?? f.target, f.target].map((base) => [base, new Set<string>()])));
+    for (const path of protectedPaths) {
+      for (let cut = path.lastIndexOf('/'); cut > 0; cut = path.lastIndexOf('/', cut - 1)) protectedIn.get(path.slice(0, cut))?.add(path.slice(cut + 1));
+    }
     const before = this.folders;
     this.folders = before.map((f) => {
       const seenAt = this.seenAt.get(f.path) ?? f.target;
       const { bound = new Set<string>(), covered = new Set<string>(), links = new Map<string, string>() } = wanted.get(seenAt) ?? {};
-      const hidden = new Set<string>();
-      for (const path of protectedPaths) {
-        for (const base of [seenAt, f.target]) {
-          if (!isPathStrictlyInside(path, base)) continue;
-          const rel = relative(base, path);
-          if (!covered.has(firstPart(rel)) && !bound.has(firstPart(rel))) hidden.add(rel);
-        }
-      }
-      return { ...f, covered: [...covered], links: Object.fromEntries(links), hidden: [...hidden] };
+      const hidden = [...new Set([...protectedIn.get(seenAt) ?? [], ...protectedIn.get(f.target) ?? []])]
+        .filter((path) => !covered.has(firstPart(path)) && !bound.has(firstPart(path)));
+      return { ...f, covered: [...covered], links: Object.fromEntries(links), hidden };
     });
     // Written before the command starts, so that a crash leaves nothing whose place isn't known.
     this.write(LIST_NAME, JSON.stringify(this.folders));

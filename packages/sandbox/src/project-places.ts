@@ -6,7 +6,9 @@
  */
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { otherBrowserFolders } from './browser-profiles.ts';
 import {
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -49,7 +51,7 @@ export function placesClosedToCommands(realHome = realHomeFolder()): readonly st
   return alsoReal([
     ...(realHome ? closedInHome(realHome).map((sub) => join(realHome, sub)) : []),
     ...listGoodVibesProductHomes(realHome),
-    ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
+    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...otherBrowserFolders(realHome, [])].map(({ path }) => path),
   ]);
 }
 
@@ -60,6 +62,7 @@ function isOpenToCommands(folder: string): boolean {
   if (folder.split('/').includes('.git')) return false;
   const closed = [
     ...placesClosedToCommands(realHome),
+    ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux'),
     ...alsoReal([
       ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
       ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),

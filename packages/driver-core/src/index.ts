@@ -584,6 +584,8 @@ export interface DriverAuthFlowSnapshot {
   readonly message?: string | undefined;
   readonly error?: string | undefined;
   readonly startedAt: number;
+  /** When it ends unless the user goes on with it, where that isn't the usual time after its start. */
+  readonly endsAt?: number | undefined;
 }
 
 /** A terminal in which a program asks for a sign-in; the user answers in it. */

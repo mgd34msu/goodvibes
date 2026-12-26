@@ -563,7 +563,7 @@ function programSignInHints(view: ProgramSignInView): KitHint[] {
     case 'code':
       return [['ctrl+y', 'copy code'], ['esc', 'cancel']];
     case 'form':
-      return [['⏎', 'next'], ['esc', 'cancel']];
+      return [['⏎', 'next'], ...(step.toCopy ? [['ctrl+y', `copy ${step.toCopy.what}`] as const] : []), ['esc', 'cancel']];
     default:
       return [['esc', 'cancel']];
   }

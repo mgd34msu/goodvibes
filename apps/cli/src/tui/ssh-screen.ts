@@ -41,7 +41,8 @@ import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type SshPage =
-  | { readonly at: 'hosts' | 'new' }
+  | { readonly at: 'hosts' }
+  | { readonly at: 'new' }
   | { readonly at: 'host' | 'change' | 'remove' | 'forget' | 'run'; readonly id: string };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;

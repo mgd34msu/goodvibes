@@ -70,7 +70,7 @@ function readAllFlagValues(
 
 function readStoredCatalogSequencesCli(ecosystemDir: string): Record<string, number> {
   const path = join(ecosystemDir, CATALOG_SEQUENCES_FILENAME);
-  const raw = readRegularPrivateFile(path, 64 * 1024);
+  const raw = readRegularPrivateFile(path);
   if (raw === null) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;

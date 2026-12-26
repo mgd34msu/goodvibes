@@ -5,7 +5,7 @@ import type { NetworkInterfaceInfo } from 'node:os';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { defineModule, getEventDomain, type EventEnvelope } from '@goodvibes/contracts';
+import { defineModule, getEventDomain, ledFromChannel, type EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
 import { NativeAgentDriver, ProviderHttpError } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -5130,20 +5130,20 @@ describe('origin and transport security', () => {
       // Non-owner session MUST be refused on ALL 6 personal-ops read tools
       const rSnap = await snapTool.execute({ pageId: 'pg_nonexistent' }, peerToolCtx);
       expect(rSnap.ok).toBe(false);
-      expect(rSnap.error || rSnap.output).toContain('Refused browser_snapshot: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rSnap.error || rSnap.output).toContain(ledFromChannel('the browser'));
 
       const rHist = await histTool.execute({ profileId: 'chrome:Default' }, peerToolCtx);
       expect(rHist.ok).toBe(false);
-      expect(rHist.error || rHist.output).toContain('Refused browser_history_read: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rHist.error || rHist.output).toContain(ledFromChannel('the browser'));
 
       const rEmailList = await emailListTool.execute({}, peerToolCtx);
       expect(rEmailList.ok).toBe(false);
-      expect(rEmailList.error || rEmailList.output).toContain('Refused email_list: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rEmailList.error || rEmailList.output).toContain(ledFromChannel('your email'));
       expect(rEmailList.output).not.toContain('OWNER_PRIVATE_EMAIL_SUBJ_R28');
 
       const rEmailRead = await emailReadTool.execute({ id: ingestedEmail.result!.id }, peerToolCtx);
       expect(rEmailRead.ok).toBe(false);
-      expect(rEmailRead.error || rEmailRead.output).toContain('Refused email_read: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rEmailRead.error || rEmailRead.output).toContain(ledFromChannel('your email'));
       expect(rEmailRead.output).not.toContain('OWNER_PRIVATE_EMAIL_BODY_R28');
 
       const rCal = await calRangeTool.execute(
@@ -5151,12 +5151,12 @@ describe('origin and transport security', () => {
         peerToolCtx,
       );
       expect(rCal.ok).toBe(false);
-      expect(rCal.error || rCal.output).toContain('Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rCal.error || rCal.output).toContain(ledFromChannel('your calendar'));
       expect(rCal.output).not.toContain('OWNER_PRIVATE_CAL_EVENT_R28');
 
       const rOcc = await occUpcomingTool.execute({ withinDays: 14 }, peerToolCtx);
       expect(rOcc.ok).toBe(false);
-      expect(rOcc.error || rOcc.output).toContain('Refused occasions_upcoming: non-owner / peer-exposed session cannot read private owner data.');
+      expect(rOcc.error || rOcc.output).toContain(ledFromChannel('your dates'));
       expect(rOcc.output).not.toContain('OWNER_PRIVATE_OCCASION_R28');
 
       // Positive control: owner session continues working on personal-ops tools
@@ -5470,7 +5470,7 @@ describe('origin and transport security', () => {
         currency: 'USD',
       });
       expect(deniedOpen.ok).toBe(false);
-      expect(deniedOpen.message ?? '').toMatch(/non-owner/i);
+      expect(deniedOpen.message ?? '').toMatch(/led by messages from a channel/);
 
       const deniedRecord = await callRpc(daemon.url, daemon.token, 'payments.recordPurchase', {
         profileId,
@@ -5479,7 +5479,7 @@ describe('origin and transport security', () => {
         sessionId: nonOwnerInbound.id,
       });
       expect(deniedRecord.ok).toBe(false);
-      expect(deniedRecord.message ?? '').toMatch(/non-owner/i);
+      expect(deniedRecord.message ?? '').toMatch(/led by messages from a channel/);
 
       const deniedFill = await callRpc(daemon.url, daemon.token, 'payments.checkout.fillCard', {
         windowId: 'pwin_missing',
@@ -5488,7 +5488,7 @@ describe('origin and transport security', () => {
         selectors: { number: '#cc' },
       });
       expect(deniedFill.ok).toBe(false);
-      expect(deniedFill.message ?? '').toMatch(/non-owner/i);
+      expect(deniedFill.message ?? '').toMatch(/led by messages from a channel/);
 
       const deniedSubmit = await callRpc(daemon.url, daemon.token, 'payments.checkout.submit', {
         windowId: 'pwin_missing',
@@ -5497,7 +5497,7 @@ describe('origin and transport security', () => {
         submitRef: 'e1',
       });
       expect(deniedSubmit.ok).toBe(false);
-      expect(deniedSubmit.message ?? '').toMatch(/non-owner/i);
+      expect(deniedSubmit.message ?? '').toMatch(/led by messages from a channel/);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

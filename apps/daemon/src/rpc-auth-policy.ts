@@ -692,6 +692,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.handoff.init': SCOPED_WRITE_PEER_FORBIDDEN,
   'session.note': SCOPED_WRITE_SESSION_REQUIRED,
   'session.receiveHandoff': SCOPED_WRITE_PEER_FORBIDDEN,
+  'session.reply': SCOPED_READ_PEER_SESSION_REQUIRED,
   'session.restoreCheckpoint': ADMIN_SESSION_REQUIRED,
   'session.rewind': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'session.search': SCOPED_READ_PEER_FORBIDDEN,

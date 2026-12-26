@@ -288,6 +288,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           compact: true,
           sessionPartChars: 150_000,
           showsFiles: true,
+          textsOnce: true,
           fetchImpl: createStepUpAwareFetch(),
           isSharePage: () => sharePageState() !== undefined,
           onBeforeNews: aboutToChange,

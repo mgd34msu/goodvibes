@@ -53,6 +53,7 @@ export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';
 export { endProgram, endWithout } from './program-end.ts';
+export { terminalLine, type TerminalLine } from './terminal-line.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
@@ -79,6 +80,8 @@ export {
 export {
   compileSafeRegex,
   SafeRegex,
+  safeRegexOrWhy,
+  type SafeRegexOptions,
 } from './safe-regex.ts';
 export { beforeIn, PatternScan } from './pattern-scan.ts';
 export { compileSearchPattern, isInSet, type NeededText, type PatternStep, type SearchPattern } from './search-pattern.ts';

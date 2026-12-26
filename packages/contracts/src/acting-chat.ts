@@ -12,6 +12,8 @@ export type ActingChat =
   | { readonly refusal: string };
 
 export const ledFromChannel = (what: string): string => `This chat is led by messages from a channel, so it can't use ${what}.`;
+/** For what such a chat can do in part. */
+export const ledSoOnly = (can: string): string => `This chat is led by messages from a channel, so it can only ${can}.`;
 
 /** The chat something is done for, or why it is not done. `what` is what the chat wants to use, such as "your channels". */
 export function actingChat(named: string | undefined, checks: ChatChecks, what: string): ActingChat {

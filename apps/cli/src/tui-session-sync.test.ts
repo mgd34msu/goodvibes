@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -327,35 +327,20 @@ describe('tui session sync', () => {
     expect(afterSwitchOut).not.toContain('high');
   });
 
-  test('Inline & accessible `@file` tab completer rejects/sanitizes OSC 52, CSI, C0/C1, and BiDi escape-bearing filenames', () => {
-    const dir = makeTmpDir('gv-r6-complete-');
-    writeFileSync(join(dir, 'safe.ts'), 'export const ok = true;\n', 'utf8');
-    writeFileSync(join(dir, 'evil\x1b]52;c;cHduZWQ=\x07.ts'), 'bad\n', 'utf8');
-    writeFileSync(join(dir, 'x\x1b[2J.ts'), 'bad\n', 'utf8');
-    writeFileSync(join(dir, 'bidi\u202espoof.ts'), 'bad\n', 'utf8');
-
+  test('Inline & accessible `@file` tab completer rejects/sanitizes OSC 52, CSI, C0/C1, and BiDi escape-bearing filenames', async () => {
     const cmds = createBuiltinSlashCommands();
     const completer = createInlineLineCompleter({
-      getCwd: () => dir,
+      findFiles: async () => ({
+        files: ['safe.ts', 'evil\x1b]52;c;cHduZWQ=\x07.ts', 'x\x1b[2J.ts', 'bidi\u202espoof.ts', 'first steps.md'],
+        total: 1_205,
+      }),
       commands: cmds,
       slashMap: buildSlashCommandMap(cmds),
     });
 
-    const [allMatches, origLine] = completer('inspect @');
-    expect(origLine).toBe('inspect @');
-    expect(allMatches).toContain('inspect @safe.ts');
-    for (const m of allMatches) {
-      expect(m).not.toContain('\x1b');
-      expect(m).not.toContain('\x07');
-      expect(m).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
-    }
-
-    const [evilMatches] = completer('@evil');
-    expect(evilMatches).toEqual([]);
-    const [csiMatches] = completer('@x');
-    expect(csiMatches).toEqual([]);
-    const [bidiMatches] = completer('@bidi');
-    expect(bidiMatches).toEqual([]);
+    const [matches, typed] = await new Promise<[string[], string]>((resolve) => completer('inspect @s', (_, completed) => resolve(completed)));
+    expect(typed).toBe('s');
+    expect(matches).toEqual(['safe.ts ', '"first steps.md" ', 'The first 2 of 1,205 files. Type more of the name.']);
   });
 
   test('Stateless `sweepPaletteReplies` & hardened `OscPaletteFilter` handle late OSC replies, truncated OSC + typing/Esc, and rapid Alt+]+1+a without wedging', async () => {

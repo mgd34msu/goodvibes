@@ -1036,7 +1036,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_no_proj' },
       );
       expect(noProjRes.isError).toBe(true);
-      expect(noProjRes.output).toContain('Non-owner session cannot search owner memories without a scoped project.');
+      expect(noProjRes.output).toBe('This chat is led by messages from a channel, so it can only search the memories of its project, and it has no project.');
       expect(noProjRes.output).not.toContain(globalMem.id);
       expect(noProjRes.output).not.toContain(projAMem.id);
 

@@ -77,7 +77,7 @@ export function buildCommandPaletteModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: input.title,
-    hints: [['↑↓', 'move'], ['⏎', 'run'], ['tab', 'fill'], ['ctrl+u', 'clear'], ['esc', 'close']],
+    hints: [['↑↓', 'move'], ['⏎', 'run'], ['tab', 'into the message'], ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -253,7 +253,6 @@ export function buildSessionPickerModal(input: {
 export interface ModuleModalEntry {
   readonly id: string;
   readonly name: string;
-  readonly category: string;
   readonly description: string;
   readonly enabled: boolean;
   /** Why it did not start, although it is on. */
@@ -265,36 +264,20 @@ export function filterModuleModalEntries(
   query: string,
 ): ModuleModalEntry[] {
   const q = query.trim().toLowerCase();
-  if (q) {
-    const score = (m: ModuleModalEntry): number => {
-      const id = m.id.toLowerCase();
-      const name = m.name.toLowerCase();
-      const cat = m.category.toLowerCase();
-      const desc = m.description.toLowerCase();
-      if (id === q || name === q) return 100;
-      if (id.startsWith(q) || name.startsWith(q)) return 85;
-      if (id.includes(q) || name.includes(q)) return 70;
-      if (cat.includes(q)) return 50;
-      if (desc.includes(q)) return 30;
-      return 0;
-    };
-    return items
-      .map((m) => ({ m, s: score(m) }))
-      .filter((x) => x.s > 0)
-      .sort((a, b) => b.s - a.s)
-      .map((x) => x.m);
-  }
-  // Group deterministically by category when browsing unfiltered so `✦ category` headers align 1:1 with `selectedIndex`
-  const byCat = new Map<string, ModuleModalEntry[]>();
-  for (const m of items) {
-    const cat = m.category || 'extension';
-    const list = byCat.get(cat) ?? [];
-    list.push(m);
-    byCat.set(cat, list);
-  }
-  const ordered: ModuleModalEntry[] = [];
-  for (const list of byCat.values()) ordered.push(...list);
-  return ordered;
+  if (!q) return [...items];
+  const score = (m: ModuleModalEntry): number => {
+    const id = m.id.toLowerCase();
+    const name = m.name.toLowerCase();
+    if (id === q || name === q) return 100;
+    if (id.startsWith(q) || name.startsWith(q)) return 85;
+    if (id.includes(q) || name.includes(q)) return 70;
+    return m.description.toLowerCase().includes(q) ? 30 : 0;
+  };
+  return items
+    .map((m) => ({ m, s: score(m) }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.m);
 }
 
 export function buildModulesModal(input: {
@@ -327,31 +310,21 @@ export function buildModulesModal(input: {
   searchRow(frame, frame.top, input.query, 'Search the modules', `${filtered.length} module${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
-  const searching = input.query.trim().length > 0;
-  const rows: KitRow[] = [];
-  if (filtered.length === 0) {
-    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No module like that.', muted: true });
-  } else {
-    let lastCat: string | undefined;
-    filtered.forEach((m, idx) => {
-      const cat = m.category || 'extension';
-      if (!searching && cat !== lastCat) {
-        rows.push({ header: cat });
-        lastCat = cat;
-      }
-      const color = m.bootError !== undefined ? tokens.error : m.enabled ? tokens.success : tokens.textFaint;
-      rows.push({
-        mark: m.enabled ? '●' : '○',
-        markFg: color,
-        label: m.id,
-        desc: m.bootError !== undefined ? `Does not start: ${m.bootError}` : searching ? `${m.name} · ${cat}` : m.name,
-        right: m.enabled ? '● on' : '○ off',
-        rightFg: color,
-        selected: idx === clamped,
-        hitId: `module:${idx}`,
+  const rows: KitRow[] = filtered.length === 0
+    ? [{ label: input.isNotLoaded ? NOT_LOADED : 'No module like that.', muted: true }]
+    : filtered.map((m, idx) => {
+        const color = m.bootError !== undefined ? tokens.error : m.enabled ? tokens.success : tokens.textFaint;
+        return {
+          mark: m.enabled ? '●' : '○',
+          markFg: color,
+          label: m.name,
+          desc: m.bootError !== undefined ? `Does not start: ${m.bootError}` : m.id,
+          right: m.enabled ? 'on' : 'off',
+          rightFg: color,
+          selected: idx === clamped,
+          hitId: `module:${idx}`,
+        };
       });
-    });
-  }
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
@@ -365,7 +338,7 @@ export function buildModulesModal(input: {
       ...(focused
         ? [
             { text: focused.name, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.id} · ${focused.category}`, style: { fg: tokens.brand } },
+            { text: focused.id, style: { fg: tokens.brand } },
             { text: '' },
             ...(focused.bootError !== undefined
               ? [{ text: `Does not start: ${focused.bootError}`, style: { fg: tokens.error } }, { text: START_AGAIN }]

@@ -650,6 +650,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'session.handoff.init': 'ui',
   'session.note': 'ui',
   'session.receiveHandoff': 'ui',
+  'session.reply': 'ui',
   'session.restoreCheckpoint': 'ui',
   'session.rewind': 'ui',
   'session.search': 'ui',

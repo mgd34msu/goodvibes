@@ -86,7 +86,19 @@ The menu also opens **Purchases**, which shows [what the agent buys](autonomy-an
 
 ## Keyboard Shortcuts
 
-You can give an action another key in `~/.goodvibes/v4/keybindings.json`. GoodVibes says so when two actions have the same one.
+You can give an action other keys in `~/.goodvibes/v4/keybindings.json`, which the terminal app reads when it starts:
+
+```json
+{ "version": 1, "overrides": { "palette.open": ["ctrl+l"], "modal.bookmarks": ["leader l", "f4"] } }
+```
+
+`leader` stands for the first key of two, `Ctrl+G`. The chat says at the start, and the list of keys (`?`) shows, when something in this file can't be used and when two actions have the same key. These actions can have other keys:
+
+- **Screens**: `leader`, `palette.open`, `history.search`, `transcript.search`, `mode.cycle`, `fleet.toggle`, `work-tree.focus`, `editor.open`, `modal.models`, `modal.diff`, `modal.context`, `modal.bookmarks`, `modal.mcp`, `modal.setup`, `blocks.actions`, `secret.field`
+- **Message box**: `composer.paste`, `composer.undo`, `composer.yank`, `composer.yank-pop`, `composer.kill-to-start`, `composer.kill-line`, `composer.kill-word-back`, `composer.kill-word-forward`, `composer.line-start`, `composer.line-end`, `composer.word-left`, `composer.word-right`
+- **Moving**: `scroll.page-up`, `scroll.page-down`, `scroll.top`, `scroll.bottom`, `nav.move-up`, `nav.move-down`, `nav.move-left`, `nav.move-right`, `nav.next-field`, `nav.choose`, `nav.back`
+
+The other keys inside a screen stay as they are.
 
 ### Everywhere & Message Box
 
@@ -142,5 +154,5 @@ What you type goes into the search, so every other action has a key with `Ctrl` 
   - The output goes along with your next message in the same chat, also when you leave that chat or GoodVibes before you write it. The agent gets a short output whole. Of a long one it gets the beginning and the end, with how much is left out and the file that holds all of it. When several long outputs go with one message, each is shortened further, and GoodVibes says so.
   - The screen shows up to 256 KB of an output, with the beginning and the end of a longer one.
 - **`!!<command>`** — The same, but the output doesn't go to the agent.
-- **`@path/to/file`** — Gives the agent a file of the folder along with your message. `Tab` completes the name. One with spaces stands in quotes, as in `@"my notes.md"`. Files that are too long together go along with their beginning and their end. GoodVibes says so, and the agent reads the rest itself.
+- **`@path/to/file`** — Gives the agent a file of the folder along with your message. Any part of the path is enough: the list shows all files and folders it fits, without what `.gitignore` names, and `Tab` or `Enter` puts in the one you choose. A name with spaces stands in quotes, as in `@"my notes.md"`. Files that are too long together go along with their beginning and their end. GoodVibes says so, and the agent reads the rest itself.
 - **`--ssh <destination>`** — Everything the agent does happens on that computer. GoodVibes answers itself there, without other agent programs, and what would touch this computer is off: `/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts` and `/reload`. A command there runs until it is done, however long that takes. When you stop it, it ends there with everything it started, and you are told if that could not be made sure. An output that is too long to be shown is kept on that machine until you leave GoodVibes, and the agent can read all of it. Files of any size are searched there. As on this computer, those with passwords and keys are left out, and so is what `.gitignore` and the like name.

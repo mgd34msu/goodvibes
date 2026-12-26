@@ -372,6 +372,7 @@ export class CodexAgentDriver implements AgentDriver {
       sessionOpts,
       level,
       isNonOwner,
+      home: this.folder,
       // A turn from a channel keeps the strictest settings, whatever the level.
       permissions: codexPermissionsForLevel(isNonOwner ? 'low' : level, {
         writableRoots: [...marked.rwRoots, ...(workingCopiesDir ? [workingCopiesDir] : [])],

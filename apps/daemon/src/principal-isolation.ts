@@ -11,6 +11,7 @@ import {
   type SessionDetailSnapshot,
   type SessionEvent,
   type SessionRecord,
+  type SessionReply,
   type UserWorkspaceRole,
 } from '@goodvibes/contracts';
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
@@ -92,6 +93,7 @@ export const GUEST_VIEW_RPC_METHODS = new Set<string>([
   'shell.snapshot',
   'session.detail',
   'session.file',
+  'session.reply',
   'rooms.get',
   'rooms.list',
   'daemon.health',
@@ -660,8 +662,8 @@ export function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): ReturnType<EventSink['getShellSnapshot']> {
-  const { secretPrompts: _secretPrompts, failedModules, ...rest } = snap;
-  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules } : {}) };
+  const { secretPrompts: _secretPrompts, failedModules, endsAfter, ...rest } = snap;
+  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}) };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 
@@ -865,6 +867,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'settings.program_servers':
     case 'settings.program_accounts':
     case 'settings.failed_modules':
+    case 'service.ending':
       return null;
     case 'fleet.upserted': {
       const node = sanitizedEvent.node;
@@ -1022,6 +1025,15 @@ export function* sanitizeSessionDetailForPrincipal(
     ...(agents ? { agents: cleaned.agents } : {}),
     ...(notes ? { notes: cleaned.notes } : {}),
   };
+}
+
+export function* sanitizeReplyForPrincipal(
+  reply: SessionReply,
+  principal: AuthPrincipal | undefined,
+  redactionContext?: ExportRedactionContext | undefined,
+): Generator<void, SessionReply> {
+  if (!isRestrictedDevicePrincipal(principal)) return reply;
+  return { ...reply, message: yield* cleanShownMessageInSteps(reply.message, getPrincipalRedactionContext(principal, redactionContext)) };
 }
 
 export function sanitizeAgentRunsForPrincipal(

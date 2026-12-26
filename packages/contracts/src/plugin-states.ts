@@ -9,8 +9,9 @@ const WORDS: Readonly<Record<string, string>> = {
 
 export const pluginStateLabel = (state: string | undefined): string => WORDS[state ?? ''] ?? state ?? 'unknown';
 
-/** What became of one, with the reason when there is one. */
+/** What became of one, with the reason when there is one. Of one that runs, that is what of it doesn't work. */
 export function pluginStateSentence(name: string, state: string | undefined, reason?: string): string {
+  if (state === 'active' && reason) return `"${name}" runs. ${reason}`;
   const isWhole = state === 'active' || state === 'error';
   return `"${name}" ${isWhole ? '' : 'is '}${pluginStateLabel(state)}${reason ? `: ${reason}` : '.'}`;
 }

@@ -2,7 +2,7 @@ import { dirname } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
 import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../files-beside.ts';
-import { readRegularPrivateFile } from '../private-state-file.ts';
+import { readPrivateJson, whyNotReadable, type PrivateJson } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
@@ -1198,6 +1198,11 @@ export function readUnanswered(value: unknown): readonly UnansweredMessage[] {
 const MAX_VIEWS = 50;
 const FOLD_STATE = 'fold state';
 
+function foldsIn(value: unknown): FoldStoreSnapshot | undefined {
+  const file = value as FoldStoreSnapshot | null;
+  return file?.version === 1 && file.folds && typeof file.folds === 'object' ? file : undefined;
+}
+
 /** Gives back the same object when it changes nothing. */
 type FoldStoreChange = (left: FoldStoreSnapshot) => FoldStoreSnapshot;
 
@@ -1213,17 +1218,17 @@ export class WorkTreeFoldStore {
 
   constructor(readonly filePath: string) {}
 
-  private readFile(): FoldStoreSnapshot {
-    const raw = readRegularPrivateFile(this.filePath);
-    try {
-      const parsed = raw === null ? null : JSON.parse(raw) as FoldStoreSnapshot | null;
-      if (parsed?.version === 1 && parsed.folds && typeof parsed.folds === 'object') return parsed;
-    } catch { /* ignore corrupt sidecar */ }
-    return { version: 1, folds: {} };
+  private readFile(): PrivateJson<FoldStoreSnapshot> {
+    return readPrivateJson(this.filePath, foldsIn);
   }
 
-  private read(): FoldStoreSnapshot {
-    return this.pending.reduce((left, change) => change(left), this.readFile());
+  /** What is said when it can't be read. */
+  problem(): string | undefined {
+    return whyNotReadable(this.filePath, foldsIn);
+  }
+
+  private read({ value = { version: 1, folds: {} } } = this.readFile(), changes: readonly FoldStoreChange[] = this.pending): FoldStoreSnapshot {
+    return changes.reduce((left, change) => change(left), value);
   }
 
   private change(change: FoldStoreChange): () => Steps {
@@ -1237,7 +1242,8 @@ export class WorkTreeFoldStore {
   private *write(change: FoldStoreChange): Steps {
     const due = this.pending.slice(0, this.pending.indexOf(change) + 1);
     if (due.length === 0) return;
-    const { folds, views = {} } = due.reduce((left, one) => one(left), this.readFile());
+    const before = this.readFile();
+    const { folds, views = {} } = this.read(before, due);
     const bounded = Object.fromEntries(Object.entries(folds).slice(-MAX_FOLD_KEYS).map(([k, v]) => [k, Boolean(v)]));
     const all = Object.entries(views);
     const kept = Object.fromEntries(all.filter(([, view], at) => view.draft || at >= all.length - MAX_VIEWS));
@@ -1245,7 +1251,7 @@ export class WorkTreeFoldStore {
       version: 1,
       folds: bounded,
       ...(Object.keys(kept).length > 0 ? { views: kept } : {}),
-    }, null, 2)}\n`, FOLD_STATE);
+    }, null, 2)}\n`, FOLD_STATE, before);
     this.pending.splice(0, due.length);
   }
 

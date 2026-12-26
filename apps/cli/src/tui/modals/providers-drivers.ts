@@ -59,7 +59,9 @@ import {
   type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
-import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFormFields, type McpForm } from '../mcp-form.ts';
+import {
+  canRemoveMcpField, isMcpSecret, isRemovedMcpField, MCP_KINDS, mcpFieldText, mcpFormFields, mcpTargetLabel, type McpForm,
+} from '../mcp-form.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { sanitizeModalInput } from './layout.ts';
@@ -141,7 +143,7 @@ export function buildMcpWorkspaceModal(input: {
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [
         ['tab', 'next field'],
-        ['←→', typeof current === 'number' ? (isMcpSecret(f, current) ? 'show value' : 'make secret') : 'cycle'],
+        ['←→', typeof current === 'number' ? (isMcpSecret(f, current) ? 'show value' : 'make secret') : 'other value'],
         ...(canRemoveMcpField(f, current) ? [['ctrl+d', isRemovedMcpField(f, current) ? 'keep' : 'remove']] satisfies KitHint[] : []),
         ['⏎', 'save'], ['esc', 'back'],
       ],
@@ -169,7 +171,7 @@ export function buildMcpWorkspaceModal(input: {
       const selected = at === f.focusedField;
       const place = { selected, hitId: `mcp-field:${at}` };
       if (field === 'scope') return { label: 'Used in', right: `◀ ${mcpProjectText(f)} ▶`, ...place };
-      if (field === 'transport') return { label: 'Transport', right: `◀ ${f.transport} ▶`, ...place };
+      if (field === 'transport') return { label: 'Kind', right: `◀ ${MCP_KINDS[f.transport]} ▶`, ...place };
       const { label, text, whenEmpty } = mcpFieldText(f, field);
       return { label: sanitizeModalInput(label), right: formatEditable(text, whenEmpty, selected), ...place };
     });
@@ -240,7 +242,7 @@ export function buildMcpWorkspaceModal(input: {
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
       ['ctrl+n', 'add'],
-      ...(isLeaving ? [] : [['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del']] satisfies KitHint[]),
+      ...(isLeaving ? [] : [['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'remove']] satisfies KitHint[]),
       ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),
@@ -248,7 +250,7 @@ export function buildMcpWorkspaceModal(input: {
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
+  searchRow(frame, frame.top, input.query, 'Search by name, command or address',`${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
   const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {
@@ -267,7 +269,7 @@ export function buildMcpWorkspaceModal(input: {
         return {
           ...markOf(s),
           label: s.id,
-          desc: `${s.transport} · ${mcpProjectText(s)}`,
+          desc: `${s.transport === 'stdio' ? 'program' : 'address'} · ${mcpProjectText(s)}`,
           right: !isUsable
             ? mcpServerStateLabel(s)
             : `${toolCountText(s.toolCount)}${s.changedTools?.length ? `, ${s.changedTools.length} new` : ''}`,
@@ -295,7 +297,7 @@ export function buildMcpWorkspaceModal(input: {
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${mcpServerStateLabel(focused)}`, style: { fg: markOf(focused).markFg } },
+            { text: `${mcpServerStateLabel(focused)} · ${MCP_KINDS[focused.transport]}`, style: { fg: markOf(focused).markFg } },
             ...(signInLine
               ? [
                   { text: '' },
@@ -315,8 +317,8 @@ export function buildMcpWorkspaceModal(input: {
               : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
-            { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
-            { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
+            { text: `${mcpTargetLabel(focused.transport)}: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
+            { text: `Tools: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.key && !isForKey ? [{ text: `Key: saved, sent in ${sanitizeModalInput(focused.key.header ?? 'Authorization')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.variables ? [{ text: `Variables: ${focused.variables.map(({ name }) => sanitizeModalInput(name)).join(', ')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.changedTools

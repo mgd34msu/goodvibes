@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   BundleActivationLoader,
+  unusableConditions,
   type ActivatedHookPackBundle,
   type ActivatedPolicyPackBundle,
   type ActivatedSkillBundle,
@@ -443,24 +444,30 @@ export class PluginRuntimeHost {
    * Structured per-bundle runtime status sorted deterministically by name.
    */
   getStatus(): readonly PluginRuntimeStatus[] {
-    const withCommands = this.withHookCommands();
-    const why = this.callbacks.runHookCommand || withCommands.size === 0 ? undefined : whyHookCommandsDoNotRun();
+    const troubles = this.troublesWithHooks();
     const combined: PluginRuntimeStatus[] = [
       ...this.statuses.values(),
       ...this.bundleLoader.getStatuses().map(mapBundleStatusToPluginStatus),
-    ].map((status) => (
-      why !== undefined && status.state === 'active' && withCommands.has(`${status.kind}:${status.id}`) ? { ...status, reason: why } : status
-    ));
+    ].map((status) => {
+      const reason = status.state === 'active' ? troubles.get(`${status.kind}:${status.id}`) : undefined;
+      return reason === undefined ? status : { ...status, reason };
+    });
     return combined.sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** What has a hook that runs a command, each by its kind and name. */
-  private withHookCommands(): ReadonlySet<string> {
-    const hasOne = ({ hooks }: { readonly hooks: readonly { readonly type: string }[] }): boolean => hooks.some(({ type }) => type === 'command');
-    return new Set([
-      ...[...this.activePlugins.values()].filter(hasOne).map(({ id }) => `plugin:${id}`),
-      ...this.bundleLoader.listHookPackBundles().filter(hasOne).map(({ id }) => `hook-pack:${id}`),
-    ]);
+  /** What of the hooks of those that run doesn't work, each by its kind and name. */
+  private troublesWithHooks(): ReadonlyMap<string, string> {
+    const withHooks = [
+      ...[...this.activePlugins.values()].map(({ id, hooks }) => ({ key: `plugin:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+      ...this.bundleLoader.listHookPackBundles().map(({ id, hooks }) => ({ key: `hook-pack:${id}`, hooks, hasCommand: hooks.some(({ type }) => type === 'command') })),
+    ];
+    const why = this.callbacks.runHookCommand || !withHooks.some(({ hasCommand }) => hasCommand) ? undefined : whyHookCommandsDoNotRun();
+    const troubles = new Map<string, string>();
+    for (const { key, hooks, hasCommand } of withHooks) {
+      const said = [...(why !== undefined && hasCommand ? [why] : []), ...unusableConditions(hooks)];
+      if (said.length > 0) troubles.set(key, said.join(' '));
+    }
+    return troubles;
   }
 
   listTools(): readonly PluginRuntimeToolRegistration[] {

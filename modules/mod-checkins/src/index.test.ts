@@ -28,14 +28,14 @@ describe('mod-checkins', () => {
       // Forged unknown sessionId is refused
       expect(() =>
         store.record({ mood: 'fine', note: 'injected', sessionId: 'sess-forged-clean' }),
-      ).toThrow(/unknown or closed sessionId/i);
+      ).toThrow(/closed or no longer exists/);
 
       // Verified session succeeds
       const rec = store.record({ mood: 'fine', energy: 7, note: 'Journal', sessionId: 'sess-clean' });
 
       // Caller-bound sessionId mismatch is refused
       callerSid = 'sess-other';
-      expect(() => store.delete(rec.id, 'sess-clean')).toThrow(/does not match caller session/i);
+      expect(() => store.delete(rec.id, 'sess-clean')).toThrow(/only act in its own name/);
       expect(store.delete(rec.id)).toBe(true);
     } finally {
       db.close();

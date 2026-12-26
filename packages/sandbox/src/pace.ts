@@ -38,12 +38,16 @@ export function doAtOnce<T>(work: Generator<void, T>): T {
   }
 }
 
-/** The same, but everything else goes on in between. What is short is done before this returns its promise. */
-export async function doInSteps<T>(work: Generator<void, T>): Promise<T> {
+/**
+ * The same, but everything else goes on in between. What is short is done before this returns its promise.
+ * Stopped before the end, it throws what it was stopped with.
+ */
+export async function doInSteps<T>(work: Generator<void, T>, stop?: AbortSignal): Promise<T> {
   const pace = new Pace();
   for (;;) {
     const step = work.next();
     if (step.done) return step.value;
+    stop?.throwIfAborted();
     if (pace.isDue()) await pace.rest();
   }
 }

@@ -380,16 +380,20 @@ describe('keybindings and composer', () => {
     const expectedEndCol = plainComposerRow.indexOf(buf.getDisplayText()) + buf.getDisplayText().length;
     expect(frame.cursor.col).toBe(1 + expectedEndCol); // 1-based terminal column
 
-    // 3b. @file Tab completion sanitizes ANSI escape sequences inside filenames for both single-match and multi-match status
-    writeFileSync(join(dir, 'zfile-\x1b[31mred\x1b[0m.txt'), 'ok', 'utf8');
+    // 3b. A name with escape sequences never comes into the list of files
     const session = makeFakeSession('sess-atfile');
-    const harness = makeHarnessClient({
-      ...createInitialClientState(),
-      connection: 'connected',
-      cursor: 1,
-      sessions: [session],
-      messagesBySession: { [session.id]: [] },
-    });
+    const harness = makeHarnessClient(
+      {
+        ...createInitialClientState(),
+        connection: 'connected',
+        cursor: 1,
+        sessions: [session],
+        messagesBySession: { [session.id]: [] },
+      },
+      async (method) => (method === 'workspace.files'
+        ? { files: ['zfile-\x1b[31mred\x1b[0m.txt', 'zfile-plain.txt'], total: 2, isListing: false }
+        : {}),
+    );
     let ctrl: FullScreenTuiController | undefined;
     let readyResolve!: () => void;
     const readyPromise = new Promise<void>((r) => { readyResolve = r; });
@@ -420,18 +424,13 @@ describe('keybindings and composer', () => {
     });
     await readyPromise;
 
+    // Tab before the answer is there counts once it is.
     ctrl!.feedInput('@zfile\t');
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
     const frameText = ctrl!.getLastFrame()!.rows.join('\n');
-    expect(frameText).toContain('@zfile-red.txt');
+    expect(frameText).toContain('@zfile-plain.txt');
+    expect(frameText).not.toContain('red');
     expect(frameText).not.toContain('\x1b[31m');
-
-    // Add a second matching file with ANSI to verify multi-match transient status strips ANSI too
-    writeFileSync(join(dir, 'zfile-\x1b[32mgreen\x1b[0m.txt'), 'ok', 'utf8');
-    ctrl!.feedInput('\x15@zfile\t');
-    const statusText = ctrl!.getLastFrame()!.rows.join('\n');
-    expect(statusText).toContain('Matches:');
-    expect(statusText).not.toContain('\x1b[32m');
-    expect(statusText).not.toContain('\x1b[31m');
 
     ctrl!.exit();
     await loopPromise;
@@ -767,8 +766,8 @@ describe('keybindings and composer', () => {
 
     const cancelText = ctrl!.getLastFrame()!.historyLines.map((r) => r.map((c) => c.char).join('')).join('\n');
     expect(cancelText).toContain('Partial before cancel');
-    expect(cancelText).toContain('[Turn cancelled]');
-    expect(cancelText.indexOf('Partial before cancel')).toBeLessThan(cancelText.indexOf('[Turn cancelled]'));
+    expect(cancelText).toContain('[Stopped]');
+    expect(cancelText.indexOf('Partial before cancel')).toBeLessThan(cancelText.indexOf('[Stopped]'));
 
     // Stream partial text WITHOUT trailing newline, then emit turn.failed
     harness.emitEvent({

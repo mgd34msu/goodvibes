@@ -4,7 +4,6 @@ import {
   approvalKind,
   approvalNetworkText,
   begunMention,
-  completeMention,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
@@ -76,7 +75,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { completeAtFileCandidates, withMentionedFiles } from '../mentioned-files.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { folderOfSessionHere } from '../session-folder.ts';
@@ -199,7 +198,6 @@ import {
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
-  sessionFolderHere,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -214,6 +212,7 @@ import { loadContextUse } from './context-use.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
+import { lookForFiles } from './file-search.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
@@ -250,6 +249,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
     loadContextUse(tui, renderNow);
+    lookForFiles(tui, actions);
     openSearchedRow(tui, renderNow);
     loadConversationTotal(tui, renderNow);
     endLeftSearch(tui);
@@ -1055,7 +1055,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                const text = st.message ?? `Sign-in ${st.status}`;
+                const text = st.message
+                  ?? (st.status === 'cancelled' ? 'The sign-in was cancelled' : st.status === 'expired' ? 'The sign-in took too long. Begin it again' : 'You could not be signed in');
                 wm.statusNotice = st.status === 'cancelled' ? text : failedNotice(text);
                 renderNow();
               }
@@ -1265,7 +1266,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'modules') {
       const { answer, problem } = await answered('The modules', tui.client.call<{
-        modules?: Array<{ id: string; name: string; category?: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
+        modules?: Array<{ id: string; name: string; description?: string; enabled: boolean; builtIn?: boolean; bootError?: string }>;
       }>('modules.list', {}));
       if (isStaleOpen()) return;
       const modules: ModuleModalEntry[] = (answer?.modules ?? [])
@@ -1273,7 +1274,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .map((m) => ({
           id: m.id,
           name: m.name,
-          category: m.category ?? 'extension',
           description: m.description ?? m.name,
           enabled: isSwitchedOn(m),
           bootError: m.bootError,
@@ -1587,7 +1587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Bookmarks',
           description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: String(tui.bookmarks.list().length),
+          value: tui.bookmarks.problem() === undefined ? String(tui.bookmarks.list().length) : "Can't be read",
         },
         {
           id: 'open:mail',
@@ -2105,20 +2105,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const before = line.slice(0, cursor);
     const after = line.slice(cursor);
 
-    const partial = begunMention(before);
-    if (partial !== undefined) {
-      if (tui.deps.sshActive) {
-        setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
-        return;
-      }
-      const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
-      if (entries.length === 1) {
-        const nextBefore = completeMention(before, stripAllAnsi(entries[0]!));
-        tui.composer.setValue(`${nextBefore}${after}`, nextBefore.length);
-        renderNow();
-      } else if (entries.length > 1) {
-        setTransientStatus(`Matches: ${entries.slice(0, 5).map(sanitizeDisplayText).join(', ')}${entries.length > 5 ? '…' : ''}`);
-      }
+    // Here nothing in the project fits, or its files are on another computer.
+    if (begunMention(before) !== undefined) {
+      if (tui.deps.sshActive) setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
       return;
     }
 
@@ -3428,6 +3417,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
+    const problems = [tui.foldStore.problem(), ...tui.keybindings.problems()].flatMap((problem) => problem ? [sanitizeDisplayText(problem)] : []);
+    if (problems.length > 0) appendTextToTranscript(tui, problems.join('\n'), true);
     renderNow();
     void forgetDeletedSessions(tui);
 

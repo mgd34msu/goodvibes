@@ -33,7 +33,7 @@ describe('SafeRegex linear-time Thompson NFA / Pike VM', () => {
     expect(() => compileSafeRegex('(a)\\1')).toThrow(/backreference/i);
     expect(() => compileSafeRegex('(?=foo)bar')).toThrow(/lookaround/i);
     expect(() => compileSafeRegex('(?i:foo)')).toThrow(/modifier/i);
-    expect(() => compileSafeRegex('a{0,50}'.repeat(15) + '!')).toThrow(/complexity budget/i);
+    expect(() => compileSafeRegex('a{0,50}'.repeat(15) + '!')).toThrow(/too complicated/);
     expect(() => compileSafeRegex('a'.repeat(257))).toThrow(/1-256/);
 
     // Nested quantifiers over zero-instruction AST nodes compile (no exponential compile-time blowup)

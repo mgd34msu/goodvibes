@@ -2386,7 +2386,7 @@ END:VCALENDAR</c:calendar-data>
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toBe('Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.');
+      expect(denied.output).toBe("This chat is led by messages from a channel, so it can't use your calendar.");
       expect(denied.output).not.toContain('Private Medical Consultation R28');
 
       // Positive control: owner session sees the event
@@ -2440,7 +2440,7 @@ END:VCALENDAR</c:calendar-data>
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toMatch(/Refused calendar_upsert/);
+      expect(denied.output).toMatch(/led by messages from a channel/);
 
       const store = new CalendarStore(db, { secretStore });
       expect(store.range('2026-12-16T00:00:00Z', '2026-12-17T00:00:00Z').length).toBe(0);
@@ -2532,14 +2532,14 @@ END:VCALENDAR</c:calendar-data>
           toIso: '2026-12-31T23:59:59Z',
           sessionId: 'sess-peer-r33',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
       await expect(
         rpcs.get('calendar.exportIcs')!({
           fromIso: '2026-12-01T00:00:00Z',
           toIso: '2026-12-31T23:59:59Z',
           sessionId: 'sess-peer-r33',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       const ownerRange = (await rpcs.get('calendar.range')!({
         fromIso: '2026-12-01T00:00:00Z',

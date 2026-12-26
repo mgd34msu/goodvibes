@@ -44,6 +44,7 @@ import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
+import { TextsOnce } from '../texts-once.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
 import { HeldNotes, type Note } from './held-notes.ts';
 import {
@@ -411,13 +412,14 @@ export function createBunWebsocketHandler(
         }
       };
       const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
+      const textsOnce = ws.data.wantsTextsOnce ? new TextsOnce() : undefined;
       ws.data.handlers = live.hub!.attach({
         send: (frame, of) => {
           const liveWsPrincipal = revalidateWsPrincipal();
           if (!liveWsPrincipal) {
             return false;
           }
-          let outFrames: readonly unknown[] = [frame];
+          let outFrames: readonly WsServerFrame[] = [frame];
           if (frame.kind === 'event') {
             if (!isOwnerPrincipal(liveWsPrincipal) || isSessionScopedPrincipal(liveWsPrincipal)) {
               const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
@@ -443,6 +445,7 @@ export function createBunWebsocketHandler(
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             }];
           }
+          if (textsOnce) outFrames = outFrames.map((outFrame) => textsOnce.inPlaceOfFrame(outFrame));
           const payloads = outFrames.map((outFrame) => jsonOf(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
           if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
           for (const payload of payloads) outbox.send(payload, frame.kind === 'rpc.response', of);

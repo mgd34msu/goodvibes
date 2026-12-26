@@ -79,10 +79,13 @@ export function captureQuickJsIntrinsics(ctx: QuickJSContext): QuickJsIntrinsics
   };
 }
 
+/** A value didn't fit into the script's memory, or the script was stopped while it came. */
+export class NotPassedOnError extends Error {}
+
 export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
   if (ctx.typeof(handle) === 'unknown') {
     try { handle.dispose(); } catch { /* ignore */ }
-    throw new Error('QuickJS allocation failed (out of memory)');
+    throw new NotPassedOnError('QuickJS allocation failed (out of memory)');
   }
   return handle;
 }
@@ -153,7 +156,7 @@ function fromJson(ctx: QuickJSContext, text: string, places: string, intrinsics:
       const res = ctx.callFunction(intrinsics.fromJson, ctx.undefined, textH, placesH);
       if (!res.error) return res.value;
       res.error.dispose();
-      throw new Error('The value could not be passed to the script (out of memory or stopped)');
+      throw new NotPassedOnError('The value could not be passed to the script (out of memory or stopped)');
     } finally {
       placesH.dispose();
     }

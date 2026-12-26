@@ -498,10 +498,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, driver, model with its options, or worktree',
+    description: 'Update session title, place in the list (pinned, archived), driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
+      pinned: z.boolean().optional(),
+      archived: z.boolean().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
@@ -513,14 +515,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async ({ pinned, archived, ...p }) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (pinned !== undefined || archived !== undefined) {
+        const placed = engine.placeSession(p.sessionId, { pinned, archived });
+        if (Object.values(p).filter((value) => value !== undefined).length === 1) {
+          return sanitizeSessionRecordForPrincipal(placed, caller, buildExportRedactionContext());
+        }
+      }
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
       }
-      const caller = requestPrincipalStorage.getStore();
       if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
         throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
       }

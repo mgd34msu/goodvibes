@@ -1,5 +1,5 @@
 /** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
-import { foundText, searchChats, searchProblem, type ClientRuntimeState } from '@goodvibes/client-runtime';
+import { foundText, placeChat, searchChats, searchProblem, whyNotDone, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
 import { filterSessionModalEntries, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
@@ -9,7 +9,7 @@ const PAGE = 50;
 const TYPING_PAUSE_MS = 150;
 
 export type SessionsModal = Extract<ActiveWorkspaceModal, { kind: 'sessions' }>;
-type Shown = Pick<SessionsModal, 'sessions' | 'query' | 'found'>;
+type Shown = Pick<SessionsModal, 'sessions' | 'query' | 'found' | 'isArchive'>;
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
 
 export interface FoundInMessages {
@@ -33,6 +33,8 @@ export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySessio
     model: s.model,
     status: s.status,
     branchName: s.branchName,
+    pinned: s.pinned,
+    archived: s.archived,
     // Known once it was loaded
     messageCount: loadedSessions?.[s.id] ? (olderMessagesBySession?.[s.id] ?? 0) + (messagesBySession[s.id] ?? []).length : undefined,
     updatedAt: s.updatedAt,
@@ -61,10 +63,38 @@ export const listRows = (wm: Shown): readonly ListRow[] => [...(hasHandoverRow(w
 
 /** Which row is selected at first: the open chat, or with a search what fits best. */
 export const firstRow = (wm: Shown, openSessionId: string): number =>
-  (hasHandoverRow(wm) ? 1 + Math.max(0, wm.sessions.findIndex(({ id }) => id === openSessionId)) : 0);
+  (hasHandoverRow(wm) ? Math.max(1, listRows(wm).findIndex((row) => rowId(row) === openSessionId)) : 0);
 
-/** The sessions whose title, model or branch fits, and behind them the ones whose messages do. */
-export function shownSessions({ sessions, query, found }: Shown): SessionModalEntry[] {
+/** How many archived chats there are, as long as the list can show them instead of the others. */
+export const archivedToShow = ({ sessions, query, isArchive }: Shown): number | undefined => {
+  const count = query.trim() === '' ? sessions.filter(({ archived }) => archived).length : 0;
+  return count > 0 || (isArchive && query.trim() === '') ? count : undefined;
+};
+
+/** Goes from the chats to the archived ones and back. */
+export function showArchive(tui: Pick<TuiSessionState, 'activeSessionId'>, actions: Actions, wm: SessionsModal, isArchive: boolean): void {
+  if (archivedToShow(wm) === undefined) return;
+  wm.isArchive = isArchive;
+  wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+  actions.renderNow();
+}
+
+/** Pins or archives the selected chat, or takes that back. The list shows it as soon as the service tells of it. */
+export function togglePlace(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'setTransientStatus'>, wm: SessionsModal, place: 'pinned' | 'archived'): void {
+  const row = listRows(wm)[wm.selectedIndex];
+  if (!row || row === HANDOVER_ROW) return;
+  void placeChat((method, params) => tui.client.call(method, params), row.id, { [place]: !row[place] }).catch((err: unknown) => {
+    if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat was not changed', err));
+  });
+}
+
+/** The pinned chats and then the others, or the archived ones. A search looks through all: what the words are in, and behind it what has them in its messages. */
+export function shownSessions({ sessions, query, found, isArchive = false }: Shown): SessionModalEntry[] {
+  if (query.trim() === '') {
+    return sessions
+      .filter(({ archived = false }) => archived === isArchive)
+      .sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false));
+  }
   const named = filterSessionModalEntries(sessions, query);
   if (!found) return named;
   const chats = new Map(found.chats.map((chat) => [chat.sessionId, chat]));
@@ -92,7 +122,7 @@ export function sessionsCount(wm: Shown): string {
   if (isSearching(wm)) return 'Searching…';
   const count = shownSessions(wm).length;
   const more = wm.found ? wm.found.total - wm.found.read : 0;
-  return more > 0 ? `${count} of ${count + more} sessions` : `${count} sessions`;
+  return more > 0 ? `${count} of ${count + more} chats` : `${count} ${count === 1 ? 'chat' : 'chats'}`;
 }
 
 function readPage(tui: TuiSessionState, actions: Actions, wm: SessionsModal, found: FoundInMessages): void {

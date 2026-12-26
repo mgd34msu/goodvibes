@@ -10,7 +10,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { archivedToShow, hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -259,7 +259,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${keyOf(wm.sessions)}|${wm.isArchive ? 1 : 0}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -617,6 +617,8 @@ function buildWorkspaceModalLayerUncached(
       rows,
       sessions: shownSessions(wm),
       hasHandoverRow: hasHandoverRow(wm),
+      archivedCount: archivedToShow(wm),
+      isArchive: wm.isArchive,
       count: sessionsCount(wm),
       isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,

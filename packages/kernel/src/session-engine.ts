@@ -872,6 +872,19 @@ export class SessionEngine {
     return updated;
   }
 
+  /** Changes where a chat stands in the list, also of a closed one. That is no news of it, so its time stays. */
+  placeSession(sessionId: string, place: { readonly pinned?: boolean | undefined; readonly archived?: boolean | undefined }): SessionRecord {
+    const existing = this.sink.getSession(sessionId);
+    if (!existing) throw new Error(`Session not found: ${sessionId}`);
+    const { pinned = false, archived = false, ...rest } = existing;
+    const isPinned = place.pinned ?? pinned;
+    const isArchived = place.archived ?? archived;
+    if (isPinned === pinned && isArchived === archived) return existing;
+    const session: SessionRecord = { ...rest, ...(isPinned ? { pinned: true } : {}), ...(isArchived ? { archived: true } : {}) };
+    this.sink.commit([{ event: { type: 'session.updated', session }, sessionId }]);
+    return session;
+  }
+
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);

@@ -22,7 +22,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, type ListRow } from '../found-chats.ts';
+import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, showArchive, togglePlace, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
@@ -508,6 +508,14 @@ export function handleSessionsModalKey(
     wm.selectedIndex = Math.min(Math.max(0, listed.length - 1), wm.selectedIndex + listStep(ev));
     readMoreFound(tui, actions, wm);
     actions.renderNow();
+    return;
+  }
+  if (ev.name === 'tab') {
+    showArchive(tui, actions, wm, !wm.isArchive);
+    return;
+  }
+  if (ev.ctrl && (ev.name === 'p' || ev.name === 'a')) {
+    togglePlace(tui, actions, wm, ev.name === 'p' ? 'pinned' : 'archived');
     return;
   }
   if (ev.ctrl && ev.name === 'o') {

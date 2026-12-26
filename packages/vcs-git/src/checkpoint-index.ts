@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Pace } from '@goodvibes/sandbox';
@@ -8,7 +8,7 @@ import type { StoredNotes } from './checkpoint-notes.ts';
 import { OwnBytesSchema, type OwnBytes } from './exact-files.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
-import { indexEntries, PIECE, type HashSize, type IndexEntry } from './index-file.ts';
+import { indexEntries, MARK, markPlace, PIECE, SUBMODULE_MODE, type HashSize, type IndexEntry } from './index-file.ts';
 import { canBeSparse } from './sparse-checkout.ts';
 import { SUBMODULE, type Differences } from './tree-files.ts';
 
@@ -27,7 +27,7 @@ const KeptSchema = z.object({
   /** The hash at its end, which says that the two belong together. */
   index: z.string().regex(/^[0-9a-f]+$/),
   own: OwnBytesSchema,
-  repositories: z.array(z.string()),
+  repositories: z.array(z.tuple([z.string(), z.string()])),
   keptAt: z.number(),
   /** When the computer was started, by the clock of that time. */
   upSince: z.number(),
@@ -90,8 +90,8 @@ export interface LastIndex {
   /** What stands at its end, by which it is known. */
   readonly hash: string;
   readonly own: OwnBytes;
-  /** Where in it are other repositories. */
-  readonly repositories: readonly string[];
+  /** Where in it are other repositories, each with its commit. */
+  readonly repositories: ReadonlyMap<string, string>;
   readonly checkpoint: LastCheckpoint | undefined;
 }
 
@@ -111,7 +111,7 @@ export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainme
     const known = lastCheckpoints.get(place);
     const checkpoint = mayGoOn && known?.index === kept.index ? known.checkpoint : undefined;
     if (kept.own.raw && !checkpoint && !(await execHardenedGit(cwd, ['cat-file', '-e', kept.own.raw], c)).ok) return undefined;
-    return { file, hash: kept.index, own: kept.own, repositories: kept.repositories, checkpoint };
+    return { file, hash: kept.index, own: kept.own, repositories: new Map(kept.repositories), checkpoint };
   } catch {
     // This is the first checkpoint.
     return undefined;
@@ -147,6 +147,8 @@ export interface ChangedFiles {
   readonly hasAttributes: boolean;
   /** Where in the index the files are that can change once more in the second in which they were read. */
   readonly tooNew: readonly number[];
+  /** Where the submodules are that have no mark yet, see `addWithoutSubmodules`. */
+  readonly toMark: readonly number[];
   /** Which of the files that were asked for are not in the index. */
   readonly absent: readonly string[];
 }
@@ -168,6 +170,7 @@ export async function compareIndexes(
   const changed: { name: string; mode: number; sha: string; before: string | null }[] = [];
   const gone: { name: string; before: string }[] = [];
   const tooNew: number[] = [];
+  const toMark: number[] = [];
   const absent = new Set(asked);
   let hasAttributes = false;
   const from = Math.floor(startedAt / 1000) - TOO_NEW_S;
@@ -187,6 +190,7 @@ export async function compareIndexes(
     if (name.endsWith('s') && /(?:^|\/)\.gitattributes$/i.test(name)) hasAttributes = true;
     // An entry begins with the second of its last change.
     if (entry.state.readUInt32BE(0) >= from) tooNew.push(entry.at);
+    if (entry.mode === SUBMODULE_MODE && !entry.isMarked()) toMark.push(entry.at);
     while (oldName !== undefined && oldName < name) {
       gone.push({ name: oldName, before: contentOf(old!) });
       nextOld();
@@ -197,14 +201,21 @@ export async function compareIndexes(
     if (pace.isDue()) await pace.rest();
   }
   for (; oldName !== undefined; nextOld()) gone.push({ name: oldName, before: contentOf(old!) });
-  return { changed, gone, hasAttributes, tooNew, absent: [...absent] };
+  return { changed, gone, hasAttributes, tooNew, toMark, absent: [...absent] };
 }
 
-/** Where other repositories are in the project, after what has changed since. */
-export function repositoriesAfter(before: readonly string[], { changed, gone }: Pick<ChangedFiles, 'changed' | 'gone'>): readonly string[] {
-  const come = changed.flatMap(({ name, mode }) => (mode === 0o160000 ? [name] : []));
-  const touched = new Set([...come, ...[...gone, ...changed].flatMap(({ name, before: was }) => (was?.startsWith(SUBMODULE) ? [name] : []))]);
-  return touched.size === 0 ? before : [...before.filter((name) => !touched.has(name)), ...come].sort();
+/** The other repositories in the project, each with its commit, after what has changed since. */
+export function repositoriesAfter(
+  before: ReadonlyMap<string, string>,
+  { changed, gone }: Pick<ChangedFiles, 'changed' | 'gone'>,
+): ReadonlyMap<string, string> {
+  const left = [...gone, ...changed].filter(({ before: was }) => was?.startsWith(SUBMODULE));
+  const come = changed.filter(({ mode }) => mode === SUBMODULE_MODE);
+  if (left.length + come.length === 0) return before;
+  const after = new Map(before);
+  for (const { name } of left) after.delete(name);
+  for (const { name, sha } of come) after.set(name, sha);
+  return new Map([...after].sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
 /** Whether Git has not written the index anew that began as the last one: then nothing at all has changed. */
@@ -219,16 +230,18 @@ export function keepIndex(
   cwd: string,
   index: string,
   last: LastIndex | undefined,
-  { own, repositories, tooNew, hashSize }: Pick<LastIndex, 'own' | 'repositories'> & { readonly tooNew: readonly number[]; readonly hashSize: HashSize },
+  { own, repositories, hashSize, ...places }: Pick<LastIndex, 'own' | 'repositories'> & Pick<ChangedFiles, 'tooNew' | 'toMark'> & { readonly hashSize: HashSize },
   c: VcsContainmentOptions,
 ): string | undefined {
   const place = placeOfIndex(cwd, c);
   if (place === undefined) return undefined;
   try {
     if (isStillLast(index, last)) return last?.hash;
-    if (tooNew.length > 0) forgetTimes(index, tooNew, hashSize);
+    if (places.tooNew.length + places.toMark.length > 0) changeEntries(index, places, hashSize);
     const now = Date.now();
-    const known = { index: readAtEnd(index, hashSize), own, repositories, keptAt: now, upSince: upSince(now) };
+    const known: z.input<typeof KeptSchema> = {
+      index: readAtEnd(index, hashSize), own, repositories: [...repositories], keptAt: now, upSince: upSince(now),
+    };
     writeFileSync(`${index}.json`, JSON.stringify(known));
     renameSync(`${index}.json`, `${place}.json`);
     renameSync(index, place);
@@ -242,31 +255,41 @@ export function keepIndex(
 /** The two times at the start of an entry, four numbers. */
 const TIMES_BYTES = 16;
 
-/** `places` are in order. */
-function forgetTimes(index: string, places: readonly number[], hashSize: HashSize): void {
+/**
+ * Takes the times out of some entries of an index and puts a mark into others, where it is. The places are in order. The
+ * index keeps its own time, by which Git knows what else it has to read again.
+ */
+export function changeEntries(index: string, { tooNew = [], toMark }: { readonly tooNew?: readonly number[]; readonly toMark: readonly number[] }, hashSize: HashSize): void {
   const fd = openSync(index, 'r+');
   try {
+    const time = Math.floor(fstatSync(fd).mtimeMs / 1000);
     const hash = createHash(hashSize === 32 ? 'sha256' : 'sha1');
     const end = fstatSync(fd).size - hashSize;
     const piece = Buffer.allocUnsafe(PIECE);
     let next = 0;
+    let nextMark = 0;
     for (let at = 0; at < end;) {
       const read = readSync(fd, piece, 0, Math.min(PIECE, end - at), at);
       if (read === 0) throw new Error('The index became shorter');
       let isChanged = false;
-      while (next < places.length && places[next]! < at + read) {
-        const from = places[next]! - at;
+      while (next < tooNew.length && tooNew[next]! < at + read) {
+        const from = tooNew[next]! - at;
         piece.fill(0, Math.max(0, from), Math.min(read, from + TIMES_BYTES));
         isChanged = true;
         // The rest of them is in the next piece.
         if (from + TIMES_BYTES > read) break;
         next += 1;
       }
+      for (; nextMark < toMark.length && markPlace(toMark[nextMark]!, hashSize) < at + read; nextMark += 1) {
+        piece[markPlace(toMark[nextMark]!, hashSize) - at]! |= MARK;
+        isChanged = true;
+      }
       if (isChanged) writeSync(fd, piece, 0, read, at);
       hash.update(piece.subarray(0, read));
       at += read;
     }
     writeSync(fd, hash.digest(), 0, hashSize, end);
+    futimesSync(fd, time, time);
   } finally {
     closeSync(fd);
   }

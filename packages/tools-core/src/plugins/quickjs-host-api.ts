@@ -1,13 +1,13 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
-import { parseJsonExactly } from '@goodvibes/redaction';
+import { parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
-import { Pace, stopOfPluginCall, stopsOfPlugin, Turns, weightOf, type PluginHostCall } from './host-calls.ts';
+import { Pace, readIntoRoom, stopOfPluginCall, stopsOfPlugin, Turns, weightOf, type PluginHostCall } from './host-calls.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 import { FORBIDDEN_DUMP_KEYS, NotPassedOnError } from '../quickjs-values.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
@@ -22,14 +22,12 @@ import {
   MAX_PLUGIN_CALLS_AT_ONCE,
   MAX_PLUGIN_EVENTS_IN_A_SECOND,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
-  MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
-  MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
-  MAX_PLUGIN_STORAGE_VALUE_BYTES,
   MAX_SANDBOX_CONCURRENT_UI_PROMPTS,
   MAX_SANDBOX_EVENT_DEPTH,
   MAX_SANDBOX_EVENT_NAME_CHARS,
   MAX_SANDBOX_UI_PROMPTS_PER_WINDOW,
   SANDBOX_UI_PROMPT_WINDOW_MS,
+  bytesOfText,
   isPluginEventEmissionAllowed,
   pluginIsEnding,
   timeLimit,
@@ -38,6 +36,10 @@ import {
   type PluginHostExecOptions,
   type PluginHostFetchInit,
 } from './validators.ts';
+import { ValuesInMemory } from './values-in-memory.ts';
+
+/** From here on, a value that a plugin stores goes as bytes, and is written in pieces. */
+const LARGE_VALUE_CHARS = 64 * 1024;
 
 export function attachPluginHostApis(
   vm: QuickJsVmSession,
@@ -412,8 +414,13 @@ export function attachPluginHostApis(
   };
 
   // Plugin-scoped persistent KV storage (`api.storage.{get,set,delete,list}`)
-  const fallbackKv = new Map<string, { readonly json: string; readonly bytes: number }>();
-  let fallbackKvTotalBytes = 0;
+  const ownValues = new ValuesInMemory();
+  const {
+    hostStorageGet = ownValues.hostStorageGet,
+    hostStorageSet = ownValues.hostStorageSet,
+    hostStorageDelete = ownValues.hostStorageDelete,
+    hostStorageList = ownValues.hostStorageList,
+  } = options.host ?? {};
   const validateStorageKey = (keyH: QuickJSHandle | undefined, op: string): string => {
     const rawKey = keyH ? vm.dumpVm(keyH) : undefined;
     if (
@@ -433,75 +440,36 @@ export function attachPluginHostApis(
   try {
     bridgeAsyncHost(storageObj, 'get', 'file', (keyH) => {
       const key = validateStorageKey(keyH, 'get');
-      const handler = options.host?.hostStorageGet;
-      if (handler) {
-        return async () => handler(options.pluginId, key);
-      }
       return async () => {
-        const hit = fallbackKv.get(key);
-        return hit ? parseJsonExactly(hit.json) : undefined;
+        const value = await readIntoRoom(vm.underWay, `The value for "${key}"`, (takeRoom) => hostStorageGet(options.pluginId, key, takeRoom));
+        if (value === undefined) return undefined;
+        return toScriptValue(parseJsonExactly(typeof value === 'string' ? value : new TextDecoder().decode(value)));
       };
     });
 
     bridgeAsyncHost(storageObj, 'set', 'file', (keyH, valH) => {
       const key = validateStorageKey(keyH, 'set');
-      const dumped = valH ? vm.takeVm(valH) : undefined;
+      const dumped = valH ? vm.takeWhole(valH, `The value for "${key}"`) : undefined;
       if (dumped === undefined) {
         throw new Error('api.storage.set value cannot be undefined (use delete() to remove a key)');
       }
-      let serialized: string;
+      let json: string | undefined;
       try {
-        const json = JSON.stringify(dumped);
-        if (typeof json !== 'string') {
-          throw new Error('value is not JSON-serializable');
-        }
-        serialized = json;
+        json = JSON.stringify(dumped);
       } catch (err) {
         throw new Error(`api.storage.set value must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`);
       }
-      const valueBytes = Buffer.byteLength(serialized, 'utf8');
-      if (valueBytes > MAX_PLUGIN_STORAGE_VALUE_BYTES) {
-        throw new Error(`api.storage.set value for "${key}" exceeds ${MAX_PLUGIN_STORAGE_VALUE_BYTES} byte limit`);
-      }
-      takeRoom(valueBytes, `The value for "${key}"`);
-      const parsedValue = parseJsonExactly(serialized);
-      const handler = options.host?.hostStorageSet;
-      if (handler) {
-        return async () => {
-          await handler(options.pluginId, key, parsedValue);
-        };
-      }
+      if (json === undefined) throw new Error('api.storage.set value must be JSON-serializable');
+      const value = json.length < LARGE_VALUE_CHARS ? json : bytesOfText(json);
+      takeRoom(typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength, `The value for "${key}"`);
       return async () => {
-        const prev = fallbackKv.get(key);
-        if (!prev && fallbackKv.size >= MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN) {
-          throw new Error(
-            `Plugin "${options.pluginId}" exceeded maximum storage key limit (${MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN} keys)`,
-          );
-        }
-        const nextTotal = fallbackKvTotalBytes - (prev?.bytes ?? 0) + valueBytes;
-        if (nextTotal > MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN) {
-          throw new Error(
-            `Plugin "${options.pluginId}" exceeded maximum total storage quota (${MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN} bytes)`,
-          );
-        }
-        fallbackKv.set(key, { json: serialized, bytes: valueBytes });
-        fallbackKvTotalBytes = nextTotal;
+        await hostStorageSet(options.pluginId, key, value);
       };
     });
 
     bridgeAsyncHost(storageObj, 'delete', 'file', (keyH) => {
       const key = validateStorageKey(keyH, 'delete');
-      const handler = options.host?.hostStorageDelete;
-      if (handler) {
-        return async () => Boolean(await handler(options.pluginId, key));
-      }
-      return async () => {
-        const prev = fallbackKv.get(key);
-        if (!prev) return false;
-        fallbackKv.delete(key);
-        fallbackKvTotalBytes = Math.max(0, fallbackKvTotalBytes - prev.bytes);
-        return true;
-      };
+      return async () => hostStorageDelete(options.pluginId, key);
     });
 
     bridgeAsyncHost(storageObj, 'list', 'file', (prefixH) => {
@@ -518,14 +486,7 @@ export function attachPluginHostApis(
         }
       }
       const prefix = typeof rawPrefix === 'string' && rawPrefix.length > 0 ? rawPrefix : undefined;
-      const handler = options.host?.hostStorageList;
-      if (handler) {
-        return async () => [...(await handler(options.pluginId, prefix))];
-      }
-      return async () => {
-        const keys = [...fallbackKv.keys()].sort();
-        return prefix ? keys.filter((k) => k.startsWith(prefix)) : keys;
-      };
+      return async () => readIntoRoom(vm.underWay, 'The list of its keys', (takeRoom) => hostStorageList(options.pluginId, prefix, takeRoom));
     });
 
     ctx.setProp(apiObj, 'storage', storageObj);

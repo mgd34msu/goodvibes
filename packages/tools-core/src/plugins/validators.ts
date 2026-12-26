@@ -80,9 +80,6 @@ export const SANDBOX_UI_PROMPT_WINDOW_MS = 10_000;
 /** So many files, as many requests and as many programs of a plugin at a time. Further ones wait for their turn. */
 export const MAX_PLUGIN_CALLS_AT_ONCE = 32;
 export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;
-export const MAX_PLUGIN_STORAGE_VALUE_BYTES = 64 * 1024;
-export const MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN = 500;
-export const MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
 export const MAX_PANEL_DESCRIPTION_CHARS = 512;
 export const MAX_REFUSAL_REGISTRY_ENTRIES = 64;
 export const MAX_SANDBOX_REGISTRATIONS_PER_SURFACE = 64;
@@ -961,6 +958,18 @@ export interface BridgedPluginPanel {
   unregister(): void;
 }
 
+/** What a plugin keeps with `api.storage`, as JSON. A large value is its UTF-8 bytes, which go from thread to thread without a copy. */
+export type StoredPluginValue = string | Uint8Array<ArrayBuffer>;
+
+/**
+ * A text as UTF-8 that a plugin's thread can hand over. What `TextEncoder` makes stays in the memory of the thread that made it
+ * (Bun 1.3.14), and other things stand there as soon as the thread has ended.
+ */
+export const bytesOfText = (text: string): Uint8Array<ArrayBuffer> => Buffer.from(text, 'utf8');
+
+/** Called before so many bytes are read for a plugin. Throws when it has no room for them. */
+export type TakeRoom = (bytes: number) => void;
+
 export interface BridgedPluginHostCallbacks {
   readonly log?: ((level: string, msg: string) => void) | undefined;
   readonly getConfig?: ((key: string) => unknown) | undefined;
@@ -976,10 +985,18 @@ export interface BridgedPluginHostCallbacks {
     opts: PluginHostExecOptions | undefined,
     call: PluginHostCall,
   ) => Promise<PluginHostExecResult>) | undefined;
-  readonly hostStorageGet?: ((pluginId: string, key: string) => Promise<unknown> | unknown) | undefined;
-  readonly hostStorageSet?: ((pluginId: string, key: string, value: unknown) => Promise<void> | void) | undefined;
+  readonly hostStorageGet?: ((
+    pluginId: string,
+    key: string,
+    takeRoom: TakeRoom,
+  ) => Promise<StoredPluginValue | undefined> | StoredPluginValue | undefined) | undefined;
+  readonly hostStorageSet?: ((pluginId: string, key: string, value: StoredPluginValue) => Promise<void> | void) | undefined;
   readonly hostStorageDelete?: ((pluginId: string, key: string) => Promise<boolean> | boolean) | undefined;
-  readonly hostStorageList?: ((pluginId: string, prefix?: string) => Promise<readonly string[]> | readonly string[]) | undefined;
+  readonly hostStorageList?: ((
+    pluginId: string,
+    prefix: string | undefined,
+    takeRoom: TakeRoom,
+  ) => Promise<readonly string[]> | readonly string[]) | undefined;
   readonly onCommandRegistered?: ((cmd: BridgedPluginCommand) => void) | undefined;
   readonly onCommandUnregistered?: ((cmd: BridgedPluginCommand) => void) | undefined;
   readonly onToolRegistered?: ((tool: BridgedPluginTool) => void) | undefined;
@@ -1016,11 +1033,23 @@ export interface BridgedPluginHostCallbacks {
   } | undefined;
 }
 
+/** What a plugin's files come to. */
+export interface PluginBundle {
+  /** The script with all it imports, as UTF-8. */
+  readonly script: Uint8Array<ArrayBuffer>;
+  /** The style sheets the plugin imports, as one. */
+  readonly css?: string | undefined;
+  /** What they name outside the plugin. */
+  readonly leftOut: readonly LeftOutAddress[];
+}
+
 export interface LoadLimitedPluginOptions {
   readonly pluginId: string;
   readonly pluginDir: string;
   readonly entry?: string | undefined;
   readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
+  /** What the files came to before. With it they are not read. */
+  readonly bundle?: PluginBundle | undefined;
   readonly trustTier: PluginTrustTier;
   readonly declaredCapabilities?: readonly PluginCapability[] | undefined;
   readonly allowedDomains?: readonly string[] | undefined;
@@ -1031,6 +1060,8 @@ export interface LoadLimitedPluginOptions {
   /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
+  /** Waited for when the script has been read, checked and compiled. None of it has run then. */
+  readonly beforeStart?: (() => Promise<void>) | undefined;
   /** Called when the plugin's own code begins to run. Reading, checking and compiling it, which takes longer the longer it is, are done then. */
   readonly onStart?: (() => void) | undefined;
   /**
@@ -1045,7 +1076,7 @@ export interface LoadLimitedPluginOptions {
   readonly host?: BridgedPluginHostCallbacks | undefined;
 }
 
-export interface SandboxedPluginInstance {
+export interface SandboxedPluginInstance extends PluginBundle {
   readonly pluginId: string;
   readonly trustTier: PluginTrustTier;
   readonly grantedCapabilities: readonly PluginCapability[];
@@ -1057,10 +1088,6 @@ export interface SandboxedPluginInstance {
   readonly channels: readonly BridgedPluginChannel[];
   readonly hooks: readonly BridgedPluginHook[];
   readonly panels: readonly BridgedPluginPanel[];
-  /** The style sheets the plugin imports, as one. */
-  readonly css?: string | undefined;
-  /** What they name outside the plugin. */
-  readonly leftOut: readonly LeftOutAddress[];
   readonly disposed: boolean;
   /** The plugin has something to do when it ends. */
   readonly hasDeactivate: boolean;

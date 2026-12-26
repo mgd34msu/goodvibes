@@ -13,7 +13,7 @@ export function clearWaiting(dataDir: string): void {
 
 const FILE_BYTES = 4 * 1024 * 1024;
 /** So much stays free, for the database and everybody else. */
-const SPACE_LEFT_BYTES = 256 * 1024 * 1024;
+export const SPACE_LEFT_BYTES = 256 * 1024 * 1024;
 /** In front of each text, for its length. */
 const LENGTH_BYTES = 4;
 

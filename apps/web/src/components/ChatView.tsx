@@ -90,6 +90,7 @@ import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -988,7 +989,7 @@ export function ChatView(props: {
     setMentionFiles([]);
   };
 
-  const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
+  const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
     const unread: string[] = [];
     for (const file of Array.from(fileList)) {
@@ -1098,12 +1099,14 @@ export function ChatView(props: {
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
     e.preventDefault();
     setDragging(false);
-    if (e.dataTransfer.files?.length) void ingestFiles(e.dataTransfer.files);
+    const { files, problems } = droppedFiles(e.dataTransfer);
+    if (files.length > 0) void ingestFiles(files);
+    if (problems.length > 0) onNotify(problems.join(' '), 'error');
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
-    const files = e.clipboardData?.files;
-    if (files && files.length > 0) {
+    const files = pastedFiles(e.clipboardData);
+    if (files.length > 0) {
       e.preventDefault();
       void ingestFiles(files);
     }

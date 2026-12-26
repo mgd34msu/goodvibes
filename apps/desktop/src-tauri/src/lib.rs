@@ -345,6 +345,8 @@ fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<Strin
         .title(&title)
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
+        // Files that are dropped are for the page, as in the main window (`dragDropEnabled`).
+        .disable_drag_drop_handler()
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
     let app_handle = app.clone();

@@ -1,12 +1,15 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  defineModule, fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type FoundFile, type GoodVibesModule, type OpenedFile,
+} from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
   EmailAccountProvider,
   EmailAccountRecord,
 } from './accounts.ts';
+import type { NamedFile } from './added-files.ts';
 import { attachmentView } from './attachment-view.ts';
 import {
   EMAIL_FOLDERS,
@@ -20,6 +23,16 @@ import { EmailService } from './service.ts';
 
 /** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
 const MAIL_PIECE_CHARS = 192 * 1024;
+
+/** The files of an email that is written. */
+const CHANGED_FILES = {
+  /** Added with `email.files.add` before, or files of any email. The names are for what is said of one that is not here any more. */
+  files: z.array(z.object({ id: z.string().min(1), name: z.string() })).optional(),
+  /** The ids of files of the draft that are not to go with it any more. */
+  takenOff: z.array(z.string().min(1)).optional(),
+};
+
+const MAIL_FILE_ID = /^att_[\w-]+$/;
 
 /** As in "2026-12-25 19:14". */
 const mailDate = (at: number): string => new Date(at).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
@@ -37,6 +50,7 @@ export function createEmailModule(
     if (!service) service = new EmailService(db, exposure, sender, transport);
     return service;
   };
+  const fileInMail = (id: string): FoundFile | undefined => (MAIL_FILE_ID.test(id) ? getService().fileInMail(id) : undefined);
   const tellAccounts = (): void => transport?.onAccounts?.(getService().accounts.listAccounts());
   return defineModule({
     manifest: {
@@ -46,7 +60,7 @@ export function createEmailModule(
       kind: 'channel',
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting',
       capabilities: [
-        'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send',
+        'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.files.add',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone',
         'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
@@ -196,11 +210,35 @@ export function createEmailModule(
             contentType: z.string().trim().min(1).max(128),
             contentBase64: z.string().min(1),
           })).optional(),
+          ...CHANGED_FILES,
           draftId: z.string().trim().min(1).optional(),
         }),
         handler: async (p, call) => {
           assertOwnerSession('email.send');
           return getService().send(p, { signal: call?.signal, onLastStep: call?.goesThrough });
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.files.add',
+        riskClass: 'admin',
+        description: 'Add one piece of a file that is to go with an email, however large it is; email.send and email.drafts.save then name it in files. The answer says from where the next piece goes on. A file that no email takes is deleted after 30 days',
+        inputSchema: z.object({
+          /** Made up by the caller, and the same for all pieces of the file. */
+          fileId: z.string().regex(/^att_[\w-]{8,64}$/),
+          name: z.string().trim().min(1).max(512),
+          sizeBytes: z.number().int().nonnegative(),
+          offset: z.number().int().nonnegative(),
+          /** Left out, what came of the file is deleted: it is not to go with an email after all. */
+          dataBase64: z.string().optional(),
+          /** The account the email is to go out from. A file larger than its mail service takes is refused at once. */
+          accountId: z.string().trim().min(1).optional(),
+        }),
+        handler: async ({ dataBase64, accountId, ...piece }) => {
+          assertOwnerSession('email.files.add');
+          const svc = getService();
+          if (dataBase64 !== undefined) return svc.addFilePiece({ ...piece, bytes: Buffer.from(dataBase64, 'base64') }, accountId);
+          svc.addedFiles.drop([piece.fileId]);
+          return { received: 0, isWhole: false };
         },
       });
       ctx.registerTool?.({
@@ -332,25 +370,46 @@ export function createEmailModule(
             .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
           repliesTo: z.string().min(1).optional()
             .describe('When this answers a mail: the ID of that mail from email_list, so that both stay in one conversation.'),
+          files: z.array(z.string().min(1)).optional()
+            .describe('Files to attach: paths in the project, "attachment:<id>/<name>" as a message of this conversation names a file, or IDs of attachments from email_read to pass those on.'),
         }),
-        activityLabel: (input) => {
-          const { to = '', from } = input as { to?: string; from?: string };
-          return `Sending email to ${to}${from ? ` from ${from}` : ''}`;
+        activityLabel: (input, findFile) => {
+          const { to = '', from, files = [] } = input as { to?: string; from?: string; files?: readonly string[] };
+          const named = [...new Set(files)].map((path) => {
+            const file = fileInMail(path) ?? findFile(path);
+            return file ? `${file.name} (${fileSizeText(file.sizeBytes)})` : path;
+          });
+          return `Sending email to ${to}${from ? ` from ${from}` : ''}${named.length > 0 ? ` with ${named.join(', ')}` : ''}`;
         },
         execute: async (input, toolCtx) => {
           const { refused } = toolSession('email_send', toolCtx, 'send email on behalf of the owner');
           if (refused) return refused;
           const svc = getService();
-          const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string; repliesTo?: string };
+          const { from, files: paths = [], ...mail } = input as {
+            to: string; subject: string; body: string; from?: string; repliesTo?: string; files?: readonly string[];
+          };
           const accountId = from ? await svc.senderNamed(from) : undefined;
-          let sent: Awaited<ReturnType<typeof svc.send>>;
+          const files: Array<NamedFile | OpenedFile> = [];
           try {
-            sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) }, { signal: toolCtx?.signal });
+            for (const path of new Set(paths)) {
+              const known = fileInMail(path);
+              if (known) {
+                files.push({ id: path, name: known.name });
+                continue;
+              }
+              const file = await toolCtx?.openFile?.(path) ?? { error: 'Files cannot be sent from here.' };
+              if ('error' in file) return { output: MAIL_FILE_ID.test(path) ? `No email has an attachment with the ID ${path}.` : file.error, isError: true };
+              files.push(file);
+            }
+            const sent = await svc.send({ ...mail, files, ...(accountId ? { accountId } : {}) }, { signal: toolCtx?.signal });
+            const withFiles = files.length === 0 ? '' : ` with ${files.length} ${files.length === 1 ? 'file' : 'files'}`;
+            return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})${withFiles}`, detail: sent.toAddr };
           } catch (err) {
             if (!(err instanceof MailEndUnknownError)) throw err;
             return { output: err.message, detail: mail.to };
+          } finally {
+            for (const file of files) if ('close' in file) file.close();
           }
-          return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
         },
       });
       ctx.registerRpc({
@@ -378,6 +437,7 @@ export function createEmailModule(
           inReplyTo: z.string().optional(),
           references: z.string().optional(),
           accountId: z.string().optional(),
+          ...CHANGED_FILES,
           syncRemote: z.boolean().optional(),
         }),
         handler: async (p) => {

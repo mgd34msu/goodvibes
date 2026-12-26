@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./large-files": "./src/large-files.ts",
+    "./mail-files": "./src/mail-files.ts",
     "./sandbox-html": "./src/sandbox-html.ts",
     "./usage-history": "./src/usage-history.ts"
   },

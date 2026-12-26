@@ -1,8 +1,9 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply, Trash2 } from 'lucide-react';
 import {
   deleteDraft,
   draftToWrite,
+  filesOfMail,
   loadAwaitedMails,
   loadMailAccounts,
   MAIL_SEARCH_PAUSE_MS,
@@ -18,13 +19,15 @@ import {
   type GoodVibesClient,
   type MailAccounts,
   type MailOnServer,
+  type MailSender,
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
+import { fileAtHand, filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { forgetUnsentMail, keepUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
+import { forgetUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
@@ -231,10 +234,19 @@ export function MailPage(props: {
   const answering = opened?.kind === 'mail' && opened.mail.folder !== 'drafts' ? opened.mail : undefined;
   const draft = opened?.kind === 'mail' && opened.mail.folder === 'drafts' && !opened.isLoading ? opened.mail : undefined;
   const usualSender = (answering && senderOfAccount(senders, answering.accountId)) ?? senders[0];
+  const senderOf = (mail: UnsentMail): MailSender | undefined => senders.find(({ id }) => id === mail.from) ?? usualSender;
+  const inWork = mailInWork(hostId, opened ? keptAs(opened) : '');
+  const filesNow = useMailFiles(inWork);
+  // A file that has arrived is in the mail as it is kept.
+  useLayoutEffect(() => setWritten((now) => now && (inWork.read() ?? now)), [filesNow]);
 
   const write = (mail: UnsentMail): void => {
     setWritten(mail);
     setAsked((n) => n + 1);
+  };
+  const change = (mail: UnsentMail): void => {
+    setWritten(mail);
+    inWork.keep(mail);
   };
   const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
@@ -257,6 +269,7 @@ export function MailPage(props: {
    * the drafts any more, or has another text now, is closed with it.
    */
   const drop = useStableCallback((id: string, isDraftOver = false): void => {
+    filesOfMails.forget(mailInWork(hostId, id));
     forgetUnsentMail(hostId, id);
     if (!opened || keptAs(opened) !== id) return;
     if (opened.kind === 'new' || (isDraftOver && opened.mail.folder === 'drafts')) back();
@@ -264,7 +277,7 @@ export function MailPage(props: {
   });
   const hand = async (id: string, mail: UnsentMail, how: MailBusy): Promise<void> => {
     if (busy) return;
-    const from = senders.find((one) => one.id === mail.from) ?? usualSender;
+    const from = senderOf(mail);
     setBusy({ id, with: how });
     await run((c) => (how === 'send' ? sendMail(c, mail, from) : saveDraft(c, mail, from)), async ({ remark }) => {
       drop(id, true);
@@ -278,7 +291,11 @@ export function MailPage(props: {
   };
   const remove = async ({ id }: Mail): Promise<void> => {
     setToDelete(undefined);
-    await run((c) => deleteDraft(c, id), async (remark) => {
+    await run(async (c) => {
+      const remark = await deleteDraft(c, id);
+      filesOfMails.discard(c, mailInWork(hostId, id));
+      return remark;
+    }, async (remark) => {
       drop(id, true);
       if (remark) onNotify(remark, 'info');
       await loadMails();
@@ -352,7 +369,8 @@ export function MailPage(props: {
               )}
             </div>
             {opened.kind === 'mail' && <OpenedMail {...opened} key={opened.mail.id} client={client} onNotify={onNotify} />}
-            {written && (
+            {/* What a draft has attached comes with the whole of it. */}
+            {written && (draft || opened.kind === 'new' || answering) && (
               <MailForm
                 key={keptAs(opened)}
                 mail={written}
@@ -360,16 +378,28 @@ export function MailPage(props: {
                 senders={senders}
                 usualSender={usualSender}
                 notice={answering && written.from === undefined ? otherSenderNotice(senders, answering) : undefined}
-                files={draft?.attachments?.map(({ filename }) => filename)}
+                files={filesOfMail(written, draft)}
+                filesNow={filesNow}
                 busy={busy?.id === keptAs(opened) ? busy.with : undefined}
                 canSend={busy === undefined}
-                onChange={(mail) => {
-                  setWritten(mail);
-                  keepUnsentMail(hostId, keptAs(opened), mail);
+                onChange={change}
+                onAddFiles={(files, problems = []) => {
+                  if (!client) return;
+                  change(written);
+                  void filesOfMails.add(client, inWork, senderOf(written)?.id || undefined, files.map(fileAtHand));
+                  if (problems.length > 0) filesOfMails.tell(inWork, problems);
+                }}
+                onRemoveFile={(file) => {
+                  if (!client) return;
+                  change(written);
+                  void filesOfMails.remove(client, inWork, file);
                 }}
                 onSend={() => void hand(keptAs(opened), written, 'send')}
                 onSaveDraft={() => void hand(keptAs(opened), written, 'draft')}
-                onDiscard={() => drop(keptAs(opened))}
+                onDiscard={() => {
+                  if (client) filesOfMails.discard(client, inWork);
+                  drop(keptAs(opened));
+                }}
               />
             )}
           </>

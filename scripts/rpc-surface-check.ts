@@ -294,6 +294,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'email.expectations.add': 'ui',
   'email.expectations.list': 'ui',
   'email.expectations.remove': 'ui',
+  'email.files.add': 'ui',
   'email.ingest': 'webhook',
   'email.list': 'ui',
   'email.older': 'ui',

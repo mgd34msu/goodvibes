@@ -28,6 +28,9 @@ const TIME_TO_FINISH: Duration = Duration::from_secs(3);
 /// A recorder writes many times a second. One that writes nothing for this long gets no sound.
 const TIME_WITHOUT_SOUND: Duration = Duration::from_secs(15);
 
+/// More than any recorder writes as the start of its file.
+const BYTES_BEFORE_SOUND: u64 = 512;
+
 /// Each click that begins a recording takes the next turn.
 struct Recordings {
     last_turn: u64,
@@ -59,20 +62,27 @@ fn until_none_runs(mut all: MutexGuard<'static, Recordings>) -> MutexGuard<'stat
     all
 }
 
-pub(crate) struct Turn(u64);
+pub(crate) struct Turn {
+    number: u64,
+    /// Called once, with the first sound: from then on everything that is said is recorded.
+    on_sound: Box<dyn Fn() + Send>,
+}
 
 impl Turn {
     /// Ends every earlier recording.
-    pub(crate) fn next(window: &str) -> Self {
+    pub(crate) fn next(window: &str, on_sound: impl Fn() + Send + 'static) -> Self {
         let mut all = recordings();
         all.ended = all.last_turn;
         all.last_turn += 1;
         all.window = window.to_string();
-        Self(all.last_turn)
+        Self {
+            number: all.last_turn,
+            on_sound: Box::new(on_sound),
+        }
     }
 
     fn is_over(&self, all: &Recordings) -> bool {
-        all.ended >= self.0
+        all.ended >= self.number
     }
 
     /// Waits until the earlier recording has let go of the microphone. Nothing when the turn is over by then.
@@ -92,6 +102,10 @@ pub(crate) struct Microphone(Turn);
 impl Microphone {
     fn is_asked_to_end(&self) -> bool {
         self.0.is_over(&recordings())
+    }
+
+    fn has_sound(&self) {
+        (self.0.on_sound)();
     }
 }
 
@@ -187,6 +201,9 @@ fn wait_for_end(
         if let (Some(file), None) = (file, end) {
             let size = fs::metadata(file).map_or(0, |file| file.len());
             if size != written {
+                if (written..size).contains(&BYTES_BEFORE_SOUND) {
+                    microphone.has_sound();
+                }
                 written = size;
                 written_at = Instant::now();
             } else if written_at.elapsed() >= TIME_WITHOUT_SOUND {
@@ -300,6 +317,8 @@ pub(crate) fn dictate_with_hear(
         Ok(child) => child,
         Err(reason) => return unavailable(BACKEND, reason),
     };
+    // It doesn't tell when the first sound comes
+    microphone.has_sound();
     let lines = read_along(child.stdout.take(), |stdout| {
         let mut heard = Heard::default();
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {

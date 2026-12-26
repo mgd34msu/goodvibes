@@ -1,7 +1,9 @@
 /**
  * Changes of files on another computer by the agent's tools: a file is fetched, changed by the same functions as one of
  * this computer, and only what is new in it is sent. The program there makes the whole file of that beside the old one and
- * puts it in its place, as long as nothing else has written to it.
+ * puts it in its place, as long as nothing else has written to it. A file with several names has to stay the same one: when
+ * the old and the new content are whole on the disk there, it is written into, and whoever looks at a file next finishes
+ * that when the program was ended in the middle.
  */
 import { randomUUID } from 'node:crypto';
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
@@ -73,16 +75,17 @@ def copy_part(source, start, target, at, length):
     length -= len(data)
 
 def put_content(fd, source, size):
-  # Into a file that stays the same one. Its room is taken first, so that this doesn't end in the middle for want of it.
+  # Into a file that stays the same one. Its room is given back or taken first, so that this doesn't end in the middle for want of it.
   there = os.fstat(fd).st_size
-  if size > there and hasattr(os, "posix_fallocate"):
+  if size < there:
+    os.ftruncate(fd, size)
+  elif size > there and hasattr(os, "posix_fallocate"):
     try:
       os.posix_fallocate(fd, there, size - there)
     except OSError as err:
       if err.errno not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
         raise
   copy_part(source, 0, fd, 0, size)
-  os.ftruncate(fd, size)
   os.fsync(fd)
 
 def attributes_of(fd):
@@ -122,6 +125,73 @@ def pass_on(old, new):
   except (OSError, ImportError, AttributeError):
     return False
 
+def is_held(fd):
+  # Whether another program holds it. If not, this one does from now on, until it closes it or ends.
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  except BlockingIOError:
+    return True
+  except OSError:
+    # Some drives don't know that.
+    pass
+  return False
+
+def taken(at):
+  # Holds a folder with what is put aside for a change. None when another program has it, or it is gone.
+  try:
+    fd = os.open(at, os.O_RDONLY | os.O_DIRECTORY | NO_LINK)
+  except FileNotFoundError:
+    return None
+  try:
+    if not is_held(fd) and os.path.samestat(os.fstat(fd), os.lstat(at)):
+      return fd
+  except FileNotFoundError:
+    pass
+  os.close(fd)
+  return None
+
+def folder_aside():
+  # Where all programs of this user put aside what belongs to a change
+  if not OUTPUTS["folder"]:
+    raise NotRead("There is no folder for temporary files.")
+  folder = os.path.dirname(OUTPUTS["folder"])
+  os.makedirs(folder, mode=0o700, exist_ok=True)
+  return folder
+
+@contextlib.contextmanager
+def writing_alone():
+  # Two programs that write into the same file at the same moment would mix it up.
+  fd = os.open(folder_aside(), os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    yield
+  finally:
+    os.close(fd)
+
+def settled(fd):
+  # A file and what it is like, when no other session is just writing into it. Only one with several names is written into.
+  st = os.fstat(fd)
+  if st.st_nlink > 1 and OUTPUTS["folder"]:
+    with writing_alone():
+      st = os.fstat(fd)
+  return st
+
+def open_closed(path, folder, aside):
+  # A file of this user's that is for reading only. It is so again as soon as it is open, or when somebody clears up.
+  fd = os.open(path, os.O_RDONLY | NO_LINK, dir_fd=folder)
+  try:
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    mark = os.path.join(aside, "closed-%o" % mode)
+    os.mkdir(mark)
+    os.fchmod(fd, mode | stat.S_IWUSR)
+    try:
+      return os.open(path, os.O_RDWR | NO_LINK, dir_fd=folder)
+    finally:
+      os.fchmod(fd, mode)
+      os.rmdir(mark)
+  finally:
+    os.close(fd)
+
 class Change:
   """A file that gets a new content. That comes into a file of its own until it is whole."""
 
@@ -131,7 +201,8 @@ class Change:
     self.name = os.path.basename(full)
     self.lock = threading.Lock()
     self.is_over = False
-    self.folder = self.old = self.st = self.new = self.new_name = self.note = self.aside = None
+    self.is_writing = False
+    self.folder = self.old = self.st = self.new = self.new_name = self.note = self.aside = self.mark = None
     try:
       if os.path.isdir(full):
         raise NotRead(called(params) + " is a directory, not a file.")
@@ -144,7 +215,7 @@ class Change:
         if not overwrites:
           raise
         return
-      self.st = os.fstat(self.old)
+      self.st = settled(self.old)
       if not stat.S_ISREG(self.st.st_mode):
         raise NotRead(called(params) + " is not a regular file.")
     except BaseException:
@@ -152,15 +223,16 @@ class Change:
       raise
 
   def place_aside(self, kind):
-    # If this program is ended in the middle, the next connection finds it there and clears up.
-    if not OUTPUTS["folder"]:
-      raise NotRead("There is no folder for temporary files.")
-    return os.path.join(os.path.dirname(OUTPUTS["folder"]), "%s-%d-%s" % (kind, os.getpid(), os.urandom(6).hex()))
+    # If this program is ended in the middle, whoever looks at a file next finds it there and clears up.
+    return os.path.join(folder_aside(), "%s-%d-%s" % (kind, os.getpid(), os.urandom(6).hex()))
 
   def put_aside(self, name):
-    if self.aside is None:
-      self.aside = self.place_aside("change")
-      os.mkdir(self.aside, 0o700)
+    while self.aside is None:
+      aside = self.place_aside("change")
+      os.mkdir(aside, 0o700)
+      self.mark = taken(aside)
+      if self.mark is not None:
+        self.aside = aside
     return os.open(os.path.join(self.aside, name), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
 
   def note_unfinished(self, name):
@@ -187,6 +259,8 @@ class Change:
         except OSError as err:
           if self.st is None or err.errno not in (errno.EACCES, errno.EPERM):
             raise
+        else:
+          is_held(self.new)
       if self.new is None:
         self.new = self.put_aside("new")
     return self.new
@@ -200,20 +274,22 @@ class Change:
       raise NotRead("Not all of the new content of " + called(self.params) + " has arrived. Nothing was changed.")
     if self.new_name and (self.st is None or pass_on(self.old, new)):
       os.fsync(new)
-      if not is_anyway:
-        try:
-          now = state_of(os.stat(self.name, dir_fd=self.folder, follow_symlinks=False))
-        except FileNotFoundError:
-          now = None
-        if now != (self.st and state_of(self.st)):
-          raise WrittenTo()
       try:
-        os.rename(self.new_name, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
+        now = os.stat(self.name, dir_fd=self.folder, follow_symlinks=False)
+      except FileNotFoundError:
+        now = None
+      if not is_anyway and (now and state_of(now)) != (self.st and state_of(self.st)):
+        raise WrittenTo()
+      try:
+        has_moved = now is None or now.st_nlink == 1 or not stat.S_ISREG(now.st_mode)
+        if has_moved:
+          os.rename(self.new_name, self.name, src_dir_fd=self.folder, dst_dir_fd=self.folder)
       except OSError as err:
         # Something is mounted there, or it belongs to another user in a folder like /tmp
         if self.st is None or err.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM):
           raise
-      else:
+        has_moved = False
+      if has_moved:
         self.new_name = None
         try:
           folder = os.open(".", os.O_RDONLY, dir_fd=self.folder)
@@ -229,17 +305,22 @@ class Change:
   def save_in_place(self, is_anyway):
     # The new content is whole on the disk already, and the old one is put there as well before anything is written.
     size = os.fstat(self.new).st_size
-    old = None
+    fd = old = None
     try:
-      fd = os.open(self.name, os.O_RDWR | NO_LINK, dir_fd=self.folder)
+      there = os.open(self.name, os.O_RDONLY | NO_LINK, dir_fd=self.folder)
     except FileNotFoundError:
       raise WrittenTo()
     try:
-      st = os.fstat(fd)
+      st = settled(there)
       if not stat.S_ISREG(st.st_mode) or (not is_anyway and state_of(st) != state_of(self.st)):
         raise WrittenTo()
+      try:
+        fd = os.open(self.name, os.O_RDWR | NO_LINK, dir_fd=self.folder)
+      except PermissionError:
+        if st.st_uid != os.geteuid() or st.st_mode & stat.S_IWUSR:
+          raise
       old = self.put_aside("old")
-      copy_part(fd, 0, old, 0, st.st_size)
+      copy_part(there, 0, old, 0, st.st_size)
       os.fsync(old)
       if self.new_name:
         beside, self.new = self.new, None
@@ -250,27 +331,47 @@ class Change:
           os.close(beside)
       os.fsync(self.new)
       with open(os.path.join(self.aside, "note"), "w") as note:
-        json.dump({"path": self.full, "dev": st.st_dev, "ino": st.st_ino}, note)
+        # The number of its disk can be another one when the computer was started again.
+        json.dump({"path": self.full, "ino": st.st_ino}, note)
         note.flush()
         os.fsync(note.fileno())
-      if state_of(os.fstat(fd)) != state_of(st):
-        raise WrittenTo()
-      try:
-        put_content(fd, self.new, size)
-      except OSError:
+      os.fsync(self.mark)
+      with writing_alone():
         try:
-          put_content(fd, old, st.st_size)
+          now = os.stat(self.name, dir_fd=self.folder, follow_symlinks=False)
+        except FileNotFoundError:
+          raise WrittenTo()
+        if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns) or not os.path.samestat(now, st):
+          if not is_anyway or not os.path.samestat(now, st):
+            raise WrittenTo()
+          # It is written into whatever has come of it. What can be put back is what it holds now.
+          os.ftruncate(old, 0)
+          copy_part(there, 0, old, 0, now.st_size)
+          os.fsync(old)
+        if fd is None:
+          fd = open_closed(self.name, self.folder, self.aside)
+        self.is_writing = True
+        try:
+          put_content(fd, self.new, size)
         except OSError as err:
-          left = self.place_aside("before")
-          os.rename(self.aside, left)
-          self.aside = None
-          raise NotRead("%s could not be saved: %s. Only a part of it is there now. What it was before is in %s/old." % (called(self.params), os.strerror(err.errno).lower(), left))
-        raise
-      return state_of(os.fstat(fd))
+          self.put_back(fd, old, os.strerror(err.errno).lower())
+          raise
+        return state_of(os.fstat(fd))
     finally:
-      os.close(fd)
-      if old is not None:
-        os.close(old)
+      for one in (there, fd, old):
+        if one is not None:
+          os.close(one)
+
+  def put_back(self, fd, old, why):
+    os.rename(os.path.join(self.aside, "new"), os.path.join(self.aside, "refused"))
+    try:
+      put_content(fd, old, os.fstat(old).st_size)
+    except OSError:
+      if not is_in_part(fd, old, self.new):
+        return
+      # It stays aside, and whoever looks at a file next puts it back if there is room again.
+      left, self.aside = self.aside, None
+      raise NotRead("%s could not be saved: %s. Only a part of it is there now. It is put back as soon as that can be done; until then, what it was before is in %s/old." % (called(self.params), why, left))
 
   def close(self):
     self.is_over = True
@@ -283,8 +384,8 @@ class Change:
       pass
     if self.aside:
       shutil.rmtree(self.aside, ignore_errors=True)
-    held = (self.folder, self.old, self.new)
-    self.folder = self.old = self.new = self.new_name = self.note = self.aside = None
+    held = (self.folder, self.old, self.new, self.mark)
+    self.folder = self.old = self.new = self.new_name = self.note = self.aside = self.mark = None
     for fd in held:
       if fd is not None:
         os.close(fd)
@@ -296,48 +397,103 @@ def is_in_part(fd, old, new):
     return False
   is_old = size == was
   is_new = size == will
-  for at in range(0, size, 4096):
-    now = os.pread(fd, 4096, at)
-    as_old, as_new = (now == os.pread(one, 4096, at)[:len(now)].ljust(len(now), b"\0") for one in (old, new))
-    if not as_old and not as_new:
+  at = 0
+  while at < size:
+    # A disk takes one of these pages as a whole. Where the shorter content ends, the longer one goes on, or nothing yet.
+    length = 4096 - at % 4096
+    if at < min(was, will):
+      length = min(length, min(was, will) - at)
+    now = bytes_at(fd, at, length)
+    as_old, as_new = (now == bytes_at(one, at, len(now)).ljust(len(now), b"\0") for one in (old, new))
+    if not now or (not as_old and not as_new):
       return False
     is_old = is_old and as_old
     is_new = is_new and as_new
+    at += len(now)
   return not is_old and not is_new
 
-def clear_up(at):
-  # A program was ended while it saved a file. What it made beside that goes, and one that was saved in its place is
-  # saved to the end if a part of it is still the old one.
-  kind, pid, _ = os.path.basename(at).split("-", 2)
-  if int(pid) != os.getpid() and is_shim(int(pid)):
-    return
-  if kind == "unfinished":
-    beside = os.readlink(at)
-    try:
-      if re.search(r"\.goodvibes\.tmp\.[0-9]+\.[0-9a-f]{12}$", beside):
-        os.unlink(beside)
-    except FileNotFoundError:
-      pass
-    os.unlink(at)
-    return
-  mine = at + "." + str(os.getpid())
-  os.rename(at, mine)
+def finish(at):
+  # Saves a file to the end of which a part is still the old one, or puts it back if the new one could not be saved.
   held = []
   try:
-    with open(os.path.join(mine, "note")) as note:
+    with open(os.path.join(at, "note")) as note:
       file = json.load(note)
-    for path, how in ((file["path"], os.O_RDWR), (os.path.join(mine, "old"), os.O_RDONLY), (os.path.join(mine, "new"), os.O_RDONLY)):
-      held.append(os.open(path, how | NO_LINK))
+    held.append(os.open(file["path"], os.O_RDONLY | NO_LINK))
     st = os.fstat(held[0])
-    if (st.st_dev, st.st_ino) == (file["dev"], file["ino"]) and is_in_part(*held):
-      put_content(held[0], held[2], os.fstat(held[2]).st_size)
+    if st.st_ino != file["ino"]:
+      return
+    for name in os.listdir(at):
+      if name.startswith("closed-"):
+        mode = int(name[7:], 8)
+        if stat.S_IMODE(st.st_mode) == mode | stat.S_IWUSR:
+          os.fchmod(held[0], mode)
+        os.rmdir(os.path.join(at, name))
+    is_refused = os.path.exists(os.path.join(at, "refused"))
+    for name in ("old", "refused" if is_refused else "new"):
+      held.append(os.open(os.path.join(at, name), os.O_RDONLY | NO_LINK))
+    if is_in_part(*held):
+      try:
+        fd = os.open(file["path"], os.O_RDWR | NO_LINK)
+      except PermissionError:
+        fd = open_closed(file["path"], None, at)
+      held.append(fd)
+      if os.path.samestat(os.fstat(fd), st):
+        whole = held[1 if is_refused else 2]
+        put_content(fd, whole, os.fstat(whole).st_size)
   except (FileNotFoundError, ValueError):
     # Nothing was written yet, or the file is gone.
     pass
   finally:
     for fd in held:
       os.close(fd)
-  shutil.rmtree(mine, ignore_errors=True)
+
+def clear_up(at):
+  # When a program was ended while it saved a file, what it made beside that goes, and one that is saved in its place is made whole.
+  kind, pid, _ = os.path.basename(at).split("-", 2)
+  if kind == "unfinished":
+    if int(pid) == os.getpid() or is_shim(int(pid)):
+      return
+    beside = os.readlink(at)
+    try:
+      if re.search(r"\.goodvibes\.tmp\.[0-9]+\.[0-9a-f]{12}$", beside):
+        fd = os.open(beside, os.O_RDONLY | NO_LINK)
+        try:
+          # Without /proc and ps nothing else tells that somebody is still at it
+          if is_held(fd):
+            return
+          os.unlink(beside)
+        finally:
+          os.close(fd)
+    except FileNotFoundError:
+      pass
+    os.unlink(at)
+    return
+  mark = taken(at)
+  if mark is None:
+    return
+  try:
+    with writing_alone():
+      finish(at)
+    shutil.rmtree(at, ignore_errors=True)
+  finally:
+    os.close(mark)
+
+def finish_left():
+  # What programs have left that were ended in the middle of a change, so that nobody reads or changes a half file
+  if not OUTPUTS["folder"]:
+    return
+  folder = os.path.dirname(OUTPUTS["folder"])
+  try:
+    names = os.listdir(folder)
+  except OSError:
+    return
+  for name in names:
+    if name.startswith(("change-", "unfinished-")):
+      try:
+        clear_up(os.path.join(folder, name))
+      except (OSError, ValueError):
+        # Another one was quicker, or there is no room for it yet.
+        pass
 
 @contextlib.contextmanager
 def going_on(params, what):
@@ -350,9 +506,13 @@ def going_on(params, what):
     try:
       yield change
     except OSError as err:
-      raise NotRead("%s could not be %s: %s. Nothing was changed." % (called(change.params), what, os.strerror(err.errno).lower() if err.errno else err))
+      why = os.strerror(err.errno).lower() if err.errno else str(err)
+      if err.errno in (errno.ENOSPC, errno.EDQUOT) and change.aside and not change.is_writing:
+        why = "there is no room for a copy of it in " + os.path.dirname(change.aside)
+      raise NotRead("%s could not be %s: %s. Nothing was changed." % (called(change.params), what, why))
 
 def begin_change(params, overwrites=False):
+  finish_left()
   change = Change(params, place_of(params), overwrites)
   name = params["change"]
   with STATE_LOCK:

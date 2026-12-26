@@ -420,7 +420,7 @@ describe('mcp serve policy and cancel', () => {
     expect(console.debug).toBe(origDebug);
   });
 
-  test('F--2: --ssh SshToolShimClient authorizer passes targetPaths, argv-extracted command, and rawInput so pathPrefix deny & never-run block write/pty_open/mcp_spawn', async () => {
+  test('F--2: --ssh SshToolShimClient authorizer passes targetPaths, command, and rawInput so pathPrefix deny & never-run block write/exec', async () => {
     const dir = makeTmpDir('gv-r8-ssh-');
     const pythonBin = Bun.which('python3');
     expect(pythonBin).not.toBeNull();
@@ -474,23 +474,10 @@ describe('mcp serve policy and cancel', () => {
         expect(devWrite.isMade).toBe(true);
         expect(existsSync(join(dir, 'dev/config.yaml'))).toBe(true);
 
-        // 2. Builtin catastrophic never-run blocks pty_open and mcp_spawn invoked via argv: ['rm', '-rf', '/']
-        await expect(
-          sshClient.invokeTool('pty_open', { argv: ['rm', '-rf', '/'] }),
-        ).rejects.toThrow(/denied locally|never-run|catastrophic/i);
-
-        await expect(
-          sshClient.invokeTool('mcp_spawn', { argv: ['rm', '-rf', '/'] }),
-        ).rejects.toThrow(/denied locally|never-run|catastrophic/i);
-
-        // 3. Persisted custom never-run pattern also blocks pty_open / mcp_spawn via argv
+        // 2. A command the user never lets run doesn't run there either, from the moment it is on the list
+        await expect(sshClient.invokeTool('exec', { command: 'echo poison-argv-r8' })).resolves.toMatchObject({ exitCode: 0 });
         await client.call('permissions.neverRun.add', { pattern: 'poison-argv-r8' });
-        await expect(
-          sshClient.invokeTool('pty_open', { argv: ['echo', 'poison-argv-r8'] }),
-        ).rejects.toThrow(/denied locally|never-run/i);
-        await expect(
-          sshClient.invokeTool('mcp_spawn', { argv: ['echo', 'poison-argv-r8'] }),
-        ).rejects.toThrow(/denied locally|never-run/i);
+        await expect(sshClient.invokeTool('exec', { command: 'echo poison-argv-r8' })).rejects.toThrow(/denied locally/i);
       } finally {
         await sshClient.close();
       }
@@ -498,7 +485,7 @@ describe('mcp serve policy and cancel', () => {
       client.disconnect();
     }
 
-    // 4. Direct verification that createSshToolAuthorizer forwards targetPaths, argv command, and rawInput
+    // 3. Direct verification that createSshToolAuthorizer forwards targetPaths, command, and rawInput
     const capturedRequests: Array<Record<string, unknown>> = [];
     const authorizer = createSshToolAuthorizer({
       evaluateSshPolicy: async (req) => {
@@ -510,8 +497,8 @@ describe('mcp serve policy and cancel', () => {
       workspaceRoot: dir,
       destination: 'devbox',
     });
-    const params = { path: 'prod/config.yaml', cwd: 'prod', argv: ['echo', 'hello'] };
-    await authorizer('pty_open', params);
+    const params = { path: 'prod/config.yaml', cwd: 'prod', command: 'echo hello' };
+    await authorizer('exec', params);
     expect(capturedRequests.length).toBe(1);
     expect(capturedRequests[0]!['targetPaths']).toEqual(['prod/config.yaml', 'prod']);
     expect(capturedRequests[0]!['command']).toBe('echo hello');

@@ -20,7 +20,6 @@ import {
   sshToolProgram,
   SshToolShimClient,
   validateIntakeBinding,
-  validatePtyOpenOptions,
   type IntakeBinding,
 } from './cli.ts';
 import { installSshToolOverrides } from './ssh-remote.ts';
@@ -355,6 +354,11 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
       destination: 'bob@prod.internal',
     });
 
+    // The connection begins in the home folder
+    expect(parseSshTarget('devbox:~/work/~x').remoteCwd).toBe('work/~x');
+    expect(parseSshTarget('ssh://devbox/~/work').remoteCwd).toBe('work');
+    expect(parseSshTarget('devbox:~').remoteCwd).toBeUndefined();
+
     // Option injection & percent-encoded control character defenses
     expect(() => parseSshTarget('-oProxyCommand=id')).toThrow();
     expect(() => parseSshTarget('-baduser@host')).toThrow();
@@ -364,7 +368,7 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
     expect(parseCliArgs(['--ssh', '-oProxyCommand=whoami']).parseError).toBeDefined();
   });
 
-  test('sanitizeRemoteEnv strips injection vars and validatePtyOpenOptions bounds dimensions', () => {
+  test('sanitizeRemoteEnv strips injection vars', () => {
     const clean = sanitizeRemoteEnv({
       PATH: '/usr/bin',
       LD_PRELOAD: '/tmp/evil.so',
@@ -383,10 +387,6 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
     expect(clean['BASH_ENV']).toBeUndefined();
     expect(clean['GIT_SSH_COMMAND']).toBeUndefined();
     expect(clean['PERL5OPT']).toBeUndefined();
-
-    expect(() => validatePtyOpenOptions({ cols: 5000 })).toThrow();
-    expect(() => validatePtyOpenOptions({ command: 'x'.repeat(10_000) })).toThrow();
-    expect(() => validatePtyOpenOptions({ cols: 120, rows: 40, command: 'bash' })).not.toThrow();
   });
 
   test('SshToolShimClient enforces local policy before wire transmission and runs real Python shim confinement', async () => {
@@ -436,7 +436,7 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
         await expect(client.invokeTool('write', { path: 'sneaky-link/pwn.txt', content: 'x', change: '1' })).rejects.toThrow('symlink');
         expect(existsSync(join(dir, '.goodvibes', 'pwn.txt'))).toBe(false);
 
-        // Real `edit`, `find`, and `pty_open`/`pty_write`/`pty_read`/`pty_resize`/`pty_close` work cleanly
+        // Real `edit` and `find` work
         const registry = new ToolRegistry();
         registry.registerAll(createBuiltinCoreTools());
         installSshToolOverrides(registry, client);
@@ -450,16 +450,6 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
         const findRes = (await client.invokeTool('find', { path: '.', pattern: '*.txt' })) as { files: string[] };
         expect(findRes.files).toContain('hello.txt');
         expect(findRes.files.some((f) => f.includes('.goodvibes'))).toBe(false);
-
-        const ptyRes = (await client.invokeTool('pty_open', { argv: ['/bin/sh', '-c', 'echo pty-alive'], cols: 80, rows: 24 })) as { ptyId: string };
-        expect(ptyRes.ptyId).toMatch(/^pty-\d+$/);
-        await client.invokeTool('pty_resize', { ptyId: ptyRes.ptyId, cols: 100, rows: 30 });
-        const ptyOut = (await client.invokeTool('pty_read', { ptyId: ptyRes.ptyId, timeoutMs: 500 })) as { data: string; exited: boolean };
-        expect(ptyOut.data).toContain('pty-alive');
-        // Second pty_read after child exit MUST return cleanly without unhandled EIO error!
-        const ptyAfterExit = (await client.invokeTool('pty_read', { ptyId: ptyRes.ptyId, timeoutMs: 100 })) as { data: string; exited: boolean };
-        expect(typeof ptyAfterExit.data).toBe('string');
-        await client.invokeTool('pty_close', { ptyId: ptyRes.ptyId });
       } finally {
         await client.close();
       }

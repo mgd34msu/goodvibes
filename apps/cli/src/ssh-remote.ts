@@ -34,10 +34,6 @@ import {
   type RemoteOutputListener,
   unsureWords,
 } from './ssh-commands.ts';
-import {
-  PYTHON_SSH_PTY_KEEPER_DISPATCH,
-  PYTHON_SSH_PTY_KEEPER_HELPERS,
-} from './ssh-pty-keeper.ts';
 import { createRemoteSearch, PYTHON_SSH_SEARCH, readySearch } from './ssh-search.ts';
 import {
   parseSshTarget,
@@ -48,19 +44,6 @@ import {
 
 export { parseSshTarget, SAFE_SSH_HOST_RE, SAFE_SSH_USER_RE, type ParsedSshTarget };
 export { RemoteCommandError, type RemoteCommandResult, type RemoteOutputListener };
-
-/**
- * `--ssh [user@]host[:port][:/remote/dir]` remote tool execution transport:
- * - Zero remote install (base64 Python 3 JSON-RPC 2.0 shim over SSH stdio)
- * - 100% local credentials, PolicyGate, and transcripts; every remote tool/PTY/MCP call
- *   passes local `authorize(...)` BEFORE any JSON-RPC frame is written to SSH stdin
- * - Strict option-injection defense (`--`, blocks leading `-` on host/user, POSIX-quoted remoteCwd)
- * - Remote env scrubbing (`LD_*`, `DYLD_*`, 15 code-injection vars), `.goodvibes/` confinement,
- *   `O_NOFOLLOW` symlink protection, bounded output/frame caps, `os.killpg` cancellation,
- *   streaming `exec/chunk` + `pty/data`, and `mcp_spawn`/`mcp_send`/`mcp_close`.
- *
- * Lifted from `main@0793f5bee:platform/runtime/remote/ssh-*.ts`.
- */
 
 export const MAX_SSH_STDERR_CAPTURE_BYTES = 8 * 1024;
 
@@ -89,7 +72,7 @@ export function posixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Scrub dynamic-linker, PATH, malformed keys, and code-injection variables before passing env to remote exec/PTY/MCP. */
+/** Variables for a command there, without the ones that lead programs to other code and without `PATH`. */
 export function sanitizeRemoteEnv(
   env: Readonly<Record<string, string | undefined>> | undefined,
 ): Record<string, string> {
@@ -105,61 +88,20 @@ export function sanitizeRemoteEnv(
   return stripDynamicLinkerEnv(validEntries);
 }
 
-export interface RemotePtyOpenOptions {
-  readonly command?: string | undefined;
-  readonly argv?: readonly string[] | undefined;
-  readonly cols?: number | undefined;
-  readonly rows?: number | undefined;
-  readonly cwd?: string | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly stream?: boolean | undefined;
-  readonly keepAlive?: boolean | undefined;
-  readonly ptyId?: string | undefined;
-  readonly idleTtlSec?: number | undefined;
-  readonly replayMaxBytes?: number | undefined;
-}
-
-/** Reject specifying both `command` and `argv`, empty `argv`, or out-of-range dimensions/lengths. */
-export function validatePtyOpenOptions(opts: RemotePtyOpenOptions): void {
-  if (opts.command !== undefined && opts.argv !== undefined) {
-    throw new Error('PTY open options must not set both "command" and "argv".');
-  }
-  if (opts.argv !== undefined && opts.argv.length === 0) {
-    throw new Error('PTY open options "argv" must be non-empty when specified.');
-  }
-  if (opts.command !== undefined && opts.command.length > 4096) {
-    throw new Error('PTY open options "command" exceeds maximum length of 4096 characters.');
-  }
-  if (opts.cols !== undefined && (!Number.isInteger(opts.cols) || opts.cols < 1 || opts.cols > 1000)) {
-    throw new Error(`PTY open options "cols" must be an integer 1..1000 (got ${opts.cols}).`);
-  }
-  if (opts.rows !== undefined && (!Number.isInteger(opts.rows) || opts.rows < 1 || opts.rows > 500)) {
-    throw new Error(`PTY open options "rows" must be an integer 1..500 (got ${opts.rows}).`);
-  }
-}
-
 /**
- * Zero-install Python 3 JSON-RPC 2.0 remote tool shim executed over SSH stdio:
- * concurrent worker threads, stdout lock, `.goodvibes/` containment, `O_NOFOLLOW` symlink guard,
- * scrubbed env, bounded `exec` output with streaming `exec/chunk`, streaming `pty/data`,
- * `mcp_spawn`/`mcp_send`/`mcp_close`, and process-group cancellation via `os.killpg`.
+ * The program that reads, searches and changes files and runs commands on the other computer. It is sent over with
+ * each connection, needs only Python 3 there and takes one JSON-RPC 2.0 call per line. Each call has a thread of its own.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
-import base64, codecs, contextlib, errno, fcntl, json, math, os, pty, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time, unicodedata
+import base64, codecs, contextlib, errno, fcntl, json, math, os, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time, unicodedata
 
 SEND_LOCK = threading.Lock()
 STATE_LOCK = threading.RLock()
 SHUTDOWN_EVENT = threading.Event()
 IN_CLEANUP = False
-PTYS = {}
-MCPS = {}
-PTY_SEQ = 0
-MCP_SEQ = 0
 SCRUB = set(${JSON.stringify([...SCRUBBED_REMOTE_ENV_VARS].filter((k) => k !== 'PATH'))})
 VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ROOT = os.path.realpath(os.getcwd())
-
-${PYTHON_SSH_PTY_KEEPER_HELPERS}
 
 def is_dangerous_env_key(k, is_extra=False):
   if not isinstance(k, str):
@@ -260,88 +202,11 @@ ${PYTHON_SSH_SEARCH}
 
 READERS = {"read": lambda params: read_path(kept_output(params["path"]) or place_of(params), params), "find": find_files, "grep": find_text}
 
-def kill_proc_group(proc, wait_s=1.0):
-  try:
-    os.killpg(proc.pid, signal.SIGTERM)
-  except Exception:
-    pass
-  try:
-    proc.wait(timeout=wait_s)
-  except Exception:
-    try:
-      os.killpg(proc.pid, signal.SIGKILL)
-    except Exception:
-      pass
-    try:
-      proc.wait(timeout=min(wait_s, 0.5))
-    except Exception:
-      pass
-
-def close_pty_entry_fds(entry):
-  with entry["cond"]:
-    for key in ("fd", "wake_r", "wake_w"):
-      fd_val = entry.get(key)
-      if fd_val is not None:
-        entry[key] = None
-        try:
-          os.close(fd_val)
-        except OSError:
-          pass
-
-def pty_stream_loop(pty_id, entry):
-  proc = entry["proc"]
-  try:
-    while True:
-      with entry["cond"]:
-        if entry["closed"] or entry["fd"] is None or pty_id not in PTYS:
-          break
-        fd = entry["fd"]
-        wake_r = entry["wake_r"]
-        entry["active_io"] += 1
-      try:
-        try:
-          watch = [fd, wake_r] if wake_r is not None else [fd]
-          r, _, _ = select.select(watch, [], [], 0.25)
-        except (OSError, ValueError):
-          break
-        if entry["closed"] or (wake_r is not None and wake_r in r):
-          break
-        if fd in r:
-          try:
-            data = os.read(fd, 8192)
-          except (OSError, ValueError):
-            break
-          if not data:
-            break
-          send({"jsonrpc": "2.0", "method": "pty/data", "params": {"ptyId": pty_id, "data": data.decode("utf-8", errors="replace")}})
-        elif proc.poll() is not None:
-          break
-      finally:
-        with entry["cond"]:
-          entry["active_io"] -= 1
-          if entry["active_io"] == 0:
-            entry["cond"].notify_all()
-  finally:
-    send({"jsonrpc": "2.0", "method": "pty/exit", "params": {"ptyId": pty_id, "exitCode": proc.poll()}})
-
-def mcp_stream_loop(mcp_id, proc):
-  try:
-    for line in proc.stdout:
-      if mcp_id not in MCPS:
-        break
-      send({"jsonrpc": "2.0", "method": "mcp/data", "params": {"mcpId": mcp_id, "data": line}})
-  except Exception:
-    pass
-  finally:
-    code = proc.poll()
-    send({"jsonrpc": "2.0", "method": "mcp/exit", "params": {"mcpId": mcp_id, "exitCode": code}})
-
 ${PYTHON_SSH_CHANGES}
 
 ${PYTHON_SSH_COMMANDS}
 
 def handle(req):
-  global PTY_SEQ, MCP_SEQ
   rid = req.get("id")
   method = req.get("method")
   params = req.get("params") or {}
@@ -379,238 +244,6 @@ def handle(req):
         raise NotRead(why_not_read(params, err))
       send({"jsonrpc": "2.0", "id": rid, "result": result})
       return
-${PYTHON_SSH_PTY_KEEPER_DISPATCH}
-    if method == "pty_open":
-      if params.get("command") is not None and params.get("argv") is not None:
-        raise ValueError("pty_open must not specify both command and argv")
-      cwd = check_gv_path(params.get("cwd", "."))
-      cols = max(1, min(1000, int(params.get("cols", 80))))
-      rows = max(1, min(500, int(params.get("rows", 24))))
-      argv = params.get("argv")
-      if argv is not None:
-        if not isinstance(argv, list) or len(argv) == 0:
-          raise ValueError("pty_open argv must be non-empty")
-        cmd_argv = [str(x) for x in argv]
-      else:
-        cmd_argv = ["/bin/sh", "-c", str(params.get("command") or os.environ.get("SHELL", "/bin/sh"))]
-      master_fd, slave_fd = pty.openpty()
-      try:
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        proc = subprocess.Popen(
-          cmd_argv,
-          cwd=cwd,
-          env=scrub_env(params.get("env")),
-          stdin=slave_fd,
-          stdout=slave_fd,
-          stderr=slave_fd,
-          start_new_session=True,
-          close_fds=True,
-        )
-      except Exception:
-        try:
-          os.close(master_fd)
-        except Exception:
-          pass
-        try:
-          os.close(slave_fd)
-        except Exception:
-          pass
-        raise
-      os.close(slave_fd)
-      wake_r, wake_w = os.pipe()
-      entry = {
-        "proc": proc,
-        "fd": master_fd,
-        "wake_r": wake_r,
-        "wake_w": wake_w,
-        "cond": threading.Condition(),
-        "active_io": 0,
-        "closed": False,
-        "thread": None,
-      }
-      should_abort = False
-      with STATE_LOCK:
-        if SHUTDOWN_EVENT.is_set():
-          should_abort = True
-        else:
-          PTY_SEQ += 1
-          pty_id = f"pty-{PTY_SEQ}"
-          PTYS[pty_id] = entry
-      if should_abort:
-        try:
-          kill_proc_group(proc, wait_s=0.2)
-        finally:
-          close_pty_entry_fds(entry)
-        return
-      if bool(params.get("stream", False)):
-        t = threading.Thread(target=pty_stream_loop, args=(pty_id, entry), daemon=True)
-        entry["thread"] = t
-        t.start()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ptyId": pty_id, "pid": proc.pid}})
-      return
-    if method == "pty_write":
-      pty_id = params.get("ptyId")
-      entry = PTYS.get(pty_id)
-      if not entry:
-        raise ValueError(f"Unknown ptyId {pty_id}")
-      with entry["cond"]:
-        if entry["closed"] or entry["fd"] is None:
-          raise ValueError(f"PTY {pty_id} is closed")
-        fd = entry["fd"]
-        entry["active_io"] += 1
-      try:
-        os.write(fd, str(params.get("data", "")).encode("utf-8"))
-      finally:
-        with entry["cond"]:
-          entry["active_io"] -= 1
-          if entry["active_io"] == 0:
-            entry["cond"].notify_all()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
-      return
-    if method == "pty_read":
-      pty_id = params.get("ptyId")
-      entry = PTYS.get(pty_id)
-      if not entry:
-        raise ValueError(f"Unknown ptyId {pty_id}")
-      timeout_s = max(0.01, min(5.0, float(params.get("timeoutMs", 200)) / 1000.0))
-      chunk = ""
-      with entry["cond"]:
-        if entry["closed"] or entry["fd"] is None:
-          raise ValueError(f"PTY {pty_id} is closed")
-        fd = entry["fd"]
-        wake_r = entry["wake_r"]
-        entry["active_io"] += 1
-      try:
-        try:
-          watch = [fd, wake_r] if wake_r is not None else [fd]
-          r, _, _ = select.select(watch, [], [], timeout_s)
-        except (OSError, ValueError):
-          r = []
-        if not entry["closed"] and fd in r:
-          try:
-            chunk = os.read(fd, 16384).decode("utf-8", errors="replace")
-          except OSError as oe:
-            if oe.errno != errno.EIO and not entry["closed"]:
-              raise
-      finally:
-        with entry["cond"]:
-          entry["active_io"] -= 1
-          if entry["active_io"] == 0:
-            entry["cond"].notify_all()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"data": chunk, "exited": entry["proc"].poll() is not None}})
-      return
-    if method == "pty_resize":
-      pty_id = params.get("ptyId")
-      entry = PTYS.get(pty_id)
-      if not entry:
-        raise ValueError(f"Unknown ptyId {pty_id}")
-      cols = max(1, min(1000, int(params.get("cols", 80))))
-      rows = max(1, min(500, int(params.get("rows", 24))))
-      with entry["cond"]:
-        if entry["closed"] or entry["fd"] is None:
-          raise ValueError(f"PTY {pty_id} is closed")
-        fd = entry["fd"]
-        entry["active_io"] += 1
-      try:
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-      finally:
-        with entry["cond"]:
-          entry["active_io"] -= 1
-          if entry["active_io"] == 0:
-            entry["cond"].notify_all()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
-      return
-    if method == "pty_close":
-      pty_id = params.get("ptyId")
-      with STATE_LOCK:
-        entry = PTYS.pop(pty_id, None)
-      if entry:
-        with entry["cond"]:
-          entry["closed"] = True
-          wake_w = entry.get("wake_w")
-        if wake_w is not None:
-          try:
-            os.write(wake_w, b"x")
-          except OSError:
-            pass
-        if entry["proc"].poll() is None:
-          kill_proc_group(entry["proc"])
-        with entry["cond"]:
-          entry["cond"].wait_for(lambda: entry["active_io"] == 0, timeout=1.5)
-        t = entry.get("thread")
-        if t is not None:
-          t.join(timeout=1.0)
-        close_pty_entry_fds(entry)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(entry)}})
-      return
-    if method == "mcp_spawn":
-      argv = params.get("argv")
-      if not isinstance(argv, list) or len(argv) == 0:
-        raise ValueError("mcp_spawn requires non-empty argv")
-      cwd = check_gv_path(params.get("cwd", "."))
-      proc = subprocess.Popen(
-        [str(x) for x in argv],
-        cwd=cwd,
-        env=scrub_env(params.get("env")),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        start_new_session=True,
-        close_fds=True,
-      )
-      should_abort = False
-      with STATE_LOCK:
-        if SHUTDOWN_EVENT.is_set():
-          should_abort = True
-        else:
-          MCP_SEQ += 1
-          mcp_id = f"mcp-{MCP_SEQ}"
-          MCPS[mcp_id] = {"proc": proc, "lock": threading.Lock()}
-      if should_abort:
-        try:
-          if proc.stdin:
-            proc.stdin.close()
-        except Exception:
-          pass
-        kill_proc_group(proc, wait_s=0.2)
-        return
-      threading.Thread(target=mcp_stream_loop, args=(mcp_id, proc), daemon=True).start()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"mcpId": mcp_id, "pid": proc.pid}})
-      return
-    if method == "mcp_send":
-      mcp_id = params.get("mcpId")
-      with STATE_LOCK:
-        entry = MCPS.get(mcp_id)
-      if not entry:
-        raise ValueError(f"Unknown mcpId {mcp_id}")
-      payload = str(params.get("data", ""))
-      if not payload.endswith("\\n"):
-        payload += "\\n"
-      with entry["lock"]:
-        proc = entry["proc"]
-        if not proc or not proc.stdin or proc.stdin.closed:
-          raise ValueError(f"MCP process {mcp_id} stdin is closed")
-        proc.stdin.write(payload)
-        proc.stdin.flush()
-      send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
-      return
-    if method == "mcp_close":
-      mcp_id = params.get("mcpId")
-      with STATE_LOCK:
-        entry = MCPS.pop(mcp_id, None)
-      if entry:
-        proc = entry["proc"]
-        with entry["lock"]:
-          try:
-            if proc.stdin:
-              proc.stdin.close()
-          except Exception:
-            pass
-        if proc.poll() is None:
-          kill_proc_group(proc)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"closed": bool(entry)}})
-      return
     if method == "exec":
       run_command(rid, params)
       return
@@ -626,70 +259,6 @@ def cleanup_all_children():
   SHUTDOWN_EVENT.set()
   ending_commands = threading.Thread(target=end_all_commands, daemon=True)
   ending_commands.start()
-  cleanup_keeper_attachments()
-  with STATE_LOCK:
-    ptys_snapshot = list(PTYS.values())
-    PTYS.clear()
-    mcps_snapshot = list(MCPS.values())
-    MCPS.clear()
-  live_procs = []
-  for entry in ptys_snapshot:
-    try:
-      with entry["cond"]:
-        entry["closed"] = True
-        wake_w = entry.get("wake_w")
-      if wake_w is not None:
-        try:
-          os.write(wake_w, b"x")
-        except OSError:
-          pass
-      if entry["proc"].poll() is None:
-        try:
-          os.killpg(entry["proc"].pid, signal.SIGTERM)
-        except Exception:
-          pass
-        live_procs.append(entry["proc"])
-    except Exception:
-      pass
-  for entry in mcps_snapshot:
-    proc = entry["proc"]
-    with entry["lock"]:
-      try:
-        if proc.stdin:
-          proc.stdin.close()
-      except Exception:
-        pass
-    if proc.poll() is None:
-      try:
-        os.killpg(proc.pid, signal.SIGTERM)
-      except Exception:
-        pass
-      live_procs.append(proc)
-  deadline = time.monotonic() + 0.25
-  for proc in live_procs:
-    rem = max(0.0, deadline - time.monotonic())
-    if proc.poll() is None:
-      try:
-        proc.wait(timeout=rem)
-      except Exception:
-        pass
-    if proc.poll() is None:
-      try:
-        os.killpg(proc.pid, signal.SIGKILL)
-      except Exception:
-        pass
-      try:
-        proc.wait(timeout=0.1)
-      except Exception:
-        pass
-  for entry in ptys_snapshot:
-    try:
-      t = entry.get("thread")
-      if t is not None:
-        t.join(timeout=0.1)
-      close_pty_entry_fds(entry)
-    except Exception:
-      pass
   end_changes()
   ending_commands.join()
 
@@ -786,18 +355,7 @@ export type SshToolMethod =
   | 'multi_edit'
   | 'find'
   | 'grep'
-  | 'exec'
-  | 'pty_open'
-  | 'pty_list'
-  | 'pty_attach'
-  | 'pty_detach'
-  | 'pty_write'
-  | 'pty_read'
-  | 'pty_resize'
-  | 'pty_close'
-  | 'mcp_spawn'
-  | 'mcp_send'
-  | 'mcp_close';
+  | 'exec';
 
 /** So long the connection may say nothing after a stop. Then the command is ended over another one. */
 const ANSWERS_A_STOP_WITHIN_MS = 10_000;
@@ -1171,7 +729,7 @@ export class SshToolShimClient {
   }
 
   /**
-   * Authorize locally first, scrub env on exec/pty/mcp, honor AbortSignal cancellation, then dispatch over SSH stdio.
+   * Asks here whether the call is allowed, and only then sends it.
    * `exec` runs until it ends, unless it has a `timeoutMs`, and hands each piece of its own output to `onOutput`. A
    * `RemoteCommandError` says what became of it when it was stopped or its connection was lost.
    */
@@ -1184,9 +742,6 @@ export class SshToolShimClient {
     if (signal?.aborted) {
       throw new Error(`Remote SSH tool "${tool}" aborted`);
     }
-    if (tool === 'pty_open') {
-      validatePtyOpenOptions(params as RemotePtyOpenOptions);
-    }
     if (tool === 'exec' && params['timeoutMs'] !== undefined) {
       const t = Number(params['timeoutMs']);
       if (!Number.isFinite(t) || t <= 0) {
@@ -1198,7 +753,7 @@ export class SshToolShimClient {
       throw new Error(`Remote SSH tool "${tool}" denied locally: ${decision.reason ?? 'policy refusal'}`);
     }
     const safeParams =
-      (tool === 'exec' || tool === 'pty_open' || tool === 'mcp_spawn') && params['env'] && typeof params['env'] === 'object'
+      tool === 'exec' && params['env'] && typeof params['env'] === 'object'
         ? { ...params, env: sanitizeRemoteEnv(params['env'] as Record<string, string | undefined>) }
         : tool === 'find' || tool === 'grep' ? readySearch(tool, params)
           : tool === 'write' || tool === 'edit' || tool === 'multi_edit' ? readyChange(params) : params;
@@ -1207,13 +762,7 @@ export class SshToolShimClient {
       throw new Error(`Remote SSH tool "${tool}" aborted`);
     }
     if (tool === 'exec') return await this.runCommand(safeParams, signal, onOutput);
-    const callTimeout =
-      (tool === 'pty_write' || tool === 'pty_read')
-      && typeof safeParams['timeoutMs'] === 'number'
-      && Number.isFinite(safeParams['timeoutMs'])
-        ? Math.max(0, safeParams['timeoutMs']) + 5_000
-        : undefined;
-    return await this.callRaw(tool, safeParams, callTimeout, signal);
+    return await this.callRaw(tool, safeParams, undefined, signal);
   }
 
   /** Where a path leads there. It is asked before a call is judged, and nothing is read or changed by it. */

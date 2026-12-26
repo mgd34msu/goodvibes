@@ -3,6 +3,7 @@ import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
+import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { withRetry } from './retry.ts';
 import {
@@ -308,7 +309,9 @@ export async function callOpenAiResponses(
           const textPartKeys: string[] = [];
           if (itemIdStr) textPartKeys.push(`item:${itemIdStr}:${rawContentIdx ?? 0}`);
           if (rawOutputIdx !== undefined) textPartKeys.push(`out:${rawOutputIdx}:${rawContentIdx ?? 0}`);
-          if (ev.type === 'response.output_text.delta' && deltaStr) {
+          // A model can also say no in words of its own, which come as a part of another kind.
+          const wholeText = ev.type === 'response.output_text.done' ? nonEmptyString(ev.text) : ev.type === 'response.refusal.done' ? nonEmptyString(rawEvRec['refusal']) : undefined;
+          if ((ev.type === 'response.output_text.delta' || ev.type === 'response.refusal.delta') && deltaStr) {
             if (textPartKeys.length > 0) {
               for (const k of textPartKeys) deltaSeenTextParts.add(k);
             } else {
@@ -317,7 +320,7 @@ export async function callOpenAiResponses(
             kept.add(deltaStr.length);
             text += deltaStr;
             emitDelta(deltaStr);
-          } else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
+          } else if (wholeText) {
             const alreadyStreamed = textPartKeys.length > 0
               ? sawUnkeyedTextDelta || textPartKeys.some((k) => deltaSeenTextParts.has(k) || doneSeenTextParts.has(k))
               : sawUnkeyedTextDelta || sawUnkeyedTextDone || deltaSeenTextParts.size > 0 || doneSeenTextParts.size > 0;
@@ -327,9 +330,9 @@ export async function callOpenAiResponses(
               } else {
                 sawUnkeyedTextDone = true;
               }
-              kept.add(ev.text.length);
-              text += ev.text;
-              emitDelta(ev.text);
+              kept.add(wholeText.length);
+              text += wholeText;
+              emitDelta(wholeText);
             }
           } else if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') && deltaStr) {
             kept.add(deltaStr.length);
@@ -410,7 +413,7 @@ export async function callOpenAiResponses(
                     if (outRec?.['type'] === 'message' && Array.isArray(outRec['content'])) {
                       for (const part of outRec['content']) {
                         const partRec = asRecord(part);
-                        const partText = nonEmptyString(partRec?.['text']);
+                        const partText = nonEmptyString(partRec?.['text']) ?? nonEmptyString(partRec?.['refusal']);
                         if (partText) {
                           kept.add(partText.length);
                           text += partText;
@@ -559,9 +562,10 @@ export async function callOpenAiResponses(
             }
             for (const rawPart of Array.isArray(rawItemContent) ? rawItemContent : []) {
               const partRec = asRecord(rawPart);
-              if (typeof partRec?.['text'] === 'string' && partRec['text']) {
-                text += partRec['text'];
-                emitDelta(partRec['text']);
+              const partText = nonEmptyString(partRec?.['text']) ?? nonEmptyString(partRec?.['refusal']);
+              if (partText) {
+                text += partText;
+                emitDelta(partText);
               }
             }
           }
@@ -574,7 +578,7 @@ export async function callOpenAiResponses(
         thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['output_tokens_details'])?.['reasoning_tokens']);
       }
 
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
@@ -584,7 +588,7 @@ export async function callOpenAiResponses(
           cacheReadTokens,
           ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         },
-      };
+      }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });
     },
     {
       maxRetries: retryOpts.maxRetries,

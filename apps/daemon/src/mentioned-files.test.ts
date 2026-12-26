@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { withOtherText, withoutFileTexts } from '@goodvibes/contracts';
-import { withMentionedFiles, type MentionedFilesOptions } from './mentioned-files.ts';
+import { outputInMessage, sentParts, withOtherText } from '@goodvibes/contracts';
+import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 
 let root: string;
 let folder: string;
@@ -16,11 +16,19 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-const send = (content: string, options: Partial<MentionedFilesOptions> = {}): Promise<string> =>
-  withMentionedFiles(content, { folder, mayRead: async () => true, roomFor: async () => 100_000, isOwnAgent: true, ...options });
+const sendMessage = (message: MessageToSend, options: Partial<MentionedFilesOptions> = {}): Promise<MessageToSend> => withMentionedFiles(message, {
+  folder,
+  mayRead: async () => true,
+  roomFor: async () => 100_000,
+  attach: async (file) => ({ ...file, dataBase64: 'its bytes' }),
+  isOwnAgent: true,
+  ...options,
+});
+const send = async (content: string, options: Partial<MentionedFilesOptions> = {}): Promise<string> =>
+  (await sendMessage({ content, attachments: [] }, options)).content;
 
 const shown = (content: string): Record<string, string> =>
-  Object.fromEntries(withoutFileTexts(content).files.map(({ name, isCut, missing }) => [name, missing ?? (isCut ? 'cut' : 'whole')]));
+  Object.fromEntries(sentParts(content).files.map(({ name, isCut, missing }) => [name, missing ?? (isCut ? 'cut' : 'whole')]));
 
 test('sends the files along that a message names, however they are called and however many there are', async () => {
   for (const name of ['my notes.md', 'docs/übersicht.md', "docs/it's.md"]) writeFileSync(join(folder, name), `in ${name}`);
@@ -29,7 +37,7 @@ test('sends the files along that a message names, however they are called and ho
 
   const text = `see @"my notes.md", (@docs/übersicht.md) @docs/it's.md, a@mail.example and @nobody ${many.map((name) => `@${name}`).join(' ')}`;
   const sent = await send(text);
-  expect(withoutFileTexts(sent).text).toBe(text);
+  expect(sentParts(sent).text).toBe(text);
   expect(Object.keys(shown(sent))).toEqual(['my notes.md', 'docs/übersicht.md', "docs/it's.md", ...many]);
   expect(sent).toContain('in docs/übersicht.md');
 });
@@ -59,11 +67,20 @@ test('shows a stored message without the texts of its files, and sends each file
   writeFileSync(join(folder, 'plain.md'), 'now');
   writeFileSync(join(folder, 'new.md'), 'new');
   const pasted = 'look:\n\n<file path="other.md">\nnot named\n</file>';
-  expect(withoutFileTexts(pasted)).toEqual({ text: pasted, files: [] });
+  expect(sentParts(pasted)).toEqual({ text: pasted, files: [], outputs: [] });
   for (const stored of ['<file path="plain.md">\nthen\n</file>\n\nread @plain.md', 'read @plain.md\n\n<file path="plain.md">\nthen\n</file>']) {
-    expect(withoutFileTexts(stored).text).toBe('read @plain.md');
-    const sent = await send(withOtherText(stored, 'read @plain.md and @new.md'));
-    expect(sent).toBe('read @plain.md and @new.md\n\n<file path="plain.md">\nthen\n</file>\n\n<file path="new.md">\nnew\n</file>');
+    const withOutput = `${outputInMessage('npm test', '1', '2 failed')}\n\n${stored}`;
+    expect(sentParts(withOutput)).toMatchObject({ text: 'read @plain.md', outputs: [{ command: 'npm test', output: '2 failed' }] });
+    const sent = await send(withOtherText(withOutput, 'read @plain.md and @new.md'));
+    expect(sent).toBe(`${outputInMessage('npm test', '1', '2 failed')}\n\nread @plain.md and @new.md\n\n<file path="plain.md">\nthen\n</file>\n\n<file path="new.md">\nnew\n</file>`);
     expect(await send(sent)).toBe(sent);
   }
+});
+
+test('attaches a picture that a message names, for as long as it names it', async () => {
+  writeFileSync(join(folder, 'shot.png'), Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
+  const sent = await sendMessage({ content: 'what is in @shot.png', attachments: [] });
+  expect(sent.attachments).toEqual([expect.objectContaining({ name: 'shot.png', mimeType: 'image/png', dataBase64: 'its bytes' })]);
+  expect(await sendMessage(sent)).toEqual(sent);
+  expect(await sendMessage({ ...sent, content: withOtherText(sent.content, 'never mind') })).toEqual({ content: 'never mind', attachments: [] });
 });

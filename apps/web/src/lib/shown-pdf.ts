@@ -3,7 +3,8 @@ import type { AttachmentRecord, PdfQuestion } from '@goodvibes/contracts';
 import { loadPart } from './lazy-part.ts';
 import { unwrapStepUpRawClient, workInTurn, type Asker } from './step-up-rpc.ts';
 
-export type AskAboutPdf = <T>(question: PdfQuestion) => Promise<T>;
+/** The service stops working on the answer when `signal` ends the wait for it. */
+export type AskAboutPdf = <T>(question: PdfQuestion, signal?: AbortSignal) => Promise<T>;
 
 /** Two ways to ask the service about a PDF. */
 export interface AskPdf {
@@ -26,13 +27,13 @@ export interface ShownPdf {
 type Client = GoodVibesClient | null | undefined;
 
 /** A large file from a slow mail account, or with many pages on a slow computer, takes as long as it takes. */
-function askAbout(client: Client, ask: <T>(from: Asker, question: PdfQuestion) => Promise<T>): AskPdf | undefined {
+function askAbout(client: Client, ask: <T>(from: Asker, question: PdfQuestion, signal: AbortSignal | undefined) => Promise<T>): AskPdf | undefined {
   if (!client) return undefined;
   return {
-    quietly: (question) => ask(unwrapStepUpRawClient(client), question),
+    quietly: (question, signal) => ask(unwrapStepUpRawClient(client), question, signal),
     byPress: () => {
       const inTurn = workInTurn(client);
-      return (question) => inTurn((from) => ask(from, question));
+      return (question, signal) => inTurn((from) => ask(from, question, signal));
     },
   };
 }
@@ -41,7 +42,7 @@ export const pdfOfMessage = (client: Client, sessionId: string, messageId: strin
   id: `${messageId} ${file.id}`,
   name: file.name,
   file,
-  ask: askAbout(client, (from, question) => from.call('session.attachedPdf', { sessionId, messageId, attachmentId: file.id, ...question })),
+  ask: askAbout(client, (from, question, signal) => from.call('session.attachedPdf', { sessionId, messageId, attachmentId: file.id, ...question }, { signal })),
 });
 
 /** An attached file that is too large to stand in its message. */
@@ -65,5 +66,5 @@ export const pdfOfMail = (client: Client, file: { readonly id: string; readonly 
   id: file.id,
   name: file.filename,
   file,
-  ask: askAbout(client, (from, question) => opening.ask(from, 'email.attachments.pdf', { attachmentId: file.id, ...question })),
+  ask: askAbout(client, (from, question, signal) => opening.ask(from, 'email.attachments.pdf', { attachmentId: file.id, ...question }, signal)),
 });

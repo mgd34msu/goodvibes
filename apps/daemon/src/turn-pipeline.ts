@@ -83,6 +83,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonContext,
@@ -1567,8 +1568,24 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const wireTurnExecutor = (): void => {
+    /** Another program or folder was chosen before the one for this reply had started. */
+    class ChosenAnew extends Error {}
+    /** What a reply has before its program starts, and does not get a second time when another one starts in its place. */
+    interface Prepared { recall?: string; checkpointOf?: string }
     // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
     engine.setTurnExecutor((ctx) => workForSession(ctx.session.id, async () => {
+      const prepared: Prepared = {};
+      for (let current = ctx; ;) {
+        try {
+          return await answer(current, prepared);
+        } catch (err) {
+          const session = err instanceof ChosenAnew ? sink.getSession(ctx.session.id) : undefined;
+          if (!session) throw err;
+          current = { ...ctx, session, options: session.options };
+        }
+      }
+    }));
+    const answer = async (ctx: TurnExecutionContext, prepared: Prepared): Promise<void> => {
       live.activeTurnCount += 1;
       activeTurnSignalsByTurnId.set(ctx.turnId, ctx.signal);
       activeTurnSignalsBySessionId.set(ctx.session.id, { turnId: ctx.turnId, signal: ctx.signal });
@@ -1587,7 +1604,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let latestUsage: DriverTurnUsage | undefined;
       let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
-      let turnSpanStatus: 'ok' | 'error' = 'error';
+      /** None when the reply is about to start once more. */
+      let turnSpanStatus: 'ok' | 'error' | undefined = 'error';
       /** The program already does this turn and is sent nothing. */
       const isHeld = ctx.ownTurn?.isHeld === true;
       // Taken off again once a program has it, however far this turn gets.
@@ -1670,16 +1688,18 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
         // Automatic hidden-ref git checkpoint(s) anchored to this turn (atomic multi-repo group when >1 git repo attached)
         try {
-          await (ctx.ownTurn
-            ? ownTurns.checkpoint(ctx.session.id, ctx.turnId)
-            : daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal }));
+          if (ctx.ownTurn) await ownTurns.checkpoint(ctx.session.id, ctx.turnId);
+          else if (prepared.checkpointOf !== cwd) {
+            await daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
+          }
+          prepared.checkpointOf = cwd;
         } catch {
           // The reply comes without one too. What can't be saved in Git stands in the chat already.
         }
 
         // Run turn recall BEFORE evaluating overrides or starting the driver session so
         // concurrent override narrowing is observed cleanly.
-        const turnRecallBlock = ctx.ownTurn ? '' : await buildTurnRecallBlock({
+        const turnRecallBlock = prepared.recall ??= ctx.ownTurn ? '' : await buildTurnRecallBlock({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,
           projectId: ctx.session.projectId,
@@ -2080,14 +2100,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!liveSessAfterStart || liveSessAfterStart.status === 'closed') {
                 throw new Error(`Session deleted or closed during driver startup: ${ctx.session.id}`);
               }
+              // Another model chosen meanwhile is for the next message, and so is another program once an outside one has started.
               if (
                 liveSessAfterStart.worktreePath !== ctx.session.worktreePath
-                || (driver.id === 'native' && (
-                  liveSessAfterStart.driverId !== ctx.session.driverId
-                  || liveSessAfterStart.model !== ctx.session.model
-                ))
+                || (driver.id === 'native' && liveSessAfterStart.driverId !== ctx.session.driverId)
               ) {
-                throw new Error(`Session worktree, driver, or model changed during driver startup: ${ctx.session.id}`);
+                turnSpanStatus = undefined;
+                throw new ChosenAnew();
               }
               const latest = await readLiveSessionSecurity();
               const boundaryChanged =
@@ -2102,7 +2121,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || harnessProviderService.isSigningIn(driver.id, latest);
               if (boundaryChanged) {
                 if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
-                  throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);
+                  throw new Error('The settings of this chat kept changing while the reply was starting. Try again once they are as you want them.');
                 }
                 void idleDriverSessions.end(ctx.session.id, started, driver.id, attemptAcpAgentId);
                 continue;
@@ -2483,9 +2502,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let isConversationKept = false;
           /** Keeps what the model was given, so that the session can be opened with it again. */
-          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
+          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, shortened) => {
             if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
-            keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            const summary = shortened?.summary;
+            sink.db.transaction(() => {
+              keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, {
+                startsTurn: !isConversationKept,
+                summaryId: shortened && (summary?.snapshotId ?? ''),
+              });
+              if (summary) addSummary(sink, summary);
+            })();
             isConversationKept = true;
             program.seenThrough = ctx.assistantMessageId;
           };
@@ -2752,7 +2778,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           programAdditions.lookLater(ctx.session.id, ctx.turnId);
         }
         const loggedModel = latestUsage?.model ?? recordedModel ?? ctx.session.model ?? resolvedDriverId;
-        if (live.observeService && !live.daemonStopped && !sink.isClosed()) {
+        if (turnSpanStatus && live.observeService && !live.daemonStopped && !sink.isClosed()) {
           try {
             const turnEndMs = Date.now();
             live.observeService.recordSpan({
@@ -2813,7 +2839,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
         }
       }
-    }));
+    };
   };
 
   // Durably persist sessions and exposure/taint provenance per workflow run in SQLite so

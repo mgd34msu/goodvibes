@@ -6,7 +6,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders } from '@goodvibes/sandbox';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
@@ -36,7 +36,7 @@ import {
 } from './shell-ast/option-flag-specs.ts';
 import { isOnlyWildcards } from './shell-ast/braces-and-globs.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
 import { WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 

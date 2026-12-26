@@ -30,6 +30,10 @@ const QUIET_MS = 1_300;
 const REMEMBERED_MS = 10_000;
 /** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
 const STEADY_MS = 3_000;
+/** For whoever thinks before the first word. */
+const FIRST_WORD_MS = 10_000;
+/** So long the microphone may still hear the sound that answers the wake phrase. */
+const CHIME_MS = 500;
 
 const readsSound = (): boolean => typeof AudioContext !== 'undefined' && 'audioWorklet' in AudioContext.prototype;
 
@@ -93,6 +97,7 @@ export class Quiet {
   private heard: { readonly level: number; readonly at: number }[] = [];
   private now = 0;
   private quietMs = 0;
+  private hasSpoken = false;
 
   /** @param level of the last `ms`, undefined when the browser doesn't tell */
   isOver(level: number | undefined, ms: number): boolean {
@@ -102,9 +107,14 @@ export class Quiet {
       this.quietMs = 0;
       return false;
     }
+    if (this.now <= CHIME_MS) return false;
     this.heard = [...this.heard.filter(({ at }) => at > this.now - REMEMBERED_MS), { level, at: this.now }];
-    const loudest = Math.max(...this.heard.map((one) => one.level));
+    const levels = this.heard.map((one) => one.level);
+    const loudest = Math.max(...levels);
     this.quietMs = level < Math.max(SILENCE, loudest * 0.2) ? this.quietMs + ms : 0;
+    // Speech is louder than what was before it or comes after it, and a fan never is
+    this.hasSpoken ||= loudest >= SILENCE && loudest > Math.min(...levels) * 2;
+    if (!this.hasSpoken && this.now < FIRST_WORD_MS) return false;
     if (this.quietMs >= QUIET_MS) return true;
     if (this.heard[0]!.at > this.now - STEADY_MS) return false;
     const lately = this.heard.filter(({ at }) => at >= this.now - STEADY_MS).map((one) => one.level);

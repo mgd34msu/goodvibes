@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, whyNotSent, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -91,6 +91,8 @@ function validateVaultName(raw: string): string {
 export interface OnePasswordServiceOptions {
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly listVaultKeys?: (() => readonly string[]) | undefined;
+  /** The server that a saved token was saved for. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
 }
 
 export class OnePasswordService {
@@ -192,6 +194,13 @@ export class OnePasswordService {
     if (rawHost === undefined || rawHost.length === 0) {
       return undefined;
     }
+    const problem = whyNotSent(
+      'OP_CONNECT_TOKEN',
+      { value: vaultConnectToken || this.env['OP_CONNECT_TOKEN'], isSaved: Boolean(vaultConnectToken) },
+      { value: rawHost, isSaved: Boolean(vaultConnectHost) },
+      { env: this.env, savedFor: this.options?.serverOfToken },
+    );
+    if (problem !== undefined) throw new Error(problem);
     return assertSafeServiceBaseUrl(rawHost, '1Password Connect host');
   }
 

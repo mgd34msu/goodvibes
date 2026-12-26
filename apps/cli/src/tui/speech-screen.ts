@@ -18,6 +18,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { typedSecret } from '@goodvibes/contracts';
 import { failedNotice } from './modals/notice.ts';
+import { switchedOff } from './page-parts.ts';
 import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -86,13 +87,7 @@ class SpeechScreen extends PagesScreen<Page> {
 
   private servicesView(): View {
     const { services, reading, problem, isOff } = this;
-    if (isOff) {
-      return {
-        title: '',
-        lines: [{ text: WORDS.isOff }],
-        rows: [{ id: 'on', label: 'Switch it on', decides: true, run: () => this.switchOn() }],
-      };
-    }
+    if (isOff) return switchedOff(WORDS.isOff, () => this.switchOn());
     return {
       title: '',
       lines: [

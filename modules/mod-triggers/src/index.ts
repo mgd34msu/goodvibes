@@ -10,7 +10,7 @@ import {
   type GoodVibesModule,
   type ProjectResolver,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations, RunPlaces, type LeavePlace } from '@goodvibes/kernel';
 import { doAtOnce, doInSteps, Pace } from '@goodvibes/sandbox';
 import { setupTriggerBusSubscriber } from './bus-subscriber.ts';
 import { MOD_TRIGGERS_MIGRATIONS } from './migrations.ts';
@@ -68,9 +68,35 @@ export interface TriggerFiringRecord {
   readonly observationHash: string;
   readonly observationSample: string;
   readonly grantId?: string | undefined;
-  readonly status: 'pending' | 'fired' | 'grant_executed' | 'grant_refused' | 'grant_failed' | 'storm_capped';
+  readonly status: TriggerFiringStatus;
   readonly detail?: string | undefined;
   readonly firedAt: number;
+}
+
+/**
+ * It waits for a free place, its command runs (`pending`), its chat has begun (`fired`), or it did not come to that
+ * (`not_run`). Up to 4.4.0 those for which there was no place were left out, as `storm_capped`.
+ */
+export type TriggerFiringStatus =
+  | 'waiting' | 'pending' | 'fired' | 'not_run' | 'grant_executed' | 'grant_refused' | 'grant_failed' | 'storm_capped';
+
+/** Where an event came from. It is kept with what waits, which may begin only after a restart. */
+export interface TriggerSource {
+  /** The project of the event, for rules that belong to none. */
+  readonly projectId?: string | undefined;
+  /** The watcher that saw a change, and what changed. */
+  readonly watcher?: { readonly id: string; readonly path: string } | undefined;
+}
+
+/** A chat that a trigger begins. Its place is given back when what `onPromptTrigger` answered settles. */
+export interface TriggeredChat {
+  readonly rule: TriggerRule;
+  readonly firingId: string;
+  readonly source: TriggerSource;
+  /** Triggers were turned off or GoodVibes ends, so that it may not begin any more. */
+  readonly isOver: () => boolean;
+  /** To be called when it has begun. One that has not is begun after the next start. */
+  readonly hasBegun: () => void;
 }
 
 export interface TriggerEvaluationOutcome {
@@ -112,6 +138,10 @@ export interface TriggerEngineOptions {
   readonly useBubblewrap?: boolean | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
+  /** Begins the chat of a trigger that has no command. */
+  readonly onPromptTrigger?: ((chat: TriggeredChat) => Promise<void> | void) | undefined;
+  /** GoodVibes ends, and what waits goes on after its next start. */
+  readonly isEnding?: (() => boolean) | undefined;
 }
 
 export const DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS = 8;
@@ -163,7 +193,19 @@ interface FiringDbRow {
   readonly status: string;
   readonly detail: string | null;
   readonly fired_at: number;
+  readonly source_json: string | null;
 }
+
+/** Something that fired and has no place yet. */
+interface WaitingFiring {
+  readonly triggerId: string;
+  /** Takes it out of the line. */
+  readonly leave: () => void;
+}
+
+const TRIGGERS_OFF = 'Not run: triggers were turned off before its turn came';
+const TRIGGER_GONE = 'Not run: the trigger was deleted before its turn came';
+const FROM_BACKUP = 'Not run: it waited when the backup was made, and it may have run since';
 
 interface OriginSessionDbRow {
   readonly session_id: string;
@@ -217,9 +259,14 @@ export class TriggerEngine {
   private readonly useBubblewrap?: boolean | undefined;
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
-  private readonly maxConcurrentTriggerRuns: number;
+  private readonly onPromptTrigger: TriggerEngineOptions['onPromptTrigger'];
+  private readonly isEnding: (() => boolean) | undefined;
   private readonly originSessionTtlMs: number;
-  private activeTriggerRuns = 0;
+  private readonly places: RunPlaces;
+  /** What waits for a place, by the id of its firing. */
+  private readonly waiting = new Map<string, WaitingFiring>();
+  /** What waited when GoodVibes ended, until it goes on. */
+  private readonly leftWaiting: Array<Pick<FiringDbRow, 'id' | 'trigger_id' | 'source_json'>>;
   /** The event that came last, once it was compared. */
   private lastEvent: Promise<unknown> = Promise.resolve();
   /** Thousands may come at the same moment, as from a watched folder. */
@@ -239,17 +286,22 @@ export class TriggerEngine {
     this.useBubblewrap = options?.useBubblewrap;
     this.boundary = options?.boundary;
     this.isolateNetwork = options?.isolateNetwork;
+    this.onPromptTrigger = options?.onPromptTrigger;
+    this.isEnding = options?.isEnding;
     const rawCap = options?.maxConcurrentTriggerRuns ?? DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS;
-    this.maxConcurrentTriggerRuns = Math.max(
+    this.places = new RunPlaces(Math.max(
       1,
       Math.min(MAX_CONCURRENT_TRIGGER_RUNS_LIMIT, Math.floor(Number.isFinite(rawCap) ? rawCap : DEFAULT_MAX_CONCURRENT_TRIGGER_RUNS)),
-    );
+    ));
     const rawTtl = options?.originSessionTtlMs ?? DEFAULT_ORIGIN_SESSION_TTL_MS;
     this.originSessionTtlMs = Math.max(
       1_000,
       Math.min(30 * 86_400_000, Math.floor(Number.isFinite(rawTtl) ? rawTtl : DEFAULT_ORIGIN_SESSION_TTL_MS)),
     );
     this.ensureSchema();
+    this.leftWaiting = this.db.query<Pick<FiringDbRow, 'id' | 'trigger_id' | 'source_json'>, []>(
+      "SELECT id, trigger_id, source_json FROM mod_trigger_firings WHERE status = 'waiting' ORDER BY fired_at, rowid",
+    ).all();
   }
 
   private ensureSchema(): void {
@@ -263,6 +315,7 @@ export class TriggerEngine {
       SET status = 'grant_failed', detail = COALESCE(detail, 'Daemon restarted while action grant was pending')
       WHERE status = 'pending'
     `).run();
+    onceAfterImport(this.db, 'triggers', () => this.leaveOutStored(FROM_BACKUP));
 
     // Prune expired persistent loop-breaker origin sessions on startup
     this.pruneExpiredOriginSessions(Date.now());
@@ -372,32 +425,95 @@ export class TriggerEngine {
     }));
   }
 
-  // ---- Global Storm Cap (maxConcurrentTriggerRuns) ----
+  // ---- What Has Fired, and Waits for a Place or Runs ----
 
-  isDisposed(): boolean {
-    return this.disposed;
+  private isOver(): boolean {
+    return this.disposed || this.isEnding?.() === true;
   }
 
-  getActiveTriggerRunCount(): number {
-    return this.activeTriggerRuns;
+  /** Begins what has fired once there is a place for it. The answer is what its command did, for a chat it comes at once. */
+  private setOff({ firingId, rule }: Pick<TriggerEvaluationOutcome, 'firingId' | 'rule'>, source: TriggerSource): Promise<GrantExecutionResult | undefined> {
+    return new Promise((resolve) => {
+      const hasToWait = this.places.mustWait();
+      const leaveLine = this.places.enter((leave) => {
+        const hasWaited = this.waiting.delete(firingId);
+        if (this.isOver()) {
+          leave();
+          resolve(undefined);
+          return;
+        }
+        // While it waited, the trigger may have been given another command.
+        const now = hasWaited ? this.listRaw().find(({ id }) => id === rule.id) : rule;
+        if (now?.grantId) {
+          void this.runCommand(now, firingId, source, leave).then(resolve);
+          return;
+        }
+        resolve(undefined);
+        if (now) {
+          void this.runChat(now, firingId, source, leave);
+        } else {
+          this.updateFiringStatus(firingId, 'not_run', TRIGGER_GONE);
+          leave();
+        }
+      });
+      if (hasToWait) this.waiting.set(firingId, { triggerId: rule.id, leave: () => { leaveLine(); resolve(undefined); } });
+      if (!rule.grantId) resolve(undefined);
+    });
   }
 
-  getMaxConcurrentTriggerRuns(): number {
-    return this.maxConcurrentTriggerRuns;
-  }
-
-  tryAcquireTriggerRunSlot(): boolean {
-    if (this.disposed) return false;
-    if (this.activeTriggerRuns >= this.maxConcurrentTriggerRuns) return false;
-    this.activeTriggerRuns += 1;
-    return true;
-  }
-
-  releaseTriggerRunSlot(): void {
-    if (this.disposed) return;
-    if (this.activeTriggerRuns > 0) {
-      this.activeTriggerRuns -= 1;
+  private async runChat(rule: TriggerRule, firingId: string, source: TriggerSource, leave: LeavePlace): Promise<void> {
+    let isBegun = false;
+    const hasBegun = (): void => {
+      if (isBegun || this.isOver()) return;
+      isBegun = true;
+      this.updateFiringStatus(firingId, 'fired');
+    };
+    try {
+      await this.onPromptTrigger?.({ rule, firingId, source, isOver: () => this.isOver(), hasBegun });
+      hasBegun();
+    } catch (err) {
+      if (!isBegun && !this.isOver()) this.updateFiringStatus(firingId, 'not_run', firstChars(err instanceof Error ? err.message : String(err), 240));
+    } finally {
+      leave();
     }
+  }
+
+  private async runCommand(rule: TriggerRule, firingId: string, { projectId }: TriggerSource, leave: LeavePlace): Promise<GrantExecutionResult | undefined> {
+    const project = rule.projectId ?? projectId;
+    try {
+      this.updateFiringStatus(firingId, 'pending');
+      const res = await this.executeGrant(rule.grantId ?? '', rule.grantDigest ?? '', undefined, rule.grantApprovedAction, {
+        requirePinnedAction: true,
+        cwd: project === undefined ? undefined : this.projectFolder?.(project),
+      });
+      this.updateFiringStatus(
+        firingId,
+        res.ok ? 'grant_executed' : res.refused ? 'grant_refused' : 'grant_failed',
+        res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${firstChars(res.stderr, 200)}`),
+      );
+      return res;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.updateFiringStatus(firingId, 'grant_failed', firstChars(errMsg, 240));
+      return { ok: false, refused: false, exitCode: -1, stdout: '', stderr: errMsg, error: errMsg };
+    } finally {
+      leave();
+    }
+  }
+
+  /** Begins what waited when GoodVibes ended. */
+  goOnWaiting(): void {
+    if (this.isOver()) return;
+    const rules = new Map(this.listRaw().map((rule) => [rule.id, rule]));
+    for (const { id, trigger_id: triggerId, source_json: source } of this.leftWaiting.splice(0)) {
+      const rule = rules.get(triggerId);
+      if (rule) void this.setOff({ rule, firingId: id }, safeParseJson<TriggerSource>(source) ?? {});
+      else this.updateFiringStatus(id, 'not_run', TRIGGER_GONE);
+    }
+  }
+
+  private leaveOutStored(note: string): void {
+    this.db.query("UPDATE mod_trigger_firings SET status = 'not_run', detail = ? WHERE status = 'waiting'").run(note);
   }
 
   // ---- Action Grants ----
@@ -670,6 +786,12 @@ export class TriggerEngine {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
     this.db.query('DELETE FROM mod_trigger_rate_overflow WHERE trigger_id = ?').run(id);
     const isDeleted = this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
+    for (const [firingId, { triggerId, leave }] of [...this.waiting]) {
+      if (triggerId !== id) continue;
+      this.waiting.delete(firingId);
+      this.updateFiringStatus(firingId, 'not_run', TRIGGER_GONE);
+      leave();
+    }
     if (isDeleted) this.onListChanged?.();
     return isDeleted;
   }
@@ -715,20 +837,30 @@ export class TriggerEngine {
     status: TriggerFiringRecord['status'],
     now: number,
     grantId?: string,
-    detail?: string,
+    source?: TriggerSource,
   ): string {
     const id = `fire_${randomUUID().slice(0, 10)}`;
     const stored = storedObservation(obs);
     this.db.query(`
       INSERT INTO mod_trigger_firings
-      (id, trigger_id, event_type, observation_hash, observation_sample, grant_id, status, detail, fired_at)
+      (id, trigger_id, event_type, observation_hash, observation_sample, grant_id, status, fired_at, source_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, triggerId, eventType, stored.hash, stored.text, grantId ?? null, status, detail ?? null, now);
+    `).run(id, triggerId, eventType, stored.hash, stored.text, grantId ?? null, status, now, source ? JSON.stringify(source) : null);
+    this.pruneFirings(now);
+    return id;
+  }
+
+  /** Keeps the latest 2000 firings, those of the last hour for rules that count them, and all that wait or run. */
+  private pruneFirings(now: number): void {
+    const { over } = this.db.query<{ over: number }, []>(`
+      SELECT (SELECT COUNT(*) FROM mod_trigger_firings) - (SELECT COUNT(*) FROM mod_trigger_firings WHERE status = 'waiting') > 2000 AS over
+    `).get() ?? { over: 1 };
+    if (!over) return;
     const cutoff = now - 3_600_000;
-    // Keep firings table bounded (latest 2000 rows), preserving active 1-hour rate-limit history ONLY for rules with max_per_hour
     this.db.query(`
       DELETE FROM mod_trigger_firings
-      WHERE id NOT IN (SELECT id FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT 2000)
+      WHERE id NOT IN (SELECT id FROM mod_trigger_firings WHERE status <> 'waiting' ORDER BY fired_at DESC, rowid DESC LIMIT 2000)
+        AND status NOT IN ('waiting', 'pending')
         AND (
           fired_at < ?
           OR trigger_id NOT IN (SELECT id FROM mod_triggers WHERE max_per_hour IS NOT NULL)
@@ -741,15 +873,15 @@ export class TriggerEngine {
     // 1) First evict expired (>1h) or non-rate-limited rows even if they are within the latest 2,000.
     // 2) If active <1h rate-limited rows alone still exceed 25,000, cap fairly per rule and roll up evicted
     //    active counts into `mod_trigger_rate_overflow` so `maxPerHour` limits remain intact for every rule.
-    const totalRow = this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_trigger_firings').get();
+    const totalRow = this.db.query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM mod_trigger_firings WHERE status <> 'waiting'").get();
     if ((totalRow?.cnt ?? 0) > 25_000) {
       this.db.query(`
         DELETE FROM mod_trigger_firings
-        WHERE fired_at < ?
-          OR trigger_id NOT IN (SELECT id FROM mod_triggers WHERE max_per_hour IS NOT NULL)
+        WHERE status NOT IN ('waiting', 'pending')
+          AND (fired_at < ? OR trigger_id NOT IN (SELECT id FROM mod_triggers WHERE max_per_hour IS NOT NULL))
       `).run(cutoff);
 
-      const remainingRow = this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_trigger_firings').get();
+      const remainingRow = this.db.query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM mod_trigger_firings WHERE status <> 'waiting'").get();
       if ((remainingRow?.cnt ?? 0) > 25_000) {
         const distinctRules = this.db.query<{ cnt: number }, []>(
           'SELECT COUNT(DISTINCT trigger_id) AS cnt FROM mod_trigger_firings',
@@ -761,6 +893,7 @@ export class TriggerEngine {
             SELECT id, trigger_id, fired_at,
                    ROW_NUMBER() OVER (PARTITION BY trigger_id ORDER BY fired_at DESC, rowid DESC) AS rn
             FROM mod_trigger_firings
+            WHERE status NOT IN ('waiting', 'pending')
           )
           WHERE rn > ?
         `).all(perRuleKeep);
@@ -781,7 +914,6 @@ export class TriggerEngine {
         }
       }
     }
-    return id;
   }
 
   private updateFiringStatus(
@@ -800,14 +932,6 @@ export class TriggerEngine {
       if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
       throw err;
     }
-  }
-
-  markFiringStormCapped(firingId: string, detail?: string): void {
-    this.updateFiringStatus(
-      firingId,
-      'storm_capped',
-      detail ?? `Trigger storm cap reached (${this.maxConcurrentTriggerRuns} concurrent runs)`,
-    );
   }
 
   /**
@@ -841,6 +965,8 @@ export class TriggerEngine {
     found: ReadonlyMap<string, TriggerObservation>,
     now: number,
     executeGrants: boolean,
+    /** Given when what fires is set off then. */
+    source?: TriggerSource,
   ): TriggerEvaluationOutcome[] {
     const trimmedEventType = eventType.trim();
     const runAtomic = this.db.transaction(() => {
@@ -869,15 +995,15 @@ export class TriggerEngine {
         if (rule.maxPerHour !== undefined && this.countFiringsInLastHour(rule.id, now) >= rule.maxPerHour) continue;
 
         this.db.query('UPDATE mod_triggers SET last_fired_at = ? WHERE id = ?').run(now, rule.id);
-        const initialStatus: TriggerFiringRecord['status'] =
-          executeGrants && rule.grantId ? 'pending' : 'fired';
+        const isSetOff = source !== undefined && (rule.grantId !== undefined || this.onPromptTrigger !== undefined);
         const firingId = this.recordFiring(
           rule.id,
           trimmedEventType,
           stored,
-          initialStatus,
+          isSetOff ? 'waiting' : 'fired',
           now,
           rule.grantId,
+          isSetOff ? source : undefined,
         );
         matches.push({
           rule: { ...rule, lastFiredAt: now, lastObservation: stored },
@@ -891,13 +1017,19 @@ export class TriggerEngine {
   }
 
   /** Reads and compares one event after the other, as they came. A long one is read in steps. */
-  private evaluateInTurn(eventType: string, payloadText: string, now: number, executeGrants: boolean): Promise<TriggerEvaluationOutcome[]> {
+  private evaluateInTurn(
+    eventType: string,
+    payloadText: string,
+    now: number,
+    executeGrants: boolean,
+    source: TriggerSource,
+  ): Promise<TriggerEvaluationOutcome[]> {
     const turn = this.lastEvent.then(async () => {
       if (this.disposed) return [];
       const rules = this.rulesFor(eventType, executeGrants);
       if (rules.length === 0) return [];
       const found = await doInSteps(this.readEvent(rules, payloadText, now));
-      return this.disposed ? [] : this.compareEvent(eventType, found, now, executeGrants);
+      return this.disposed ? [] : this.compareEvent(eventType, found, now, executeGrants, source);
     });
     this.lastEvent = turn.catch(() => {}).then(() => {
       if (this.pace.isDue()) return this.pace.rest();
@@ -905,18 +1037,7 @@ export class TriggerEngine {
     return turn;
   }
 
-  /** What an event sets off, without running anything. */
-  async evaluateInSteps(
-    eventType: string,
-    payloadText: string,
-    now = Date.now(),
-    originSessionId?: string,
-  ): Promise<TriggerEvaluationOutcome[]> {
-    if (this.disposed || (originSessionId && this.isTriggerOriginSession(originSessionId, now))) return [];
-    return this.evaluateInTurn(eventType, payloadText, now, false);
-  }
-
-  /** The same without letting anything else go on. */
+  /** What an event would set off, without anything else going on meanwhile. Nothing is run. */
   evaluateDetailed(
     eventType: string,
     payloadText: string,
@@ -938,108 +1059,24 @@ export class TriggerEngine {
     return this.evaluateDetailed(eventType, payloadText, now, originSessionId).map((m) => m.rule);
   }
 
+  /** Sets off what an event is for. The answer comes when the commands among it have ended. */
   async evaluateAndExecute(
     eventType: string,
     payloadText: string,
     now = Date.now(),
-    originSessionId?: string,
-    /** The folder of the project the event comes from, for rules that belong to no project. */
-    eventFolder?: string,
+    { originSessionId, executeGrants = true, source = {} }: Omit<StreamOptions, 'now'> & { readonly source?: TriggerSource | undefined } = {},
   ): Promise<TriggerEvaluationOutcome[]> {
-    if (this.disposed) return [];
-    if (originSessionId && this.isTriggerOriginSession(originSessionId, now)) {
-      return [];
-    }
-    return this.executeGrants(await this.evaluateInTurn(eventType, payloadText, now, true), eventFolder);
+    if (this.disposed || (originSessionId && this.isTriggerOriginSession(originSessionId, now))) return [];
+    return this.setOffAll(await this.evaluateInTurn(eventType, payloadText, now, executeGrants, source), source);
   }
 
-  /** Runs the commands of those that have one. */
-  private async executeGrants(matched: readonly TriggerEvaluationOutcome[], eventFolder?: string): Promise<TriggerEvaluationOutcome[]> {
-    const outcomes: TriggerEvaluationOutcome[] = [];
-    for (const m of matched) {
-      if (this.disposed) break;
-      if (m.rule.grantId) {
-        if (!m.rule.grantApprovedAction) {
-          const corruptMsg = `Trigger "${m.rule.id}" is missing a valid independently pinned action record for grant "${m.rule.grantId}"; refusing to fire`;
-          this.updateFiringStatus(m.firingId, 'grant_refused', corruptMsg);
-          outcomes.push({
-            rule: m.rule,
-            observation: m.observation,
-            firingId: m.firingId,
-            grantResult: {
-              ok: false,
-              refused: true,
-              exitCode: -1,
-              stdout: '',
-              stderr: '',
-              error: corruptMsg,
-            },
-          });
-          continue;
-        }
-        if (!this.tryAcquireTriggerRunSlot()) {
-          const capMsg = `Trigger storm cap reached (${this.maxConcurrentTriggerRuns} concurrent runs)`;
-          this.updateFiringStatus(m.firingId, 'grant_refused', capMsg);
-          outcomes.push({
-            rule: m.rule,
-            observation: m.observation,
-            firingId: m.firingId,
-            grantResult: {
-              ok: false,
-              refused: true,
-              exitCode: -1,
-              stdout: '',
-              stderr: capMsg,
-              error: capMsg,
-            },
-          });
-          continue;
-        }
-        try {
-          const res = await this.executeGrant(
-            m.rule.grantId,
-            m.rule.grantDigest ?? '',
-            undefined,
-            m.rule.grantApprovedAction,
-            {
-              requirePinnedAction: true,
-              cwd: m.rule.projectId ? this.projectFolder?.(m.rule.projectId) : eventFolder,
-            },
-          );
-          if (this.disposed) break;
-          const status: TriggerFiringRecord['status'] = res.ok
-            ? 'grant_executed'
-            : res.refused
-              ? 'grant_refused'
-              : 'grant_failed';
-          const detail = res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${firstChars(res.stderr, 200)}`);
-          this.updateFiringStatus(m.firingId, status, detail);
-          outcomes.push({ rule: m.rule, observation: m.observation, firingId: m.firingId, grantResult: res });
-        } catch (err) {
-          if (this.disposed) break;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          this.updateFiringStatus(m.firingId, 'grant_failed', firstChars(errMsg, 240));
-          outcomes.push({
-            rule: m.rule,
-            observation: m.observation,
-            firingId: m.firingId,
-            grantResult: {
-              ok: false,
-              refused: false,
-              exitCode: -1,
-              stdout: '',
-              stderr: errMsg,
-              error: errMsg,
-            },
-          });
-        } finally {
-          this.releaseTriggerRunSlot();
-        }
-      } else {
-        outcomes.push({ rule: m.rule, observation: m.observation, firingId: m.firingId });
-      }
-    }
-    return outcomes;
+  private async setOffAll(matched: readonly TriggerEvaluationOutcome[], source: TriggerSource): Promise<TriggerEvaluationOutcome[]> {
+    if (this.disposed) return [];
+    const outcomes = await Promise.all(matched.map(async (outcome) => {
+      const grantResult = await this.setOff(outcome, source);
+      return grantResult ? { ...outcome, grantResult } : outcome;
+    }));
+    return this.disposed ? [] : outcomes;
   }
 
   // ---- Stream Line Watchers ----
@@ -1082,12 +1119,12 @@ export class TriggerEngine {
     const turn = proc.lastPiece.then(async () => {
       const events = await read(proc);
       const matched: TriggerEvaluationOutcome[] = [];
-      for (const { eventType, line, at } of events) matched.push(...await this.evaluateInTurn(eventType, line, at, executeGrants));
+      for (const { eventType, line, at } of events) matched.push(...await this.evaluateInTurn(eventType, line, at, executeGrants, {}));
       return { events: events.map(shownLine), matched, stats: proc.stats() };
     });
     proc.lastPiece = turn.catch(() => {});
     const { events, matched, stats } = await turn;
-    const outcomes = executeGrants ? await this.executeGrants(matched) : matched;
+    const outcomes = await this.setOffAll(matched, {});
     return { events, fired: outcomes.map((o) => o.rule), outcomes, stats };
   }
 
@@ -1111,6 +1148,8 @@ export class TriggerEngine {
 
   dispose(): void {
     this.disposed = true;
+    for (const { leave } of this.waiting.values()) leave();
+    this.waiting.clear();
     for (const controller of this.activeGrantControllers) {
       try {
         controller.abort(new Error('TriggerEngine disposed'));
@@ -1125,12 +1164,12 @@ export class TriggerEngine {
         SET status = 'grant_failed', detail = COALESCE(detail, 'TriggerEngine disposed while action grant was pending')
         WHERE status = 'pending'
       `).run();
+      if (!this.isEnding?.()) this.leaveOutStored(TRIGGERS_OFF);
     } catch (err) {
       if (!(err instanceof Error && /closed/i.test(err.message))) {
         // best-effort finalization on dispose
       }
     }
-    this.activeTriggerRuns = 0;
     this.clearStreamWatchers();
   }
 }
@@ -1142,103 +1181,21 @@ const extractorSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('jq'), expr: z.string().min(1) }),
 ]);
 
-export interface PromptTriggerDispatchContext {
-  /**
-   * Always `true`: `mod-triggers` acquired one concurrency slot via
-   * `TriggerEngine.tryAcquireTriggerRunSlot()` before invoking `onPromptTrigger`.
-   * Callers MUST NOT call `tryAcquireTriggerRunSlot()` a second time for the same run.
-   */
-  readonly slotAcquired: true;
-  /** Monotonic `mod-triggers` module setup generation that owns this dispatch. */
-  readonly generation: number;
-  /** The specific `TriggerEngine` instance that owns this dispatch's acquired run slot. */
-  readonly engine: TriggerEngine;
-  /**
-   * Returns `true` if `mod-triggers` or its owning `TriggerEngine` instance has been
-   * disposed or reloaded since this dispatch began. Async `onPromptTrigger` callbacks
-   * should check `isDisposed()` after awaiting hooks/IO and abort without running if `true`.
-   */
-  readonly isDisposed: () => boolean;
-  /**
-   * Transfer ownership of the already-acquired trigger run slot to a detached
-   * async session/turn lifecycle so `mod-triggers` does not release it when
-   * `onPromptTrigger` returns. Returns `true` if transferred, or `false` if this
-   * dispatch's owning engine/generation was already disposed or reloaded.
-   * Once transferred, the caller must release the slot once when the run ends
-   * via `releaseSlot()` (strictly bound to this engine instance).
-   */
-  readonly transferSlotOwnership: () => boolean;
-  /**
-   * Idempotently release this dispatch's acquired trigger run slot at most once,
-   * strictly on the owning `TriggerEngine` instance (no-op if disposed or reloaded).
-   */
-  readonly releaseSlot: () => void;
-}
-
 export function createTriggersModule(
   db: Database,
   onEngineReady?: (engine: TriggerEngine | null) => void,
   options?: TriggerEngineOptions & {
-    readonly onPromptTrigger?: ((outcome: TriggerEvaluationOutcome, context: PromptTriggerDispatchContext) => Promise<void> | void) | undefined;
-    readonly onStormCapped?: ((outcome: TriggerEvaluationOutcome) => void) | undefined;
     readonly onBusEvent?: ((env: EventEnvelope) => void) | undefined;
     readonly busCursorDb?: Database | undefined;
     readonly resolveProject?: ProjectResolver | undefined;
+    /** Resolves when the start of GoodVibes is over and what waited can go on. */
+    readonly whenStarted?: (() => Promise<void>) | undefined;
   },
 ): GoodVibesModule {
   let engine: TriggerEngine | null = null;
   let unsubBus: (() => void) | null = null;
   let disposed = false;
   let generation = 0;
-  const dispatchPromptOutcomes = async (
-    activeEngine: TriggerEngine,
-    outcomes: readonly TriggerEvaluationOutcome[],
-    gen: number,
-  ): Promise<void> => {
-    if (!options?.onPromptTrigger) return;
-    const isContextDisposed = (): boolean => disposed || gen !== generation || activeEngine.isDisposed();
-    for (const outcome of outcomes) {
-      if (isContextDisposed()) return;
-      if (outcome.rule.grantId) continue;
-      if (!activeEngine.tryAcquireTriggerRunSlot()) {
-        activeEngine.markFiringStormCapped(outcome.firingId);
-        options.onStormCapped?.(outcome);
-        continue;
-      }
-      let slotTransferred = false;
-      let slotReleased = false;
-      const releaseOnce = (): void => {
-        if (slotReleased) return;
-        slotReleased = true;
-        if (isContextDisposed()) return;
-        activeEngine.releaseTriggerRunSlot();
-      };
-      const dispatchCtx: PromptTriggerDispatchContext = {
-        slotAcquired: true,
-        generation: gen,
-        engine: activeEngine,
-        isDisposed: isContextDisposed,
-        transferSlotOwnership: () => {
-          if (slotReleased || isContextDisposed()) {
-            releaseOnce();
-            return false;
-          }
-          slotTransferred = true;
-          return true;
-        },
-        releaseSlot: releaseOnce,
-      };
-      try {
-        await Promise.resolve(options.onPromptTrigger(outcome, dispatchCtx));
-      } catch {
-        // Isolate callback errors; release slot in finally unless caller transferred ownership.
-      } finally {
-        if (!slotTransferred || isContextDisposed()) {
-          releaseOnce();
-        }
-      }
-    }
-  };
   return defineModule({
     manifest: {
       id: 'mod-triggers',
@@ -1279,6 +1236,7 @@ export function createTriggersModule(
         return activeEngine;
       };
       onEngineReady?.(activeEngine);
+      void Promise.resolve(options?.whenStarted?.()).then(() => activeEngine.goOnWaiting()).catch(() => {});
       ctx.registerRpc({
         method: 'triggers.create',
         riskClass: 'admin',
@@ -1334,11 +1292,8 @@ export function createTriggersModule(
           originSessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          const eng = assertActive();
-          const outcomes = await (p.executeGrants
-            ? eng.evaluateAndExecute(p.eventType, p.payloadText, Date.now(), p.originSessionId)
-            : eng.evaluateInSteps(p.eventType, p.payloadText, Date.now(), p.originSessionId));
-          await dispatchPromptOutcomes(eng, outcomes, gen);
+          const { eventType, payloadText, originSessionId, executeGrants = false } = p;
+          const outcomes = await assertActive().evaluateAndExecute(eventType, payloadText, undefined, { originSessionId, executeGrants });
           return { fired: outcomes.map((o) => o.rule), outcomes };
         },
       });
@@ -1422,12 +1377,7 @@ export function createTriggersModule(
           executeGrants: z.boolean().optional(),
           originSessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async ({ id, chunk, ...options }) => {
-          const eng = assertActive();
-          const res = await eng.pushStreamChunk(id, chunk, options);
-          await dispatchPromptOutcomes(eng, res.outcomes, gen);
-          return res;
-        },
+        handler: async ({ id, chunk, ...options }) => assertActive().pushStreamChunk(id, chunk, options),
       });
       ctx.registerRpc({
         method: 'triggers.stream.flush',
@@ -1439,12 +1389,7 @@ export function createTriggersModule(
           executeGrants: z.boolean().optional(),
           originSessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async ({ id, finish, ...options }) => {
-          const eng = assertActive();
-          const res = await eng.flushStreamWatcher(id, finish, options);
-          await dispatchPromptOutcomes(eng, res.outcomes, gen);
-          return res;
-        },
+        handler: async ({ id, finish, ...options }) => assertActive().flushStreamWatcher(id, finish, options),
       });
       ctx.registerRpc({
         method: 'triggers.stream.remove',

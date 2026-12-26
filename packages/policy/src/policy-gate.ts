@@ -44,6 +44,7 @@ import { sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
 import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
+import { remembering } from './shell-ast/remembered.ts';
 
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
@@ -680,7 +681,7 @@ export class PolicyGate {
     workspaceRoot?: string,
     rawInput?: Readonly<Record<string, unknown>>,
   ): string | undefined {
-    return checkNeverRunWithPatterns(this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot, rawInput);
+    return remembering(() => checkNeverRunWithPatterns(this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot, rawInput));
   }
 
   evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {

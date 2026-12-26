@@ -9,7 +9,6 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
-  placesOfOlderKeys,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -125,6 +124,7 @@ import { Connections } from './connections.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
+import { FormerSummaries } from './former-summaries.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -199,7 +199,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { noteWhatKeysAreFor } from './save-with-keys.ts';
+import { noteServersOfKeys, noteWhatKeysAreFor } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -1235,6 +1235,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     await stopLeftoverPrograms(dataDir);
 
     const formerKeys = new FormerKeys({ dataDir, secrets, sink });
+    const formerSummaries = new FormerSummaries(sink, dataDir);
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         takeOverSecretsOfNamedAccounts({ secrets, sink });
@@ -1267,6 +1268,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
+      programAccounts.noteWhatReferencesAreFor();
     }
     const driversBundle = createDaemonDrivers({
       programAccounts,
@@ -1468,9 +1470,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
-    if (!options.checkStartOnly) {
-      noteWhatKeysAreFor(secrets, placesOfOlderKeys((name) => secrets.get(name), (name) => process.env[name]));
-    }
+    if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
       savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
@@ -1571,7 +1571,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       exposure,
       fleet,
       pluginHost,
-      nativeDriver,
       sharedCardRedactor,
       live,
       daemonShutdownAbort,
@@ -1587,7 +1586,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       getInMemoryTurnInjectionHistory: () => inMemoryTurnInjectionHistory,
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
@@ -1600,9 +1598,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isTriggerOrigin: provenance.isTriggerOrigin,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      registerTransferredTriggerSlot: provenance.registerTransferredTriggerSlot,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
+      whenTriggerReplyEnded: provenance.whenTriggerReplyEnded,
+      triggerReplyEnded: provenance.triggerReplyEnded,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
@@ -1651,6 +1648,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
+      formerSummaries,
       bootRollback,
       autoUpdater,
       updates,
@@ -1698,7 +1696,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       codeIndexStores,
       codeIndexSchedulers,
       optInMap,
@@ -1739,8 +1736,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
       resolveTargetProject,
       resolveSessionCwd,
       screenUntrustedContent: channelBridge.screenUntrustedContent,
@@ -1872,7 +1867,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       subscribeSetting,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      clearTriggerSlots: provenance.clearTriggerSlots,
     });
 
     await registerCoreAndBuiltinModules({
@@ -2040,6 +2034,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -2077,6 +2072,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         } catch (err) {
           logProblem('The former key of the decision model is removed after the next start', err, dataDir);
         }
+        formerSummaries.removeFiles().catch((err: unknown) => {
+          logProblem('The files with what was there before chats were shortened are removed after the next start', err, dataDir);
+        });
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
           logProblem('What is left of removed accounts is cleared after the next start', err, dataDir);

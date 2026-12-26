@@ -2,6 +2,7 @@
 import { useSyncExternalStore } from 'react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { saveChat, takeInChat } from '@goodvibes/client-runtime/chat-handover';
+import { firstChars } from '@goodvibes/contracts';
 import { fileAtHand } from './file-at-hand.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeBase64UrlToUint8Array } from './safe-browser.ts';
@@ -100,7 +101,7 @@ export function takeInChatFile(client: GoodVibesClient, call: ProgramRpcCall, pi
   return follow({ client, name: file.name, totalBytes: file.sizeBytes }, onNotify, {
     stopped: `"${file.name}" was not taken in.`,
     work: async (show, signal) => {
-      const id = `${picked.lastModified}:${file.sizeBytes}:${file.name}`.slice(0, 256);
+      const id = firstChars(`${picked.lastModified}:${file.sizeBytes}:${file.name}`, 256);
       await takeInChat(client, call, { ...file, id }, { onBytes: (doneBytes) => show({ doneBytes }), signal });
       onNotify('The chat is here now, in the list of your chats.', 'success');
     },

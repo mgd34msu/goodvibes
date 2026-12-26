@@ -280,7 +280,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
-  private readonly serviceId: string | undefined;
+  readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -1532,6 +1532,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'queue.edited':
         this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
           .run(event.content, event.itemId, event.sessionId);
+        if (event.attachments) {
+          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        }
         break;
       case 'queue.deleted':
       case 'queue.dequeued':

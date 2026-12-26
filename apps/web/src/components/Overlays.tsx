@@ -535,7 +535,12 @@ export function ConnectionGate(props: {
   readonly onReconnectRelay?: ((relay: ParsedRelayPairingPayload, token: string) => void) | undefined;
   readonly redeemOverRelay?: typeof redeemPairingCodeOverRelay | undefined;
 }) {
-  const [mode, setMode] = useState<'direct' | 'pair' | 'relay'>(props.initialPairCode ? 'pair' : 'direct');
+  const isOverRelay = props.client?.getActiveRoute?.()?.kind === 'relay';
+  /** The computer has removed this device. */
+  const isRemoved = props.connection !== 'connected' && props.client?.getState?.().isRemoved === true;
+  const [mode, setMode] = useState<'direct' | 'pair' | 'relay'>(() => (
+    props.initialPairCode ? 'pair' : !isRemoved ? 'direct' : isOverRelay ? 'relay' : 'pair'
+  ));
   const safeWsUrlRef = useRef<string>(defaultBrowserWsUrl(props.crossOriginWarning ? undefined : props.initialDaemonUrl));
   const [wsUrl, setWsUrl] = useState(() => props.blockedExternalNotice?.wsUrl ?? defaultBrowserWsUrl(props.initialDaemonUrl));
   const [token, setToken] = useState(() => props.blockedExternalNotice?.token ?? '');
@@ -845,10 +850,10 @@ export function ConnectionGate(props: {
   };
 
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
-  const isPairingRefused = isAuthError && props.client?.getActiveRoute?.()?.kind === 'relay';
+  const isPairingRefused = isAuthError && isOverRelay;
   const isShareOver = isAuthError && isSharePage();
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
-  const waiting = props.connection !== 'connected' && !isPairingRefused && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
+  const waiting = props.connection !== 'connected' && !isPairingRefused && !isRemoved && !hasPendingPair ? doing ?? bootDiagnostics?.waiting : undefined;
   const address = validateDaemonWsUrl(route?.url || wsUrl);
   // Then the update has failed for good, and the end of the log says why.
   const isServiceGone = isDesktop && bootDiagnostics !== null && !bootDiagnostics.daemonAlive && !waiting && address.ok && address.isLoopback;
@@ -949,6 +954,8 @@ export function ConnectionGate(props: {
               ? 'You opened a link that pairs this device'
               : waiting
                 ? waiting
+              : isRemoved
+                ? 'This device was removed'
               : isPairingRefused
                 ? 'This browser is not paired any more'
               : isShareOver
@@ -963,6 +970,8 @@ export function ConnectionGate(props: {
             ? <> — the code is filled in below</>
             : waiting
               ? ''
+            : isRemoved
+              ? <> — what was kept here of your chats there is deleted. To connect again, pair this device again</>
             : isPairingRefused
               ? <> — pair it again to connect over the relay</>
             : isShareOver

@@ -4,7 +4,7 @@ import {
   type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { CommitOutcome, CommitRun, CommitState, StageResult } from '@goodvibes/contracts';
-import { keysOf } from './begun-commits.ts';
+import { COMMITS } from './kept-names.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { unwrapStepUpRawClient } from './step-up-rpc.ts';
@@ -22,6 +22,9 @@ export interface CommitView {
   /** The message of the last commit when it was refused. */
   readonly refusedMessage: string;
 }
+
+/** The commits that were begun in this browser and have not ended yet stand there, each under its folder. */
+const keysOf = (computer: string): string => `${COMMITS}${encodeURIComponent(computer)}:`;
 
 /** Which computer a client leads to. */
 const computers = new WeakMap<GoodVibesClient, string>();

@@ -1,4 +1,6 @@
 import type { WsClientFrame, WsServerFrame } from '@goodvibes/contracts';
+import { DEVICE_REMOVED } from '@goodvibes/contracts/device-removed';
+import { askWhyRefused, DeviceRemovedError, removalIn } from './device-removed.ts';
 import { StepQueue } from './in-steps.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
@@ -314,6 +316,7 @@ async function prepareBrowserWsProtocols(
   if (!winOrigin || !routeToken) return undefined;
   if (signal?.aborted) return undefined;
   if (effectiveRoute?.kind === 'relay') return undefined;
+  const { connectGen } = ctx;
   const fetchFn = resolveFetchImpl(ctx.options.fetchImpl);
   let base: string;
   try {
@@ -345,7 +348,13 @@ async function prepareBrowserWsProtocols(
         ...(signal ? { signal } : {}),
       });
       if (res.ok && sessionsUntil) sessionsUntil.set(base, await sessionGoodUntil(res));
-      else await res.body?.cancel().catch(() => {});
+      else {
+        const removal = await removalIn(res);
+        if (removal) {
+          ctx.endAsRemoved(removal, connectGen);
+          return undefined;
+        }
+      }
       if (res.ok) return undefined;
     } catch {
       if (signal?.aborted) return undefined;
@@ -365,12 +374,22 @@ async function prepareBrowserWsProtocols(
         return ['goodvibes-v4', `gv-ticket.${parsed.ticket}`];
       }
     } else {
-      await res.body?.cancel().catch(() => {});
+      const removal = await removalIn(res);
+      if (removal) ctx.endAsRemoved(removal, connectGen);
     }
   } catch {
     // Fall back cleanly to plain WS / SSE fallback
   }
   return undefined;
+}
+
+/** After a socket that did not open, which gives no reason. Where a stream is tried next, that one tells. */
+function askIfRemoved(ctx: ClientTransportContext, route: ClientRoute | null): void {
+  const token = ctx.getTokenForRoute(route);
+  if (!route || !token || ctx.options.transport === 'auto' || hasBrowserWindow()) return;
+  const { connectGen } = ctx;
+  askWhyRefused(resolveFetchImpl(ctx.options.fetchImpl), deriveHttpBaseUrl(route.url, route.httpBaseUrl), token)
+    .then(({ removal }) => { if (removal) ctx.endAsRemoved(removal, connectGen); }, () => undefined);
 }
 
 function createWebSocketWithHeaders(
@@ -445,6 +464,7 @@ export async function dialWsRoute(
       if (settled) return;
       settled = true;
       cleanup();
+      askIfRemoved(ctx, route);
       reject(new NotReachedError(new Error(`WebSocket failed to open (${route.url})`)));
     }, { once: true });
     ws.addEventListener('close', () => {
@@ -487,7 +507,8 @@ function takeMessages(ctx: ClientTransportContext, ws: WebSocket, onClosed: () =
   const end = (): void => {
     if (ctx.ws === ws) onClosed();
   };
-  ws.addEventListener('close', () => {
+  ws.addEventListener('close', ({ reason }) => {
+    if (reason === DEVICE_REMOVED && ctx.ws === ws) ctx.endAsRemoved(new DeviceRemovedError(ctx.state.serviceId), ctx.connectGen);
     if (arrived.isBusy) arrived.add(end);
     else end();
   });
@@ -1111,8 +1132,10 @@ function attachSocket(
   /** Whether an event stream is tried right after this socket failed. What that one says counts: the service may be starting. */
   const isStreamNext = (): boolean =>
     ctx.options.transport === 'auto' && ((singleAttempt && ctx.openReject !== null) || !ctx.hasOpenedWsOnce || ctx.reconnectAttempt >= 2);
+  let wasOpen = false;
 
   ws.addEventListener('open', () => {
+    wasOpen = true;
     if (ctx.ws !== ws || ctx.closed || ctx.disposed) return;
     try {
       ctx.sendFrame(subscribeFrame(ctx));
@@ -1196,6 +1219,7 @@ function attachSocket(
       p.reject(new NotReachedError());
     }
     ctx.pendingRpc.clear();
+    if (!wasOpen) askIfRemoved(ctx, ctx.activeRoute);
     if (singleAttempt && ctx.openReject) {
       const rej = ctx.openReject;
       ctx.openResolve = null;

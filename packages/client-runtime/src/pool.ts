@@ -46,6 +46,10 @@ export interface EnvironmentPoolRecord {
   readonly activeTransport: ActiveClientTransport | null;
   readonly connected: boolean;
   readonly lastError?: string | undefined;
+  /** Which service answered. */
+  readonly serviceId?: string | undefined;
+  /** That service has removed this device. */
+  readonly isRemoved?: true | undefined;
 }
 
 export interface EnvironmentOperationOutcome {
@@ -472,6 +476,11 @@ export class MultiEnvironmentConnectionPool {
     return this.entries.get(envId)?.client ?? null;
   }
 
+  /** The key a connection was opened with, also when its client has given it up since. */
+  getToken(envId: string): string | undefined {
+    return this.entries.get(envId)?.token;
+  }
+
   listEnvironments(): readonly EnvironmentPoolRecord[] {
     const out: EnvironmentPoolRecord[] = [];
     for (const entry of this.entries.values()) {
@@ -486,6 +495,8 @@ export class MultiEnvironmentConnectionPool {
         activeTransport: st.connection === 'disconnected' ? null : entry.client.getActiveTransport(),
         connected: st.connection === 'connected',
         ...(st.lastError !== undefined ? { lastError: st.lastError } : {}),
+        ...(st.serviceId !== undefined ? { serviceId: st.serviceId } : {}),
+        ...(st.isRemoved ? { isRemoved: st.isRemoved } : {}),
       });
     }
     return out;

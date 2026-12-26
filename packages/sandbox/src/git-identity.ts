@@ -3,22 +3,25 @@ import {
   closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type Stats,
 } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { relayed, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 import { placesClosedToCommands } from './project-places.ts';
 
+/** The lists that Git finds by a setting: of files that it ignores, and of attributes. */
+type ListKind = 'ignore' | 'attributes';
+
 /**
- * One line of a settings file: a hook, a list of ignored files, another file with its condition, or any other setting that
- * Git needs in a repository. Keys and values are given byte for byte, each byte as one character. The value is null where only the
+ * One line of a settings file: a hook, where such a list is, another file with its condition, or any other setting that Git
+ * needs in a repository. Keys and values are given byte for byte, each byte as one character. The value is null where only the
  * name of the setting stands there. `fault`: what Git says when it can't read the file.
  */
 type Setting =
   | { readonly key: string; readonly value: string | null }
   | { readonly hook: string }
-  | { readonly ignored: string }
+  | { readonly list: ListKind; readonly path: string }
   | { readonly file: string; readonly condition: string | null }
   | { readonly fault: string };
 
@@ -57,6 +60,44 @@ const FOR_REPOSITORIES = new Set([
 ]);
 const OF_PERSON = /^(?:user|author|committer)\./;
 const NAME_OR_EMAIL = /^(?:user|author|committer)\.(?:name|email)$/;
+
+/**
+ * The settings by which Git does something else in a repository, or keeps something for longer. A command gets these from the
+ * person, so that its Git does what theirs would. None of them starts a program, and those that only change what Git shows are
+ * not among them.
+ */
+const FOR_COMMANDS = new Set([
+  'add.ignoreerrors',
+  'am.keepcr', 'am.messageid', 'am.threeway', 'mailinfo.scissors',
+  'apply.ignorewhitespace', 'apply.whitespace',
+  'branch.autosetupmerge', 'branch.autosetuprebase',
+  'checkout.defaultremote', 'checkout.guess',
+  'clone.defaultremotename', 'clone.filtersubmodules', 'clone.rejectshallow',
+  'commit.cleanup',
+  'core.autocrlf', 'core.checkroundtripencoding', 'core.checkstat', 'core.commentchar', 'core.commentstring', 'core.eol', 'core.filemode',
+  'core.ignorecase', 'core.notesref', 'core.precomposeunicode', 'core.safecrlf', 'core.sharedrepository', 'core.symlinks', 'core.trustctime',
+  'core.whitespace',
+  'diff.algorithm', 'diff.renamelimit', 'diff.renames',
+  'fetch.all', 'fetch.fsckobjects', 'fetch.prune', 'fetch.prunetags', 'fetch.recursesubmodules', 'transfer.fsckobjects',
+  'gc.auto', 'gc.autopacklimit', 'gc.bigpackthreshold', 'gc.cruftpacks', 'gc.maxcruftsize', 'gc.pruneexpire', 'gc.reflogexpire',
+  'gc.reflogexpireunreachable', 'gc.rerereresolved', 'gc.rerereunresolved', 'gc.worktreepruneexpire', 'maintenance.auto', 'maintenance.strategy',
+  'i18n.commitencoding',
+  'init.defaultbranch', 'init.defaultobjectformat', 'init.defaultrefformat',
+  'merge.autostash', 'merge.branchdesc', 'merge.conflictstyle', 'merge.defaulttoupstream', 'merge.directoryrenames', 'merge.ff', 'merge.log',
+  'merge.renamelimit', 'merge.renames', 'merge.renormalize', 'merge.suppressdest',
+  'notes.mergestrategy', 'notes.rewritemode', 'notes.rewriteref',
+  'pull.autostash', 'pull.ff', 'pull.rebase',
+  'push.autosetupremote', 'push.default', 'push.followtags', 'push.recursesubmodules', 'push.useforceifincludes', 'remote.pushdefault',
+  'rebase.autosquash', 'rebase.autostash', 'rebase.backend', 'rebase.forkpoint', 'rebase.maxlabellength', 'rebase.missingcommitscheck',
+  'rebase.rebasemerges', 'rebase.reschedulefailedexec', 'rebase.updaterefs',
+  'rerere.autoupdate', 'rerere.enabled', 'revert.reference',
+  'safe.barerepository',
+  'stash.index', 'submodule.propagatebranches', 'submodule.recurse',
+  'user.useconfigonly',
+  'worktree.guessremote', 'worktree.userelativepaths',
+]);
+/** The same for some branches, and for some commands. */
+const FOR_COMMANDS_BY_NAME = /^(?:gc\.[^]+\.reflogexpire(?:unreachable)?|notes\.rewrite\.\w+)$/;
 
 /** Where a path in the settings leads. Null for one in the home folder of somebody else. */
 function pathIn(value: string, file: string, home: string): string | null {
@@ -116,13 +157,16 @@ function settingOf(entry: string, file: string, home: string): readonly Setting[
   const hook = /^hook\.([^]+)\.event$/.exec(key)?.[1];
   if (hook !== undefined) return value === null ? [] : [{ hook: Buffer.from(hook, 'latin1').toString() }];
   const condition = key === 'include.path' ? null : /^includeif\.([^]*)\.path$/.exec(key)?.[1];
-  if (condition !== undefined || key === 'core.excludesfile') {
+  const list = key === 'core.excludesfile' ? 'ignore' : key === 'core.attributesfile' ? 'attributes' : undefined;
+  if (condition !== undefined || list !== undefined) {
     const path = value === null || value.startsWith('%(') ? null : value === '' && condition === undefined ? '' : pathIn(value, file, home);
     if (path === null) return [];
-    if (condition === undefined) return [{ ignored: path }];
+    if (condition === undefined) return list === undefined ? [] : [{ list, path }];
     return [{ file: path, condition: condition === null ? null : inOneSpelling(Buffer.from(condition, 'latin1').toString(), file, home) }];
   }
-  if (!FOR_REPOSITORIES.has(key.split('.', 1)[0]!)) return [];
+  if (!FOR_REPOSITORIES.has(key.split('.', 1)[0]!) && !FOR_COMMANDS.has(key)) return [];
+  // This can be an address, and those can hold passwords.
+  if (key === 'remote.pushdefault' && value?.includes('://')) return [];
   // Now and then somebody writes a password down here.
   return OF_PERSON.test(key) && !NAME_OR_EMAIL.test(key) && !/^user\.(?:useconfigonly|signingkey)$/.test(key) ? [] : [{ key, value }];
 }
@@ -231,20 +275,53 @@ export function explainHookName(stderr: string, folder: string): string {
     + `Give it another name there, for example hook.my-${name}.`;
 }
 
+/** Whether a folder that the person trusts, whoever owns it, is one that a command sees. */
+function isShownAsSafe(value: string | null, file: string, home: string, shown: readonly string[]): boolean {
+  if (value === null || value.startsWith('%(')) return false;
+  if (value === '' || value === '*' || value === '.') return true;
+  const folder = pathIn(value.replace(/\/\*?$/, ''), file, home);
+  return folder !== null && shown.some((root) => isPathAtOrInside(root, folder) || isPathAtOrInside(folder, root));
+}
+
 /**
- * A folder with a Git settings file named `0` that holds only the name and email of the person: the ones Git uses in
- * the folders shown to a command, with the conditions under which it uses them. Null if there are none.
- * `asSystemFile` is for the place of the computer's settings file, which it then includes.
+ * A folder with a Git settings file named `0` that holds what a command may know of the person's settings: their name and
+ * email, `FOR_COMMANDS`, and the lists of ignored files and attributes, which lie beside it. It has what Git uses in the folders
+ * shown to a command, with the conditions under which it uses it. Null if there is nothing.
+ * `at` is where the command sees this folder, if that is elsewhere. `asSystemFile` is for the place of the computer's settings
+ * file, which it then includes.
  */
-export function gitIdentityFolder(home: string, shown: readonly string[], asSystemFile: boolean): string | null {
-  if (!home) return null;
-  const [own = '', ...included] = writeOut(usedSettingsFiles(home), home, (setting) => {
-    if ('key' in setting) return NAME_OR_EMAIL.test(setting.key) ? lineFor(setting.key, setting.value) : '';
-    return 'file' in setting && (setting.condition === null || canApply(setting.condition, shown));
+export function gitIdentityFolder(home: string, shown: readonly string[], { asSystemFile = false, at }: { readonly asSystemFile?: boolean; readonly at?: string } = {}): string | null {
+  const all = home ? keptIn(home) : null;
+  if (all === null) return null;
+  const lists = new Map<string, () => Buffer>();
+  const listIn = (folder: string, kind: ListKind, kept: string | null): string => {
+    if (kept !== null) lists.set(basename(kept), () => readFileSync(join(kept, 'git', kind)));
+    return lineFor(LIST_SETTINGS[kind], kept === null ? '' : inBytes(join(folder, basename(kept))));
+  };
+  const usual = LIST_KINDS.flatMap((kind) => {
+    const kept = keptList(kind, usualList(kind, home), home);
+    return kept === null ? [] : [[kind, kept] as const];
   });
-  if (own === '') return null;
-  const texts = [asSystemFile ? `[include]\n\tpath = ${quoted(inBytes(findSystemFile()))}\n${own}` : own, ...included];
-  return keptFolder(home, hashOf(texts.join('\0')), texts.map((text, i) => [String(i), Buffer.from(text, 'latin1')]));
+  const textsFor = (folder: string): readonly string[] => {
+    const [own = '', ...included] = writeOut(usedSettingsFiles(home), home, (setting, file) => {
+      if ('list' in setting) return listIn(folder, setting.list, setting.path === '' ? null : keptList(setting.list, setting.path, home));
+      if ('key' in setting) {
+        const isTold = NAME_OR_EMAIL.test(setting.key) || FOR_COMMANDS.has(setting.key) || FOR_COMMANDS_BY_NAME.test(setting.key)
+          || (setting.key === 'safe.directory' && isShownAsSafe(setting.value, file, home, shown));
+        return isTold ? lineFor(setting.key, setting.value) : '';
+      }
+      return 'file' in setting && (setting.condition === null || canApply(setting.condition, shown));
+    });
+    // Git finds the usual lists by itself, but it may not be able to read them there.
+    const first = usual.map(([kind, kept]) => listIn(folder, kind, kept)).join('');
+    if (own === '' && first === '') return [];
+    return [`${asSystemFile ? `[include]\n\tpath = ${quoted(inBytes(findSystemFile()))}\n` : ''}${first}${own}`, ...included];
+  };
+  const before = textsFor(at ?? '');
+  if (before.length === 0) return null;
+  const name = hashOf([at ?? '', ...before].join('\0'));
+  const texts = at !== undefined || lists.size === 0 ? before : textsFor(join(all, name));
+  return keptFolder(home, name, [...texts.map((text, i) => [String(i), Buffer.from(text, 'latin1')] as const), ...lists]);
 }
 
 /**
@@ -301,7 +378,7 @@ export function openGitSettings(home: string, shown: readonly string[], readable
 export const inBytes = (text: string): string => Buffer.from(text).toString('latin1');
 
 /** One setting as it stands in a settings file. */
-function lineFor(key: string, value: string | null): string {
+export function lineFor(key: string, value: string | null): string {
   const [, section, part, name] = /^([^.]+)\.(?:([^]*)\.)?([^.]+)$/.exec(key) ?? [];
   if (!section || !name) return '';
   return `[${section}${part === undefined ? '' : ` "${part.replace(/[\\"]/g, '\\$&')}"`}]\n\t${name}${value === null ? '' : ` = ${quoted(value)}`}\n`;
@@ -350,7 +427,8 @@ let lastSettings: { readonly home: string; readonly stamps: ReadonlyMap<string, 
 
 /**
  * Git goes wherever a path in the project leads, so it could store whatever it can read there. That is why it doesn't get
- * the person's own settings files, but others that hold what it needs of them, and the list of ignored files as a copy.
+ * the person's own settings files, but others that hold what it needs of them, and copies of the lists of ignored files and
+ * attributes.
  */
 export function gitSettings(home = process.env['HOME']?.trim() || homedir()): GitSettings {
   if (lastSettings?.home === home && [...lastSettings.stamps].every(([path, stamp]) => stampAt(path) === stamp)) return lastSettings.settings;
@@ -358,25 +436,25 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   const stamps = new Map(files.map((file) => [file, stampAt(file)]));
   const folders = new Set<string>();
   const ignoreLists = new Map<string, string>();
-  const listOf = (path: string): string => {
+  const listOf = (kind: ListKind, path: string): string => {
     stamps.set(path, stampAt(path));
-    const folder = path === '' ? null : keptIgnoreList(path, home);
-    const copy = folder === null ? '' : join(folder, 'git', 'ignore');
-    ignoreLists.set(copy, path);
+    const folder = path === '' ? null : keptList(kind, path, home);
+    const copy = folder === null ? '' : join(folder, 'git', kind);
+    if (kind === 'ignore') ignoreLists.set(copy, path);
     if (folder !== null) {
       folders.add(folder);
       stamps.set(copy, stampAt(copy));
     }
-    return lineFor('core.excludesfile', inBytes(copy));
+    return lineFor(LIST_SETTINGS[kind], inBytes(copy));
   };
-  // Git looks for it at its usual place otherwise, and gives up when it may not read it.
-  const usualList = listOf(usualIgnoreList(home));
+  // Git looks for them at their usual place otherwise, and gives up when it may not read them.
+  const usualLists = LIST_KINDS.map((kind) => listOf(kind, usualList(kind, home))).join('');
   const programs: string[] = [];
   let hasMergePrograms = false;
   const write = (withFilters: boolean) => (setting: Setting, file: string): string | boolean => {
     if ('fault' in setting) throw new Error(`Git can't read the settings in "${file}": ${setting.fault}`);
     if ('hook' in setting) return false;
-    if ('ignored' in setting) return listOf(setting.ignored);
+    if ('list' in setting) return listOf(setting.list, setting.path);
     if ('file' in setting) {
       stamps.set(setting.file, stampAt(setting.file));
       return true;
@@ -391,8 +469,8 @@ export function gitSettings(home = process.env['HOME']?.trim() || homedir()): Gi
   const texts = writeOut(files, home, write(true));
   const plain = writeOut(files, home, write(false), 'without-');
   const all: ReadonlyArray<readonly [string, Buffer]> = [
-    ...texts.map((text, i) => [String(i), Buffer.from(`${i === 0 ? usualList : ''}${text}`, 'latin1')] as const),
-    ...plain.map((text, i) => [`without-${i}`, Buffer.from(`${i === 0 ? usualList : ''}${text}`, 'latin1')] as const),
+    ...texts.map((text, i) => [String(i), Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
+    ...plain.map((text, i) => [`without-${i}`, Buffer.from(`${i === 0 ? usualLists : ''}${text}`, 'latin1')] as const),
   ];
   const folder = keptFolder(home, `git-${hashOf(Buffer.concat(all.flatMap(([, text]) => [text, Buffer.of(0)])))}`, all);
   const filters = programs.length === 0 ? null : keptFolder(home, `filters-${hashOf(programs.join('\0'))}`, programs.map((text, i) => [`p${i + 1}`, Buffer.from(text, 'latin1')]));
@@ -416,7 +494,9 @@ export function keptIn(home: string): string | null {
 }
 
 /** A folder with these files that stays for later. The name is another one for every other content. */
-export function keptFolder(home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array, mode?: number]>): string | null {
+export function keptFolder(
+  home: string, name: string, files: ReadonlyArray<readonly [path: string, content: string | Uint8Array | (() => Uint8Array), mode?: number]>,
+): string | null {
   const all = keptIn(home);
   if (all === null) return null;
   const folder = join(all, name);
@@ -428,7 +508,7 @@ export function keptFolder(home: string, name: string, files: ReadonlyArray<read
     fresh = mkdtempSync(join(all, 'new-'));
     for (const [path, content, mode = 0o600] of files) {
       mkdirSync(dirname(join(fresh, path)), { recursive: true, mode: 0o700 });
-      writeFileSync(join(fresh, path), content, { mode });
+      writeFileSync(join(fresh, path), typeof content === 'function' ? content() : content, { mode });
     }
     renameSync(fresh, folder);
     return folder;
@@ -439,26 +519,29 @@ export function keptFolder(home: string, name: string, files: ReadonlyArray<read
 }
 
 /** Git takes no longer list either. */
-const MOST_IGNORED_BYTES = 100 * 1024 * 1024;
-const ignoreLists = new Map<string, { readonly stamp: string; readonly folder: string | null }>();
+const MOST_LIST_BYTES = 100 * 1024 * 1024;
+const LIST_KINDS = ['ignore', 'attributes'] as const satisfies readonly ListKind[];
+const LIST_SETTINGS: Readonly<Record<ListKind, string>> = { ignore: 'core.excludesfile', attributes: 'core.attributesfile' };
+const listsKept = new Map<string, { readonly stamp: string; readonly folder: string | null }>();
 
-const usualIgnoreList = (home: string): string => join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'ignore');
+/** Where Git looks for a list when no setting names one. */
+const usualList = (kind: ListKind, home: string): string => join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', kind);
 
-/** A folder with a copy of this list as `git/ignore`. Null when there is nothing in it, or it is where no command can read it. */
-function keptIgnoreList(named: string, home: string): string | null {
+/** A folder with a copy of this list in its folder `git`. Null when there is nothing in it, or it is where no command can read it. */
+function keptList(kind: ListKind, named: string, home: string): string | null {
   let fd: number | undefined;
   try {
     const path = resolveRealOrParent(named);
-    if (placesClosedToCommands().some((place) => isPathAtOrInside(path, place))) return null;
     fd = openInPlace(path);
     const list = fstatSync(fd);
-    if (!list.isFile() || list.size === 0 || list.size > MOST_IGNORED_BYTES) return null;
-    const stamp = stampOf(list);
-    const before = ignoreLists.get(named);
+    if (!list.isFile() || list.size === 0 || list.size > MOST_LIST_BYTES) return null;
+    const [key, stamp] = [`${kind}\0${path}`, stampOf(list)];
+    const before = listsKept.get(key);
     if (before?.stamp === stamp && (before.folder === null || existsSync(before.folder))) return before.folder;
+    if (placesClosedToCommands().some((place) => isPathAtOrInside(path, place))) return null;
     const content = readFileSync(fd);
-    const folder = keptFolder(home, `ignored-${hashOf(content)}`, [['git/ignore', content]]);
-    ignoreLists.set(named, { stamp, folder });
+    const folder = keptFolder(home, `${kind === 'ignore' ? 'ignored' : kind}-${hashOf(content)}`, [[`git/${kind}`, content]]);
+    listsKept.set(key, { stamp, folder });
     return folder;
   } catch {
     return null;
@@ -477,11 +560,11 @@ export function gitIgnoreFolder(home = process.env['HOME']?.trim() || homedir())
   const look = (file: string, above: readonly string[]): void => {
     if (above.includes(file) || above.length >= 10) return;
     for (const setting of readSettings(file, home)) {
-      if ('ignored' in setting) named = setting.ignored;
+      if ('list' in setting) named = setting.list === 'ignore' ? setting.path : named;
       // Whether another condition is true depends on the repository.
       else if ('file' in setting && setting.condition === null) look(setting.file, [...above, file]);
     }
   };
   for (const file of usedSettingsFiles(home)) look(file, []);
-  return named === '' ? null : keptIgnoreList(named ?? usualIgnoreList(home), home);
+  return named === '' ? null : keptList('ignore', named ?? usualList('ignore', home), home);
 }

@@ -57,11 +57,13 @@ function lookAt(cwd: string, args: readonly string[], { submodules, allowHttps }
 /**
  * For an index of our own, whatever the user has set for theirs: a file is read again as soon as anything about it has
  * changed, and the index is one file with all entries and a hash. Git loses all that is in a split one when it was
- * written with `index.skipHash`. And line ends that can't be brought back by Git are no reason to refuse a file.
+ * written with `index.skipHash`. And line ends that can't be brought back by Git are no reason to refuse a file. The user's own
+ * attributes don't count, like those of the computer: nothing in the project would tell what they were.
  */
 const OWN_INDEX_FLAGS: readonly string[] = [
   '-c', 'core.ignoreStat=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', '-c', 'core.splitIndex=false',
   '-c', 'index.skipHash=false', '-c', 'index.sparse=false', '-c', 'core.safecrlf=false',
+  '-c', 'core.attributesFile=',
 ];
 
 /** What a run of Git needs that changes nothing in the project. */

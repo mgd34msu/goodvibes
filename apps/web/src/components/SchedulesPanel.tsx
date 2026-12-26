@@ -17,14 +17,14 @@ import {
   type ScheduleDraft,
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
-import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
-import { usePagedList } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const SWITCHES = [SCHEDULES_AND_WATCHERS];
 const PROMPT_CHARS = 300;
@@ -32,29 +32,25 @@ const PROMPT_CHARS = 300;
 type Schedule = ScheduleList['schedules'][number];
 
 /** All runs of a schedule, the newest first. */
-function ScheduleHistory({ client, scheduleId, changes, onError }: {
+function ScheduleHistory({ client, isConnected, scheduleId, changes }: {
   readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
   readonly scheduleId: string;
   /** Another text whenever a schedule ran. */
   readonly changes: string;
-  readonly onError: (err: unknown) => void;
 }) {
-  const [isRead, setIsRead] = useState(false);
-  const runs = usePagedList<ListedScheduleRun>(client, async (c, { limit, offset }) => {
+  const { list: runs, reading, load } = useListReading<ListedScheduleRun>(client, isConnected, changes, async (call, { limit, offset }) => {
     // A service up to 4.4.0 gives no total
-    const { runs: items, total = items.length } = await c.call<{ runs: ListedScheduleRun[]; total?: number }>('schedules.runs', { scheduleId, limit, offset });
+    const { runs: items, total = items.length } = await call('schedules.runs', { scheduleId, limit, offset }) as { runs: ListedScheduleRun[]; total?: number };
     return { items, total };
-  }, onError);
+  }, true);
 
-  useEffect(() => {
-    runs.reload().then((isShown) => { if (isShown) setIsRead(true); }, onError);
-  }, [client, scheduleId, changes]);
-
-  if (!isRead) return <div className="gv-muted" style={{ fontSize: 12 }} role="status">Loading…</div>;
-  if (runs.total === 0) return <div className="gv-muted" style={{ fontSize: 12 }}>It has not run yet.</div>;
   return (
     <>
-      <div className="gv-muted" style={{ fontSize: 12 }}>{runs.total === 1 ? '1 run' : `${runs.total} runs`}</div>
+      <ReadingLine reading={reading} what="Its runs" onLoad={() => void load()} />
+      {isRead(reading) && (
+        <div className="gv-muted" style={{ fontSize: 12 }}>{runs.total === 0 ? 'It has not run yet.' : runs.total === 1 ? '1 run' : `${runs.total} runs`}</div>
+      )}
       <div className="gv-long-list" style={{ maxHeight: 360 }}>
         {runs.items.map((run) => (
           <div key={run.id} style={{ fontSize: 12 }}>
@@ -165,18 +161,12 @@ export function SchedulesPanel(props: {
   });
   const changes = fleet.filter(({ id }) => id.startsWith(SCHEDULE_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
 
-  const load = async (): Promise<void> => {
-    await run(
-      (c) => c.call<ScheduleList>('schedules.list', {}).catch((err: unknown) => {
-        if (isRpcNotFound(err)) return undefined;
-        throw err;
-      }),
-      (answer) => (answer ? setListed(answer) : onModuleOff()),
-    );
-  };
+  const { readings: { schedules: reading }, read } = useReadings(client);
+  const load = (why: WhyRead = { isByPerson: true, isChanged: true }): Promise<void> => read<ScheduleList>('schedules', 'schedules.list', {}, setListed, why);
+  useReadingByItself(client, isConnected, changes, (why) => void load(why));
   useEffect(() => {
-    if (isConnected) void load();
-  }, [client, isConnected, changes]);
+    if (reading?.isOff) onModuleOff();
+  }, [reading?.isOff]);
 
   const schedules = listed?.schedules ?? [];
   const defaultTimeZone = listed?.defaultTimeZone;
@@ -205,7 +195,8 @@ export function SchedulesPanel(props: {
         />
         <div className="gv-card">
           <strong>Schedules ({schedules.length})</strong>
-          {listed && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
+          <ReadingLine reading={reading} what="The schedules" onLoad={() => void load()} />
+          {isRead(reading) && schedules.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>There are no schedules yet.</div>}
           {schedules.map((s) => {
             const isOpen = openId === s.id;
             return (
@@ -220,7 +211,7 @@ export function SchedulesPanel(props: {
                     aria-label={`Toggle schedule ${s.name}`}
                     checked={s.enabled}
                     disabled={s.kind === 'at' && s.lastRunAt !== undefined && !s.enabled}
-                    onChange={(e) => void run((c) => c.call('schedules.toggle', { id: s.id, enabled: e.target.checked }), load)}
+                    onChange={(e) => void run((c) => c.call('schedules.toggle', { id: s.id, enabled: e.target.checked }), () => load())}
                   />
                 </div>
                 <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText text={s.prompt} chars={PROMPT_CHARS} /></div>
@@ -232,7 +223,7 @@ export function SchedulesPanel(props: {
                     <Trash2 size={13} />
                   </button>
                 </div>
-                {isOpen && <ScheduleHistory client={client} scheduleId={s.id} changes={changes} onError={tellError} />}
+                {isOpen && <ScheduleHistory client={client} isConnected={isConnected} scheduleId={s.id} changes={changes} />}
               </div>
             );
           })}

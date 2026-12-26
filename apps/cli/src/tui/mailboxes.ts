@@ -52,8 +52,8 @@ class MailboxesScreen extends PagesScreen<Page> {
 
   private async load(): Promise<void> {
     try {
-      this.mailboxes = await loadMailAccounts(this.client);
-      if (!this.isOver()) this.renderNow();
+      const mailboxes = await loadMailAccounts(this.client);
+      this.keepingRows(() => { this.mailboxes = mailboxes; });
     } catch (err) {
       this.say(failure(err));
     }
@@ -148,7 +148,14 @@ class MailboxesScreen extends PagesScreen<Page> {
       ],
       rows: [
         { id: 'again', label: 'Sign in again', run: () => this.openForm(account) },
-        { id: 'disconnect', label: 'Disconnect', detail: 'the mails that came from it stay here', isDanger: true, run: () => this.disconnect(account) },
+        {
+          id: 'disconnect',
+          label: 'Disconnect',
+          detail: 'the mails that came from it stay here',
+          isDanger: true,
+          decides: true,
+          run: () => this.disconnect(account),
+        },
       ],
     };
   }

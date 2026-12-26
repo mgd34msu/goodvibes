@@ -78,7 +78,7 @@ import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type { McpForm } from './mcp-form.ts';
-import { JUST_SHOWN_MS, OnePress } from './one-press.ts';
+import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -640,6 +640,7 @@ export interface TuiSessionState {
   readonly pasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly approvalPasteGuard: ReturnType<typeof createPasteBurstGuard>;
   readonly onePress: OnePress;
+  readonly rowsOnScreen: RowsOnScreen;
   readonly syntaxHighlighter: SyntaxHighlighter;
   readonly selection: SelectionManager;
   kbSelCursor: { row: number; col: number } | null;
@@ -985,6 +986,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pasteGuard,
     approvalPasteGuard,
     onePress: new OnePress(),
+    rowsOnScreen: new RowsOnScreen(),
     syntaxHighlighter,
     selection,
     kbSelCursor: null,

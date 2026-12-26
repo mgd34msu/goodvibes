@@ -268,6 +268,7 @@ export function buildMcpWorkspaceModal(input: {
           selected: idx === clamped,
           danger: input.confirmRemoveId === s.id,
           hitId: `mcp:${idx}`,
+          of: `${mcpProjectText(s)} ${s.id}`,
         };
       });
   const signInFg = focused?.signIn?.state === 'failed' ? tokens.error : isForSignIn || isForKey ? tokens.warning : tokens.success;
@@ -1100,6 +1101,7 @@ export function buildPermissionsModal(input: {
           rightFg: r.action === 'allow' ? tokens.success : tokens.error,
           selected: idx === clamped,
           hitId: `perm:${idx}`,
+          of: r.id,
         }))
       : input.tab === 'never-run'
         ? input.neverRun.map((n, idx) => ({

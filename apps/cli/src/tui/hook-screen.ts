@@ -132,7 +132,7 @@ export class HookScreen extends PagesScreen<HookPage> {
       lines: hook.action === 'deny' ? [{ text: 'What it refused is not refused any more then.', isWarning: true }] : [],
       rows: [
         { id: 'keep', label: 'Leave it as it is', run: () => this.back() },
-        { id: 'remove', label: 'Remove', isDanger: true, run: () => this.remove(hook) },
+        { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: () => this.remove(hook) },
       ],
     };
   }

@@ -3059,8 +3059,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
-    frameScheduler.batch(() => {
-      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    // What came from the service last must stand on the screen before a key or a click counts for it.
+    if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    tui.rowsOnScreen.byPerson(() => {
+      frameScheduler.batch(() => {
+        for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+      });
     });
   };
 

@@ -159,6 +159,7 @@ class HomeScreen extends PagesScreen<Page> {
           heading: homeHeading(device, found[at - 1], rooms),
           label: device.name,
           right: device.standing,
+          decides: device.isOn !== undefined,
           run: () => (device.isOn === undefined ? this.open({ at: 'device', id: device.id }) : this.switchTo(device, !device.isOn)),
         })),
         ...(terms.length > 0 ? [] : [
@@ -201,6 +202,7 @@ class HomeScreen extends PagesScreen<Page> {
         {
           id: 'run',
           label: 'Run it',
+          decides: true,
           run: () => {
             const problem = homeActionProblem(action);
             if (problem !== undefined) {

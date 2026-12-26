@@ -1,0 +1,175 @@
+/** JSON with very long texts in it, made and read piece by piece, so that nothing else has to wait for all of it. */
+
+const LONG_TEXT_CHARS = 256 * 1024;
+const PIECE_CHARS = 64 * 1024;
+/** Deeper than any call nests its texts. */
+const MAX_DEPTH = 12;
+
+function hasLongText(value: unknown, depth = 0): boolean {
+  if (typeof value === 'string') return value.length > LONG_TEXT_CHARS;
+  if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return false;
+  for (const part of Array.isArray(value) ? value : Object.values(value)) if (hasLongText(part, depth + 1)) return true;
+  return false;
+}
+
+/** Stands for a long text and occurs in no other one. */
+const newMark = (): string => `long-text-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-`;
+
+/** The JSON of a value as it was when this was made. Its long texts are only written when they are gone through. */
+export class LongJson implements Iterable<string> {
+  private readonly mark = newMark();
+  private readonly texts: string[] = [];
+  private readonly json: string;
+  private chars: number | undefined;
+
+  constructor(value: unknown, space?: number) {
+    this.json = JSON.stringify(value, (_key, part: unknown) =>
+      (typeof part === 'string' && part.length > LONG_TEXT_CHARS ? `${this.mark}${this.texts.push(part) - 1}` : part), space);
+  }
+
+  *[Symbol.iterator](): Generator<string> {
+    let at = 0;
+    for (const [i, text] of this.texts.entries()) {
+      const name = `${this.mark}${i}`;
+      const from = this.json.indexOf(`"${name}"`, at) + 1;
+      yield this.json.slice(at, from);
+      for (let cut = 0; cut < text.length; cut += PIECE_CHARS) yield JSON.stringify(text.slice(cut, cut + PIECE_CHARS)).slice(1, -1);
+      at = from + name.length;
+    }
+    yield this.json.slice(at);
+  }
+
+  /** The JSON has at least as many characters: its long texts as they are, without what is written in another way. */
+  get leastChars(): number {
+    return this.texts.reduce((chars, text) => chars + text.length, this.json.length);
+  }
+
+  isLongerThan(chars: number): boolean {
+    // A character takes six at most.
+    if (this.leastChars * 6 <= chars) return false;
+    if (this.leastChars > chars) return true;
+    if (this.chars === undefined) {
+      this.chars = 0;
+      for (const { length } of this) this.chars += length;
+    }
+    return this.chars > chars;
+  }
+}
+
+/** JSON as a text, or in pieces where there is a very long text in the value. */
+export const jsonOf = (value: unknown, space?: number): string | LongJson =>
+  (hasLongText(value) ? new LongJson(value, space) : JSON.stringify(value, null, space));
+
+export const isLongerThan = (json: string | LongJson, chars: number): boolean =>
+  (typeof json === 'string' ? json.length > chars : json.isLongerThan(chars));
+
+/** Pieces of a text cut anew: each has `chars` characters, and the last one what is left. */
+export function* inEqualParts(pieces: Iterable<string>, chars: number): Generator<{ readonly data: string; readonly final: boolean }> {
+  let held = '';
+  for (const piece of pieces) {
+    held += piece;
+    let at = 0;
+    for (; held.length - at > chars; at += chars) yield { data: held.slice(at, at + chars), final: false };
+    held = held.slice(at);
+  }
+  yield { data: held, final: true };
+}
+
+/** Up to where a part of a JSON text has no escape sequence that it cuts off. */
+function wholeEscapes(json: string): number {
+  const last = json.lastIndexOf('\\');
+  if (last < 0 || last < json.length - 6) return json.length;
+  let first = last;
+  while (first > 0 && json[first - 1] === '\\') first -= 1;
+  // Of an even number each two are one backslash.
+  if ((last - first) % 2 === 1) return json.length;
+  return last + 1 < json.length && json[last + 1] !== 'u' ? json.length : last;
+}
+
+/** The next quote that begins or ends a text, or -1. */
+function nextQuote(json: string, from: number): number {
+  for (let at = json.indexOf('"', from); at >= 0; at = json.indexOf('"', at + 1)) {
+    let first = at;
+    while (first > 0 && json[first - 1] === '\\') first -= 1;
+    if ((at - first) % 2 === 0) return at;
+  }
+  return -1;
+}
+
+/** Reads a JSON text that comes in parts. What is in the middle of a long text is read at once, and only the rest at the end. */
+export class JsonReader {
+  private readonly parts: string[] = [];
+  private readonly texts: string[][] = [];
+  private readonly mark = newMark();
+  private cutOff = '';
+  /** Whether the first `known` parts end in the middle of a text. */
+  private isInText = false;
+  private known = 0;
+  private isLastText = false;
+
+  add(json: string): void {
+    const all = this.cutOff + json;
+    const end = wholeEscapes(all);
+    this.cutOff = all.slice(end);
+    const part = all.slice(0, end);
+    if (part.length < PIECE_CHARS / 2 || nextQuote(part, 0) >= 0 || !this.endsInText()) {
+      this.parts.push(part);
+      this.isLastText = false;
+      return;
+    }
+    const text = JSON.parse(`"${part}"`) as string;
+    if (this.isLastText) {
+      this.texts.at(-1)!.push(text);
+      return;
+    }
+    this.parts.push(`${this.mark}${this.texts.length};`);
+    this.known = this.parts.length;
+    this.texts.push([text]);
+    this.isLastText = true;
+  }
+
+  private endsInText(): boolean {
+    for (; this.known < this.parts.length; this.known += 1) {
+      const part = this.parts[this.known]!;
+      for (let at = nextQuote(part, 0); at >= 0; at = nextQuote(part, at + 1)) this.isInText = !this.isInText;
+    }
+    return this.isInText;
+  }
+
+  /** What `JSON.parse` gives for all of it. */
+  end(): unknown {
+    const json = this.parts.join('') + this.cutOff;
+    if (this.texts.length === 0) return JSON.parse(json);
+    const texts = this.texts.map((parts) => parts.join(''));
+    let left = texts.length;
+    const withTexts = (value: string): string => {
+      let at = value.indexOf(this.mark);
+      if (at < 0) return value;
+      let whole = '';
+      let from = 0;
+      for (; at >= 0; at = value.indexOf(this.mark, from)) {
+        const end = value.indexOf(';', at);
+        whole += value.slice(from, at) + texts[Number(value.slice(at + this.mark.length, end))]!;
+        from = end + 1;
+        left -= 1;
+      }
+      return whole + value.slice(from);
+    };
+    const fill = (value: unknown): unknown => {
+      if (typeof value === 'string') return withTexts(value);
+      if (!value || typeof value !== 'object') return value;
+      const holder = value as Record<string, unknown>;
+      for (const key of Object.keys(holder)) {
+        if (left === 0) break;
+        const part = holder[key];
+        const filled = fill(part);
+        if (filled !== part) holder[key] = filled;
+      }
+      return value;
+    };
+    const value = fill(JSON.parse(json));
+    if (left === 0) return value;
+    // One of them is a name instead of a value.
+    return JSON.parse(texts.reduce((all, text, i) => all.replace(`${this.mark}${i};`, () => JSON.stringify(text).slice(1, -1)), json));
+  }
+}

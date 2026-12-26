@@ -130,7 +130,8 @@ export class GoodVibesClient {
   private readonly deliveredDeltaLen = new Map<string, number>();
   private readonly deliveredThinkingLen = new Map<string, number>();
   private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
-  private readonly sessionResyncInFlight = new Set<string>();
+  /** Loads of sessions that an event began, with the state the client had then. */
+  private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
   private readonly openedSessions = new Set<string>();
   private readonly lateFiles = new LateFiles(
@@ -809,7 +810,7 @@ export class GoodVibesClient {
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
         this.ptyBuffers.clear();
-        this.sessionResyncInFlight.clear();
+        this.loadsAgain.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
         // A daemon that just started has not read the drivers' status yet.
         if (Array.isArray(frame.snapshot.drivers) && frame.snapshot.drivers.length === 0) {
@@ -889,21 +890,18 @@ export class GoodVibesClient {
         if (nextState !== t.state) {
           this.setState(nextState);
         }
-        if (
-          !isDuplicateDurable
-          && (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
-          && nextState.needsResync
-          && nextState.resyncSessionIds?.includes(ev.sessionId)
-          && !t.closed
-          && !t.disposed
-          && !this.sessionResyncInFlight.has(ev.sessionId)
-        ) {
-          this.sessionResyncInFlight.add(ev.sessionId);
-          void this.loadSessionDetail(ev.sessionId)
-            .catch(() => {})
-            .finally(() => {
-              this.sessionResyncInFlight.delete(ev.sessionId);
-            });
+        if (!isDuplicateDurable && !t.closed && !t.disposed) {
+          if (ev.type === 'session.updated') {
+            // Also when a load runs already, which may have begun before the switch
+            if (ev.branchSwitched && this.openedSessions.has(ev.session.id)) this.loadAgain(ev.session.id);
+          } else if (
+            (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
+            && nextState.needsResync
+            && nextState.resyncSessionIds?.includes(ev.sessionId)
+            && !this.loadsAgain.has(ev.sessionId)
+          ) {
+            this.loadAgain(ev.sessionId);
+          }
         }
         if (!isDuplicateDurable && prevMessages && prevMessages.length > 0 && (ev.type === 'session.deleted' || ev.type === 'session.rewound')) {
           const remainingIds = new Set((getOwn(nextState.messagesBySession, ev.sessionId) ?? []).map((m) => m.id));
@@ -1251,8 +1249,21 @@ export class GoodVibesClient {
     return this.lateFiles.wholeMessage(message);
   }
 
+  private loadAgain(sessionId: string): void {
+    const again = { cursor: this.transport.state.cursor, load: this.loadWhole(sessionId) };
+    this.loadsAgain.set(sessionId, again);
+    void again.load.catch(() => {}).finally(() => {
+      if (this.loadsAgain.get(sessionId) === again) this.loadsAgain.delete(sessionId);
+    });
+  }
+
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
-  async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+  loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+    const again = this.loadsAgain.get(sessionId);
+    return again?.cursor === this.transport.state.cursor ? again.load : this.loadWhole(sessionId);
+  }
+
+  private async loadWhole(sessionId: string): Promise<SessionDetailSnapshot> {
     const detail = await this.loadNewestPart(sessionId);
     if (this.partChars() !== undefined || !detail.olderMessages) return detail;
     for (let hasMore = true; hasMore;) hasMore = await this.loadOlderMessages(sessionId);
@@ -1647,7 +1658,7 @@ export class GoodVibesClient {
     this.streamBudget.reset();
     this.deliveredDeltaLen.clear();
     this.deliveredThinkingLen.clear();
-    this.sessionResyncInFlight.clear();
+    this.loadsAgain.clear();
   }
 
   async logout(): Promise<void> {

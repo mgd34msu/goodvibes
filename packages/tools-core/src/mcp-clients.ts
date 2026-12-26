@@ -457,9 +457,13 @@ const HUNG_AFTER_MS = 5 * 60_000;
 /** So often a server that is silent during a call is asked whether it is still there. Its call goes on either way. */
 const ASK_DURING_CALL_MS = 60_000;
 
-const DEFAULT_REQUEST_LIMIT_MS = 30_000;
+/** Servers that don't know the newest way to begin can leave this question unanswered; then the older one is tried. */
+const FIRST_QUESTION_LIMIT_MS = 30_000;
 
-/** A tool call has no time limit: it ends with the answer, with the server or its connection, or when `signal` says so. */
+const notAnsweredText = (limitMs: number): string =>
+  `it has not answered for ${limitMs < 60_000 ? `${limitMs / 1_000} seconds` : `${limitMs / 60_000} minutes`}`;
+
+/** Without a time limit: it ends with the answer, with the server or its connection, or when `signal` says so. */
 interface RunningCall {
   readonly signal: AbortSignal;
   /** The id of the request it was last sent as. */
@@ -533,6 +537,10 @@ abstract class McpClientBase {
   /** Why the server is gone. */
   protected why?: string | undefined;
   protected lastAnswerAt = 0;
+  /** It has started and named its tools. Until then a program may take as long as it needs: a first start can download it. */
+  protected isUp = false;
+  /** Aborted when the server is gone; requests that are no calls end with it. */
+  protected life = new AbortController();
   private discoveredToolInfos: readonly McpToolInfo[] = [];
   private toolsChanged = false;
   private isAsking = false;
@@ -569,11 +577,39 @@ abstract class McpClientBase {
     return this.toolsChanged;
   }
 
+  protected begin(): void {
+    this.closed = false;
+    this.isUp = false;
+    this.goOn();
+  }
+
+  /** It is there again. */
+  protected goOn(): void {
+    this.why = undefined;
+    if (this.life.signal.aborted) this.life = new AbortController();
+  }
+
   protected reportEnd(why: string): void {
     if (this.closed || this.why !== undefined) return;
     this.why = why;
-    for (const call of [...this.runningCalls]) call.abort(new Error(`MCP server "${this.config.id}" is not running: ${why}`));
+    const gone = new Error(`MCP server "${this.config.id}" is not running: ${why}`);
+    for (const call of [...this.runningCalls]) call.abort(gone);
+    this.life.abort(gone);
     this.config.onEnded?.(why);
+  }
+
+  /** A request that is no call. While it waits, a silent server is asked for a sign of life, and ends when it gives none. */
+  protected async whileItLives(answer: Promise<unknown>): Promise<unknown> {
+    const since = Date.now();
+    const watch = setInterval(() => {
+      if (Date.now() - Math.max(since, this.lastAnswerAt) >= ASK_DURING_CALL_MS) this.noticeSilence();
+    }, ASK_DURING_CALL_MS);
+    unrefTimer(watch);
+    try {
+      return await answer;
+    } finally {
+      clearInterval(watch);
+    }
   }
 
   /**
@@ -624,7 +660,7 @@ abstract class McpClientBase {
 
   /** The server is silent: from now on it has a while to say anything at all. What a call waits for is never given up. */
   protected noticeSilence(): void {
-    if (this.closed || this.why !== undefined) return;
+    if (this.closed || this.why !== undefined || !this.isUp) return;
     const since = Date.now();
     this.askedForLifeAt = since;
     if (this.isWaitingForLife) return;
@@ -633,7 +669,7 @@ abstract class McpClientBase {
       .catch(() => {
         // Many servers do a call in the one thread they answer with, and cannot say a word until it is done.
         if (this.runningCalls.size > 0 || this.lastAnswerAt >= since || Date.now() - since < HUNG_AFTER_MS - 1_000) return;
-        this.reportEnd(`it has not answered for ${HUNG_AFTER_MS / 60_000} minutes`);
+        this.reportEnd(notAnsweredText(HUNG_AFTER_MS));
       })
       .finally(() => {
         this.isWaitingForLife = false;
@@ -706,7 +742,9 @@ abstract class McpClientBase {
 
   private async readList(): Promise<ToolList> {
     this.toolsChanged = false;
-    return readToolList(this.config.id, (method, params) => this.request(method, params));
+    const list = await readToolList(this.config.id, (method, params) => this.request(method, params));
+    this.isUp = true;
+    return list;
   }
 
   private buildTools(rawTools: readonly RawMcpTool[]): CoreToolDefinition[] {
@@ -1021,8 +1059,7 @@ export class McpStdioPluginClient extends McpClientBase {
 
   async start(): Promise<void> {
     if (this.proc) return;
-    this.closed = false;
-    this.why = undefined;
+    this.begin();
     if (this.teardownPromise) {
       await this.teardownPromise;
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
@@ -1236,7 +1273,13 @@ export class McpStdioPluginClient extends McpClientBase {
     }
   }
 
-  async request(method: string, params: unknown, limit: number | RunningCall = DEFAULT_REQUEST_LIMIT_MS): Promise<unknown> {
+  async request(method: string, params: unknown, limit?: number | RunningCall): Promise<unknown> {
+    return limit === undefined
+      ? this.whileItLives(this.send(method, params, { signal: this.life.signal }))
+      : this.send(method, params, limit);
+  }
+
+  private async send(method: string, params: unknown, limit: number | RunningCall): Promise<unknown> {
     if (!this.proc) {
       throw new Error(`MCP server "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
     }
@@ -1244,7 +1287,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
     const answer = waitForAnswer(this.pending, id, limit, () => {
       this.noticeSilence();
-      return new Error(`MCP server "${this.config.id}" request "${method}" timed out after ${String(limit)}ms`);
+      return new Error(`MCP server "${this.config.id}": ${notAnsweredText(Number(limit))}`);
     });
     try {
       this.proc.stdin.write(payload);
@@ -1362,8 +1405,7 @@ export class McpHttpSseClient extends McpClientBase {
 
   async start(): Promise<void> {
     if (this.messageEndpoint) return;
-    this.closed = false;
-    this.why = undefined;
+    this.begin();
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP HTTP+SSE server "${this.config.id}" url is empty`);
     const sseDest = await resolveSafeServiceDestination(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
@@ -1428,25 +1470,18 @@ export class McpHttpSseClient extends McpClientBase {
         const finishResolve = (ep: string): void => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
           abort.signal.removeEventListener('abort', onAbort);
           resolve(ep);
         };
         const finishReject = (err: Error): void => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
           abort.signal.removeEventListener('abort', onAbort);
           reject(err);
         };
         const onAbort = (): void => {
           finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`));
         };
-        const timer = setTimeout(
-          () => finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)),
-          15_000,
-        );
-        unrefTimer(timer);
         if (abort.signal.aborted) {
           onAbort();
           return;
@@ -1619,7 +1654,7 @@ export class McpHttpSseClient extends McpClientBase {
     return ep;
   }
 
-  private async postRaw(payload: unknown, tooLate = AbortSignal.timeout(30_000), allowOAuthRetry = true): Promise<Response> {
+  private async postRaw(payload: unknown, tooLate = this.life.signal, allowOAuthRetry = true): Promise<Response> {
     const endpoint = this.messageEndpoint;
     const abort = this.sseAbort;
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
@@ -1671,14 +1706,20 @@ export class McpHttpSseClient extends McpClientBase {
     await cancelResponseBody(resp);
   }
 
-  async request(method: string, params: unknown, limit: number | RunningCall = DEFAULT_REQUEST_LIMIT_MS): Promise<unknown> {
+  async request(method: string, params: unknown, limit?: number | RunningCall): Promise<unknown> {
+    return limit === undefined
+      ? this.whileItLives(this.send(method, params, { signal: this.life.signal }))
+      : this.send(method, params, limit);
+  }
+
+  private async send(method: string, params: unknown, limit: number | RunningCall): Promise<unknown> {
     if (!this.messageEndpoint) {
       throw new Error(`MCP HTTP+SSE "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
     }
     const id = this.nextId++;
     const answer = waitForAnswer(this.pending, id, limit, () => {
       this.noticeSilence();
-      return new Error(`MCP HTTP+SSE "${this.config.id}" request "${method}" timed out after ${String(limit)}ms`);
+      return new Error(`MCP server "${this.config.id}": ${notAnsweredText(Number(limit))}`);
     });
     const fail = (err: unknown): Promise<unknown> => {
       this.pending.get(id)?.reject(err instanceof Error ? err : new Error(String(err)));
@@ -1747,6 +1788,14 @@ interface PostSseEnd {
   readonly matched?: JsonRpcMessage | undefined;
   readonly lastEventId?: string | undefined;
   readonly retryMs?: number | undefined;
+}
+
+interface HttpRequestOptions {
+  readonly allowSessionRenew?: boolean | undefined;
+  readonly allowOAuthRetry?: boolean | undefined;
+  readonly isInitialize?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly call?: RunningCall | undefined;
 }
 
 /**
@@ -1912,8 +1961,9 @@ export class McpHttpClient extends McpClientBase {
     const resp = await this.sendRenewed(await this.resolveDestination(), (url) => ({
       method: 'POST',
       headers: this.buildHeaders(url, undefined, { acceptSse: false }),
-      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(15_000)]),
+      signal: AbortSignal.any([this.lifecycleAbort.signal, this.life.signal]),
       body: JSON.stringify(responsePayload),
+      isOpenEnded: true,
     }));
     await cancelResponseBody(resp);
   }
@@ -1950,7 +2000,7 @@ export class McpHttpClient extends McpClientBase {
       this.hear(msg);
       if (isValidJsonRpcRequest(msg)) {
         const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-        if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
+        if (reply) void this.postJsonRpcResponse(reply).catch(() => {});
         return;
       }
       if (isValidJsonRpcResponse(msg) && (msg.id === targetId || (msg.id === undefined && matched === undefined))) {
@@ -1986,11 +2036,11 @@ export class McpHttpClient extends McpClientBase {
     return { matched, lastEventId, retryMs };
   }
 
-  private async resumePostSse(targetId: number, first: PostSseEnd, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
+  private async resumePostSse(targetId: number, first: PostSseEnd, ended: AbortSignal, call?: RunningCall): Promise<JsonRpcMessage | undefined> {
     let lastEventId = sanitizeLastEventIdHeader(first.lastEventId);
     let { retryMs } = first;
     if (!lastEventId) return undefined;
-    const stopped = AbortSignal.any([this.lifecycleAbort.signal, ...(call ? [call.signal] : [])]);
+    const stopped = AbortSignal.any([this.lifecycleAbort.signal, ended]);
     // Servers close the stream of a long call now and then on purpose. As long as they open it again, they have the call.
     for (let attempt = 0; call !== undefined || attempt < MAX_POST_SSE_RESUME_ATTEMPTS; attempt += 1) {
       if (retryMs !== undefined) await waitUnlessStopped(retryMs, stopped);
@@ -2007,8 +2057,8 @@ export class McpHttpClient extends McpClientBase {
             ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
           },
         ),
-        signal: call ? stopped : AbortSignal.any([stopped, AbortSignal.timeout(DEFAULT_REQUEST_LIMIT_MS)]),
-        isOpenEnded: call !== undefined,
+        signal: stopped,
+        isOpenEnded: true,
       }));
       if (resp.status === 401) {
         await cancelResponseBody(resp);
@@ -2033,21 +2083,14 @@ export class McpHttpClient extends McpClientBase {
     return undefined;
   }
 
-  async request(
-    method: string,
-    params: unknown,
-    internalOpts?: {
-      readonly allowSessionRenew?: boolean | undefined;
-      readonly allowOAuthRetry?: boolean | undefined;
-      readonly isInitialize?: boolean | undefined;
-      readonly timeoutMs?: number | undefined;
-      readonly call?: RunningCall | undefined;
-    },
-  ): Promise<unknown> {
+  async request(method: string, params: unknown, options?: HttpRequestOptions): Promise<unknown> {
+    const limit = options?.call ?? options?.timeoutMs;
+    if (this.legacySseDelegate) return this.legacySseDelegate.request(method, params, limit);
+    return limit === undefined ? this.whileItLives(this.send(method, params, options)) : this.send(method, params, options);
+  }
+
+  private async send(method: string, params: unknown, internalOpts?: HttpRequestOptions): Promise<unknown> {
     const call = internalOpts?.call;
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.request(method, params, call ?? internalOpts?.timeoutMs);
-    }
     if (this.closed || this.lifecycleAbort.signal.aborted) {
       throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
     }
@@ -2061,7 +2104,7 @@ export class McpHttpClient extends McpClientBase {
     const url = dest.url.toString();
     const id = this.nextId++;
     const isInit = internalOpts?.isInitialize ?? method === 'initialize';
-    const timeoutMs = internalOpts?.timeoutMs ?? DEFAULT_REQUEST_LIMIT_MS;
+    const timeoutMs = internalOpts?.timeoutMs;
     if (call) call.requestId = id;
     const namedField = Object.hasOwn(NAMED_MCP_METHODS, method) ? NAMED_MCP_METHODS[method] : undefined;
     const routingName =
@@ -2087,7 +2130,7 @@ export class McpHttpClient extends McpClientBase {
 
     const sessionAtSend = this.mcpSessionId;
     const accessTokenAtSend = this.oauthToken?.accessToken;
-    const tooLate = call?.signal ?? AbortSignal.timeout(timeoutMs);
+    const tooLate = call?.signal ?? (timeoutMs === undefined ? this.life.signal : AbortSignal.timeout(timeoutMs));
     let resp: Response;
     try {
       resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
@@ -2095,14 +2138,14 @@ export class McpHttpClient extends McpClientBase {
         headers: this.buildHeaders(url, method, { name: routingName }),
         signal: AbortSignal.any([this.lifecycleAbort.signal, tooLate]),
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
-        isOpenEnded: call !== undefined,
+        isOpenEnded: timeoutMs === undefined,
       });
     } catch (err) {
       if (this.closed || this.lifecycleAbort.signal.aborted) throw err;
       if (tooLate.aborted) {
-        if (call) throw whyStopped(call.signal);
+        if (timeoutMs === undefined) throw whyStopped(tooLate);
         this.noticeSilence();
-        throw new Error(`MCP HTTP "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`);
+        throw new Error(`MCP server "${this.config.id}": ${notAnsweredText(timeoutMs)}`);
       }
       const why = wasConnectionLost(err) ? 'the connection was lost' : `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
       this.reportUnreachable(why, call !== undefined);
@@ -2122,7 +2165,7 @@ export class McpHttpClient extends McpClientBase {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
       if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
-        return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
+        return this.send(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
       throw this.refused(challenge);
     }
@@ -2138,7 +2181,7 @@ export class McpHttpClient extends McpClientBase {
     if (resp.status === 404 && sessionAtSend && !isInit && internalOpts?.allowSessionRenew !== false) {
       await cancelResponseBody(resp);
       await this.renewSession(sessionAtSend);
-      return this.request(method, params, { ...internalOpts, allowSessionRenew: false });
+      return this.send(method, params, { ...internalOpts, allowSessionRenew: false });
     }
 
     if (!resp.ok) {
@@ -2164,10 +2207,10 @@ export class McpHttpClient extends McpClientBase {
     if (contentType.includes('text/event-stream') && resp.body) {
       const first = await this.readPostSseForId(resp, id, call).catch((err: unknown) => {
         if (!tooLate.aborted) this.checkIsAlive(0);
-        else if (!call) this.noticeSilence();
+        else if (timeoutMs !== undefined) this.noticeSilence();
         throw err;
       });
-      const matched = first.matched ?? await this.resumePostSse(id, first, call);
+      const matched = first.matched ?? await this.resumePostSse(id, first, tooLate, call);
       if (!matched) {
         this.checkIsAlive(0);
         throw new Error(call ? connectionLostText(this.config.id) : `MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
@@ -2237,13 +2280,12 @@ export class McpHttpClient extends McpClientBase {
       this.negotiatedVersion = initRes.protocolVersion;
     }
     this.saysWhenToolsChange = initRes?.capabilities?.tools?.listChanged === true;
-    this.why = undefined;
+    this.goOn();
     await this.notify('notifications/initialized', {}).catch(() => {});
   }
 
   async start(): Promise<void> {
-    this.closed = false;
-    this.why = undefined;
+    this.begin();
     if (this.lifecycleAbort.signal.aborted) {
       this.lifecycleAbort = new AbortController();
     }
@@ -2290,7 +2332,7 @@ export class McpHttpClient extends McpClientBase {
     if (!this.config.preferredProtocolVersion || this.config.preferredProtocolVersion === LATEST_MCP_PROTOCOL_VERSION) {
       this.negotiatedVersion = LATEST_MCP_PROTOCOL_VERSION;
       try {
-        const discovered = (await this.request('server/discover', {}, { allowSessionRenew: false })) as {
+        const discovered = (await this.request('server/discover', {}, { allowSessionRenew: false, timeoutMs: FIRST_QUESTION_LIMIT_MS })) as {
           protocolVersion?: string;
         } | undefined;
         if (this.closed || startAbort.signal.aborted) {
@@ -2313,6 +2355,7 @@ export class McpHttpClient extends McpClientBase {
       if (this.closed || startAbort.signal.aborted) {
         throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
       }
+      this.goOn();
       await this.performLegacyInitialize();
       if (this.closed || startAbort.signal.aborted) {
         throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
@@ -2409,7 +2452,7 @@ export class McpHttpClient extends McpClientBase {
             this.hear(msg);
             if (isValidJsonRpcRequest(msg)) {
               const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
-              if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
+              if (reply) void this.postJsonRpcResponse(reply).catch(() => {});
             }
           } catch { /* ignore */ }
         };

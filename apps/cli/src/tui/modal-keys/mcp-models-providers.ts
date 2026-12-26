@@ -1,4 +1,4 @@
-import { deletedKeyNote, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
+import { deletedKeyNote, isMcpServerConnected, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -75,14 +75,14 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
   setModalInFlight(wm, opKey, true);
   wm.statusNotice = `Reconnecting MCP server "${id}"…`;
   actions.renderNow();
-  void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id })
+  void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean; isStarting?: boolean }>('mcp.servers.reconnect', { id, waitForStart: false })
     .then(async (res) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
       const servers = await readMcpServers(tui).catch(() => []);
       if (tui.closed || tui.hostGen !== hostGen) return;
       const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-      // When it waits for running calls, its row says so.
-      const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${id}" (${count} tool${count === 1 ? '' : 's'})`;
+      // When it waits for running calls, or is being started, its row says so.
+      const msg = res?.afterCalls || res?.isStarting ? undefined : `Reconnected MCP server "${id}" (${count} tool${count === 1 ? '' : 's'})`;
       if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
         wm.servers = servers;
         const nextFiltered = filterMcpServers(wm.servers, wm.query);
@@ -239,10 +239,11 @@ export function handleMcpModalKey(
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
           ...access,
         };
-        // The old connection is kept until the new one works.
-        void tui.client.call<{ notKept?: readonly string[] } & McpServerSignIn>('mcp.servers.add', {
+        // The old connection is kept until the new one works; one that doesn't run is saved and started.
+        void tui.client.call<{ notKept?: readonly string[]; isStarting?: boolean } & McpServerSignIn>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
+          waitForStart: false,
         })
           .then(async (saved) => {
             const notKept = saved?.notKept ?? [];
@@ -250,7 +251,8 @@ export function handleMcpModalKey(
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
             const need = saved && mcpServerSignInLine(saved);
-            const done = editingId ? 'Updated' : need ? 'Saved' : 'Connected & saved';
+            const isStarting = saved?.isStarting;
+            const done = editingId ? 'Updated' : need || isStarting ? 'Saved' : 'Connected & saved';
             const msg = `${done} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
             }${need ? `. ${need}` : ''}`;
@@ -265,7 +267,8 @@ export function handleMcpModalKey(
                     scope,
                     otherProject,
                     transport,
-                    status: need ? 'reconnecting' : 'connected',
+                    status: need || isStarting ? 'reconnecting' : 'connected',
+                    isStarting,
                     needsSignIn: saved?.needsSignIn,
                     needsKey: saved?.needsKey,
                     toolCount: 0,
@@ -274,10 +277,8 @@ export function handleMcpModalKey(
                 ];
               }
               const nextFiltered = filterMcpServers(wm.servers, wm.query);
-              wm.selectedIndex = Math.max(
-                0,
-                Math.min(wm.selectedIndex, nextFiltered.length - 1),
-              );
+              const at = nextFiltered.findIndex((s) => s.id === id);
+              wm.selectedIndex = at === -1 ? Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1)) : at;
               if ((mcpFormGenMap.get(wm) ?? 0) === submitGen) {
                 wm.mode = 'browse';
                 wm.editingId = undefined;
@@ -336,7 +337,7 @@ export function handleMcpModalKey(
     if (!cur) return;
     if (offersSignIn(cur)) signInToMcp(tui, actions, wm, cur.id);
     else if (cur.needsKey) editMcpServer(actions, wm, cur);
-    else reconnectMcp(tui, actions, wm, cur.id);
+    else if (isMcpServerConnected(cur) || !cur.isStarting) reconnectMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 'x') {
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur?.signedIn || offersSignIn(cur)) return;
@@ -415,7 +416,7 @@ export function handleMcpModalKey(
     setModalInFlight(wm, 'mcp:import', true);
     wm.statusNotice = 'Importing MCP servers from .mcp.json…';
     actions.renderNow();
-    void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: projectFolder(tui) })
+    void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: projectFolder(tui), waitForStart: false })
       .then(async (imp) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const servers = await readMcpServers(tui).catch(() => []);

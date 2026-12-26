@@ -10,6 +10,7 @@ import type { CompositorModalState, SlashCompletionOverlayState } from './compos
 import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
+import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -267,7 +268,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -619,7 +620,9 @@ function buildWorkspaceModalLayerUncached(
     const layer = buildSessionPickerModal({
       cols,
       rows,
-      sessions: wm.sessions,
+      sessions: shownSessions(wm),
+      count: sessionsCount(wm),
+      isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,
       activeSessionId: s.activeSessionId,
       query: wm.query,

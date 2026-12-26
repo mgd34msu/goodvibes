@@ -23,6 +23,7 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import { readApprovalExtra } from './approval-extra.ts';
+import { findChats, foundTexts } from './chat-search.ts';
 import {
   listAllSessionWorkspacesBySessionInDb,
   listSessionWorkspacesInDb,
@@ -50,19 +51,6 @@ import {
 } from './sqlite-read-worker.ts';
 
 const MAX_CHECKPOINT_TIMES = 5;
-
-class WorkerDeadlineError extends Error {
-  constructor(operation: string, timeoutMs: number) {
-    super(`Read worker query "${operation}" exceeded ${timeoutMs}ms deadline`);
-    this.name = 'WorkerDeadlineError';
-  }
-}
-
-function checkDeadline(deadline: number, operation: string, timeoutMs: number): void {
-  if (Date.now() > deadline) {
-    throw new WorkerDeadlineError(operation, timeoutMs);
-  }
-}
 
 function queryAllFinalize<Row>(
   db: Database,
@@ -174,7 +162,7 @@ function listSessions(db: Database): SessionRecord[] {
   const wsBySession = listAllSessionWorkspacesBySessionInDb(db);
   return queryAllFinalize<RawSessionRow>(
     db,
-    'SELECT * FROM sessions ORDER BY updated_at DESC',
+    'SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id',
   ).map((r) => rowToSession(r, wsBySession.get(r.id)));
 }
 
@@ -183,10 +171,8 @@ function executeSearch(
   query: string,
   limit: number,
   fts5Enabled: boolean,
-  timeoutMs: number,
 ): { readonly result: SearchSessionsAndMessagesResult; readonly ftsCorrupt: boolean } {
   return withReadSnapshot(db, () => {
-    const deadline = Date.now() + timeoutMs;
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const trimmed = query.trim();
     const needle = trimmed.toLowerCase();
@@ -201,8 +187,6 @@ function executeSearch(
       const roots = listSessionWorkspacesInDb(db, r.id);
       return rowToSession(r, roots.length > 0 ? roots : undefined);
     });
-
-    checkDeadline(deadline, 'searchSessionsAndMessages', timeoutMs);
 
     const runFallbackScan = (): RawSearchMsgRow[] => queryAllFinalize<RawSearchMsgRow>(
       db,
@@ -232,7 +216,6 @@ function executeSearch(
            LIMIT ?`,
           [ftsQuery, clamped],
         );
-        checkDeadline(deadline, 'searchSessionsAndMessages', timeoutMs);
         if (msgRows.length < clamped) {
           const streamingRows = queryAllFinalize<RawSearchMsgRow>(
             db,
@@ -256,11 +239,9 @@ function executeSearch(
           }
         }
       } catch (err) {
-        if (err instanceof WorkerDeadlineError) throw err;
         if (isFts5StructuralCorruptionError(err)) {
           ftsCorrupt = true;
         }
-        checkDeadline(deadline, 'searchSessionsAndMessages', timeoutMs);
         msgRows = runFallbackScan();
       }
     } else {
@@ -281,10 +262,8 @@ function executeReadEventsSince(
   db: Database,
   sinceSeq: number,
   sessionId: string | undefined,
-  timeoutMs: number,
 ): ReadEventsSinceResult {
   return withReadSnapshot(db, () => {
-    const deadline = Date.now() + timeoutMs;
     const current = readCurrentSeqFromDb(db);
     if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
       return { gap: true, events: [] };
@@ -300,8 +279,6 @@ function executeReadEventsSince(
     if (oldest === 0 && current > 0 && sinceSeq < current) {
       return { gap: true, events: [] };
     }
-
-    checkDeadline(deadline, 'readEventsSince', timeoutMs);
 
     type RawEventRow = {
       seq: number;
@@ -337,9 +314,8 @@ function executeReadEventsSince(
   });
 }
 
-function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnapshotData {
+function executeShellSnapshot(db: Database): WorkerShellSnapshotData {
   return withReadSnapshot(db, () => {
-    const deadline = Date.now() + timeoutMs;
     const cursor = readCurrentSeqFromDb(db);
     const permissionMode = getSetting<PermissionMode>(db, 'permissions.mode', 'jev-decides');
     const storedAutonomy = getSetting<string | null>(db, 'autonomy.level', null);
@@ -349,8 +325,6 @@ function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnaps
         : permissionModeToAutonomyLevel(permissionMode);
     const defaultDriver = getSetting<DriverId>(db, 'drivers.default', 'native');
     const providerDrivers = getSetting<Record<string, DriverId>>(db, 'drivers.providers', {});
-
-    checkDeadline(deadline, 'getShellSnapshot', timeoutMs);
 
     const projects: ProjectRecord[] = queryAllFinalize<{
       id: string;
@@ -369,7 +343,6 @@ function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnaps
     }));
 
     const sessions = listSessions(db);
-    checkDeadline(deadline, 'getShellSnapshot', timeoutMs);
 
     const approvals: ApprovalRecord[] = queryAllFinalize<{
       id: string;
@@ -447,10 +420,8 @@ function executeSessionDetail(
   db: Database,
   sessionId: string,
   part: SessionPart | undefined,
-  timeoutMs: number,
 ): SessionDetailSnapshot | undefined {
   return withReadSnapshot(db, () => {
-    const deadline = Date.now() + timeoutMs;
     const sessionRow = queryGetFinalize<RawSessionRow>(
       db,
       'SELECT * FROM sessions WHERE id = ?',
@@ -461,12 +432,9 @@ function executeSessionDetail(
     const roots = listSessionWorkspacesInDb(db, sessionId);
     const session = rowToSession(sessionRow, roots.length > 0 ? roots : undefined);
     const cursor = readCurrentSeqFromDb(db);
-    checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
     const read = readMessagesInDb(db, sessionId, part);
     if (part?.before !== undefined) return withTranscript(db, { cursor, session, ...read, queued: [], checkpoints: [] }, part);
-
-    checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
     const queued: QueuedMessageRecord[] = queryAllFinalize<{
       id: string;
@@ -508,8 +476,6 @@ function executeSessionDetail(
       'SELECT * FROM checkpoints WHERE session_id = ? ORDER BY created_at DESC',
       [sessionId],
     ).map(rowToCheckpointWithGroup);
-
-    checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
     return withTranscript(db, { cursor, session, ...read, queued, checkpoints }, part);
   });
@@ -611,7 +577,6 @@ if (isWorkerRuntime) {
             req.query,
             req.limit,
             req.fts5Enabled,
-            req.timeoutMs,
           );
           workerPostMessage({
             kind: 'search',
@@ -622,8 +587,18 @@ if (isWorkerRuntime) {
           });
           break;
         }
+        case 'searchChats':
+        case 'foundTexts': {
+          let ftsCorrupt = false;
+          const onBroken = (): void => { ftsCorrupt = true; };
+          const all = <Row>(sql: string, params: readonly SQLQueryBindings[]): Row[] => queryAllFinalize<Row>(db, sql, params);
+          workerPostMessage(withReadSnapshot(db, (): ReadWorkerResponse => (req.kind === 'searchChats'
+            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, req.fts5Enabled, onBroken), ftsCorrupt }
+            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, req.fts5Enabled, onBroken), ftsCorrupt })));
+          break;
+        }
         case 'readEventsSince': {
-          const result = executeReadEventsSince(db, req.sinceSeq, req.sessionId, req.timeoutMs);
+          const result = executeReadEventsSince(db, req.sinceSeq, req.sessionId);
           workerPostMessage({
             kind: 'readEventsSince',
             id: req.id,
@@ -633,7 +608,7 @@ if (isWorkerRuntime) {
           break;
         }
         case 'shellSnapshot': {
-          const result = executeShellSnapshot(db, req.timeoutMs);
+          const result = executeShellSnapshot(db);
           workerPostMessage({
             kind: 'shellSnapshot',
             id: req.id,
@@ -643,7 +618,7 @@ if (isWorkerRuntime) {
           break;
         }
         case 'sessionDetail': {
-          const result = executeSessionDetail(db, req.sessionId, req.part, req.timeoutMs);
+          const result = executeSessionDetail(db, req.sessionId, req.part);
           workerPostMessage({
             kind: 'sessionDetail',
             id: req.id,
@@ -659,7 +634,6 @@ if (isWorkerRuntime) {
         id: req.id,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
-        ...(err instanceof WorkerDeadlineError ? { timedOut: true } : {}),
       });
     }
   });

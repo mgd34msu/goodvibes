@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
-import { chmod, readdir } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { removeTree } from './fs-safety.ts';
+import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
 
@@ -119,19 +118,14 @@ export function showWay(above: string, project: string): (path: string) => strin
   return (path) => (existsSync(join(above, path)) ? join(above, path) : null);
 }
 
-/** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
-async function openUp(folder: string): Promise<void> {
-  await chmod(folder, 0o700);
-  for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
-}
-
+/** Deletes something that lies in a folder commands can't replace, while they may still be at work in it. */
 export async function removeWithContents(path: string): Promise<void> {
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  const folder = openFolder(realpathSync(dirname(path)));
   try {
-    await removeTree(path);
-  } catch (err) {
-    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) throw err;
-    await openUp(path);
-    await removeTree(path);
+    await folder.removeAll(basename(path));
+  } finally {
+    folder.close();
   }
 }
 

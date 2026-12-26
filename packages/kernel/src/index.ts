@@ -1,4 +1,5 @@
 export * from './salvage.ts';
+export { chatsInOrder, type ChatSearch, type FoundText, type FoundTexts } from './chat-search.ts';
 export {
   buildFts5MatchQuery,
   EventSink,
@@ -90,15 +91,11 @@ export {
   type EventRetentionPolicy,
 } from './event-retention.ts';
 export {
-  DEFAULT_READ_WORKER_TIMEOUT_MS,
   isFts5StructuralCorruptionError,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
-  SqliteReadWorkerResetError,
-  SqliteReadWorkerTimeoutError,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
-  type SqliteReadWorkerOptions,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
 export {

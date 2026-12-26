@@ -37,7 +37,7 @@ Opening **`http://localhost:4878/`** from a browser on the same machine connects
 - **Personal**: Calendar (month by month, as far back and ahead as you like, each event with its place and notes), Email, Occasions, Check-ins, Voice, Home Assistant, and Payments (cards and purchases).
 - **Places & Infra**: Remote Access, Paired Devices, Peer Links, Cloudflare Zero Trust, Tailscale, SSH Hosts, Cluster Mesh nodes, and Multi-Host status.
 - **Phone Node**: Durable remote phone command dispatch (`PhoneNodeView` backed by SQLite `PhoneCommandStore`).
-- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, 6-stop Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export.
+- **Settings & `Ctrl+K` Command Palette**: Providers & OAuth subscriptions, 6-stop Autonomy Slider, Modules, Permissions, Migration, and Support Bundle export. The palette also finds chats by their title and by what was written in them, says how many messages match in each, and gets the rest with **Show more**.
 - **Work That Takes Long**: Nothing you start ends after a fixed time. After some seconds a notice says what GoodVibes still works on and for how long, with **Stop**. Where the work can't be stopped, it says **Stop waiting**, and the work goes on. When the connection breaks meanwhile, the answer comes over the next one. If nobody can tell any more how it ended, that is what it says.
 
 The Tauri v2 Desktop shell (`apps/desktop/src-tauri`) wraps `apps/web` with strict loopback discovery, hardened CSP (`tauri.conf.json`), validated `goodvibes://` deep links, and zero duplicated UI logic.

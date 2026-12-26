@@ -19,6 +19,7 @@ export * from './commits.ts';
 export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './conversation-list.ts';
+export * from './chat-search.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 export * from './mail-file.ts';

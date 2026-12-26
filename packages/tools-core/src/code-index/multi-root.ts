@@ -212,7 +212,7 @@ export async function buildCodebaseForContext(
     const sum = (count: (report: CodeIndexBuildReport) => number): number => [primary, ...attached].reduce((all, report) => all + count(report), 0);
     const where = attached.length > 0 ? ` across ${allRoots.length} roots` : '';
     const sent = new Map<string, number>();
-    for (const { sent: some } of [primary, ...attached]) if (some) sent.set(some.to, (sent.get(some.to) ?? 0) + some.files);
+    for (const { files, to } of [primary, ...attached].flatMap((report) => report.sent ?? [])) sent.set(to, (sent.get(to) ?? 0) + files);
     const sentText = [...sent].map(([to, files]) => `. The text of ${files === 1 ? '1 file' : `${files} files`} was sent to ${to}`).join('');
     return {
       ok: !isStopped,

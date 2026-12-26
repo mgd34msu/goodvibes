@@ -678,6 +678,7 @@ export function populateOptInCatalog(deps: {
         step.timeoutMs ?? context?.timeoutMs,
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
+    onWorkflowRunRead: turnPipeline.noteRunRead,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;

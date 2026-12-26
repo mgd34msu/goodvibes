@@ -535,6 +535,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly workflowToolRunner?: WorkflowToolRunner | undefined;
   readonly workflowRemoteStepExecutor?: import('@goodvibes/mod-workflows').WorkflowRemoteStepExecutor<import('@goodvibes/mod-workflows').WorkflowStepDef, import('@goodvibes/mod-workflows').WorkflowStepRunContext> | undefined;
   readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  readonly onWorkflowRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
@@ -1079,6 +1080,7 @@ export function createDefaultOptInCatalog(deps: {
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
+        onRunRead: deps.onWorkflowRunRead,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
         whenToolsReady: deps.whenToolsReady,

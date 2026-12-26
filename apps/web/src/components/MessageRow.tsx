@@ -135,7 +135,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
       {expanded && (tool.detail || tool.error) && (
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
-          {tool.error && <div className="gv-text-danger">{tool.error}</div>}
+          {tool.error && <div className="gv-text-danger" style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{tool.error}</div>}
           {mcpUiUri && (
             <div style={{ marginTop: 6 }}>
               <button

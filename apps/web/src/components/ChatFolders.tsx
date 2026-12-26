@@ -70,7 +70,7 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
           className="gv-input gv-mono"
           style={{ flex: '1 1 180px', minWidth: 0 }}
           aria-label="Another folder for this chat"
-          placeholder="Another folder, for example /home/me/other-project"
+          placeholder="Another folder"
           value={path}
           onChange={(event) => setPath(event.target.value)}
         />

@@ -308,7 +308,7 @@ export function LibraryView(props: {
 
   const confirmDeleteMemory = useStableCallback((m: MemoryItem) => setConfirmAction({
     title: 'Delete Memory?',
-    message: `Permanently delete memory "${m.title}" (${m.scope})?`,
+    message: `"${m.title}" is deleted for good.`,
     confirmLabel: 'Delete Memory',
     danger: true,
     run: () => runGuardedMutation(
@@ -318,7 +318,7 @@ export function LibraryView(props: {
   }));
   const confirmDeleteNode = useStableCallback((n: KnowledgeNode) => setConfirmAction({
     title: 'Delete Entry?',
-    message: `Permanently delete "${n.title}" and its links?`,
+    message: `"${n.title}" and its links are deleted for good.`,
     confirmLabel: 'Delete Entry',
     danger: true,
     run: () => runGuardedMutation(
@@ -331,7 +331,7 @@ export function LibraryView(props: {
   }));
   const confirmDeleteBookmark = useStableCallback((b: BookmarkItem) => setConfirmAction({
     title: 'Delete Bookmark?',
-    message: `Remove saved bookmark "${b.title}"?`,
+    message: `The bookmark "${b.title}" is deleted for good.`,
     confirmLabel: 'Delete Bookmark',
     danger: true,
     run: () => runGuardedMutation(
@@ -401,7 +401,7 @@ export function LibraryView(props: {
 
               <div className="gv-card">
                 <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} placeholder="Search memories..." value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
+                  <input className="gv-input" style={{ flex: 1 }} placeholder="Search the memories" value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
                   <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
                 </div>
                 <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
@@ -459,7 +459,7 @@ export function LibraryView(props: {
                       <option value="">From…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
-                    <input className="gv-input" placeholder="How they belong together, such as depends_on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
+                    <input className="gv-input" placeholder="How, such as depends_on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
                     <select className="gv-select" aria-label="Link to" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
                       <option value="">To…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
@@ -677,7 +677,7 @@ export function LibraryView(props: {
                                 aria-label={`Delete skill ${s.name}`}
                                 onClick={() => setConfirmAction({
                                   title: 'Delete Skill?',
-                                  message: `Permanently delete skill "${s.name}"?`,
+                                  message: `The skill "${s.name}" is deleted for good.`,
                                   confirmLabel: 'Delete Skill',
                                   danger: true,
                                   run: () => runGuardedMutation(
@@ -789,7 +789,7 @@ export function LibraryView(props: {
                           aria-label={`Delete template ${t.name}`}
                           onClick={() => setConfirmAction({
                             title: 'Delete Template?',
-                            message: `Permanently delete template "${t.name}"?`,
+                            message: `The template "${t.name}" is deleted for good.`,
                             confirmLabel: 'Delete Template',
                             danger: true,
                             run: () => runGuardedMutation(
@@ -837,7 +837,7 @@ export function LibraryView(props: {
                 <strong>Saved Bookmarks{bookmarks.reading?.isShown ? ` (${bookmarkList.total}${bookmarkList.shownQuery && ' found'})` : ''}</strong>
                 <input
                   className="gv-input"
-                  placeholder="Search bookmarks..."
+                  placeholder="Search the bookmarks"
                   aria-label="Search bookmarks"
                   value={bookmarkList.query}
                   onChange={(e) => bookmarkList.setQuery(e.target.value)}

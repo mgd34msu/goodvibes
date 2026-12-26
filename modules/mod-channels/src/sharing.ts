@@ -57,6 +57,8 @@ export interface MessageSharing {
   isShared(place: string): boolean;
   /** Settles which machine answers the message. True once it is answered, here or there. */
   settle(message: ArrivedMessage): Promise<boolean>;
+  /** Whether one of the linked machines has taken this message, or has written it itself. */
+  isKnown(message: Pick<ArrivedMessage, 'place' | 'id'>): Promise<boolean>;
   /** Whether this machine is the one to fetch the messages of this account. */
   fetchesHere(account: string): boolean;
   /**

@@ -77,6 +77,8 @@ export interface DaemonChannelBridge {
     },
     /** False when no session here can take it. Rejects when GoodVibes ends before one has. */
   ) => Promise<boolean>;
+  /** Shows the user a text in the session this channel goes on in. False when there is none. */
+  readonly noteInChannelSession: (channelId: string, text: string) => boolean;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
@@ -534,6 +536,17 @@ export function createDaemonChannelBridge(deps: {
         return true;
       }
     });
+  };
+
+  const noteInChannelSession: DaemonChannelBridge['noteInChannelSession'] = (channelId, text) => {
+    if (live.daemonStopped || sink.isClosed()) return false;
+    ensureChannelSessionBindingsSchema(sink.db);
+    const session = sink.db.query<{ session_id: string }, [string]>(
+      'SELECT session_id FROM channel_session_bindings WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC',
+    ).all(channelId).map(({ session_id }) => sink.getSession(session_id)).find((found) => found && found.status !== 'closed');
+    if (!session) return false;
+    engine.addNote({ sessionId: session.id, id: `channel_${randomUUID()}`, text, tone: 'plain' });
+    return true;
   };
 
   const isInSession = (messageId: string): boolean =>
@@ -1320,6 +1333,7 @@ export function createDaemonChannelBridge(deps: {
     screenUntrustedContent,
     handleCiFailure,
     handleChannelInbound,
+    noteInChannelSession,
     handleTriggerBusEvent,
     handleScheduleDue,
     handleWatcherChanges,

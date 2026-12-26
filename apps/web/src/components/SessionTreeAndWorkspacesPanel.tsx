@@ -6,6 +6,7 @@ import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { LongText } from './LongText.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 export interface SessionTreeNodeView {
@@ -251,14 +252,16 @@ export function SessionTreeAndWorkspacesPanel(props: SessionTreeAndWorkspacesPan
             <div className="gv-muted" style={{ fontSize: 11, marginBottom: 4 }}>
               Multi-Repo Checkpoint Groups ({checkpoints.length})
             </div>
-            {checkpoints.slice(0, 8).map((cp) => (
-              <div key={cp.id} className="gv-row-wrap" style={{ gap: 4, fontSize: 11, marginBottom: 3 }}>
-                <code>{cp.commitSha.slice(0, 8)}</code>
-                <span>{cp.label}</span>
-                {cp.groupId && <span className="gv-pill">group:{cp.groupId.slice(0, 8)}</span>}
-                {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
-              </div>
-            ))}
+            <div className="gv-long-list" style={{ gap: 3, maxHeight: 200 }}>
+              {checkpoints.map((cp) => (
+                <div key={cp.id} className="gv-row-wrap" style={{ gap: 4, fontSize: 11 }}>
+                  <code>{cp.commitSha.slice(0, 8)}</code>
+                  <span>{cp.label}</span>
+                  {cp.groupId && <span className="gv-pill">group:{cp.groupId.slice(0, 8)}</span>}
+                  {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -294,8 +297,8 @@ export function SessionTreeAndWorkspacesPanel(props: SessionTreeAndWorkspacesPan
                       </span>
                     )}
                     {node.content && (
-                      <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>
-                        {node.content.slice(0, 120)}
+                      <div className="gv-muted" style={{ fontSize: 11, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        <LongText text={node.content} chars={120} />
                       </div>
                     )}
                   </div>

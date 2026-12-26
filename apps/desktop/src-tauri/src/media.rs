@@ -6,9 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 
-use crate::discovery::resolve_v4_home;
 use crate::{sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 pub const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
@@ -65,12 +63,12 @@ pub enum SpeechBackendPlan {
     MacOsHear,
 }
 
-struct PrivateTempDir {
+pub(crate) struct PrivateTempDir {
     dir: PathBuf,
 }
 
 impl PrivateTempDir {
-    fn create(prefix: &str) -> Result<Self, String> {
+    pub(crate) fn create(prefix: &str) -> Result<Self, String> {
         let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "gv-desktop-{prefix}-{}-{seq}",
@@ -100,7 +98,7 @@ impl PrivateTempDir {
         Ok(Self { dir })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.dir
     }
 
@@ -592,212 +590,4 @@ where
         "No local OS speech-to-text backend installed (install whisper-cli with a GGML model and arecord/rec/ffmpeg, or use WebUI/mod-voice dictation)"
             .to_string(),
     )
-}
-
-fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed spawning command: {e}"))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("Failed collecting command output: {e}"));
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Speech recognition command timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed polling command status: {e}"));
-            }
-        }
-    }
-}
-
-pub(crate) fn transcribe_desktop_speech_blocking(
-    timeout_secs: Option<u32>,
-    language: Option<&str>,
-) -> DesktopSpeechResult {
-    let secs = clamp_speech_timeout_secs(timeout_secs);
-    let language = spoken_language(language);
-    let data_dir = resolve_v4_home();
-    let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
-
-    let plan = match select_speech_backend(
-        std::env::consts::OS,
-        command_exists_in_path,
-        || {
-            resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
-                .into_iter()
-                .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
-        },
-    ) {
-        Ok(plan) => plan,
-        Err(reason) => {
-            return DesktopSpeechResult {
-                available: false,
-                text: None,
-                backend: "none".to_string(),
-                reason: Some(reason),
-            };
-        }
-    };
-
-    match plan {
-        SpeechBackendPlan::MacOsHear => {
-            let mut cmd = Command::new("hear");
-            cmd.args(["-p", "-d", "-l", language]);
-            match run_command_with_timeout(cmd, Duration::from_secs(u64::from(secs) + 2)) {
-                Ok(out) if out.status.success() => {
-                    let text = sanitize_notification_text(
-                        &String::from_utf8_lossy(&out.stdout),
-                        4000,
-                    );
-                    DesktopSpeechResult {
-                        available: true,
-                        text: if text.is_empty() { None } else { Some(text) },
-                        backend: "macos-hear".to_string(),
-                        reason: None,
-                    }
-                }
-                Ok(out) => DesktopSpeechResult {
-                    available: false,
-                    text: None,
-                    backend: "macos-hear".to_string(),
-                    reason: Some(format!(
-                        "macOS speech helper exited with status {}: {}",
-                        out.status,
-                        sanitize_notification_text(&String::from_utf8_lossy(&out.stderr), 200)
-                    )),
-                },
-                Err(reason) => DesktopSpeechResult {
-                    available: false,
-                    text: None,
-                    backend: "macos-hear".to_string(),
-                    reason: Some(reason),
-                },
-            }
-        }
-        SpeechBackendPlan::WhisperCli {
-            whisper_bin,
-            recorder_bin,
-            model_path,
-        } => {
-            let temp_dir = match PrivateTempDir::create("speech") {
-                Ok(d) => d,
-                Err(reason) => {
-                    return DesktopSpeechResult {
-                        available: false,
-                        text: None,
-                        backend: whisper_bin,
-                        reason: Some(reason),
-                    };
-                }
-            };
-            let wav_path = temp_dir.path().join("dictation.wav");
-            let secs_str = secs.to_string();
-            let mut rec_cmd = Command::new(&recorder_bin);
-            match recorder_bin.as_str() {
-                "arecord" => {
-                    rec_cmd
-                        .args(["-q", "-d", &secs_str, "-f", "S16_LE", "-r", "16000", "-c", "1"])
-                        .arg(&wav_path);
-                }
-                "rec" => {
-                    rec_cmd
-                        .args(["-q", "-r", "16000", "-c", "1", "-b", "16"])
-                        .arg(&wav_path)
-                        .args(["trim", "0", &secs_str]);
-                }
-                _ => {
-                    let input_fmt = if std::env::consts::OS == "macos" {
-                        "avfoundation"
-                    } else {
-                        "pulse"
-                    };
-                    let input_dev = if std::env::consts::OS == "macos" {
-                        ":0"
-                    } else {
-                        "default"
-                    };
-                    rec_cmd
-                        .args([
-                            "-y",
-                            "-f",
-                            input_fmt,
-                            "-i",
-                            input_dev,
-                            "-ar",
-                            "16000",
-                            "-ac",
-                            "1",
-                            "-t",
-                            &secs_str,
-                        ])
-                        .arg(&wav_path);
-                }
-            }
-
-            if let Err(reason) =
-                run_command_with_timeout(rec_cmd, Duration::from_secs(u64::from(secs) + 5))
-            {
-                return DesktopSpeechResult {
-                    available: false,
-                    text: None,
-                    backend: whisper_bin,
-                    reason: Some(format!("Audio recording failed: {reason}")),
-                };
-            }
-
-            let mut whisper_cmd = Command::new(&whisper_bin);
-            whisper_cmd
-                .arg("-m")
-                .arg(&model_path)
-                .arg("-f")
-                .arg(&wav_path)
-                .args(["--no-timestamps", "-nt", "-l", whisper_language(language)]);
-
-            match run_command_with_timeout(whisper_cmd, Duration::from_secs(30)) {
-                Ok(out) if out.status.success() => {
-                    let text = sanitize_notification_text(
-                        &String::from_utf8_lossy(&out.stdout),
-                        4000,
-                    );
-                    DesktopSpeechResult {
-                        available: true,
-                        text: if text.is_empty() { None } else { Some(text) },
-                        backend: whisper_bin,
-                        reason: None,
-                    }
-                }
-                Ok(out) => DesktopSpeechResult {
-                    available: false,
-                    text: None,
-                    backend: whisper_bin,
-                    reason: Some(format!(
-                        "Whisper transcription failed: {}",
-                        sanitize_notification_text(&String::from_utf8_lossy(&out.stderr), 200)
-                    )),
-                },
-                Err(reason) => DesktopSpeechResult {
-                    available: false,
-                    text: None,
-                    backend: whisper_bin,
-                    reason: Some(reason),
-                },
-            }
-        }
-    }
 }

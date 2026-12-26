@@ -149,6 +149,25 @@ export class SharedMessages implements MessageSharing {
     return settled;
   }
 
+  async isKnown({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): Promise<boolean> {
+    if (!this.isShared(place)) return false;
+    await this.started();
+    const digest = digestOf(place);
+    for (;;) {
+      const { svc } = this;
+      if (!svc) return false;
+      const others = this.order(svc, digest, 'places').filter((nodeId) => nodeId !== svc.group.nodeId);
+      const unclear = svc.isLookingForPeers() ? this.firstUnclear(svc, others) : undefined;
+      if (unclear !== undefined) {
+        await this.lookFor(svc, unclear);
+        continue;
+      }
+      const linked = others.filter((nodeId) => this.isLinked(svc, nodeId));
+      const answers = await Promise.all(linked.map((nodeId) => this.ask(nodeId, () => ({ what: 'claim', place: digest, id }))));
+      return answers.some((answer) => answer?.has === true || answer?.isBusy === true);
+    }
+  }
+
   /** Whether a purchase on another machine waits for an answer from the same chats. */
   async isReplyAwaitedElsewhere(): Promise<boolean> {
     const { svc, asker } = this;

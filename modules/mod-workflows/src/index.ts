@@ -4,10 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import {
+  clockTime,
   defineModule,
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
+  userTimeZone,
   withoutMiddle,
   type GoodVibesModule,
   type ProjectResolver,
@@ -488,6 +490,10 @@ export class WorkflowEngine {
   private readonly carriedOver = new Map<string, Promise<WorkflowRunRecord | null>>();
   /** Called with a run a session started whenever it moves on. */
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
+  /** Called with every run when it starts, waits, goes on or ends. */
+  onRunStatus: ((run: Pick<WorkflowRunRecord, 'runId' | 'workflowId' | 'status'>) => void) | undefined;
+  /** What was last told of each run that is not over. */
+  private readonly toldStatus = new Map<string, string>();
 
   constructor(db?: Database, options?: WorkflowEngineOptions) {
     this.db = db;
@@ -883,25 +889,33 @@ export class WorkflowEngine {
     return this.defs.get(workflowId)?.projectId;
   }
 
-  listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
+  countRuns(workflowId?: string): number {
+    if (this.disposed) return 0;
+    if (!this.db) return workflowId ? this.runs.filter((r) => r.workflowId === workflowId).length : this.runs.length;
+    const row = workflowId
+      ? this.db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM mod_workflow_runs WHERE workflow_id = ?').get(workflowId)
+      : this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_workflow_runs').get();
+    return row?.count ?? 0;
+  }
+
+  listRuns(workflowId?: string, limit = 50, offset = 0): WorkflowRunRecord[] {
     if (this.disposed) return [];
-    const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
     const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => {
       const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
       return waitsOn && run.status !== 'waiting_approval' ? { ...run, waitsOn } : run;
     };
     if (this.db) {
       const rows = workflowId
-        ? this.db.query<RawWorkflowRunRow, [string, number]>(
-            'SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?',
-          ).all(workflowId, clamped)
-        : this.db.query<RawWorkflowRunRow, [number]>(
-            'SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ?',
-          ).all(clamped);
+        ? this.db.query<RawWorkflowRunRow, [string, number, number]>(
+            'SELECT * FROM mod_workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?',
+          ).all(workflowId, limit, offset)
+        : this.db.query<RawWorkflowRunRow, [number, number]>(
+            'SELECT * FROM mod_workflow_runs ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?',
+          ).all(limit, offset);
       return rows.map((r) => withWaits(this.hydrateRunRow(r)));
     }
     const filtered = workflowId ? this.runs.filter((r) => r.workflowId === workflowId) : this.runs;
-    return filtered.slice(0, clamped).map(withWaits);
+    return filtered.slice(offset, offset + limit).map(withWaits);
   }
 
   getRunDetail(runId: string): WorkflowRunRecord | null {
@@ -1049,7 +1063,7 @@ export class WorkflowEngine {
 
   /** Report a run once for all the steps that change at the same moment. */
   private reportSoon(runId: string, record: () => WorkflowRunRecord): void {
-    if (!this.onRunChanged) return;
+    if (!this.onRunChanged && !this.onRunStatus) return;
     if (this.unreported.size === 0) {
       queueMicrotask(() => {
         for (const latest of [...this.unreported.values()]) this.report(latest());
@@ -1075,13 +1089,23 @@ export class WorkflowEngine {
     if (run) this.report(run);
   }
 
+  private tellStatus({ runId, workflowId, status }: WorkflowRunRecord, waitsOn: string | undefined): void {
+    const now = `${status} ${waitsOn ?? ''}`;
+    if (this.toldStatus.get(runId) === now) return;
+    if (isTerminalWorkflowRunStatus(status) && !waitsOn) this.toldStatus.delete(runId);
+    else this.toldStatus.set(runId, now);
+    this.onRunStatus?.({ runId, workflowId, status });
+  }
+
   private report(record: WorkflowRunRecord): void {
     this.unreported.delete(record.runId);
     const sessions = this.stepSessions.get(record.runId);
     const over = isTerminalWorkflowRunStatus(record.status);
     if (over) this.stepSessions.delete(record.runId);
     const waits = this.stepWaits.get(record.runId);
-    if (this.disposed || !this.onRunChanged || !record.callerSessionId) return;
+    if (this.disposed) return;
+    this.tellStatus(record, waits?.values().next().value);
+    if (!this.onRunChanged || !record.callerSessionId) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
     if (!def) return;
     const results = new Map(record.results.map((r) => [r.stepId, r]));
@@ -2064,13 +2088,23 @@ export class WorkflowEngine {
   }
 
   /**
-   * Resume a durably paused `'waiting_approval'` workflow run after an operator approves or rejects a step.
+   * Resume a durably paused `'waiting_approval'` workflow run after an operator approves or rejects a step, and wait until it
+   * ends or pauses again.
    */
   async approveStep(
     input: WorkflowApproveStepInput,
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
+    return this.decideStep(input, runner, opts).over;
+  }
+
+  /** The same without the wait: throws when the answer doesn't fit, and gives the run as it goes on. */
+  decideStep(
+    input: WorkflowApproveStepInput,
+    runner: WorkflowStepRunner,
+    opts?: WorkflowRunOptions,
+  ): { readonly run: WorkflowRunRecord; readonly over: Promise<WorkflowRunRecord> } {
     if (this.disposed) throw new Error('WorkflowEngine is disposed');
     if (this.activeRunPromises.has(input.runId) || this.activeControllers.has(input.runId)) {
       throw new Error(`Workflow run "${input.runId}" is already executing`);
@@ -2202,14 +2236,13 @@ export class WorkflowEngine {
       mergedOpts,
       frame,
     );
-    this.activeRunPromises.set(existing.runId, execPromise);
-    try {
-      return await execPromise;
-    } finally {
-      if (this.activeRunPromises.get(existing.runId) === execPromise) {
+    const over = execPromise.finally(() => {
+      if (this.activeRunPromises.get(existing.runId) === over) {
         this.activeRunPromises.delete(existing.runId);
       }
-    }
+    });
+    this.activeRunPromises.set(existing.runId, over);
+    return { run: resumingRecord, over };
   }
 
   /**
@@ -2481,16 +2514,20 @@ export interface WorkflowsModuleOptions {
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly resolveProject?: ProjectResolver | undefined;
+  /** The time zone of the user's profile, if it has one. */
+  readonly getTimeZone?: (() => string | undefined) | undefined;
   /** An agent gets to read what the steps of a run said. */
   readonly onRunRead?: ((sessionId: string, runId: string, text: string) => void) | undefined;
 }
 
+/** Runs the agent gets at a time. */
+const AGENT_RUNS = 20;
 const MAX_FAILED_STEPS_CHARS = 16_000;
 
 /** What an agent that started a run is told of its failed steps. */
-function failedStepsText(run: WorkflowRunRecord): string {
+function failedStepsText(run: WorkflowRunRecord, mostChars = MAX_FAILED_STEPS_CHARS): string {
   const failed = run.results.flatMap((r) => (r.status === 'failed' && r.error ? [{ id: r.stepId, error: r.error }] : []));
-  const each = Math.max(400, Math.floor(MAX_FAILED_STEPS_CHARS / failed.length));
+  const each = Math.max(400, Math.floor(mostChars / failed.length));
   return failed.map((step) => `Step "${step.id}" failed: ${withoutMiddle(step.error, each)}`).join('\n');
 }
 
@@ -2545,6 +2582,7 @@ export function createWorkflowsModule(
       const projectForRun = (workflowId: string, asked: string | undefined, from: StartedFrom | undefined): string | undefined =>
         projectAskedOrFrom(options?.resolveProject, asked ?? eng.projectOf(workflowId), from);
       eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
+      eng.onRunStatus = (run) => publishWorkflowRunEvent(ctx, run);
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
         void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }, options.whenToolsReady).catch(() => {});
@@ -2591,7 +2629,6 @@ export function createWorkflowsModule(
             projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           assertActive();
-          publishWorkflowRunEvent(ctx, record);
           return record;
         },
       });
@@ -2607,11 +2644,9 @@ export function createWorkflowsModule(
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
-          const started = assertActive().start(p.workflowId, defaultRunner, {
+          return assertActive().start(p.workflowId, defaultRunner, {
             projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
-          publishWorkflowRunEvent(ctx, { runId: started.runId, workflowId: p.workflowId, status: started.status });
-          return started;
         },
       });
       ctx.registerRpc({
@@ -2624,20 +2659,41 @@ export function createWorkflowsModule(
           decision: z.enum(['approve', 'reject']),
           choice: z.string().optional(),
           note: z.string().optional(),
+          /** False answers as soon as the run goes on, not when it ends or pauses again. */
+          wait: z.boolean().optional(),
         }),
-        handler: async (p) => {
-          const record = await assertActive().approveStep(p, defaultRunner, { toolRunner: options?.toolRunner });
+        handler: async ({ wait, ...answer }) => {
+          const { run, over } = assertActive().decideStep(answer, defaultRunner, { toolRunner: options?.toolRunner });
+          if (wait === false) {
+            void over.catch(() => {});
+            return run;
+          }
+          const record = await over;
           assertActive();
-          publishWorkflowRunEvent(ctx, record);
           return record;
         },
       });
       ctx.registerRpc({
         method: 'workflows.runs',
         riskClass: 'read',
-        description: 'List persisted workflow run records',
-        inputSchema: z.object({ workflowId: z.string().optional(), limit: z.number().int().min(1).max(500).optional() }).optional(),
-        handler: async (p) => ({ runs: assertActive().listRuns(p?.workflowId, p?.limit ?? 50) }),
+        description: 'List the runs of a workflow, or of all of them, newest first, and how many there are',
+        inputSchema: z.object({
+          workflowId: z.string().optional(),
+          limit: z.number().int().min(1).max(1_000).optional(),
+          offset: z.number().int().min(0).optional(),
+          /** False leaves out what the steps wrote, which can be long. */
+          withOutput: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          const active = assertActive();
+          const runs = active.listRuns(p?.workflowId, p?.limit, p?.offset);
+          return {
+            runs: p?.withOutput === false
+              ? runs.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
+              : runs,
+            total: active.countRuns(p?.workflowId),
+          };
+        },
       });
       ctx.registerRpc({
         method: 'workflows.runDetail',
@@ -2655,11 +2711,7 @@ export function createWorkflowsModule(
         riskClass: 'write',
         description: 'Cancel an in-flight, paused, or interrupted workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
-        handler: async (p) => {
-          const cancelled = assertActive().cancelRun(p.runId);
-          if (cancelled) publishWorkflowRunEvent(ctx, { runId: p.runId, workflowId: p.runId, status: 'cancelled' });
-          return { cancelled };
-        },
+        handler: async (p) => ({ cancelled: assertActive().cancelRun(p.runId) }),
       });
       ctx.registerRpc({
         method: 'workflows.executeStep',
@@ -2767,13 +2819,49 @@ export function createWorkflowsModule(
             toolRunner: options?.toolRunner,
           });
           assertActive();
-          publishWorkflowRunEvent(ctx, run);
           const why = failedStepsText(run);
           if (why && toolCtx?.sessionId) options?.onRunRead?.(toolCtx.sessionId, run.runId, why);
           return {
             output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${why ? `\n${why}` : ''}`,
             detail: run.runId,
             isError: run.status === 'failed' || run.status === 'cancelled',
+          };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'workflows_list',
+        description: 'List the workflows that workflows_run can start. With runsOf (the id of one), its past runs instead, and why a step failed.',
+        riskClass: 'read',
+        inputSchema: z.object({ runsOf: z.string().optional(), offset: z.number().int().min(0).optional() }),
+        activityLabel: (i) => ((i as { runsOf?: string }).runsOf ? 'Reading the runs of a workflow' : 'Listing workflows'),
+        execute: async (i, toolCtx) => {
+          const active = assertActive();
+          const sessionId = toolCtx?.sessionId ?? '';
+          if (options?.isNonOwnerSession?.(sessionId)) return { output: 'Non-owner session cannot list owner workflows.', isError: true };
+          const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
+          const id = runsOf?.trim();
+          if (!id) {
+            const defs = active.list();
+            return {
+              output: defs.map((def) => `- ${def.id}: ${def.name} (${def.steps.length} step${def.steps.length === 1 ? '' : 's'})`).join('\n') || 'There are no workflows.',
+              detail: `${defs.length} workflows`,
+            };
+          }
+          const total = active.countRuns(id);
+          if (total === 0) return { output: `No run of a workflow "${id}" is kept.` };
+          const zone = userTimeZone(options?.getTimeZone?.());
+          const runs = active.listRuns(id, AGENT_RUNS, offset);
+          const last = offset + runs.length;
+          const lines = runs.map((run) => {
+            const why = failedStepsText(run, MAX_FAILED_STEPS_CHARS / runs.length);
+            if (why && sessionId) options?.onRunRead?.(sessionId, run.runId, why);
+            return `- ${new Date(clockTime(run.startedAt, zone)).toISOString().slice(0, 16)} ${run.runId} ${run.waitsOn ?? run.status}${why ? `\n${why}` : ''}`;
+          });
+          return {
+            output: runs.length === 0
+              ? `There are only ${total} runs of it.`
+              : [`Runs ${offset + 1}-${last} of ${total}, newest first.${last < total ? ` The next ones: offset ${last}.` : ''} Times are in ${zone}.`, ...lines].join('\n'),
+            detail: `${total} runs`,
           };
         },
       });

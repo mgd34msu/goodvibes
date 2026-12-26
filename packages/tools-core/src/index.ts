@@ -212,6 +212,8 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
+  /** Gets the answer of an MCP tool as its server gave it, for the page of that tool. */
+  readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
@@ -304,6 +306,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposureReason?: string | undefined;
   /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
   readonly uiResourceUri?: string | undefined;
+  /** `true` for one that only the pages of its server call: no session gets it. */
+  readonly isForPagesOnly?: boolean | undefined;
   /** The folder of the only project whose sessions get this tool; without it every session does. */
   readonly project?: string | undefined;
   /** A tool of a module that puts a file into the project, under the name its input has in `path`. */
@@ -2818,10 +2822,12 @@ export class ToolRegistry {
     });
   }
 
-  /** With a session, only a tool of its project. */
+  /** With a session, only a tool of its project that is not kept for pages. */
   get(name: string, sessionId?: string): CoreToolDefinition | undefined {
     const tool = this.tools.get(name);
-    if (sessionId === undefined || tool?.project === undefined) return tool;
+    if (sessionId === undefined) return tool;
+    if (tool?.isForPagesOnly) return undefined;
+    if (tool?.project === undefined) return tool;
     return tool.project === this.projectOf?.(sessionId) ? tool : undefined;
   }
 
@@ -2829,7 +2835,7 @@ export class ToolRegistry {
   list(sessionId?: string): CoreToolDefinition[] {
     const known = [...this.tools.values()];
     if (sessionId === undefined) return known;
-    const all = known.filter((tool) => tool.whyWithheld?.(sessionId) === undefined);
+    const all = known.filter((tool) => !tool.isForPagesOnly && tool.whyWithheld?.(sessionId) === undefined);
     if (all.every((tool) => tool.project === undefined)) return all;
     const project = this.projectOf?.(sessionId);
     return all.filter((tool) => tool.project === undefined || tool.project === project);

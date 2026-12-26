@@ -1864,9 +1864,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'runs') {
-          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', { limit: 500 });
-          if (res.runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of res.runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          const runs = await readWholeList(async (offset) => {
+            const page = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }>; total?: number }>(
+              ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
+            );
+            return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
+          });
+          if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
+          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {

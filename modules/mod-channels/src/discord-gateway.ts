@@ -139,6 +139,8 @@ export class DiscordGatewayClient {
   private awaitingAck = false;
   private fatalCloseCode: number | null = null;
   private reconnectAttempts = 0;
+  /** The number of the bot this is connected as. */
+  userId: string | undefined;
 
   constructor(
     private readonly options: {
@@ -422,8 +424,9 @@ export class DiscordGatewayClient {
     if (pkt.op === 0) {
       if (pkt.t === 'READY') {
         const d = (pkt.d && typeof pkt.d === 'object' && !Array.isArray(pkt.d))
-          ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown })
+          ? (pkt.d as { session_id?: unknown; resume_gateway_url?: unknown; user?: { id?: unknown } | null })
           : {};
+        if (typeof d.user?.id === 'string') this.userId = d.user.id;
         if (typeof d.session_id === 'string' && d.session_id) this.sessionId = d.session_id;
         if (typeof d.resume_gateway_url === 'string' && d.resume_gateway_url) {
           try { this.resumeGatewayUrl = this.formatGatewayWsUrl(d.resume_gateway_url); } catch { this.resumeGatewayUrl = null; }

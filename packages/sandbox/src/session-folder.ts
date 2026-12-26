@@ -81,7 +81,10 @@ export const sharedTmp = (folder: string): SharedTmp => ({
   above: join(folder, 'above'),
 });
 
-/** What to say with the output of a command that wanted to use names in `/tmp` which something else has. */
+/**
+ * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
+ * to say about the worktrees of a repository is in the same file, and begins with a whole path.
+ */
 export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
   let text: string;
   try {
@@ -90,9 +93,12 @@ export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
   } catch {
     return [];
   }
-  const names = text.split('\n').filter(Boolean).map((name) => join(path, unescaped(name)));
+  const lines = text.split('\n').filter(Boolean).map(unescaped);
+  const others = lines.filter((line) => line.startsWith('/'));
+  const names = lines.filter((line) => !line.startsWith('/')).map((name) => join(path, name));
+  if (names.length === 0) return others;
   const [is, it] = names.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
-  return [`${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
+  return [...others, `${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
 }
 
 /**

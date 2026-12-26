@@ -278,7 +278,7 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       const initialScreen = gridText(ctrl!);
-      expect(initialScreen).toContain('Workspace Skills');
+      expect(initialScreen).toContain('Filter skills');
       expect(initialScreen).toContain('Draft Ops');
       expect(initialScreen).toContain('draft-ops, all projects');
       expect(initialScreen).toContain('Status: draft · disabled');

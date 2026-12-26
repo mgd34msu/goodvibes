@@ -109,27 +109,28 @@ function NewHook({ onMake }: {
 
   return (
     <div className="gv-card">
-      <strong>Register Lifecycle Hook</strong>
-      <input className="gv-input" placeholder="Hook name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
+      <strong>New Hook</strong>
+      <div className="gv-muted" style={{ fontSize: 12 }}>It runs by itself before or after a tool or a reply, and can warn, refuse or ask.</div>
+      <input className="gv-input" aria-label="Name of the hook" placeholder="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       <div className="gv-row">
-        <select aria-label="Hook stage" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
+        <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
           {HOOK_STAGES.map((stage) => <option key={stage} value={stage}>{stage}</option>)}
         </select>
-        <select aria-label="Hook action" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
+        <select aria-label="What it does with the tool" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
           {HOOK_ACTIONS.map((action) => <option key={action} value={action}>{action}</option>)}
         </select>
-        <select aria-label="Hook runner type" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
+        <select aria-label="How it decides" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
           {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
         </select>
       </div>
-      <input className="gv-input" placeholder="Tool pattern (* or exec)" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+      <input className="gv-input" aria-label="For which tools" placeholder="For which tools: * for all, or a name such as exec" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
       {draft.runner === 'command' && (
-        <input className="gv-input gv-mono" aria-label="Hook runner command" placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
+        <input className="gv-input gv-mono" aria-label="Command" placeholder="Command, such as ./scripts/check-hook.sh" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
       )}
       {draft.runner === 'http' && (
-        <input className="gv-input gv-mono" aria-label="Hook runner HTTP URL" placeholder="Webhook URL (https://hooks.example.com/policy)" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
+        <input className="gv-input gv-mono" aria-label="Address" placeholder="Address, such as https://hooks.example.com/policy" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
       )}
-      <input className="gv-input" placeholder="Hook message" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
+      <input className="gv-input" aria-label="Message" placeholder="What it says when it warns, refuses or asks" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
       {takesTime(draft) && (
         <>
           <input className="gv-input" inputMode="decimal" aria-label="Seconds after which the hook is ended" placeholder="Seconds after which it is ended (optional)" value={draft.timeout} onChange={(e) => change({ timeout: e.target.value })} />
@@ -137,7 +138,7 @@ function NewHook({ onMake }: {
         </>
       )}
       <button type="button" className="gv-btn gv-btn-accent" disabled={!input} onClick={() => void make()}>
-        Register Hook
+        Add Hook
       </button>
     </div>
   );
@@ -182,11 +183,11 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       <NewHook
         onMake={(input) => run((c) => c.call('hooks.register', input), async () => {
           await load();
-          onNotify('Registered lifecycle hook', 'success');
+          onNotify('Added the hook', 'success');
         })}
       />
       <div className="gv-card">
-        <strong>Lifecycle Hooks ({hooks.length})</strong>
+        <strong>Hooks ({hooks.length})</strong>
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between">
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -203,10 +204,8 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
       </div>
       <ConfirmDialog
         open={removing !== undefined}
-        title={removing?.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?'}
-        message={!removing ? '' : removing.action === 'deny'
-          ? `Permanently remove active "${removing.stage}" DENY security hook "${removing.name}" matching "${removing.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
-          : `Permanently remove "${removing.stage}" lifecycle hook "${removing.name}" (${removing.action} on "${removing.toolPattern}")?`}
+        title="Remove Hook?"
+        message={!removing ? '' : `Permanently remove the hook "${removing.name}"?${removing.action === 'deny' ? ` The tools it refuses (${removing.toolPattern}) are then allowed again.` : ''}`}
         confirmLabel="Remove Hook"
         danger
         onCancel={() => setRemoving(undefined)}

@@ -14,6 +14,7 @@ import {
   fitModalPresetHeight,
   inset,
   insetLines,
+  MODAL_PAD_X,
   resolveKitTokens,
   scrollCountText,
   searchRow,
@@ -21,9 +22,10 @@ import {
   type InsetLine,
   type KitHint,
   type KitRow,
+  type ModalOptions,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
-import { wrapAnsiLine } from '../width.ts';
+import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
 import { sanitizeModalInput, textRows } from './layout.ts';
 import { noticeLine } from './notice.ts';
 
@@ -278,21 +280,63 @@ export function buildCompactionModal(input: {
 // 13. Purpose-Built Two-Column Keyboard Shortcuts & Help Modal (`?` / `/help`)
 // ---------------------------------------------------------------------------
 
-type ShortcutColumnRow =
-  | { readonly kind: 'blank' }
-  | { readonly kind: 'header'; readonly title: string }
-  | { readonly kind: 'item'; readonly key: string; readonly desc: string };
+interface ShortcutRow {
+  readonly title?: string | undefined;
+  /** The name of the keys, never cut. */
+  readonly key?: string | undefined;
+  readonly desc?: string | undefined;
+}
 
-function flattenShortcutSections(secs: readonly GeneratedShortcutSection[]): ShortcutColumnRow[] {
-  const out: ShortcutColumnRow[] = [];
-  secs.forEach((sec, sIdx) => {
-    if (sIdx > 0) out.push({ kind: 'blank' });
-    out.push({ kind: 'header', title: sec.title });
-    for (const [key, desc] of sec.items) {
-      out.push({ kind: 'item', key, desc });
-    }
-  });
-  return out;
+interface ShortcutColumn {
+  /** From the left edge of the window's contents. */
+  readonly x: number;
+  /** Where the descriptions begin, from the left edge of the column. */
+  readonly descX: number;
+  readonly rows: readonly ShortcutRow[];
+}
+
+const SHORTCUT_COLUMN_GAP = 4;
+
+/**
+ * Two columns where the names of the keys and their descriptions have room for that beside each other, in a window as wide
+ * as they need. In a terminal too narrow even for one, each description stands below its keys.
+ */
+function layOutShortcuts(cols: number, rows: number, keybindings: KeybindingsManager | undefined): {
+  readonly window: Pick<ModalOptions, 'width' | 'height' | 'center'>;
+  readonly columns: readonly ShortcutColumn[];
+} {
+  const sections = buildTuiShortcutSections(keybindings);
+  const widest = (secs: readonly GeneratedShortcutSection[], part: 0 | 1): number =>
+    Math.max(...secs.flatMap(({ items }) => items.map((item) => getDisplayWidth(item[part]))));
+  // Two cells for the edges of the keycap, and two between it and its description.
+  const besideKeys = (secs: readonly GeneratedShortcutSection[]): number => widest(secs, 0) + 4;
+  const widthOf = (secs: readonly GeneratedShortcutSection[]): number => besideKeys(secs) + widest(secs, 1);
+  const column = (secs: readonly GeneratedShortcutSection[], x: number, room: number): ShortcutColumn => {
+    const isBeside = widthOf(secs) <= room;
+    const descX = isBeside ? besideKeys(secs) : 2;
+    return {
+      x,
+      descX,
+      rows: secs.flatMap(({ title, items }, i): ShortcutRow[] => [
+        ...(i > 0 ? [{}] : []),
+        { title },
+        ...items.flatMap(([key, desc]): ShortcutRow[] => isBeside
+          ? [{ key, desc }]
+          : [...wrapLines(key, room - 2).map((line) => ({ key: line })), ...wrapLines(desc, room - descX).map((line) => ({ desc: line }))]),
+      ]),
+    };
+  };
+  const window = { height: fitModalPresetHeight(rows, 'tall'), center: true };
+  const { innerWidth } = computeModalFrameLayout(cols, rows, window);
+  const left = [sections[0]!, sections[2]!];
+  const right = [sections[1]!, sections[3]!];
+  const rightX = widthOf(left) + SHORTCUT_COLUMN_GAP;
+  const width = rightX + widthOf(right) + 2 * MODAL_PAD_X;
+  if (width > cols - 2) return { window, columns: [column(sections, 0, innerWidth)] };
+  return {
+    window: width > innerWidth + 2 * MODAL_PAD_X ? { ...window, width } : window,
+    columns: [column(left, 0, widthOf(left)), column(right, rightX, widthOf(right))],
+  };
 }
 
 export function measureShortcutsModalScroll(
@@ -304,17 +348,9 @@ export function measureShortcutsModalScroll(
   readonly visibleRows: number;
   readonly maxScroll: number;
 } {
-  const sections = buildTuiShortcutSections(keybindings);
-  const twoCol = cols >= 88;
-  const leftRows = flattenShortcutSections([sections[0]!, sections[2]!]);
-  const rightRows = flattenShortcutSections([sections[1]!, sections[3]!]);
-  const allRows = flattenShortcutSections(sections);
-  const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
-  const layout = computeModalFrameLayout(cols, rows, {
-    hints: [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']],
-    height: fitModalPresetHeight(rows, 'tall'),
-    center: true,
-  });
+  const { window, columns } = layOutShortcuts(cols, rows, keybindings);
+  const layout = computeModalFrameLayout(cols, rows, { ...window, hints: [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] });
+  const totalRows = Math.max(...columns.map((column) => column.rows.length));
   const visibleRows = Math.max(1, layout.bottom - layout.top + 1);
   return {
     totalRows,
@@ -332,58 +368,36 @@ export function buildShortcutsHelpModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const sections = buildTuiShortcutSections(input.keybindings);
-  const twoCol = input.cols >= 88;
-  const leftRows = flattenShortcutSections([sections[0]!, sections[2]!]);
-  const rightRows = flattenShortcutSections([sections[1]!, sections[3]!]);
-  const allRows = flattenShortcutSections(sections);
-  const totalRows = twoCol ? Math.max(leftRows.length, rightRows.length) : allRows.length;
-  const scrollMetrics = measureShortcutsModalScroll(input.cols, input.rows, input.keybindings);
-  const scrollable = scrollMetrics.maxScroll > 0;
+  const { totalRows, maxScroll: firstRowOfEnd } = measureShortcutsModalScroll(input.cols, input.rows, input.keybindings);
+  const { window, columns } = layOutShortcuts(input.cols, input.rows, input.keybindings);
 
   const frame = beginModal(input.cols, input.rows, {
+    ...window,
     title: 'GoodVibes Keyboard Shortcuts',
     sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
-    hints: scrollable ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
-    height: fitModalPresetHeight(input.rows, 'tall'),
-    center: true,
+    hints: firstRowOfEnd > 0 ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     tokens,
     isLight: input.isLight,
   });
 
+  const innerW = frame.r - frame.l + 1;
   const visibleRows = Math.max(1, frame.bottom - frame.top + 1);
   const maxScroll = Math.max(0, totalRows - visibleRows);
   const offset = Math.max(0, Math.min(maxScroll, input.scrollOffset ?? 0));
   frame.hintRight = scrollCountText(offset, Math.max(0, totalRows - offset - visibleRows));
 
-  const drawRowsColumn = (colRows: readonly ShortcutColumnRow[], x0: number, x1: number): void => {
-    const colW = Math.max(18, x1 - x0 + 1);
-    const keyColW = Math.min(17, Math.max(12, Math.floor(colW * 0.4)));
-    for (let i = 0; i < visibleRows; i += 1) {
+  for (const column of columns) {
+    const x = frame.l + column.x;
+    column.rows.slice(offset, offset + visibleRows).forEach(({ title, key, desc }, i) => {
       const y = frame.top + i;
-      if (y > frame.bottom) break;
-      const row = colRows[offset + i];
-      if (!row || row.kind === 'blank') continue;
-      if (row.kind === 'header') {
-        frame.canvas.gradFg(x0, y, '✦', tokens.brand, tokens.brandEnd);
-        frame.canvas.put(x0 + 2, y, clipText(row.title.toLowerCase(), colW - 2), { fg: tokens.accent, bold: true });
-      } else {
-        drawKeycap(frame.canvas, x0, y, row.key);
-        const descX = x0 + keyColW;
-        const descW = Math.max(4, x1 - descX + 1);
-        frame.canvas.put(descX, y, clipText(row.desc, descW), { fg: tokens.textMuted });
+      if (y > frame.bottom) return;
+      if (title !== undefined) {
+        frame.canvas.gradFg(x, y, '✦', tokens.brand, tokens.brandEnd);
+        frame.canvas.put(x + 2, y, clipText(title.toLowerCase(), innerW - column.x - 2), { fg: tokens.accent, bold: true });
       }
-    }
-  };
-
-  if (twoCol) {
-    const innerW = frame.r - frame.l + 1;
-    const midGap = 4;
-    const leftW = Math.floor((innerW - midGap) / 2);
-    drawRowsColumn(leftRows, frame.l, frame.l + leftW - 1);
-    drawRowsColumn(rightRows, frame.l + leftW + midGap, frame.r);
-  } else {
-    drawRowsColumn(allRows, frame.l, frame.r);
+      if (key !== undefined) drawKeycap(frame.canvas, x, y, key);
+      if (desc !== undefined) frame.canvas.put(x + column.descX, y, desc, { fg: tokens.textMuted });
+    });
   }
   return finishModal(frame);
 }

@@ -1,6 +1,7 @@
-import { commitAndWatch, commitDoneLine, commitRunLine, followCommit, splitCommitError, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { commitAndKeep } from '../../begun-commits.ts';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
@@ -145,7 +146,7 @@ async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: 
   }
   if (tui.closed || tui.hostGen !== hostGen || !outcome) return;
   const { result } = outcome;
-  const done = commitDoneLine(`Committed: ${(message ?? result.summary).slice(0, 60)}`, result);
+  const done = commitDoneLine(result);
   if (isShown) {
     wm.statusNotice = doneNotice(done);
     wm.commitReport = result.hookOutput ? stripAllAnsi(result.hookOutput).split('\n') : undefined;
@@ -160,7 +161,7 @@ function startCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesM
   setModalInFlight(wm, 'changes:commit', true);
   wm.statusNotice = undefined;
   wm.commitReport = undefined;
-  void commitAndWatch(tui.client, sessionFolder(tui), message, (run) => {
+  void commitAndKeep(tui.dataDir, tui.client, sessionFolder(tui), message, (run) => {
     if (isHere()) showCommitRun(tui, actions, wm, run);
   })
     .then(

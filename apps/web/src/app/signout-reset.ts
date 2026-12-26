@@ -1,5 +1,6 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { forgetAllDrafts } from '../lib/drafts.ts';
+import { forgetBegunCommits } from '../lib/folder-commits.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAllRelayPairings } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage } from '../lib/safe-browser.ts';
@@ -35,6 +36,7 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   clearPluginUiState();
   forgetAllDrafts();
   forgetAllUnsentMails();
+  forgetBegunCommits();
   forgetAllRelayPairings();
 
   const clientsToLogout: GoodVibesClient[] = [];

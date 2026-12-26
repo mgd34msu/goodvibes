@@ -413,6 +413,17 @@ CREATE TABLE IF NOT EXISTS daemon_shared_chats (
 CREATE INDEX IF NOT EXISTS idx_daemon_shared_chats_place ON daemon_shared_chats (place, sender, at);
 `;
 
+/** MCP servers that were removed while calls ran at them; `leaving-mcp-servers.ts` has more on them. */
+const DAEMON_LEAVING_MCP_SERVERS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_leaving_mcp_servers (
+  id TEXT PRIMARY KEY,
+  transport TEXT NOT NULL,
+  command_json TEXT,
+  url TEXT,
+  project TEXT NOT NULL
+);
+`;
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -434,6 +445,7 @@ ORDER BY updated_at DESC;
 
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
+  db.exec(DAEMON_LEAVING_MCP_SERVERS_DDL);
   const mcpCols = new Set(
     db.query<{ name: string }, []>('PRAGMA table_info(mcp_servers)').all().map((c) => c.name),
   );
@@ -896,6 +908,12 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN tried_at INTEGER');
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN is_notice INTEGER NOT NULL DEFAULT 0');
     },
+  },
+  {
+    version: 17,
+    name: 'daemon_leaving_mcp_servers_v17',
+    checksumSource: DAEMON_LEAVING_MCP_SERVERS_DDL,
+    up: ensureMcpServersSchema,
   },
 ];
 

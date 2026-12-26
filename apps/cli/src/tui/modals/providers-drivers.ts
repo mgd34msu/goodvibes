@@ -6,6 +6,7 @@ import {
   connectionKeyLine,
   connectionStateLine,
   isMcpServerConnected,
+  isMcpServerLeaving,
   isSigningIn,
   isSignInOver,
   KEEPS_CONVERSATIONS,
@@ -221,8 +222,9 @@ export function buildMcpWorkspaceModal(input: {
   const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
   const isFocusedConnected = focused !== undefined && isMcpServerConnected(focused);
   const isFocusedStarting = focused?.isStarting === true && !isFocusedConnected;
+  const isLeaving = focused !== undefined && isMcpServerLeaving(focused);
   /** Its last start failed, and nothing is wanted of the user. */
-  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isForSignIn && !isForKey;
+  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isLeaving && !isForSignIn && !isForKey;
   const whatToPress = isForSignIn
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
@@ -231,12 +233,14 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Servers',
     hints: [
-      ...(isElsewhere || isFocusedStarting
+      ...(isElsewhere || isFocusedStarting || isLeaving
         ? []
         : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
-      ['ctrl+n', 'add'], ['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
+      ['ctrl+n', 'add'],
+      ...(isLeaving ? [] : [['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del']] satisfies KitHint[]),
+      ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
@@ -249,7 +253,7 @@ export function buildMcpWorkspaceModal(input: {
   const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {
     if (mcpServerNeedLabel(s) !== undefined) return { mark: '◐', markFg: tokens.warning };
     if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
-    return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
+    return s.isStarting || s.nextRetryAt !== undefined || isMcpServerLeaving(s) ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
   };
   const nothing = input.servers.length > 0
     ? `Nothing matches "${sanitizeModalInput(input.query)}".`

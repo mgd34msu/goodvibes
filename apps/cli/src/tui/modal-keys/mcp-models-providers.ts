@@ -3,6 +3,7 @@ import {
   deletedKeyNote,
   hiddenPartLine,
   isMcpServerConnected,
+  isMcpServerLeaving,
   mcpNotKeptLine,
   mcpServerSignInLine,
   offersSignIn,
@@ -144,9 +145,18 @@ export function handleMcpModalKey(
       tui.onePress.spend();
       setModalInFlight(wm, opKey, true);
       actions.renderNow();
-      void tui.client.call('mcp.servers.remove', { id })
-        .then(() => {
+      void tui.client.call<{ afterCalls?: boolean }>('mcp.servers.remove', { id })
+        .then(async (res) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
+          if (res?.afterCalls) {
+            // Its row says that it goes when its running calls have ended.
+            const read = await readMcpServers(tui);
+            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+            showMcpServers(wm, read);
+            wm.statusNotice = undefined;
+            actions.renderNow();
+            return;
+          }
           if (tui.activeWorkspaceModal === wm) {
             wm.servers = wm.servers.filter((s) => s.id !== id);
             const nextFiltered = filterMcpServers(wm.servers, wm.query);
@@ -321,6 +331,9 @@ export function handleMcpModalKey(
     return;
   }
   const filtered = filterMcpServers(wm.servers, wm.query);
+  const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  const isForServer = ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && (ev.name === 'd' || ev.name === 'e'));
+  if (focused && isMcpServerLeaving(focused) && isForServer) return;
   if (ev.ctrl && ev.name === 'u') {
     clearModalConfirm(wm);
     wm.query = '';

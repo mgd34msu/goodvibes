@@ -77,6 +77,7 @@ Every desktop installer is hashed in the unified `SHA256SUMS.txt` release manife
   - `all-remote` — enforces fresh WebAuthn passkey step-up verification on state-mutating RPC/HTTP calls across **all** non-loopback remote transports (relay, Tailscale, Cloudflare Zero Trust, and direct LAN/HTTPS).
   - Enabling `relay` or `all-remote` fails closed until at least one owner passkey is registered locally, preventing accidental remote lockout.
   - What you change for several machines at once, such as a model's price, asks for the passkey of each machine that needs one. The question names the machine when it isn't the open one.
+  - Only something you press or send brings up the question for your passkey. A list that needs it says so when its page opens, and a button there loads it.
 - **Per-Principal Isolation & Origin Validation**: Owner, paired device, restricted device, peer-link, and session-scoped principals are strictly isolated across HTTP, WebSocket, SSE, and RPC streams, with strict `Origin` checks on WebSocket upgrades and cookie logouts.
 
 ---

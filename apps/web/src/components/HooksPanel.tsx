@@ -1,5 +1,5 @@
 /** The hooks the user has set up, with the time each may take, and those that run right now. */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { followRunningHooks, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
@@ -17,9 +17,11 @@ import {
   type ListedHook,
   type RunningHook,
 } from '@goodvibes/contracts/hook-runs';
-import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { useReadings, type WhyRead } from '../lib/readings.ts';
+import { quietly } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 /** The hooks that run right now, those of plugins too, each with a way to stop it. Nothing while there is none. */
 export function RunningHooks({ client, isConnected, onNotify }: {
@@ -29,16 +31,21 @@ export function RunningHooks({ client, isConnected, onNotify }: {
 }) {
   const [hooks, setHooks] = useState<readonly RunningHook[]>([]);
   const [now, setNow] = useState(Date.now);
-  const { run, tellError } = useClientCalls(client, onNotify, () => setHooks([]));
+  const { run } = useClientCalls(client, onNotify, () => setHooks([]));
+  const { readings, read, note } = useReadings(client);
+  const show = (next: readonly RunningHook[]): void => {
+    setNow(Date.now());
+    setHooks(next);
+  };
 
   useEffect(() => {
     if (!client || !isConnected) return;
-    return followRunningHooks(client, (method, params) => client.call(method, params), {
+    return followRunningHooks(client, quietly(client), {
       onHooks: (next) => {
-        setNow(Date.now());
-        setHooks(next);
+        show(next);
+        note('running');
       },
-      onProblem: tellError,
+      onProblem: (err) => note('running', err),
     });
   }, [client, isConnected]);
   const isAnyRunning = hooks.length > 0;
@@ -48,10 +55,19 @@ export function RunningHooks({ client, isConnected, onNotify }: {
     return () => clearInterval(timer);
   }, [isAnyRunning]);
 
-  if (!isAnyRunning) return null;
+  const reading = readings['running'];
+  const line = reading && (
+    <ReadingLine
+      reading={reading}
+      what="The hooks that run now"
+      onLoad={() => void read<{ readonly hooks: readonly RunningHook[] }>('running', 'hooks.running', {}, (answer) => show(answer.hooks), { isByPerson: true })}
+    />
+  );
+  if (!isAnyRunning) return line;
   return (
     <div className="gv-card">
       <strong>Running now ({hooks.length})</strong>
+      {line}
       {hooks.map((hook) => (
         <div key={hook.id} className="gv-row-between">
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -156,24 +172,17 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
     setHooks([]);
     setRemoving(undefined);
   });
-  const reads = useRef(0);
-  const load = async (): Promise<void> => {
-    const read = ++reads.current;
-    await run(
-      (c) => c.call<{ rules: readonly ListedHook[] }>('hooks.list', {}).catch((err: unknown) => {
-        if (isRpcNotFound(err)) return undefined;
-        throw err;
-      }),
-      (answer) => {
-        if (read !== reads.current) return;
-        if (answer) setHooks(answer.rules);
-        else onModuleOff();
-      },
-    );
-  };
+  const { readings, read } = useReadings(client);
+  const reading = readings['hooks'];
+  const load = (why: WhyRead = { isChanged: true }): Promise<void> => read<{ rules: readonly ListedHook[] }>(
+    'hooks', 'hooks.list', {}, ({ rules }) => setHooks(rules), why,
+  );
   useEffect(() => {
-    if (isConnected) void load();
+    if (isConnected) void load({});
   }, [client, isConnected]);
+  useEffect(() => {
+    if (reading?.isOff) onModuleOff();
+  }, [reading]);
 
   return (
     <div className="gv-dest-grid">
@@ -184,14 +193,15 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
         })}
       />
       <div className="gv-card">
-        <strong>Lifecycle Hooks ({hooks.length})</strong>
+        <strong>Lifecycle Hooks{reading?.isShown && ` (${hooks.length})`}</strong>
+        {isConnected && <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />}
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between">
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
               {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
               <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
-              {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), load)} />}
+              {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), () => load())} />}
             </div>
             <button type="button" className="gv-icon-btn" aria-label={`Remove hook ${h.name}`} onClick={() => setRemoving(h)}>
               <Trash2 size={13} />
@@ -210,7 +220,7 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
         onCancel={() => setRemoving(undefined)}
         onConfirm={() => {
           setRemoving(undefined);
-          if (removing) void run((c) => c.call('hooks.remove', { id: removing.id }), load);
+          if (removing) void run((c) => c.call('hooks.remove', { id: removing.id }), () => load());
         }}
       />
     </div>

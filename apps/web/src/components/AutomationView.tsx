@@ -17,13 +17,13 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { CI_WATCH_NODE_PREFIX, type ListPage } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient, type Asker } from '../lib/step-up-rpc.ts';
-import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -358,18 +358,17 @@ export function AutomationView(props: {
   const showForgeList = async <T,>(
     ofTab: AutomationSubTab,
     list: ForgeList<T>,
-    readPage: (from: Asker, cursor: string) => Promise<ListPage<T>>,
-    { isByPerson = false }: WhyRead = { isByPerson: true },
+    readPage: ReadForgePage<T>,
+    why?: WhyRead,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeTabRef.current !== ofTab) return;
     const reqHostGen = hostGenRef.current;
-    const from = isByPerson ? reqClient : unwrapStepUpRawClient(reqClient);
-    await list.load((cursor) => readPage(from, cursor), (err) => {
+    await list.load(readPage, (err) => {
       if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== ofTab) return;
       if (isRpcNotFound(err)) setOffTab(ofTab);
-      else if (!isPasskeyMissing(err)) notifyRpcErr(err);
-    });
+      else notifyRpcErr(err);
+    }, why);
   };
 
   const loadMergeRequests = (why?: WhyRead): Promise<void> => showForgeList('gitlab', glMrs, async (from, cursor) => {
@@ -417,16 +416,16 @@ export function AutomationView(props: {
     return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
   });
 
-  const loadLinearIssues = (): Promise<void> => showForgeList('linear', linIssues, async (from, cursor) => {
+  const loadLinearIssues = (why?: WhyRead): Promise<void> => showForgeList('linear', linIssues, async (from, cursor) => {
     const teamKey = linTeamKey.trim();
     const res = await from.call<{ issues?: readonly LinearIssueRow[]; nextCursor?: string }>('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  });
+  }, why);
 
-  const loadJiraIssues = (): Promise<void> => showForgeList('jira', jiraIssues, async (from, cursor) => {
+  const loadJiraIssues = (why?: WhyRead): Promise<void> => showForgeList('jira', jiraIssues, async (from, cursor) => {
     const res = await from.call<{ issues?: readonly JiraIssueRow[]; nextCursor?: string }>('jira.issues.search', { jql: jiraJql.trim(), cursor });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  });
+  }, why);
 
   return (
     <div className="gv-dest-stack">
@@ -1273,7 +1272,7 @@ export function AutomationView(props: {
                     }),
                     async () => {
                       setGlTitle(''); setGlSource('');
-                      await loadMergeRequests();
+                      await loadMergeRequests({ isChanged: true });
                       onNotify('Created the merge request', 'success');
                     },
                     'gitlab.mrs.create',
@@ -1283,7 +1282,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Merge Requests{glMrs.isLoaded && ` (${forgeListCount(glMrs)})`}</strong>
+                <strong>Merge Requests{forgeListCount(glMrs)}</strong>
                 <ForgeListRows list={glMrs} noun="merge requests">
                   {(mr) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(mr.webUrl)}>
@@ -1346,7 +1345,7 @@ export function AutomationView(props: {
                     (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
                     async () => {
                       setLinTitle('');
-                      await loadLinearIssues();
+                      await loadLinearIssues({ isChanged: true });
                       onNotify('Created Linear issue', 'success');
                     },
                     'linear.issues.create',
@@ -1356,7 +1355,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues{linIssues.isLoaded && ` (${forgeListCount(linIssues)})`}</strong>
+                <strong>Issues{forgeListCount(linIssues)}</strong>
                 <ForgeListRows list={linIssues} noun="issues">
                   {(iss) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(iss.url)}>
@@ -1393,7 +1392,7 @@ export function AutomationView(props: {
                     (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
                     async () => {
                       setJiraSummary('');
-                      await loadJiraIssues();
+                      await loadJiraIssues({ isChanged: true });
                       onNotify('Created Jira issue', 'success');
                     },
                     'jira.issues.create',
@@ -1403,7 +1402,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues{jiraIssues.isLoaded && ` (${forgeListCount(jiraIssues)})`}</strong>
+                <strong>Issues{forgeListCount(jiraIssues)}</strong>
                 <ForgeListRows list={jiraIssues} noun="issues">
                   {(iss) => (
                     <div className="gv-row-between">

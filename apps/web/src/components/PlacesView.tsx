@@ -25,7 +25,8 @@ import { lazy } from '../lib/lazy-part.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
-import { errMsg, isRpcForbidden, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
@@ -42,6 +43,7 @@ import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.ts
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 
 const DaemonOpsPanel = lazy(() =>
@@ -52,6 +54,13 @@ const EcosystemOpsPanel = lazy(() =>
 );
 
 export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+
+const MODULE_OF_TAB: Partial<Record<PlacesTab, string>> = {
+  channels: 'mod-channels',
+  remote: 'mod-remote-access',
+  phone: 'mod-remote-access',
+  power: 'mod-power',
+};
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -256,10 +265,12 @@ export function PlacesView(props: {
   } = props;
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [tab, setTab] = useState<PlacesTab>(requestedTab ?? 'mcp');
-  const [disabledMod, setDisabledMod] = useState<string | null>(null);
-  const [loadedTabKey, setLoadedTabKey] = useState('');
-  const [remoteDevicesRestricted, setRemoteDevicesRestricted] = useState(false);
-  const [remoteDevicesError, setRemoteDevicesError] = useState<string | null>(null);
+  const { readings, read, load } = useReadings(client);
+  /** What decides whether the open tab shows anything yet. */
+  const tabReading = readings[tab === 'remote' ? 'phone' : tab];
+  const [areSchedulesOff, setAreSchedulesOff] = useState(false);
+  const disabledMod = tab === 'schedules' && areSchedulesOff ? 'mod-schedules' : tabReading?.isOff ? MODULE_OF_TAB[tab] : undefined;
+  const isDeviceListRefused = readings['phone']?.isRefused === true;
 
   const [mcpServers, setMcpServers] = useState<Array<{
     readonly id: string;
@@ -291,16 +302,13 @@ export function PlacesView(props: {
   channelsRef.current = channels;
   const channelName = (id: string): string => channels.find((channel) => channel.id === id)?.label ?? id;
   const waitingMessages = { client, isConnected: state.connection === 'connected', changes: state.channelChanges, channelName, onNotify };
-  const channelReadingRef = useRef({ last: 0, shown: 0 });
-  /** Answers `false` when a later reading of the channels is shown already. */
-  const showChannels = (profiles: MessagingChannel[], reading: number): boolean => {
-    if (reading < channelReadingRef.current.shown) return false;
-    channelReadingRef.current.shown = reading;
-    setChannels(profiles);
-    return true;
-  };
-  const [tgQuarantineUnknown, setTgQuarantineUnknown] = useState(true);
-  const [tgAllowedSenders, setTgAllowedSenders] = useState('');
+  // What is saved for Telegram stands there until the person changes it.
+  const [tgQuarantineChoice, setTgQuarantineUnknown] = useState<boolean>();
+  const [tgAllowedDraft, setTgAllowedSenders] = useState<string>();
+  const firstTelegram = channels.find((channel) => channel.kind === 'telegram');
+  const tgQuarantineUnknown = tgQuarantineChoice ?? firstTelegram?.quarantineNonOwner ?? true;
+  const tgAllowedSenders = tgAllowedDraft ?? firstTelegram?.allowedSenderIds?.join(', ') ?? '';
+  /** Only what is being typed; the field shows what is saved otherwise. */
   const [channelAllowedSendersById, setChannelAllowedSendersById] = useState<Record<string, string>>({});
   const accountDraftsRef = useRef(channelAllowedSendersById);
   accountDraftsRef.current = channelAllowedSendersById;
@@ -329,11 +337,11 @@ export function PlacesView(props: {
   const [relayCodes, setRelayCodes] = useState<Array<{ id: string; deviceId: string; name: string; revokedAt?: number }>>([]);
   const [relayDeviceId, setRelayDeviceId] = useState('');
   const [relayLabel, setRelayLabel] = useState('');
-  const [relayUrlInput, setRelayUrlInput] = useState('');
+  const [relayUrlDraft, setRelayUrlInput] = useState<string>();
+  const relayUrlInput = relayUrlDraft ?? relayStatus?.relayUrl ?? '';
   const [mintedRelayPayload, setMintedRelayPayload] = useState('');
   const [mintedRelayQrSvg, setMintedRelayQrSvg] = useState('');
   const [passkeys, setPasskeys] = useState<PasskeyCredentialView[]>([]);
-  const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
   const passkeyAddress = localhostAddress();
@@ -352,7 +360,7 @@ export function PlacesView(props: {
 
   // Cluster Mesh Group state (rendered in Infra & Mesh tab)
   const [clusterStatus, setClusterStatus] = useState<ClusterStatusSnapshot | null>(null);
-  const [clusterDisabled, setClusterDisabled] = useState(false);
+  const clusterDisabled = readings['infra']?.isOff === true;
   const [meshGroupName, setMeshGroupName] = useState('');
   const [meshGroupJoinKey, setMeshGroupJoinKey] = useState('');
   const [createdGroupJoinKey, setCreatedGroupJoinKey] = useState('');
@@ -397,7 +405,6 @@ export function PlacesView(props: {
     readonly danger?: boolean | undefined;
     readonly run: () => Promise<void>;
   } | null>(null);
-  const loadGenRef = useRef(0);
   const pushBusyRef = useRef(false);
   const mintingPairingRef = useRef(false);
   const mintingRelayRef = useRef(false);
@@ -475,7 +482,6 @@ export function PlacesView(props: {
     return () => {
       mountedRef.current = false;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       pushBusyRef.current = false;
       mintingPairingRef.current = false;
       mintingRelayRef.current = false;
@@ -494,7 +500,6 @@ export function PlacesView(props: {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       pushBusyRef.current = false;
       mintingPairingRef.current = false;
       mintingRelayRef.current = false;
@@ -503,11 +508,8 @@ export function PlacesView(props: {
       setMintingRelay(false);
       clearPairingSecret();
       clearMintedRelaySecret();
-      setDisabledMod(null);
-      setLoadedTabKey('');
+      setAreSchedulesOff(false);
       setConfirmAction(null);
-      setRemoteDevicesRestricted(false);
-      setRemoteDevicesError(null);
       setMcpServers([]);
       setReconnectingMcpId(null);
       setSecretKeys([]);
@@ -515,6 +517,8 @@ export function PlacesView(props: {
       setSecVal('');
       setChannels([]);
       setChannelAllowedSendersById({});
+      setTgAllowedSenders(undefined);
+      setTgQuarantineUnknown(undefined);
       setChannelListenerBusyId(null);
       setChProjectId('');
       setPairingBaseOrigin(getDefaultPairingOrigin(client));
@@ -525,9 +529,8 @@ export function PlacesView(props: {
       setRelayCodes([]);
       setRelayDeviceId('');
       setRelayLabel('');
-      setRelayUrlInput('');
+      setRelayUrlInput(undefined);
       setPasskeys([]);
-      setPasskeyCount(null);
       setPasskeyLabel('');
       setRegisteringPasskey(false);
       setStepUpScope('off');
@@ -537,7 +540,6 @@ export function PlacesView(props: {
       setApnsPrivateKeyPem('');
       setFcmServiceAccountJson('');
       setClusterStatus(null);
-      setClusterDisabled(false);
       setMeshGroupJoinKey('');
       setCreatedGroupJoinKey('');
       setAdmitJoinKey('');
@@ -559,161 +561,116 @@ export function PlacesView(props: {
 
   const pairingAssessment = useMemo(() => assessPairingOrigin(pairingBaseOrigin), [pairingBaseOrigin]);
 
-  const loadTab = async (expectedTab: PlacesTab = tab): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient) return;
-    if (activeTabRef.current !== expectedTab) return;
-    const reqHostGen = hostGenRef.current;
-    const targetTab = expectedTab;
-    const reqGen = ++loadGenRef.current;
-    setDisabledMod(null);
-    try {
-      if (targetTab === 'mcp') {
-        const res = await reqClient.call<{ servers: typeof mcpServers }>('mcp.servers.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setMcpServers(res.servers ?? []);
-      } else if (targetTab === 'secrets') {
-        const res = await reqClient.call<{ secrets: typeof secretKeys }>('secrets.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setSecretKeys(res.secrets ?? []);
-      } else if (targetTab === 'channels') {
-        const reading = ++channelReadingRef.current.last;
-        const res = await reqClient.call<{ profiles: typeof channels }>('channels.listProfiles', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        const profiles = res.profiles ?? [];
-        showChannels(profiles, reading);
-        const nextAllowedById: Record<string, string> = {};
-        let firstTelegram: (typeof profiles)[number] | undefined;
-        for (const p of profiles) {
-          // Where an account is required the field shows what is saved, and holds a draft only while it is edited.
-          if (!p.accountRequired && Array.isArray(p.allowedSenderIds) && p.allowedSenderIds.length > 0) {
-            nextAllowedById[p.id] = p.allowedSenderIds.join(', ');
-          }
-          if (!firstTelegram && p.kind === 'telegram') {
-            firstTelegram = p;
-          }
-        }
-        setChannelAllowedSendersById(nextAllowedById);
-        if (firstTelegram) {
-          if (typeof firstTelegram.quarantineNonOwner === 'boolean') {
-            setTgQuarantineUnknown(firstTelegram.quarantineNonOwner);
-          }
-          if (Array.isArray(firstTelegram.allowedSenderIds)) {
-            setTgAllowedSenders(firstTelegram.allowedSenderIds.join(', '));
-          }
-        }
-      } else if (targetTab === 'infra') {
-        try {
-          const st = await reqClient.call<ClusterStatusSnapshot>('cluster.status', {});
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          setClusterDisabled(false);
-          setClusterStatus(st);
-        } catch (clusterErr) {
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          if (isRpcNotFound(clusterErr)) {
-            setClusterDisabled(true);
-            setClusterStatus(null);
-          }
-        }
-      } else if (targetTab === 'power') {
-        setPowerBusy(true);
-        try {
-          const res = await reqClient.call<PowerStatusView>('power.status', {});
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          setPowerStatus(res);
-        } finally {
-          if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === targetTab) {
-            setPowerBusy(false);
-          }
-        }
-      } else if (targetTab === 'remote' || targetTab === 'phone') {
-        const savedPushId = getSavedPushDeviceId(reqClient);
-        try {
-          const res = await reqClient.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          const devs = res.devices ?? [];
-          const activeDevs = devs.filter((d) => !d.revokedAt);
-          setRemoteDevicesRestricted(false);
-          setRemoteDevicesError(null);
-          setPairedDevices(devs);
-          setRelayDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
-          setPushDeviceId((prev) => {
-            if (prev && activeDevs.some((d) => d.id === prev)) return prev;
-            if (savedPushId && (activeDevs.length === 0 ? devs.length === 0 : activeDevs.some((d) => d.id === savedPushId))) {
-              return savedPushId;
-            }
-            return activeDevs[0]?.id ?? '';
-          });
-        } catch (devErr) {
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          if (isRpcNotFound(devErr)) {
-            setDisabledMod('mod-remote-access');
-            return;
-          }
-          if (isRpcForbidden(devErr)) {
-            setRemoteDevicesRestricted(true);
-            setRemoteDevicesError(null);
-            setPairedDevices([]);
-            setPushDeviceId((prev) => prev || savedPushId);
-          } else {
-            setRemoteDevicesRestricted(false);
-            setRemoteDevicesError(errMsg(devErr));
-            setPushDeviceId((prev) => prev || savedPushId);
-            notifyRpcErr(devErr);
-          }
-        }
+  /** Show the saved accounts again in the field of this channel, unless something else was typed meanwhile. */
+  const dropAccountDraft = (channelId: string, saved?: string): void => {
+    setChannelAllowedSendersById((prev) => {
+      const { [channelId]: draft, ...rest } = prev;
+      return saved !== undefined && draft !== saved ? prev : rest;
+    });
+  };
 
-        if (targetTab === 'remote') {
-          const [relayRes, codesRes, credsRes, routesRes, companionRes, scopeRes, legacyStepUpRes] = await Promise.all([
-            reqClient.call<NonNullable<typeof relayStatus>>('relay.reachability.status', {}).catch(() => null),
-            reqClient.call<{ codes?: typeof relayCodes }>('relay.codes.list', {}).catch(() => null),
-            reqClient.call<{ credentials?: readonly PasskeyCredentialView[] }>('stepup.credentials.list', {}).catch(() => null),
-            fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
-            reqClient.call<{ tokens?: readonly CompanionTokenView[] }>('pairing.companion.list', {}).catch(() => null),
-            reqClient.call<{ value?: unknown }>('settings.get', { key: 'remote.stepUpScope' }).catch(() => ({ value: undefined })),
-            reqClient.call<{ value?: unknown }>('settings.get', { key: 'remote.requireStepUpForMutations' }).catch(() => ({ value: undefined })),
-          ]);
-          if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-          setRelayStatus(relayRes);
-          if (relayRes?.relayUrl) {
-            setRelayUrlInput(relayRes.relayUrl);
-          }
-          setRelayCodes(codesRes?.codes ?? []);
-          const nextCreds = Array.isArray(credsRes?.credentials) ? [...credsRes.credentials] : [];
-          setPasskeys(nextCreds);
-          setPasskeyCount(Array.isArray(credsRes?.credentials) ? nextCreds.length : null);
-          const rawScope = scopeRes?.value;
-          if (rawScope === 'off' || rawScope === 'relay' || rawScope === 'all-remote') {
-            setStepUpScope(rawScope);
-          } else if (legacyStepUpRes?.value === true) {
-            setStepUpScope('relay');
-          } else {
-            setStepUpScope('off');
-          }
-          setCompanionTokens(Array.isArray(companionRes?.tokens) ? [...companionRes.tokens] : []);
-          setClusterRoutes(routesRes.routes);
-          setClusterRoutesAvailable(routesRes.available);
-          setClusterPower('power' in routesRes ? routesRes.power : undefined);
-          if (routesRes.available) {
-            onClusterRoutesLoaded?.(routesRes.routes);
-          }
-        }
-      }
-    } catch (err) {
-      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-      const modMap: Partial<Record<PlacesTab, string>> = {
-        channels: 'mod-channels',
-        remote: 'mod-remote-access',
-        phone: 'mod-remote-access',
-        power: 'mod-power',
-      };
-      if (isRpcNotFound(err) && modMap[targetTab]) setDisabledMod(modMap[targetTab]!);
-      else notifyRpcErr(err);
-    } finally {
-      if (reqGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === targetTab) {
-        setLoadedTabKey(`${clientHostKey}:${targetTab}`);
-      }
+  const readMcpServers = (why: WhyRead): Promise<void> => read<{ servers: typeof mcpServers }>(
+    'mcp', 'mcp.servers.list', {}, ({ servers }) => setMcpServers(servers ?? []), why,
+  );
+
+  const readChannels = (why: WhyRead): Promise<void> => read<{ profiles: MessagingChannel[] }>('channels', 'channels.listProfiles', {}, (res) => {
+    const profiles = res.profiles ?? [];
+    const before = channelsRef.current;
+    channelsRef.current = profiles;
+    setChannels(profiles);
+    for (const now of profiles) {
+      const { accountCode, allowedSenderIds = [] } = before.find(({ id }) => id === now.id) ?? {};
+      const ids = now.allowedSenderIds ?? [];
+      if (!accountCode || now.accountCode || ids.length <= allowedSenderIds.length) continue;
+      const typed = accountDraftsRef.current[now.id];
+      if (typed !== undefined && typedAccountIds(now.kind, typed).join(',') === ids.join(',')) continue;
+      dropAccountDraft(now.id);
+      onNotify(`Your account was added to ${now.label}`, 'success');
     }
+  }, why);
+
+  const readClusterStatus = (why: WhyRead): Promise<void> => read<ClusterStatusSnapshot>('infra', 'cluster.status', {}, setClusterStatus, why);
+
+  const readDevices = (why: WhyRead): Promise<void> => read<{ devices: typeof pairedDevices }>('phone', 'remote.listDevices', {}, (res) => {
+    const devs = res.devices ?? [];
+    const activeDevs = devs.filter((d) => !d.revokedAt);
+    const savedPushId = getSavedPushDeviceId(client);
+    setPairedDevices(devs);
+    setRelayDeviceId((prev) => (prev && activeDevs.some((d) => d.id === prev) ? prev : (activeDevs[0]?.id ?? '')));
+    setPushDeviceId((prev) => {
+      if (prev && activeDevs.some((d) => d.id === prev)) return prev;
+      if (savedPushId && (activeDevs.length === 0 ? devs.length === 0 : activeDevs.some((d) => d.id === savedPushId))) {
+        return savedPushId;
+      }
+      return activeDevs[0]?.id ?? '';
+    });
+  }, why);
+
+  const readPasskeys = (why: WhyRead): Promise<void> => read<{ credentials: PasskeyCredentialView[] }>(
+    'passkeys', 'stepup.credentials.list', {}, ({ credentials }) => setPasskeys(credentials ?? []), why,
+  );
+
+  const readRelay = (why: WhyRead): Promise<void> => load('relay', async (from, isNewest) => {
+    const [status, { codes }] = await Promise.all([
+      from.call<NonNullable<typeof relayStatus>>('relay.reachability.status', {}),
+      from.call<{ codes: typeof relayCodes }>('relay.codes.list', {}),
+    ]);
+    if (!isNewest()) return false;
+    setRelayStatus(status);
+    setRelayCodes(codes ?? []);
+    return true;
+  }, why);
+
+  const readCompanionTokens = (why: WhyRead): Promise<void> => read<{ tokens: CompanionTokenView[] }>(
+    'companions', 'pairing.companion.list', {}, ({ tokens }) => setCompanionTokens(tokens ?? []), why,
+  );
+
+  const readStepUpScope = (): Promise<void> => load('scope', async (from, isNewest) => {
+    const [scope, legacy] = await Promise.all([
+      from.call<{ value?: unknown }>('settings.get', { key: 'remote.stepUpScope' }),
+      from.call<{ value?: unknown }>('settings.get', { key: 'remote.requireStepUpForMutations' }),
+    ]);
+    if (!isNewest()) return false;
+    const value = scope?.value;
+    setStepUpScope(value === 'off' || value === 'relay' || value === 'all-remote' ? value : legacy?.value === true ? 'relay' : 'off');
+    return true;
+  });
+
+  const readRoutes = (): Promise<void> => load('routes', async (from, isNewest) => {
+    const found = await fetchClusterNodeRoutes(from);
+    if (!isNewest()) return false;
+    setClusterRoutes(found.routes);
+    setClusterRoutesAvailable(found.available);
+    setClusterPower(found.power);
+    if (found.available) onClusterRoutesLoaded?.(found.routes);
+    return true;
+  });
+
+  /** Reads what this tab shows, while it is the open one. */
+  const loadTab = async (expectedTab: PlacesTab = tab, why: WhyRead = { isChanged: true }): Promise<void> => {
+    if (!client || activeClientRef.current !== client || activeTabRef.current !== expectedTab) return;
+    switch (expectedTab) {
+      case 'schedules': return;
+      case 'mcp': return readMcpServers(why);
+      case 'secrets': return read<{ secrets: typeof secretKeys }>('secrets', 'secrets.list', {}, ({ secrets }) => setSecretKeys(secrets ?? []), why);
+      case 'channels': return readChannels(why);
+      case 'infra': return readClusterStatus(why);
+      case 'power': return read<PowerStatusView>('power', 'power.status', {}, setPowerStatus, why);
+      case 'phone': return readDevices(why);
+      case 'remote':
+        await Promise.all([readDevices(why), readPasskeys(why), readRelay(why), readCompanionTokens(why), readStepUpScope(), readRoutes()]);
+    }
+  };
+
+  /** Reads again what this call of the service has changed, and leaves the rest of the tab as it is. */
+  const loadChanged = (method: string): Promise<void> => {
+    const why = { isChanged: true };
+    if (method.startsWith('relay.')) return readRelay(why);
+    if (method.startsWith('stepup.')) return readPasskeys(why);
+    if (method.startsWith('pairing.companion.')) return readCompanionTokens(why);
+    // Its relay codes and passkeys end with the device.
+    if (method === 'remote.revokeDevice') return Promise.all([readDevices(why), readRelay(why), readPasskeys(why)]).then(() => {});
+    return tab === 'remote' ? readDevices(why) : loadTab();
   };
 
   useEffect(() => {
@@ -742,42 +699,14 @@ export function PlacesView(props: {
       setForgetReason('');
       setRotateJoinKey(false);
     }
-    if (state.connection === 'connected') void loadTab();
-    return () => {
-      loadGenRef.current += 1;
-      setPowerBusy(false);
-    };
+    setAreSchedulesOff(false);
+    if (state.connection === 'connected') void loadTab(tab, {});
+    return () => setPowerBusy(false);
   }, [tab, state.connection, client]);
-
-  /** Show the saved accounts again in the field of this channel. */
-  const dropAccountDraft = (channelId: string): void => {
-    setChannelAllowedSendersById((prev) => {
-      const { [channelId]: _draft, ...rest } = prev;
-      return rest;
-    });
-  };
 
   // A channel begins to listen or stops, gets an account through its one-time code, or is changed elsewhere. What is being typed stays.
   useEffect(() => {
-    const reqClient = client;
-    if (!reqClient || tab !== 'channels' || state.channelChanges === undefined) return;
-    const reqHostGen = hostGenRef.current;
-    const reading = ++channelReadingRef.current.last;
-    void reqClient.call<{ profiles?: typeof channels }>('channels.listProfiles', {}).then((res) => {
-      if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'channels') return;
-      const profiles = res.profiles ?? [];
-      const before = channelsRef.current;
-      if (!showChannels(profiles, reading)) return;
-      for (const now of profiles) {
-        const { accountCode, allowedSenderIds = [] } = before.find(({ id }) => id === now.id) ?? {};
-        const ids = now.allowedSenderIds ?? [];
-        if (!accountCode || now.accountCode || ids.length <= allowedSenderIds.length) continue;
-        const typed = accountDraftsRef.current[now.id];
-        if (typed !== undefined && typedAccountIds(now.kind, typed).join(',') === ids.join(',')) continue;
-        dropAccountDraft(now.id);
-        onNotify(`Your account was added to ${now.label}`, 'success');
-      }
-    }).catch(() => {});
+    if (tab === 'channels' && state.channelChanges !== undefined) void loadTab('channels');
   }, [state.channelChanges]);
 
   const giveMcpServerToProject = async (id: string, project: string): Promise<void> => {
@@ -812,17 +741,11 @@ export function PlacesView(props: {
   const mcpRefreshMs = mcpServers.some((server) => server.isStarting) ? 1_000 : 5_000;
   useEffect(() => {
     if (!showsMcpServers || !client) return undefined;
-    const reqClient = client;
-    const reqHostGen = hostGenRef.current;
     let isReading = false;
     const timer = setInterval(() => {
       if (isReading) return;
       isReading = true;
-      const reqGen = loadGenRef.current;
-      void reqClient.call<{ servers?: typeof mcpServers }>('mcp.servers.list', {}).then((res) => {
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'mcp') return;
-        setMcpServers(res.servers ?? []);
-      }).catch(() => {}).finally(() => {
+      void readMcpServers({}).finally(() => {
         isReading = false;
       });
     }, mcpRefreshMs);
@@ -833,15 +756,7 @@ export function PlacesView(props: {
   const showsMeshLinks = tab === 'infra' && state.connection === 'connected' && clusterStatus?.group.inGroup === true;
   useEffect(() => {
     if (!showsMeshLinks || !client) return undefined;
-    const reqClient = client;
-    const reqHostGen = hostGenRef.current;
-    const timer = setInterval(() => {
-      const reqGen = loadGenRef.current;
-      void reqClient.call<ClusterStatusSnapshot>('cluster.status', {}).then((st) => {
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'infra') return;
-        setClusterStatus(st);
-      }).catch(() => {});
-    }, 5_000);
+    const timer = setInterval(() => void readClusterStatus({}), 5_000);
     return () => clearInterval(timer);
   }, [showsMeshLinks, client]);
 
@@ -853,7 +768,8 @@ export function PlacesView(props: {
       await callWithStepUp('modules.setEnabled', { moduleId: modId, enabled: true });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${modId}`, 'success');
-      await loadTab();
+      setAreSchedulesOff(false);
+      await loadTab(tab, {});
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -863,17 +779,19 @@ export function PlacesView(props: {
     method: string,
     params: Record<string, unknown>,
     successMessage: string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const reqClient = client;
-    if (!reqClient) return;
+    if (!reqClient) return false;
     const reqHostGen = hostGenRef.current;
     try {
       await callWithStepUp(method, params);
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      await loadTab();
+      if (!isCurrentHost(reqClient, reqHostGen)) return false;
+      await loadChanged(method);
       if (isCurrentHost(reqClient, reqHostGen)) onNotify(successMessage, 'info');
+      return true;
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      return false;
     }
   };
 
@@ -909,12 +827,10 @@ export function PlacesView(props: {
             Enable {disabledMod}
           </button>
         </div>
-      ) : Boolean(
-        client
+      ) : client
         && state.connection === 'connected'
         && (tab === 'channels' || tab === 'remote' || tab === 'phone' || tab === 'power')
-        && loadedTabKey !== `${clientHostKey}:${tab}`
-      ) ? (
+        && tabReading === undefined ? (
         <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
           Loading…
         </div>
@@ -926,9 +842,8 @@ export function PlacesView(props: {
               client={client}
               executor={phoneExecutor}
               initialDevices={pairedDevices}
-              devicesRestricted={remoteDevicesRestricted}
-              devicesError={remoteDevicesError}
-              onRetryDevices={() => void loadTab('phone')}
+              devicesReading={tabReading}
+              onLoadDevices={readDevices}
               isPrimaryHost={activeEnvironmentId === undefined || activeEnvironmentId === 'default'}
               onNotify={onNotify}
             />
@@ -1050,7 +965,10 @@ export function PlacesView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>MCP Servers ({mcpServers.length})</strong>
+                <strong>MCP Servers{readings['mcp']?.isShown ? ` (${mcpServers.length})` : ''}</strong>
+                {state.connection === 'connected' && (
+                  <ReadingLine reading={readings['mcp']} what="The MCP servers" onLoad={() => void readMcpServers({ isByPerson: true })} />
+                )}
                 {mcpServers.map((s) => {
                   const isConnected = isMcpServerConnected(s);
                   const isStarting = s.isStarting === true && !isConnected;
@@ -1233,7 +1151,10 @@ export function PlacesView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Stored Keys ({secretKeys.length})</strong>
+                <strong>Stored Keys{readings['secrets']?.isShown ? ` (${secretKeys.length})` : ''}</strong>
+                {state.connection === 'connected' && (
+                  <ReadingLine reading={readings['secrets']} what="The names of the stored keys" onLoad={() => void loadTab('secrets', { isByPerson: true })} />
+                )}
                 {secretKeys.map((k) => (
                   <div key={k.key} className="gv-row-between">
                     <span><code>{k.key}</code> <span className="gv-pill">{k.scope}</span></span>
@@ -1277,7 +1198,7 @@ export function PlacesView(props: {
               activeProjectId={activeProjectId}
               fleet={state.fleet}
               onNotify={onNotify}
-              onModuleOff={() => setDisabledMod('mod-schedules')}
+              onModuleOff={() => setAreSchedulesOff(true)}
             />
           )}
 
@@ -1318,11 +1239,12 @@ export function PlacesView(props: {
                 return;
               }
               // `enabled` is sent because leaving it out would switch a disabled channel on.
-              await runStepUpAwareRemoteRpc(
+              const isSaved = await runStepUpAwareRemoteRpc(
                 'channels.upsertProfile',
                 { id: c.id, kind: c.kind, label: c.label, enabled: c.enabled, allowedSenderIds: ids.length > 0 ? ids : null },
                 `Saved your account for ${c.label}`,
               );
+              if (isSaved) dropAccountDraft(c.id, draft);
             };
             return (
               <div className="gv-dest-stack">
@@ -1392,9 +1314,12 @@ export function PlacesView(props: {
                   </button>
                 </div>
                 <div className="gv-card">
-                  <strong>Configured Channels ({channels.length})</strong>
+                  <strong>Configured Channels{tabReading?.isShown ? ` (${channels.length})` : ''}</strong>
+                  {state.connection === 'connected' && (
+                    <ReadingLine reading={tabReading} what="Your channels" onLoad={() => void readChannels({ isByPerson: true })} />
+                  )}
                   {channels.length === 0 ? (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
+                    isRead(tabReading) && <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
                     const listenerMethods = channelListener(c);
                     const missing = missingSecretsText(c);
@@ -1470,6 +1395,11 @@ export function PlacesView(props: {
                                 );
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 await loadTab('channels');
+                                if (!stopping && c.kind === 'telegram') {
+                                  dropAccountDraft(c.id, channelAllowedSendersById[c.id]);
+                                  setTgAllowedSenders(undefined);
+                                  setTgQuarantineUnknown(undefined);
+                                }
                                 if (isCurrentHost(reqClient, reqHostGen)) {
                                   onNotify(`${stopping ? 'Stopped' : 'Started'} ${c.label} ${listenerMethods.label} listener`, 'success');
                                 }
@@ -1642,7 +1572,7 @@ export function PlacesView(props: {
                     {pairingAssessment.warning}
                   </div>
                 )}
-                {!remoteDevicesRestricted && (
+                {!isDeviceListRefused && (
                   <label className="gv-row" style={{ gap: 6, fontSize: 12, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -1667,7 +1597,7 @@ export function PlacesView(props: {
                       return;
                     }
                     const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
-                    const requestedScopes = (!remoteDevicesRestricted && pairingGrantAdmin)
+                    const requestedScopes = (!isDeviceListRefused && pairingGrantAdmin)
                       ? ['session:read', 'session:write', 'admin']
                       : ['session:read', 'session:write'];
                     mintingPairingRef.current = true;
@@ -1877,26 +1807,24 @@ export function PlacesView(props: {
 
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Paired Devices ({pairedDevices.length})</strong>
-                  {passkeyCount !== null && (
-                    <span className={`gv-pill ${passkeyCount > 0 ? 'gv-pill-ok' : ''}`}>
-                      {passkeyCount} step-up passkey{passkeyCount === 1 ? '' : 's'}
+                  <strong>Paired Devices{readings['phone']?.isShown ? ` (${pairedDevices.length})` : ''}</strong>
+                  {readings['passkeys']?.isShown && (
+                    <span className={`gv-pill ${passkeys.length > 0 ? 'gv-pill-ok' : ''}`}>
+                      {passkeys.length} step-up passkey{passkeys.length === 1 ? '' : 's'}
                     </span>
                   )}
                 </div>
-                {remoteDevicesRestricted ? (
+                {!isDeviceListRefused && (
+                  <ReadingLine reading={readings['phone']} what="The paired devices" onLoad={() => void readDevices({ isByPerson: true })} />
+                )}
+                {isDeviceListRefused ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     {pushDeviceId
                       ? <>Paired locally as device <code>{pushDeviceId}</code>. Listing or revoking all paired devices requires owner/admin permissions.</>
                       : 'Listing or revoking paired devices requires owner/admin permissions. Local Web Push registration remains available using your paired device ID.'}
                   </div>
-                ) : remoteDevicesError ? (
-                  <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
-                    <span>Could not load paired devices: {remoteDevicesError}</span>
-                    <button type="button" className="gv-btn" onClick={() => void loadTab('remote')}>Retry</button>
-                  </div>
                 ) : pairedDevices.length === 0 ? (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
+                  isRead(readings['phone']) && <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
                 ) : (
                   pairedDevices.map((d) => (
                     <div key={d.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
@@ -1985,7 +1913,7 @@ export function PlacesView(props: {
                     aria-label="Passkey step-up scope"
                     data-testid="stepup-scope-select"
                     className="gv-select"
-                    disabled={!client || stepUpScopeBusy}
+                    disabled={!client || stepUpScopeBusy || readings['scope']?.isShown !== true}
                     value={stepUpScope}
                     onChange={async (e) => {
                       const nextScope = e.target.value as 'off' | 'relay' | 'all-remote';
@@ -2017,6 +1945,9 @@ export function PlacesView(props: {
                     <option value="all-remote">All remote transports</option>
                   </select>
                 </label>
+                {readings['scope']?.problem !== undefined && (
+                  <ReadingLine reading={readings['scope']} what="The rules for the passkey" onLoad={() => void readStepUpScope()} />
+                )}
                 {passkeyAddress && (
                   <div className="gv-banner-warn" style={{ fontSize: 12 }}>
                     <span>Browsers have no passkeys at {window.location.hostname}. Open GoodVibes at <a href={passkeyAddress}>localhost</a> for this.</span>
@@ -2047,7 +1978,7 @@ export function PlacesView(props: {
                         });
                         if (!isCurrentHost(reqClient, reqHostGen)) return;
                         setPasskeyLabel('');
-                        await loadTab('remote');
+                        await readPasskeys({ isChanged: true });
                         if (isCurrentHost(reqClient, reqHostGen)) {
                           onNotify(`Registered passkey "${created.label}"`, 'success');
                         }
@@ -2061,6 +1992,9 @@ export function PlacesView(props: {
                     {registeringPasskey ? 'Registering…' : 'Register Passkey'}
                   </button>
                 </div>
+                {!readings['passkeys']?.isRefused && (
+                  <ReadingLine reading={readings['passkeys']} what="Your passkeys" onLoad={() => void readPasskeys({ isByPerson: true })} />
+                )}
                 {passkeys.map((pk) => (
                   <div key={pk.credentialId} className="gv-row-between" style={{ fontSize: 12 }}>
                     <span>
@@ -2092,10 +2026,15 @@ export function PlacesView(props: {
               <div className="gv-card" data-relay-pairing-panel="true">
                 <div className="gv-row-between">
                   <strong>E2EE Relay Connection &amp; Pairing</strong>
-                  <span className={`gv-pill ${relayStatus?.status === 'registered' ? 'gv-pill-ok' : relayStatus?.enabled ? 'gv-pill-warn' : ''}`}>
-                    {relayStatus?.status ?? 'unavailable'}
-                  </span>
+                  {relayStatus && (
+                    <span className={`gv-pill ${relayStatus.status === 'registered' ? 'gv-pill-ok' : relayStatus.enabled ? 'gv-pill-warn' : ''}`}>
+                      {relayStatus.status}
+                    </span>
+                  )}
                 </div>
+                {!readings['relay']?.isRefused && (
+                  <ReadingLine reading={readings['relay']} what="The relay and its codes" onLoad={() => void readRelay({ isByPerson: true })} />
+                )}
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   {relayStatus?.words ?? 'Mint a per-device gvrelay1.* payload to connect through a zero-knowledge E2EE relay when direct LAN/Tailnet access is unavailable.'}
                 </div>
@@ -2112,7 +2051,7 @@ export function PlacesView(props: {
                   value={relayUrlInput}
                   onChange={(e) => setRelayUrlInput(e.target.value)}
                 />
-                {!relayUrlInput.trim() && (
+                {!relayUrlInput.trim() && isRead(readings['relay']) && (
                   <div className="gv-banner-warn" style={{ fontSize: 11 }}>
                     <ShieldAlert size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />
                     No relay URL configured. Set <code>remote.relayUrl</code> or enter your self-hosted E2EE relay WebSocket URL (<code>wss://...</code>) to mint a relay pairing payload.
@@ -2161,7 +2100,7 @@ export function PlacesView(props: {
                       if (activeTabRef.current === 'remote') {
                         showMintedRelaySecret(res.payload, res.qr?.svg ?? '', 300_000);
                       }
-                      await loadTab();
+                      await readRelay({ isChanged: true });
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Minted E2EE relay pairing payload (auto-clears in 5 min)', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -2224,9 +2163,15 @@ export function PlacesView(props: {
 
               <div className="gv-card" data-testid="companion-tokens-panel">
                 <div className="gv-row-between">
-                  <strong>Companion Operator Tokens ({companionTokens.filter((t) => !t.revokedAt).length})</strong>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('remote')}>Refresh</button>
+                  <strong>
+                    Companion Operator Tokens{readings['companions']?.isShown ? ` (${companionTokens.filter((t) => !t.revokedAt).length})` : ''}
+                  </strong>
                 </div>
+                {readings['companions']?.isRefused ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>You make and see them on the computer GoodVibes runs on.</div>
+                ) : (
+                <>
+                <ReadingLine reading={readings['companions']} what="The companion tokens" onLoad={() => void readCompanionTokens({ isByPerson: true })} />
                 <div className="gv-muted" style={{ fontSize: 11 }}>
                   Mint scoped companion tokens for CLI, desktop, or peer companion surfaces. Tokens are shown once.
                 </div>
@@ -2266,7 +2211,7 @@ export function PlacesView(props: {
                         setMintedCompanionToken(res.token);
                       }
                       setCompanionPeerId('');
-                      await loadTab('remote');
+                      await readCompanionTokens({ isChanged: true });
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Minted companion operator token', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -2304,7 +2249,7 @@ export function PlacesView(props: {
                               const res = await callWithStepUp<{ token: string }>('pairing.companion.rotate', { id: ct.id });
                               if (!isCurrentHost(reqClient, reqHostGen)) return;
                               if (activeTabRef.current === 'remote') setMintedCompanionToken(res.token);
-                              await loadTab('remote');
+                              await readCompanionTokens({ isChanged: true });
                               if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Rotated companion token for ${ct.surface}`, 'success');
                             } catch (err) {
                               if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -2330,6 +2275,8 @@ export function PlacesView(props: {
                     )}
                   </div>
                 ))}
+                </>
+                )}
               </div>
 
               <div className="gv-card" data-testid="native-push-credentials-panel">
@@ -2416,7 +2363,7 @@ export function PlacesView(props: {
                 onConnectRoute={onConnectClusterRoute}
                 onSelectEnvironment={onSelectEnvironment}
                 onDisconnectEnvironment={onDisconnectEnvironment}
-                onRefresh={() => void loadTab()}
+                onRefresh={() => void readRoutes()}
               />
             </div>
           )}
@@ -2434,9 +2381,12 @@ export function PlacesView(props: {
                           : 'Not in a mesh group'}
                       </span>
                     )}
-                    <button type="button" className="gv-btn" onClick={() => void loadTab('infra')}>Refresh Mesh</button>
+                    <button type="button" className="gv-btn" onClick={() => void loadTab('infra', { isByPerson: true })}>Refresh Mesh</button>
                   </div>
                 </div>
+                {tabReading?.problem !== undefined && !clusterDisabled && (
+                  <ReadingLine reading={tabReading} what="Your machines" onLoad={() => void loadTab('infra', { isByPerson: true })} />
+                )}
                 {clusterDisabled ? (
                   <div className="gv-row-between" style={{ fontSize: 12 }}>
                     <span className="gv-muted">Module <code>mod-cluster</code> is disabled. Enable it to create or join an encrypted multi-machine cluster mesh.</span>
@@ -2984,21 +2934,16 @@ export function PlacesView(props: {
                       if (!reqClient || powerBusy || state.connection !== 'connected') return;
                       const reqHostGen = hostGenRef.current;
                       const runPowerAction = async (releaseAll: boolean): Promise<void> => {
-                        const opGen = ++loadGenRef.current;
                         setPowerBusy(true);
                         try {
-                          const res = releaseAll
-                            ? await callWithStepUp<{ released: number; status: PowerStatusView }>('power.keepAwake.release', { all: true })
-                            : await callWithStepUp<{ status: PowerStatusView }>('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' });
-                          if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
-                          setPowerStatus(res.status);
+                          await (releaseAll
+                            ? callWithStepUp('power.keepAwake.release', { all: true })
+                            : callWithStepUp('power.keepAwake.acquire', { reason: 'GoodVibes WebUI keep-awake', source: 'webui' }));
+                          if (isCurrentHost(reqClient, reqHostGen)) await loadTab('power');
                         } catch (err) {
-                          if (opGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'power') return;
-                          notifyRpcErr(err);
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         } finally {
-                          if (opGen === loadGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'power') {
-                            setPowerBusy(false);
-                          }
+                          if (isCurrentHost(reqClient, reqHostGen)) setPowerBusy(false);
                         }
                       };
                       if (hasActiveLeases) {

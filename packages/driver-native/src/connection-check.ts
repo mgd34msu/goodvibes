@@ -17,8 +17,9 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { addressProblem } from './connection-file.ts';
-import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
-import { asRecord, finiteNumber, nonEmptyString, type FetchLike } from './wire-shared.ts';
+import { aboutEntry, type ListedAbout } from './model-inputs.ts';
+import { otherWay, sendsTo, type Way } from './openai-ways.ts';
+import { asRecord, finiteNumber, isOpenAiItself, nonEmptyString, type FetchLike } from './wire-shared.ts';
 
 export interface ConnectionNet {
   readonly fetchImpl?: FetchLike | undefined;
@@ -31,8 +32,8 @@ export interface ListedModel {
   readonly id: string;
   /** How much it can read, where the list says it. */
   readonly window?: number | undefined;
-  /** What it reads beside text, where the list says it. */
-  readonly inputs?: ModelInputs | undefined;
+  /** What else the list says of it. */
+  readonly about?: ListedAbout | undefined;
 }
 
 export interface ConnectionAddress {
@@ -238,9 +239,9 @@ function modelsIn(body: unknown): ListAnswer | undefined {
   const isGemini = records.some((entry) => Array.isArray(entry['supportedGenerationMethods']) || nonEmptyString(entry['name'])?.startsWith('models/'));
   const isAnthropic = !root?.['object'] && records.some((entry) => entry['type'] === 'model' && entry['object'] === undefined);
   // llama.cpp says in one of its two lists what the other leaves out.
-  const inputs = new Map(lists.flatMap(recordsIn).reverse().flatMap((entry) => {
-    const said = inputsOfEntry(entry);
-    return said.pictures === undefined && said.pdfs === undefined ? [] : [[nameOf(entry), said] as const];
+  const abouts = new Map(lists.flatMap(recordsIn).reverse().flatMap((entry) => {
+    const about = aboutEntry(entry);
+    return about ? [[nameOf(entry), about] as const] : [];
   }));
   const models = new Map<string, ListedModel>();
   for (const entry of records) {
@@ -250,7 +251,7 @@ function modelsIn(body: unknown): ListAnswer | undefined {
     const id = isGemini ? named?.replace(/^models\//, '') : named;
     if (!id || models.has(id)) continue;
     const window = WINDOW_FIELDS.map((field) => finiteNumber(entry[field])).find((tokens) => tokens !== undefined && tokens > 0);
-    models.set(id, { id, window, inputs: inputs.get(named) });
+    models.set(id, { id, window, about: abouts.get(named) });
   }
   const pageToken = nonEmptyString(root?.['nextPageToken']);
   const lastId = root?.['has_more'] === true ? nonEmptyString(root['last_id']) : undefined;
@@ -444,9 +445,12 @@ async function findRoutes(
   return settle(base, wanted ?? 'openai');
 }
 
-function messageUrl(address: string, format: ConnectionFormat, model: string): string {
+const wayAt = (address: string): Way => (isOpenAiItself(address) ? 'responses' : 'chat');
+
+function messageUrl(address: string, format: ConnectionFormat, model: string, way: Way = wayAt(address)): string {
   if (format === 'gemini') return `${address}/models/${encodeURIComponent(model)}:generateContent`;
-  return format === 'anthropic' ? `${/\/v1$/i.test(address) ? address : `${address}/v1`}/messages` : `${address}/chat/completions`;
+  if (format === 'anthropic') return `${/\/v1$/i.test(address) ? address : `${address}/v1`}/messages`;
+  return `${address}${way === 'chat' ? '/chat/completions' : '/responses'}`;
 }
 
 /** Why the key of a connection is no good, though the list of models came. Many proxies give that to anyone. */
@@ -472,7 +476,7 @@ export async function keyProblem({ address, format, key }: ConnectionAddress, mo
 function noReplyIn(text: string, address: string): string | undefined {
   try {
     const answer = asRecord(JSON.parse(text));
-    if (answer && [answer['choices'], answer['content'], answer['candidates']].some(Array.isArray)) return undefined;
+    if (answer && [answer['choices'], answer['output'], answer['content'], answer['candidates']].some(Array.isArray)) return undefined;
   } catch { /* A page, or nothing at all. */ }
   const said = readableErrorBody(text);
   return `${new URL(address).host} answers, but not with a reply${said ? `: ${said}` : '.'}`;
@@ -482,12 +486,14 @@ function noReplyIn(text: string, address: string): string | undefined {
  * Sends a model a short message and says what came of it. Nothing when it answered. A server on this computer may first have
  * to load the model and gives no sign of life then, so it is waited for until `net.signal`.
  */
-export async function askConnection({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet): Promise<string | undefined> {
+export async function askConnection({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet, way: Way = wayAt(address), isOnlyWay = false): Promise<string | undefined> {
   const message = { role: 'user', content: 'Answer with "ok".' };
-  const url = messageUrl(address, format, model);
+  const url = messageUrl(address, format, model, way);
   const body = format === 'gemini'
     ? { contents: [{ role: 'user', parts: [{ text: message.content }] }] }
-    : { model, ...(format === 'anthropic' ? { max_tokens: 16 } : {}), messages: [message] };
+    : format === 'openai' && way === 'responses'
+      ? { model, input: [message], store: false }
+      : { model, ...(format === 'anthropic' ? { max_tokens: 16 } : {}), messages: [message] };
   try {
     let response = await sendPatiently(url, keyHeaders(format, key), net, body);
     if (format === 'anthropic' && key && (response.status === 401 || response.status === 403)) {
@@ -501,6 +507,10 @@ export async function askConnection({ address, format, key }: ConnectionAddress,
     const { status } = response;
     const text = await readFittingText(response, `The answer of ${new URL(address).host}`);
     if (response.ok) return noReplyIn(text, address);
+    if (format === 'openai' && !isOnlyWay && sendsTo(otherWay(way), status, text)) {
+      const problem = await askConnection({ address, format, key }, model, net, otherWay(way), true);
+      if (problem === undefined) return undefined;
+    }
     return problemIn({ kind: status === 401 || status === 403 ? 'refused' : 'failed', status, text }, address, key);
   } catch (error) {
     return whySilent(error, url);

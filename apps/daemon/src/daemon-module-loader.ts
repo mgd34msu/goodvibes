@@ -447,7 +447,6 @@ export function populateOptInCatalog(deps: {
   readonly subscribeSetting: (key: string, cb: (newValue: unknown) => void) => () => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
-  readonly clearTriggerSlots: () => void;
 }): void {
   const {
     daemonCtx,
@@ -506,7 +505,6 @@ export function populateOptInCatalog(deps: {
     subscribeSetting,
     releaseDelegatedChild,
     deleteSessionProvenance,
-    clearTriggerSlots,
   } = deps;
 
   /** The run of a workflow whose step a session works on. */
@@ -597,6 +595,7 @@ export function populateOptInCatalog(deps: {
       channelReplies,
       cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
@@ -701,6 +700,8 @@ export function populateOptInCatalog(deps: {
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     onWorkflowRunRead: turnPipeline.noteRunRead,
+    isReplyInterrupted: (sessionId) => engine.isTurnInterrupted(sessionId),
+    whileOthersWork: (sessionId, wait) => engine.whileOthersWork(sessionId, wait),
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
     onWorkflowsReady: (eng) => {
       live.workflowsEngine = eng;
@@ -759,10 +760,10 @@ export function populateOptInCatalog(deps: {
       // A device that may only chat dictates too, and gets what is its own
       auth.broadcastCustomEvent((principal) => ({
         type: RECORDINGS_CHANGED,
-        recordings: live.recordings?.listOf(isRestrictedDevicePrincipal(principal) ? passkeyHolder(principal) : undefined) ?? [],
+        recordings: live.voice?.recordings.listOf(isRestrictedDevicePrincipal(principal) ? passkeyHolder(principal) : undefined) ?? [],
       }));
     },
-    onRecordingsReady: (recordings) => { live.recordings = recordings; },
+    onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });
@@ -966,10 +967,7 @@ export function populateOptInCatalog(deps: {
         ...(p.credentialExpiresAt !== undefined ? { credentialExpiresAt: p.credentialExpiresAt } : {}),
       };
     },
-    onTriggersReady: (eng) => {
-      clearTriggerSlots();
-      live.triggersEngine = eng;
-    },
+    onTriggersReady: (eng) => { live.triggersEngine = eng; },
     onCiWatchReady: (svc) => { live.ciWatchService = svc; },
     decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { live.ownerProfileStore = st; },
@@ -1080,6 +1078,8 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
     whenStarted: () => daemonCtx.whenToolsReady([]),
+    isServiceStarting: () => !daemonCtx.cutOffWork.hasStarted,
+    isEnding: () => live.daemonStopped,
     onSecretChanged: (listener) => {
       live.secretListeners.add(listener);
       return () => live.secretListeners.delete(listener);

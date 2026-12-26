@@ -1465,7 +1465,11 @@ describe('driver-native', () => {
         if (url.endsWith('/publishers/anthropic/models')) {
           return Response.json({
             publisherModels: [{ name: 'publishers/anthropic/models/claude-sonnet-4@20250514' }],
+            nextPageToken: 'page/2',
           });
+        }
+        if (url.includes('pageToken=')) {
+          return Response.json({ publisherModels: [{ name: 'publishers/anthropic/models/claude-opus-4-6' }] });
         }
         return Response.json({
           stop_reason: 'end_turn',
@@ -1475,7 +1479,7 @@ describe('driver-native', () => {
       },
     });
     const discoveredVertex = await vertexDriver.discoverProviderModels('anthropic-vertex');
-    expect(discoveredVertex).toEqual(['anthropic-vertex/claude-sonnet-4']);
+    expect(discoveredVertex).toEqual(['anthropic-vertex/claude-opus-4-6', 'anthropic-vertex/claude-sonnet-4']);
 
     const vertexSess = await vertexDriver.startSession({
       sessionId: 'r14-vertex-regional',
@@ -1489,7 +1493,8 @@ describe('driver-native', () => {
     );
     expect(vertexRes.content).toBe('vertex-regional-ok');
     expect(vertexUrls).toEqual([
-      'https://us-east5-aiplatform.googleapis.com/v1/publishers/anthropic/models',
+      'https://us-east5-aiplatform.googleapis.com/v1beta1/publishers/anthropic/models',
+      'https://us-east5-aiplatform.googleapis.com/v1beta1/publishers/anthropic/models?pageToken=page%2F2',
       'https://us-east5-aiplatform.googleapis.com/v1/projects/proj-regional-1/locations/us-east5/publishers/anthropic/models/claude-sonnet-4:streamRawPredict',
     ]);
     await vertexSess.stop();
@@ -1637,7 +1642,7 @@ describe('driver-native', () => {
       fetchImpl: async () => {
         fetchCalls += 1;
         return new Response(
-          'data: {"choices":[{"delta":{"content":"live-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          'data: {"type":"response.output_text.delta","delta":"live-ok"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
           { status: 200, headers: { 'content-type': 'text/event-stream' } },
         );
       },

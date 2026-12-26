@@ -35,7 +35,7 @@ export interface ProviderCatalogEntry {
 }
 
 interface CatalogAnswer extends ModelLists {
-  readonly models: ReadonlyArray<{ readonly id: string; readonly provider: string }>;
+  readonly models: ReadonlyArray<{ readonly id: string; readonly provider: string; readonly releaseDate?: string | undefined }>;
   readonly stale?: boolean | undefined;
 }
 
@@ -112,6 +112,7 @@ export function ModelPicker(props: {
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [customModel, setCustomModel] = useState('');
   const [catalogByProvider, setCatalogByProvider] = useState<Record<string, string[]>>({});
+  const [releaseDates, setReleaseDates] = useState<ReadonlyMap<string, string | undefined>>(new Map());
   /** Asked for with a press. */
   const [discovering, setDiscovering] = useState(false);
   /** Read by itself, because the lists are old. */
@@ -191,6 +192,7 @@ export function ModelPicker(props: {
         grouped[pid] = arr;
       }
       setCatalogByProvider(grouped);
+      setReleaseDates(new Map(models.map(({ id, releaseDate }) => [id, releaseDate])));
     };
     const read = () => Promise.all([
       reqClient.call<{ providers: ProviderCatalogEntry[] }>('providers.list', { waitForPlugins: false }).catch(() => null),
@@ -321,6 +323,7 @@ export function ModelPicker(props: {
         readonly provider: string;
         readonly configured: boolean;
         readonly subscriptionProvider: boolean;
+        readonly releaseDate: string | undefined;
       }> = [];
       for (const p of allProviders) {
         if (p.id === 'multi') continue;
@@ -337,6 +340,7 @@ export function ModelPicker(props: {
               provider: p.id,
               configured: p.configured,
               subscriptionProvider: subscriptionProviderIds.has(pidLower),
+              releaseDate: releaseDates.get(qualified),
             });
           }
         }
@@ -362,6 +366,7 @@ export function ModelPicker(props: {
           provider: activeProvider.id,
           configured: activeProvider.configured,
           subscriptionProvider: subscriptionProviderIds.has(pidLower),
+          releaseDate: releaseDates.get(qualified),
         };
       }),
       {
@@ -373,6 +378,7 @@ export function ModelPicker(props: {
     activeProvider,
     allProviders,
     catalogByProvider,
+    releaseDates,
     pinnedSet,
     recentModels,
     subscriptionProviderIds,

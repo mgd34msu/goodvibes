@@ -4,6 +4,7 @@
  */
 import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { firstChars } from '@goodvibes/contracts';
+import { SAID_ELSEWHERE_MS, sayBelowChat } from './below-chat.ts';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { doneNotice, failure, saysAway } from './modals/notice.ts';
@@ -97,6 +98,9 @@ export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: Vie
   };
 }
 
+/** Said when something else is chosen while a screen does one thing after the other. */
+export const stillDoing = (doing = 'Saving'): string => `${doing} still goes on. Choose this again after it.`;
+
 /** One visit to such a screen; it has ended when another screen or another host is shown. */
 export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>> {
   protected readonly client: TuiSessionState['client'];
@@ -110,6 +114,9 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.client = tui.client;
     this.hostGen = tui.hostGen;
   }
+
+  /** The title of the whole screen. */
+  abstract readonly name: string;
 
   /** Where the first page leads back to. */
   protected abstract leave(): void;
@@ -136,13 +143,29 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
 
   private spendAgain: (() => void) | undefined;
 
-  /** Does something the service may refuse, and says so then. */
+  /** Says how something ended, or `elsewhere` below the chat when the screen was closed meanwhile. */
+  protected sayEnd(notice: string, elsewhere: string): void {
+    if (!this.isOver()) this.say(notice);
+    else if (this.tui.hostGen === this.hostGen) sayBelowChat(this.tui, this.renderNow, elsewhere, SAID_ELSEWHERE_MS);
+  }
+
+  /** Does something the service may refuse, and says so then, also when the screen was closed meanwhile. */
   attempt(work: () => Promise<unknown>, said?: string | (() => string)): void {
     const { spendAgain } = this;
     void work().finally(() => spendAgain?.()).then(
       () => { if (said) this.say(doneNotice(typeof said === 'string' ? said : said())); },
-      (err: unknown) => this.say(failure(err)),
+      (err: unknown) => this.sayFailure(err),
     );
+  }
+
+  protected sayFailure(err: unknown, doing?: string): void {
+    const what = doing === undefined ? this.name : `${this.name}, ${doing.charAt(0).toLowerCase()}${doing.slice(1)}`;
+    this.sayEnd(failure(err), `${what}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  /** The same for what only this screen shows: nobody asks how it ended once it is closed. */
+  attemptHere(work: () => Promise<unknown>): void {
+    this.attempt(() => work().catch((err: unknown) => { if (!this.isOver()) throw err; }));
   }
 
   open(page: Page, selectedIndex = 0): void {
@@ -362,8 +385,10 @@ const CHANGES = {
   dates: ({ occasionChanges }: ClientRuntimeState) => occasionChanges,
   machines: ({ listChanges }: ClientRuntimeState) => listChanges?.['machines'],
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
+  triggers: ({ listChanges }: ClientRuntimeState) => listChanges?.['triggers'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+  agents: ({ fleet }: ClientRuntimeState) => fleet,
 };
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];
@@ -422,7 +447,6 @@ export interface Field {
 /** What such a screen has in common with the others: only its pages and where it leads back to are its own. */
 export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<Page, unknown>> implements PagesModal {
   readonly kind = 'pages';
-  abstract readonly name: string;
 
   constructor(tui: TuiSessionState, renderNow: () => void, first: Page) {
     super(tui, renderNow, { path: [{ page: first, selectedIndex: 0 }], selectedIndex: 0, search: '' });
@@ -492,19 +516,25 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     this.renderNow();
   }
 
-  private isBusy = false;
+  /** What `work` is doing now. */
+  private doing: string | undefined;
 
-  /** Does something that takes a while, once at a time, and says what came of it. */
+  /** Does something that takes a while, once at a time, and says what came of it, also when the screen was closed meanwhile. */
   protected work(doing: string, work: () => Promise<string>): void {
-    if (this.isBusy) return;
-    this.isBusy = true;
+    if (this.doing !== undefined) {
+      this.say(this.doing === doing ? `${doing}…` : stillDoing(this.doing));
+      return;
+    }
+    this.doing = doing;
     const spendAgain = this.tui.onePress.spend();
     this.say(`${doing}…`);
-    void work().then(doneNotice, failure).then((said) => {
-      this.isBusy = false;
+    void work().finally(() => {
+      this.doing = undefined;
       spendAgain();
-      this.say(said);
-    });
+    }).then(
+      (said) => this.sayEnd(doneNotice(said), said),
+      (err: unknown) => this.sayFailure(err, doing),
+    );
   }
 
   /** Esc was pressed once on a page with something filled in. */

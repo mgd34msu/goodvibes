@@ -618,7 +618,7 @@ describe('regressions', () => {
         sessionId: channelSessionId,
       });
       expect(blockedNote.ok).toBe(false);
-      expect(blockedNote.message ?? '').toMatch(/refused owner profile write/i);
+      expect(blockedNote.message ?? '').toMatch(/led by messages from a channel/);
 
       const blockFor = async (from: { readonly sessionId?: string }): Promise<string> =>
         (await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {

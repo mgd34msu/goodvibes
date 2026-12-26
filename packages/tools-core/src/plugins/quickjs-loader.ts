@@ -32,12 +32,14 @@ import {
   VALID_GATEWAY_ACCESS,
   VALID_GATEWAY_TRANSPORTS,
   VALID_HOOK_ACTIONS,
+  bytesOfText,
   extractPluginToolMetadata,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
   normalizePanelSlot,
   normalizePluginCommandName,
+  pluginIsEnding,
   timeLimit,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
@@ -53,14 +55,15 @@ import {
   type BridgedPluginTool,
   type BridgedPluginVirtualModel,
   type LoadLimitedPluginOptions,
+  type PluginBundle,
   type PluginPanelRenderedOutput,
   type PluginPanelSlot,
   type SandboxedPluginInstance,
 } from './validators.ts';
 
 /**
- * The plugin's bundled script in a wrapper of its own, without any globals of the host. Libraries that look for a module by
- * a name they put together ask `require` for it: they are told that it is missing, as Node would.
+ * The plugin's bundled script as a function that gives its exports, without any globals of the host. Libraries that look for a
+ * module by a name they put together ask `require` for it: they are told that it is missing, as Node would.
  */
 function wrapPluginScript(code: string): string {
   return `(function() {
@@ -69,7 +72,7 @@ function wrapPluginScript(code: string): string {
     var require = function(name) { throw new Error('Cannot find module "' + name + '": a plugin has only what was built into it.'); };
     ${code}
     return module.exports;
-  })()`;
+  })`;
 }
 
 /** The plugin's `console` writes to its log. */
@@ -113,11 +116,15 @@ export async function loadLimitedPluginInSandbox(
     );
   }
   const grantedSet = new Set<PluginCapability>(capRes.granted);
-  const { code, css, leftOut } = await bundleLimitedPluginSource(
-    options.pluginDir,
-    options.entry ?? 'index.js',
-    options.snapshot ? { snapshot: options.snapshot } : undefined,
-  );
+  const readFiles = async (): Promise<PluginBundle> => {
+    const { code, ...sheets } = await bundleLimitedPluginSource(
+      options.pluginDir,
+      options.entry ?? 'index.js',
+      options.snapshot ? { snapshot: options.snapshot } : undefined,
+    );
+    return { script: bytesOfText(code), ...sheets };
+  };
+  const { script, css, leftOut } = options.bundle ?? await readFiles();
 
   const eventListeners = new Map<string, Set<QuickJSHandle>>();
   let apiObj: QuickJSHandle | undefined;
@@ -943,7 +950,7 @@ export async function loadLimitedPluginInSandbox(
       if (unregistered) {
         throw new Error(`Panel "${id}" has been unregistered`);
       }
-      const raw = await vm.callVmFunction(retained, [w, h]);
+      const raw = await vm.callVmFunction(retained, [w, h], true);
       return normalizePanelRenderOutput(raw);
     };
     const panel: BridgedPluginPanel = {
@@ -966,6 +973,7 @@ export async function loadLimitedPluginInSandbox(
               return vm.callVmFunction(
                 retainedOnAction,
                 payload === undefined ? [actionId] : [actionId, payload],
+                true,
               );
             },
           }
@@ -1051,7 +1059,7 @@ export async function loadLimitedPluginInSandbox(
 
   attachPluginHostApis(vm, apiObj, options, grantedSet, dispatchLocalEvent, localEventDepthStore);
 
-  const deactivateHandle = await vm.runActivation(wrapPluginScript(code), `${options.pluginId}.cjs`, apiObj);
+  const deactivateHandle = await vm.runActivation(wrapPluginScript(new TextDecoder().decode(script)), `${options.pluginId}.cjs`, apiObj);
 
   return {
     pluginId: options.pluginId,
@@ -1065,6 +1073,7 @@ export async function loadLimitedPluginInSandbox(
     channels,
     hooks,
     panels,
+    script,
     css,
     leftOut,
     get disposed(): boolean {
@@ -1073,15 +1082,13 @@ export async function loadLimitedPluginInSandbox(
     emitEvent: async (eventName, payload) => {
       await dispatchLocalEvent(eventName, payload);
     },
+    hasDeactivate: deactivateHandle !== undefined,
     deactivate: async () => {
-      vm.ended.abort(new Error(`Plugin "${options.pluginId}" is unloaded.`));
-      if (deactivateHandle && !vm.isDisposed()) {
-        try {
-          await vm.callVmFunction(deactivateHandle, []);
-        } finally {
-          vm.dispose();
-        }
-      } else {
+      if (vm.isDisposed()) return;
+      vm.leaving.abort(pluginIsEnding(options.pluginId));
+      try {
+        if (deactivateHandle) await vm.callVmFunction(deactivateHandle, []);
+      } finally {
         vm.dispose();
       }
     },

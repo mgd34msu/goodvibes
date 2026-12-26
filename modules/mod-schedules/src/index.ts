@@ -13,6 +13,7 @@ import {
   momentIn,
   momentOfText,
   projectAskedOrFrom,
+  scheduleRunNote,
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   StartedFromSchema,
@@ -21,7 +22,7 @@ import {
   type GoodVibesModule,
   type ProjectResolver,
 } from '@goodvibes/contracts';
-import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations, RunPlaces, type LeavePlace, type RunGroup } from '@goodvibes/kernel';
 import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
 import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
@@ -152,6 +153,15 @@ export function computeNextEveryRun(anchorAt: number, intervalMs: number, afterM
   const elapsed = Math.max(0, afterMs - anchorAt);
   const periodsElapsed = Math.floor(elapsed / intervalMs) + 1;
   return anchorAt + periodsElapsed * intervalMs;
+}
+
+/** The last time up to `nowMs` at which a one-time schedule or one with an interval had to run and has not since. */
+function dueUpTo(s: ScheduleRecord, nowMs: number): number | undefined {
+  if (s.kind === 'at') return s.runAt !== undefined && s.lastRunAt === undefined && s.runAt <= nowMs ? s.runAt : undefined;
+  if (s.kind !== 'every' || s.intervalMs === undefined) return undefined;
+  const anchor = s.anchorAt ?? s.createdAt;
+  const nextMs = computeNextEveryRun(anchor, s.intervalMs, s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt);
+  return nextMs <= nowMs ? anchor + Math.floor((nowMs - anchor) / s.intervalMs) * s.intervalMs : undefined;
 }
 
 /** A moment as the clock in a time zone shows it, for the agent. */
@@ -457,6 +467,40 @@ function cronMatchesParsed(parsed: CronExpression, date: Date, timeZone?: string
   );
 }
 
+/** Closer together than any two changes of a clock that both count. */
+const CLOCK_CHANGE_STEP_MS = 20 * DAY_MS;
+
+/**
+ * The first minute after the clock went forward over a time of the schedule, later than `fromMs` and up to `untilMs`.
+ * The schedule runs then, as cron does it. One that runs at least once an hour has its next time soon enough.
+ */
+function runAfterSkippedTime(cron: CronExpression, fromMs: number, untilMs: number, timeZone: string): number | undefined {
+  if (longestPauseMs(cron) <= HOUR_MS) return undefined;
+  const aheadOfUtc = (at: number): number => clockTime(at, timeZone) - at;
+  let start = Math.floor(fromMs / MINUTE_MS) * MINUTE_MS;
+  let aheadAtStart = aheadOfUtc(start);
+  while (start < untilMs) {
+    const end = Math.min(start + CLOCK_CHANGE_STEP_MS, untilMs);
+    const aheadAtEnd = aheadOfUtc(end);
+    if (aheadAtEnd > aheadAtStart) {
+      let before = start;
+      let after = end;
+      while (after - before > MINUTE_MS) {
+        const middle = Math.floor((before + after) / 2 / MINUTE_MS) * MINUTE_MS;
+        if (aheadOfUtc(middle) === aheadAtStart) before = middle;
+        else after = middle;
+      }
+      const shownAfter = clockTime(after, timeZone);
+      for (let skipped = clockTime(before, timeZone) + MINUTE_MS; skipped < shownAfter; skipped += MINUTE_MS) {
+        if (cronMatchesParsed(cron, new Date(skipped))) return after;
+      }
+    }
+    start = end;
+    aheadAtStart = aheadAtEnd;
+  }
+  return undefined;
+}
+
 export function cronMatchesDate(expr: string, date: Date, timeZone?: string): boolean {
   if (Number.isNaN(date.getTime())) return false;
   let parsed: CronExpression;
@@ -465,10 +509,15 @@ export function cronMatchesDate(expr: string, date: Date, timeZone?: string): bo
   } catch {
     return false;
   }
-  return cronMatchesParsed(parsed, date, timeZone);
+  if (cronMatchesParsed(parsed, date, timeZone)) return true;
+  const minute = Math.floor(date.getTime() / MINUTE_MS) * MINUTE_MS;
+  return timeZone !== undefined && runAfterSkippedTime(parsed, minute - MINUTE_MS, minute, timeZone) !== undefined;
 }
 
-/** First minute strictly after `fromMs` that matches `expression`, in `timeZone` (default UTC). */
+/**
+ * First minute strictly after `fromMs` that matches `expression`, in `timeZone` (default UTC). A time that the clock
+ * skips when it goes forward comes right after the change.
+ */
 export function computeNextCronRun(expression: string | CronExpression, fromMs: number, timeZone?: string): number {
   const cron = typeof expression === 'string' ? parseCronCached(expression) : expression;
   const normalizedTz = timeZone !== undefined && timeZone.trim().toUpperCase() !== 'UTC'
@@ -500,7 +549,7 @@ export function computeNextCronRun(expression: string | CronExpression, fromMs: 
       cur += (next - p.min) * MINUTE_MS;
       continue;
     }
-    return cur;
+    return (normalizedTz !== undefined ? runAfterSkippedTime(cron, fromMs, cur, normalizedTz) : undefined) ?? cur;
   }
   throw new Error(`Cron expression "${cron.source}" has no matching time in the next eight years.`);
 }
@@ -596,14 +645,24 @@ export function computeNextTickDelayMs(
   return Math.max(MIN_TICK_INTERVAL_MS, Math.min(upperBound, delta));
 }
 
-export type ScheduleRunStatus = 'dispatched' | 'missed_catchup' | 'skipped_overlap' | 'skipped' | 'error';
+export type ScheduleRunStatus = 'waiting' | 'dispatched' | 'missed_catchup' | 'skipped_overlap' | 'skipped' | 'error';
 
 export interface ScheduleRunRecord {
   readonly id: string;
   readonly scheduleId: string;
+  /** While it waits, when it was due. */
   readonly ranAt: number;
   readonly status: ScheduleRunStatus;
+  readonly dueAt?: number | undefined;
   readonly note?: string | undefined;
+}
+
+/** A time of a schedule that came and at which it did not run. */
+export interface MissedRun {
+  readonly schedule: ScheduleRecord;
+  readonly dueAt: number;
+  /** The same on the clock, of a cron schedule. */
+  readonly slotKey?: string | undefined;
 }
 
 interface RawScheduleRow {
@@ -623,6 +682,15 @@ interface RawScheduleRow {
   readonly last_fired_utc_ms: number | null;
   readonly last_fired_slot_key: string | null;
   readonly created_at: number;
+}
+
+interface RawRunRow {
+  readonly id: string;
+  readonly schedule_id: string;
+  readonly ran_at: number;
+  readonly status: string;
+  readonly note: string | null;
+  readonly due_at: number | null;
 }
 
 function parseOverlapPolicy(raw: string | null | undefined): ScheduleOverlapPolicy {
@@ -715,8 +783,6 @@ const MAX_SCHEDULE_RUNS_PER_CALL = 1_000;
 const AGENT_RUNS = 20;
 
 export class ScheduleStore {
-  private readonly manuallyDisabledIds = new Set<string>();
-
   constructor(private readonly db: Database) {
     runSchemaMigrations(this.db, 'mod-schedules', MOD_SCHEDULES_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -825,7 +891,7 @@ export class ScheduleStore {
 
   /** A schedule that is turned on goes on with its next time. What came while it was off is left out. */
   setEnabled(id: string, enabled: boolean, now = new Date(), fallbackTimeZone?: string): boolean {
-    const updated = this.db.transaction(() => {
+    return this.db.transaction(() => {
       const schedule = this.get(id);
       if (!schedule) return false;
       if (schedule.enabled === enabled) return true;
@@ -840,13 +906,9 @@ export class ScheduleStore {
       }
       return this.db.query('UPDATE mod_schedules SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, id).changes > 0;
     }).immediate();
-    if (updated && enabled) this.manuallyDisabledIds.delete(id);
-    else if (updated) this.manuallyDisabledIds.add(id);
-    return updated;
   }
 
   delete(id: string): boolean {
-    this.manuallyDisabledIds.delete(id);
     return this.db.transaction(() => {
       this.db.query('DELETE FROM mod_schedule_runs WHERE schedule_id = ?').run(id);
       return this.db.query('DELETE FROM mod_schedules WHERE id = ?').run(id).changes > 0;
@@ -861,16 +923,7 @@ export class ScheduleStore {
     const minuteBucket = Math.floor(nowMs / 60_000);
     return this.list().filter((s) => {
       if (!s.enabled) return false;
-      if (s.kind === 'at') {
-        return s.runAt !== undefined && s.lastRunAt === undefined && nowMs >= s.runAt;
-      }
-      if (s.kind === 'every') {
-        if (s.intervalMs === undefined) return false;
-        const anchor = s.anchorAt ?? s.createdAt;
-        const afterMs = s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt;
-        const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
-        return nowMs >= nextDueMs;
-      }
+      if (s.kind !== 'cron') return dueUpTo(s, nowMs) !== undefined;
       const lastUtcMs = s.lastFiredUtcMs ?? s.lastRunAt;
       if (lastUtcMs !== undefined && Math.floor(lastUtcMs / 60_000) >= minuteBucket) return false;
       const tz = s.timezone ?? fallbackTimeZone;
@@ -884,49 +937,29 @@ export class ScheduleStore {
     });
   }
 
-  /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m), retaining the max missed cron slot key for DST fall-back deduplication. */
-  findMissedWithSlots(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): Array<{
-    readonly schedule: ScheduleRecord;
-    readonly missedSlotKey?: string | undefined;
-  }> {
+  /** The schedules whose time came before `now` without a run since, each once, with the last of its times. */
+  findMissed(now = new Date(), fallbackTimeZone?: string): readonly MissedRun[] {
     const nowMs = now.getTime();
     if (Number.isNaN(nowMs)) {
       throw new Error('Invalid date provided to schedules.findMissed');
     }
-    const clampedLookback = Math.max(1, Math.min(24 * 60, lookbackMinutes));
-    const windowStartMs = nowMs - clampedLookback * 60_000;
-    const missed: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey?: string | undefined }> = [];
-    for (const s of this.list()) {
-      if (!s.enabled) continue;
-      if (s.kind === 'at') {
-        if (s.runAt !== undefined && s.lastRunAt === undefined && s.runAt >= windowStartMs && s.runAt < nowMs) {
-          missed.push({ schedule: s });
-        }
-        continue;
-      }
-      if (s.kind === 'every') {
-        if (s.intervalMs === undefined) continue;
-        const anchor = s.anchorAt ?? s.createdAt;
-        const afterMs = Math.max(s.createdAt, s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt);
-        const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
-        if (nextDueMs < nowMs) {
-          const latestBeforeNow = anchor + Math.floor((nowMs - 1 - anchor) / s.intervalMs) * s.intervalMs;
-          if (latestBeforeNow >= Math.max(nextDueMs, windowStartMs)) {
-            missed.push({ schedule: s });
-          }
-        }
-        continue;
-      }
-      const missedSlotKey = this.latestMissedCronSlot(s, windowStartMs, nowMs, fallbackTimeZone);
-      if (missedSlotKey !== undefined) {
-        missed.push({ schedule: s, missedSlotKey });
-      }
-    }
-    return missed;
+    return this.list().flatMap((schedule): readonly MissedRun[] => {
+      if (!schedule.enabled) return [];
+      if (schedule.kind === 'cron') return this.missedCronRun(schedule, 0, nowMs, fallbackTimeZone);
+      const dueAt = dueUpTo(schedule, nowMs - 1);
+      return dueAt === undefined ? [] : [{ schedule, dueAt }];
+    });
+  }
+
+  private missedCronRun(schedule: ScheduleRecord, fromMs: number, untilMs: number, fallbackTimeZone?: string): readonly MissedRun[] {
+    const latest = this.latestMissedCronSlot(schedule, fromMs, untilMs, fallbackTimeZone);
+    return latest ? [{ schedule, ...latest }] : [];
   }
 
   /** The last time of a cron schedule from `fromMs` until before `untilMs` at which it has not run. */
-  private latestMissedCronSlot(s: ScheduleRecord, fromMs: number, untilMs: number, fallbackTimeZone?: string): string | undefined {
+  private latestMissedCronSlot(
+    s: ScheduleRecord, fromMs: number, untilMs: number, fallbackTimeZone?: string,
+  ): Pick<MissedRun, 'dueAt' | 'slotKey'> & { readonly slotKey: string } | undefined {
     const tz = s.timezone ?? fallbackTimeZone;
     const safeTz = tz && isValidTimeZone(tz) ? tz : undefined;
     let parsedCron: CronExpression;
@@ -949,13 +982,13 @@ export class ScheduleStore {
     };
     if (next(start - 1) >= untilMs) return undefined;
     // From the end backwards, so that a schedule of every minute is not gone through for weeks.
-    for (let backMs = DAY_MS; ; backMs *= 8) {
+    for (let backMs = HOUR_MS; ; backMs *= 8) {
       const windowStart = Math.max(start, untilMs - backMs);
-      let latest: string | undefined;
+      let latest: { readonly slotKey: string; readonly dueAt: number } | undefined;
       for (let t = next(windowStart - 1); t < untilMs; t = next(t)) {
         const slotKey = computeCronSlotKey(new Date(t), safeTz);
         if (isCronSlotAlreadyCovered(slotKey, lastSlotKey)) continue;
-        if (!latest || !isCronSlotAlreadyCovered(slotKey, latest)) latest = slotKey;
+        if (!latest || !isCronSlotAlreadyCovered(slotKey, latest.slotKey)) latest = { slotKey, dueAt: t };
       }
       if (latest !== undefined || windowStart <= start) return latest;
     }
@@ -965,20 +998,13 @@ export class ScheduleStore {
    * Cron schedules whose time came in a minute after the one of `lastLookMs` and before the one of `now`,
    * so in a minute at which nobody looked. Each is named once, however many of its times passed.
    */
-  findPassedOver(lastLookMs: number, now: Date, fallbackTimeZone?: string): Array<{
-    readonly schedule: ScheduleRecord;
-    readonly missedSlotKey: string;
-  }> {
+  findPassedOver(lastLookMs: number, now: Date, fallbackTimeZone?: string): readonly MissedRun[] {
     const fromMs = Math.floor(lastLookMs / MINUTE_MS) * MINUTE_MS + MINUTE_MS;
     const untilMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS;
     if (!(fromMs < untilMs)) return [];
-    const passed: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> = [];
-    for (const schedule of this.list()) {
-      if (!schedule.enabled || schedule.kind !== 'cron') continue;
-      const missedSlotKey = this.latestMissedCronSlot(schedule, fromMs, untilMs, fallbackTimeZone);
-      if (missedSlotKey !== undefined) passed.push({ schedule, missedSlotKey });
-    }
-    return passed;
+    return this.list().flatMap((schedule) => (
+      schedule.enabled && schedule.kind === 'cron' ? this.missedCronRun(schedule, fromMs, untilMs, fallbackTimeZone) : []
+    ));
   }
 
   /**
@@ -998,10 +1024,10 @@ export class ScheduleStore {
    * this carries the last run over, so that no time comes a second time. It gives those whose next time was still to
    * come on the old clock and has passed on the new one: they have to run now.
    */
-  followTimeZone(userZone: string, now: Date): Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> {
+  followTimeZone(userZone: string, now: Date): readonly MissedRun[] {
     const timeZone = splitCronSlotKey(computeCronSlotKey(now, userZone))!.tz;
     const untilMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS;
-    const skipped: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> = [];
+    const skipped: MissedRun[] = [];
     const ofAnotherZone = this.db.query<RawScheduleRow, [string]>(`
       SELECT * FROM mod_schedules
       WHERE kind = 'cron' AND COALESCE(timezone, '') = ''
@@ -1022,77 +1048,20 @@ export class ScheduleStore {
       const apartMs = Math.abs(clockTime(untilMs, timeZone) - clockTime(untilMs, formerZone));
       // The new clock may have passed a time before the schedule was made or ran last. Only its clock time counts here.
       const byClock = { ...schedule, lastFiredSlotKey, createdAt: 0, lastFiredUtcMs: undefined, lastRunAt: undefined };
-      const missedSlotKey = schedule.enabled && apartMs > 0
+      const latest = schedule.enabled && apartMs > 0
         ? this.latestMissedCronSlot(byClock, untilMs - apartMs, untilMs, timeZone)
         : undefined;
-      if (missedSlotKey !== undefined) skipped.push({ schedule, missedSlotKey });
+      if (latest) skipped.push({ schedule, ...latest });
       else this.db.query('UPDATE mod_schedules SET last_fired_slot_key = ? WHERE id = ?').run(lastFiredSlotKey, schedule.id);
     }
     return skipped;
-  }
-
-  /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m). */
-  findMissed(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): ScheduleRecord[] {
-    return this.findMissedWithSlots(now, lookbackMinutes, fallbackTimeZone).map((m) => m.schedule);
-  }
-
-  /**
-   * Reconcile schedules missed prior to the startup lookback window without dispatching:
-   * - Disables expired one-shot (`at`) schedules (`runAt < windowStartMs`), and the history says why they did not run.
-   * - Advances overdue interval (`every`) schedules whose latest missed slot is older than
-   *   `windowStartMs` to that latest missed slot (`last_run_at`), preventing stale dispatch on
-   *   subsequent `findDue` ticks while preserving the next future occurrence.
-   */
-  reconcileExpiredMissed(now = new Date(), lookbackMinutes = 60): {
-    readonly disabledAt: readonly string[];
-    readonly advancedEvery: readonly string[];
-  } {
-    const nowMs = now.getTime();
-    if (Number.isNaN(nowMs)) {
-      throw new Error('Invalid date provided to schedules.reconcileExpiredMissed');
-    }
-    const clampedLookback = Math.max(1, Math.min(24 * 60, lookbackMinutes));
-    const windowStartMs = nowMs - clampedLookback * 60_000;
-    return this.db.transaction(() => {
-      const disabledAt: string[] = [];
-      const advancedEvery: string[] = [];
-      for (const s of this.list()) {
-        if (!s.enabled) continue;
-        if (s.kind === 'at') {
-          if (s.runAt !== undefined && s.lastRunAt === undefined && s.runAt < windowStartMs) {
-            this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ? AND last_run_at IS NULL').run(s.id);
-            this.addRun(s.id, nowMs, 'skipped', 'Not run: GoodVibes was not running at its time, nor in the hour after it');
-            disabledAt.push(s.id);
-          }
-          continue;
-        }
-        if (s.kind === 'every') {
-          if (s.intervalMs === undefined) continue;
-          const anchor = s.anchorAt ?? s.createdAt;
-          const afterMs = s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt;
-          const nextDueMs = computeNextEveryRun(anchor, s.intervalMs, afterMs);
-          if (nextDueMs < windowStartMs) {
-            const latestBeforeNow = anchor + Math.floor((nowMs - 1 - anchor) / s.intervalMs) * s.intervalMs;
-            if (latestBeforeNow >= nextDueMs && latestBeforeNow < windowStartMs) {
-              this.db.query('UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ? WHERE id = ?').run(
-                latestBeforeNow,
-                latestBeforeNow,
-                s.id,
-              );
-              advancedEvery.push(s.id);
-            }
-          }
-        }
-      }
-      return { disabledAt, advancedEvery };
-    })();
   }
 
   /**
    * Leaves out every time that came until `now`, and each schedule goes on with its next one.
    * A one-time schedule has none, so it is disabled, and the history says why it did not run.
    */
-  passOver(now: Date, fallbackTimeZone?: string, note = 'Not run: schedules were turned off at its time'): void {
+  passOver(now: Date, fallbackTimeZone?: string, note = 'Not run: schedules were turned off then'): void {
     const nowMs = now.getTime();
     this.db.transaction(() => {
       if (fallbackTimeZone) this.followTimeZone(fallbackTimeZone, now);
@@ -1101,7 +1070,7 @@ export class ScheduleStore {
         if (s.kind === 'at') {
           if (s.runAt === undefined || s.lastRunAt !== undefined || s.runAt > nowMs) continue;
           this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ?').run(s.id);
-          this.addRun(s.id, nowMs, 'skipped', note);
+          this.addRun(s.id, nowMs, 'skipped', note, s.runAt);
           continue;
         }
         this.leaveOutUntil(s, now, fallbackTimeZone);
@@ -1127,28 +1096,30 @@ export class ScheduleStore {
     onceAfterImport(this.db, 'schedules', ({ at }) => {
       const note = 'Not run: its time was before the backup came here, and it may have run since';
       const until = new Date(at);
-      for (const { schedule } of this.findMissedWithSlots(until, 24 * 60, fallbackTimeZone)) {
-        if (schedule.kind !== 'at') this.addRun(schedule.id, at, 'skipped', note);
+      this.leaveOutWaiting(note);
+      for (const { schedule, dueAt } of this.findMissed(until, fallbackTimeZone)) {
+        if (schedule.kind !== 'at') this.addRun(schedule.id, at, 'skipped', note, dueAt);
       }
       this.passOver(until, fallbackTimeZone, note);
     });
   }
 
-  private addRun(scheduleId: string, ranAt: number, status: ScheduleRunStatus, note?: string): string {
+  private addRun(scheduleId: string, ranAt: number, status: ScheduleRunStatus, note?: string, dueAt?: number): string {
     const runId = `srun_${randomUUID().slice(0, 10)}`;
-    this.db.query('INSERT INTO mod_schedule_runs (id, schedule_id, ran_at, status, note) VALUES (?, ?, ?, ?, ?)')
-      .run(runId, scheduleId, ranAt, status, note ?? null);
+    this.db.query('INSERT INTO mod_schedule_runs (id, schedule_id, ran_at, status, note, due_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(runId, scheduleId, ranAt, status, note ?? null, dueAt ?? null);
     // Counted for each schedule, so that one that runs every minute does not push out the runs of the others
     this.db.query(`
       DELETE FROM mod_schedule_runs
-      WHERE id IN (SELECT id FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT -1 OFFSET ?)
+      WHERE id IN (SELECT id FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT -1 OFFSET ?) AND status <> 'waiting'
     `).run(scheduleId, MAX_RETAINED_SCHEDULE_RUNS);
     return runId;
   }
 
   /**
    * Atomically record a schedule dispatch in a single transaction, auto-disabling one-shot (`at`) schedules,
-   * and return the persisted run record (or `null` if the schedule does not exist).
+   * and return the persisted run record (or `null` if the schedule does not exist). A one-time schedule stays on while
+   * its run waits.
    */
   markRunRecord(
     id: string,
@@ -1157,6 +1128,7 @@ export class ScheduleStore {
     note?: string,
     fallbackTimeZone?: string,
     overrideSlotKey?: string,
+    dueAt?: number,
   ): ScheduleRunRecord | null {
     if (!Number.isFinite(at) || at <= 0 || at > MAX_SCHEDULE_EPOCH_MS || Number.isNaN(new Date(at).getTime())) {
       throw new Error(`Invalid schedule run timestamp: ${String(at)}`);
@@ -1175,27 +1147,44 @@ export class ScheduleStore {
         }
       }
       if (row.kind === 'at') {
-        // Do NOT disable or mark `last_run_at` on one-shot (`at`) schedules when skipped due to
-        // global/overlap concurrency caps (`skipped_overlap`) so they retry on the next tick.
-        if (status !== 'skipped_overlap') {
-          this.db.query(
-            'UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ?, enabled = 0 WHERE id = ?',
-          ).run(at, at, id);
-        }
+        if (status !== 'waiting') this.endOneTime(id, at);
       } else {
         this.db.query(
           'UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = COALESCE(?, last_fired_slot_key) WHERE id = ?',
         ).run(at, at, slotKey, id);
       }
       return {
-        id: this.addRun(id, at, status, note),
+        id: this.addRun(id, at, status, note, dueAt),
         scheduleId: id,
         ranAt: at,
         status,
+        ...(dueAt !== undefined ? { dueAt } : {}),
         ...(note !== undefined ? { note } : {}),
       };
     });
     return runTx.immediate();
+  }
+
+  private endOneTime(id: string, ranAt: number): void {
+    this.db.query("UPDATE mod_schedules SET last_run_at = ?, last_fired_utc_ms = ?, enabled = 0 WHERE id = ? AND kind = 'at'").run(ranAt, ranAt, id);
+  }
+
+  /** A run that waited starts now. */
+  beginWaiting({ id, scheduleId }: Pick<ScheduleRunRecord, 'id' | 'scheduleId'>, at: number, note: string): void {
+    this.db.transaction(() => {
+      this.db.query("UPDATE mod_schedule_runs SET status = 'missed_catchup', note = ?, due_at = COALESCE(due_at, ran_at), ran_at = ? WHERE id = ?")
+        .run(note, at, id);
+      this.endOneTime(scheduleId, at);
+    }).immediate();
+  }
+
+  /** Those that wait don't run any more. The answer has when the last one of each schedule was due. */
+  leaveOutWaiting(note: string): ReadonlyMap<string, number> {
+    const waiting = this.db.query<{ schedule_id: string; due: number }, []>(
+      "SELECT schedule_id, MAX(COALESCE(due_at, ran_at)) AS due FROM mod_schedule_runs WHERE status = 'waiting' GROUP BY schedule_id",
+    ).all();
+    if (waiting.length > 0) this.db.query("UPDATE mod_schedule_runs SET status = 'skipped', note = ? WHERE status = 'waiting'").run(note);
+    return new Map(waiting.map(({ schedule_id: id, due }) => [id, due]));
   }
 
   markRun(
@@ -1218,57 +1207,6 @@ export class ScheduleStore {
     this.db.query("UPDATE mod_schedule_runs SET note = CASE WHEN note IS NULL THEN ?1 ELSE note || '. ' || ?1 END WHERE id = ?2").run(note, runId);
   }
 
-  /**
-   * Roll back firing markers on a schedule when a queued overlap run is cancelled before starting
-   * (e.g. during `ScheduleTicker.stop()`), ONLY if the persisted markers still match `expectedFiredAtMs`.
-   * Preserves user-initiated disables: never re-enables recurring schedules or manually disabled one-shot schedules.
-   */
-  rollbackQueuedFiringMarkers(
-    id: string,
-    expectedFiredAtMs: number,
-    previous: {
-      readonly lastRunAt: number | null;
-      readonly lastFiredUtcMs: number | null;
-      readonly lastFiredSlotKey: string | null;
-      readonly enabled?: boolean | undefined;
-    },
-  ): boolean {
-    const tx = this.db.transaction((): boolean => {
-      const row = this.db.query<{ kind: string; enabled: number }, [string, number]>(
-        'SELECT kind, enabled FROM mod_schedules WHERE id = ? AND last_fired_utc_ms = ?',
-      ).get(id, expectedFiredAtMs);
-      if (!row) return false;
-      const shouldRestoreAtEnabled = row.kind === 'at'
-        && previous.enabled === true
-        && !this.manuallyDisabledIds.has(id);
-      if (shouldRestoreAtEnabled) {
-        return this.db.query(`
-          UPDATE mod_schedules
-          SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = ?, enabled = 1
-          WHERE id = ? AND last_fired_utc_ms = ?
-        `).run(
-          previous.lastRunAt,
-          previous.lastFiredUtcMs,
-          previous.lastFiredSlotKey,
-          id,
-          expectedFiredAtMs,
-        ).changes > 0;
-      }
-      return this.db.query(`
-        UPDATE mod_schedules
-        SET last_run_at = ?, last_fired_utc_ms = ?, last_fired_slot_key = ?
-        WHERE id = ? AND last_fired_utc_ms = ?
-      `).run(
-        previous.lastRunAt,
-        previous.lastFiredUtcMs,
-        previous.lastFiredSlotKey,
-        id,
-        expectedFiredAtMs,
-      ).changes > 0;
-    });
-    return tx.immediate();
-  }
-
   countRuns(scheduleId?: string): number {
     const row = scheduleId
       ? this.db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM mod_schedule_runs WHERE schedule_id = ?').get(scheduleId)
@@ -1279,10 +1217,10 @@ export class ScheduleStore {
   listRuns(scheduleId?: string, limit = 50, offset = 0): ScheduleRunRecord[] {
     const clamped = Math.max(1, Math.min(MAX_SCHEDULE_RUNS_PER_CALL, limit));
     const rows = scheduleId
-      ? this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [string, number, number]>(
+      ? this.db.query<RawRunRow, [string, number, number]>(
           'SELECT * FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT ? OFFSET ?',
         ).all(scheduleId, clamped, offset)
-      : this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [number, number]>(
+      : this.db.query<RawRunRow, [number, number]>(
           'SELECT * FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ? OFFSET ?',
         ).all(clamped, offset);
     return rows.map((r) => ({
@@ -1290,6 +1228,7 @@ export class ScheduleStore {
       scheduleId: r.schedule_id,
       ranAt: r.ran_at,
       status: r.status as ScheduleRunStatus,
+      ...(r.due_at !== null ? { dueAt: r.due_at } : {}),
       ...(r.note ? { note: failureInWords(r.note) } : {}),
     }));
   }
@@ -1311,6 +1250,8 @@ export interface ScheduleTickerOptions {
   readonly getTimeZone?: (() => string | undefined) | undefined;
   /** The switch for all schedules. While it is off none starts, and those that run go on to their end. */
   readonly isOn?: (() => boolean) | undefined;
+  /** A run of it began to wait or no longer waits, and it did not start. */
+  readonly onWaitingChanged?: ((schedule: ScheduleRecord, isRunning: boolean) => void) | undefined;
   readonly maxTickIntervalMs?: number | undefined;
   readonly maxConcurrentRuns?: number | undefined;
   readonly maxConcurrentPerSchedule?: number | undefined;
@@ -1319,35 +1260,34 @@ export interface ScheduleTickerOptions {
   readonly clearTimeoutFn?: ((handle: ReturnType<typeof setTimeout>) => void) | undefined;
 }
 
+/** Why a run begins now, and when it should have if it is late. */
+export interface ScheduleStart {
+  readonly status?: ScheduleRunStatus | undefined;
+  readonly note?: string | undefined;
+  /** The clock time it runs for, when that has passed. */
+  readonly slotKey?: string | undefined;
+  readonly dueAt?: number | undefined;
+}
+
+const WAITS_FOR_ITS_OWN = 'Waits for a run before it to end';
+const TURNED_OFF_MEANWHILE = 'Not run: schedules were turned off before its turn came';
+const TURNED_OFF_ITSELF = 'Not run: the schedule was turned off before its turn came';
+const ENDED_MEANWHILE = 'Not run: GoodVibes ended before its turn came';
+
 /**
  * Dynamic, overlap-aware background scheduler:
  * - Dynamically computes the next wake delay clamped to `[1_000ms, 30_000ms]` from earliest next due schedule.
- * - Enforces per-schedule `overlapPolicy` (`'skip' | 'queue' | 'allow'`) via tracked `runningScheduleIds`,
- *   keeping a schedule marked active until the Promise returned by `onDue` settles.
- * - Caps both per-schedule and global concurrent in-flight runs & `AbortController`s even under `overlapPolicy: 'allow'`.
+ * - Enforces per-schedule `overlapPolicy` (`'skip' | 'queue' | 'allow'`): a schedule runs until the Promise returned
+ *   by `onDue` settles.
+ * - A run for which there is no place, of all schedules or of its own, waits for one. After a restart it is caught up.
  */
 export class ScheduleTicker {
-  private readonly runningCounts = new Map<string, number>();
   private readonly activeRunControllers = new Set<AbortController>();
   private readonly maxConcurrentRuns: number;
   private readonly maxConcurrentPerSchedule: number;
-  private readonly queuedNext = new Map<
-    string,
-    {
-      readonly schedule: ScheduleRecord;
-      readonly runId: string;
-      readonly atMs: number;
-      readonly latestMarkerMs: number;
-      readonly status: ScheduleRunStatus;
-      readonly note?: string | undefined;
-      readonly previousMarkers: {
-        readonly lastRunAt: number | null;
-        readonly lastFiredUtcMs: number | null;
-        readonly lastFiredSlotKey: string | null;
-        readonly enabled: boolean;
-      };
-    }
-  >();
+  private places: RunPlaces;
+  /** The runs that wait, by their id. */
+  private readonly waiting = new Map<string, { readonly schedule: ScheduleRecord; readonly leaveLine: () => void }>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private nextDelayMs: number | null = null;
   private started = false;
@@ -1370,10 +1310,11 @@ export class ScheduleTicker {
       1,
       Math.min(this.maxConcurrentRuns, Math.floor(Number.isFinite(rawPerSchedule) ? rawPerSchedule : DEFAULT_MAX_CONCURRENT_PER_SCHEDULE)),
     );
+    this.places = new RunPlaces(this.maxConcurrentRuns);
   }
 
-  private get tooManyRunsText(): string {
-    return `${this.maxConcurrentRuns} runs of schedules were still going, which is as many as can run at once`;
+  private get waitsForAll(): string {
+    return `Waits for a free place: ${this.maxConcurrentRuns} runs of schedules are going, which is as many as can run at once`;
   }
 
   private currentNow(): Date {
@@ -1381,15 +1322,31 @@ export class ScheduleTicker {
   }
 
   getRunningScheduleIds(): readonly string[] {
-    return [...this.runningCounts.keys()];
+    return this.places.runningGroups;
   }
 
   isScheduleRunning(scheduleId: string): boolean {
-    return (this.runningCounts.get(scheduleId) ?? 0) > 0;
+    return this.places.running(scheduleId) > 0;
   }
 
   getActiveRunCount(scheduleId: string): number {
-    return this.runningCounts.get(scheduleId) ?? 0;
+    return this.places.running(scheduleId);
+  }
+
+  private waitingRunOf(scheduleId: string): string | undefined {
+    for (const [runId, { schedule }] of this.waiting) if (schedule.id === scheduleId) return runId;
+    return undefined;
+  }
+
+  /** Takes the runs that `isOver` names out of the line. */
+  private leaveOutWaiting(note: string, isOver: (schedule: ScheduleRecord) => boolean = () => true): void {
+    for (const [runId, { schedule, leaveLine }] of [...this.waiting]) {
+      if (!isOver(schedule)) continue;
+      this.waiting.delete(runId);
+      leaveLine();
+      this.store.updateRunStatus(runId, 'skipped', note);
+      this.options.onWaitingChanged?.(schedule, this.isScheduleRunning(schedule.id));
+    }
   }
 
   getNextDelayMs(): number | null {
@@ -1400,6 +1357,7 @@ export class ScheduleTicker {
   private maySchedulesStart(): boolean {
     if (this.options.isOn?.() === false) {
       this.wasOff = true;
+      this.leaveOutWaiting(TURNED_OFF_MEANWHILE);
       return false;
     }
     if (this.wasOff) {
@@ -1438,7 +1396,7 @@ export class ScheduleTicker {
     this.clearTimer();
     let delayMs: number;
     try {
-      const schedules = this.wasOff ? [] : this.store.list();
+      const schedules = this.wasOff ? [] : this.store.list().filter((s) => s.kind !== 'at' || this.waitingRunOf(s.id) === undefined);
       delayMs = computeNextTickDelayMs(
         schedules,
         this.currentNow().getTime(),
@@ -1472,111 +1430,56 @@ export class ScheduleTicker {
     this.timer = handle;
   }
 
-  dispatchScheduled(
-    sched: ScheduleRecord,
-    atMs: number,
-    initialStatus: ScheduleRunStatus,
-    note?: string,
-    overrideSlotKey?: string,
-  ): void {
-    const gen = this.generation;
+  dispatchScheduled(sched: ScheduleRecord, atMs: number, { status = 'dispatched', note, slotKey, dueAt }: ScheduleStart = {}): void {
     if (!this.started) return;
+    const gen = this.generation;
     const tz = this.options.getTimeZone?.();
-    const activeCount = this.runningCounts.get(sched.id) ?? 0;
-
-    if (activeCount > 0) {
-      if (sched.overlapPolicy === 'skip') {
-        this.store.markRunRecord(
-          sched.id,
-          atMs,
-          'skipped_overlap',
-          'The run before it was still going',
-          tz,
-          overrideSlotKey,
-        );
-        return;
-      }
-      if (sched.overlapPolicy === 'queue') {
-        const existingQueued = this.queuedNext.get(sched.id);
-        if (existingQueued) {
-          const skipped = this.store.markRunRecord(
-            sched.id,
-            atMs,
-            'skipped_overlap',
-            'Another run was already waiting for the one before it to end',
-            tz,
-            overrideSlotKey,
-          );
-          if (skipped) {
-            this.queuedNext.set(sched.id, {
-              ...existingQueued,
-              latestMarkerMs: atMs,
-            });
-          }
-          return;
-        }
-        const currentBeforeQueue = this.store.get(sched.id) ?? sched;
-        const previousMarkers = {
-          lastRunAt: currentBeforeQueue.lastRunAt ?? null,
-          lastFiredUtcMs: currentBeforeQueue.lastFiredUtcMs ?? null,
-          lastFiredSlotKey: currentBeforeQueue.lastFiredSlotKey ?? null,
-          enabled: currentBeforeQueue.enabled,
-        };
-        const queuedRun = this.store.markRunRecord(
-          sched.id,
-          atMs,
-          initialStatus,
-          note ?? 'Waits for the run before it to end',
-          tz,
-          overrideSlotKey,
-        );
-        if (queuedRun) {
-          this.queuedNext.set(sched.id, {
-            schedule: sched,
-            runId: queuedRun.id,
-            atMs,
-            latestMarkerMs: atMs,
-            status: initialStatus,
-            note,
-            previousMarkers,
-          });
-        }
-        return;
-      }
-      // overlapPolicy === 'allow': cap per-schedule concurrency before falling through
-      if (activeCount >= this.maxConcurrentPerSchedule) {
-        this.store.markRunRecord(
-          sched.id,
-          atMs,
-          'skipped_overlap',
-          `${this.maxConcurrentPerSchedule} runs of this schedule were still going, which is as many as can run at once`,
-          tz,
-          overrideSlotKey,
-        );
-        return;
-      }
-    }
-
-    if (this.activeRunControllers.size >= this.maxConcurrentRuns) {
-      this.store.markRunRecord(
-        sched.id,
-        atMs,
-        'skipped_overlap',
-        this.tooManyRunsText,
-        tz,
-        overrideSlotKey,
-      );
+    const running = this.places.running(sched.id);
+    const isOneWaiting = this.waitingRunOf(sched.id) !== undefined;
+    // A one-time schedule stays due until it starts.
+    if (isOneWaiting && sched.kind === 'at') return;
+    const mayOverlap = sched.overlapPolicy === 'allow';
+    const whyLeftOut = mayOverlap ? undefined
+      : isOneWaiting ? 'Another run of it was already waiting'
+      : running > 0 && sched.overlapPolicy === 'skip' ? 'The run before it was still going'
+      : undefined;
+    if (whyLeftOut !== undefined) {
+      this.store.markRunRecord(sched.id, atMs, 'skipped_overlap', whyLeftOut, tz, slotKey, dueAt);
       return;
     }
 
-    const run = this.store.markRunRecord(sched.id, atMs, initialStatus, note, tz, overrideSlotKey);
+    const group: RunGroup = { name: sched.id, most: mayOverlap ? this.maxConcurrentPerSchedule : 1 };
+    const waitsFor = running >= group.most ? WAITS_FOR_ITS_OWN : this.places.mustWait() ? this.waitsForAll : undefined;
+    const run = this.store.markRunRecord(sched.id, atMs, waitsFor === undefined ? status : 'waiting', waitsFor ?? note, tz, slotKey, dueAt);
     if (!run) return;
-    this.executeRun(sched, run.id, gen);
+    const leaveLine = this.places.enter((leave) => {
+      const begun = waitsFor === undefined ? sched : this.beginWaiting(run, note);
+      if (begun) this.executeRun(begun, run.id, gen, leave);
+      else leave();
+    }, group);
+    if (waitsFor === undefined) return;
+    this.waiting.set(run.id, { schedule: sched, leaveLine });
+    this.options.onWaitingChanged?.(sched, running > 0);
   }
 
-  private executeRun(sched: ScheduleRecord, runId: string, gen: number): void {
+  /** The schedule as it is when the turn of its run comes, unless it no longer runs. */
+  private beginWaiting(run: ScheduleRunRecord, note: string | undefined): ScheduleRecord | undefined {
+    this.waiting.delete(run.id);
+    try {
+      const schedule = this.store.get(run.scheduleId);
+      if (schedule?.enabled) {
+        this.store.beginWaiting(run, this.currentNow().getTime(), note ?? 'Waited for other runs to end');
+        return schedule;
+      }
+      this.store.updateRunStatus(run.id, 'skipped', TURNED_OFF_ITSELF);
+    } catch {
+      // The database is closed, because GoodVibes ends. The run is caught up after the next start.
+    }
+    return undefined;
+  }
+
+  private executeRun(sched: ScheduleRecord, runId: string, gen: number, leave: LeavePlace): void {
     const controller = new AbortController();
-    this.runningCounts.set(sched.id, (this.runningCounts.get(sched.id) ?? 0) + 1);
     this.activeRunControllers.add(controller);
     void Promise.resolve()
       .then(async () => {
@@ -1593,73 +1496,22 @@ export class ScheduleTicker {
       })
       .finally(() => {
         this.activeRunControllers.delete(controller);
-        if (gen !== this.generation) return;
-        const remaining = (this.runningCounts.get(sched.id) ?? 1) - 1;
-        if (remaining <= 0) {
-          this.runningCounts.delete(sched.id);
-        } else {
-          this.runningCounts.set(sched.id, remaining);
-        }
-        if (!this.started || remaining > 0) return;
-        const queued = this.queuedNext.get(sched.id);
-        if (queued) {
-          this.queuedNext.delete(sched.id);
-          let fresh: ScheduleRecord | undefined;
-          try {
-            fresh = this.store.get(sched.id);
-          } catch {
-            return;
-          }
-          if (!fresh || !fresh.enabled) {
-            try {
-              this.store.updateRunStatus(
-                queued.runId,
-                'skipped_overlap',
-                'The schedule was turned off before its turn came',
-              );
-            } catch {
-              // Ignore if DB closed during shutdown
-            }
-            return;
-          }
-          if (this.wasOff) {
-            try {
-              this.store.updateRunStatus(queued.runId, 'skipped', 'Not run: schedules were turned off before its turn came');
-            } catch {
-              // Ignore if DB closed during shutdown
-            }
-            return;
-          }
-          if (this.activeRunControllers.size >= this.maxConcurrentRuns) {
-            try {
-              this.store.updateRunStatus(
-                queued.runId,
-                'skipped_overlap',
-                this.tooManyRunsText,
-              );
-            } catch {
-              // Ignore if DB closed during shutdown
-            }
-            return;
-          }
-          try {
-            this.store.updateRunStatus(
-              queued.runId,
-              queued.status,
-              queued.note ?? 'Waited for the run before it to end',
-            );
-          } catch {
-            // Ignore if DB closed during shutdown
-          }
-          this.executeRun(fresh, queued.runId, gen);
+        leave();
+        if (gen !== this.generation || !this.places.mustWait()) return;
+        const next = this.waitingRunOf(sched.id);
+        if (next === undefined) return;
+        try {
+          this.store.updateRunStatus(next, 'waiting', this.waitsForAll);
+        } catch {
+          // Ignore if DB closed during shutdown
         }
       });
   }
 
   private runSkippedByZoneChange(now: Date, timeZone: string | undefined): void {
     if (!timeZone) return;
-    for (const { schedule, missedSlotKey } of this.store.followTimeZone(timeZone, now)) {
-      this.dispatchScheduled(schedule, now.getTime(), 'missed_catchup', 'The time zone it goes by changed', missedSlotKey);
+    for (const { schedule, dueAt, slotKey } of this.store.followTimeZone(timeZone, now)) {
+      this.dispatchScheduled(schedule, now.getTime(), { status: 'missed_catchup', note: 'The time zone it goes by changed', dueAt, slotKey });
     }
   }
 
@@ -1673,20 +1525,19 @@ export class ScheduleTicker {
     const due = this.store.findDue(now, tz);
     const dueIds = new Set(due.map((s) => s.id));
     // Nobody looks while the computer sleeps. What came due then runs now, once.
-    const passedOver = this.store.findPassedOver(this.lastLookMs, now, tz);
-    const missedSlots = new Map(passedOver.map((p) => [p.schedule.id, p.missedSlotKey]));
+    const passedOver = new Map(this.store.findPassedOver(this.lastLookMs, now, tz).map((missed) => [missed.schedule.id, missed]));
+    const whyOf = (schedule: ScheduleRecord): ScheduleStart => {
+      const missed = passedOver.get(schedule.id);
+      if (schedule.kind === 'cron' && dueIds.has(schedule.id)) return { slotKey: missed?.slotKey };
+      const dueAt = missed?.dueAt ?? dueUpTo(schedule, nowMs);
+      const isLate = dueAt !== undefined && dueAt > this.lastLookMs && nowMs - dueAt >= MINUTE_MS;
+      return isLate ? { status: 'missed_catchup', note: 'The computer was asleep then', dueAt, slotKey: missed?.slotKey } : {};
+    };
     let isAllDispatched = true;
-    for (const sched of [...due, ...passedOver.map((p) => p.schedule).filter((s) => !dueIds.has(s.id))]) {
+    for (const sched of [...due, ...[...passedOver.values()].map((p) => p.schedule).filter((s) => !dueIds.has(s.id))]) {
       if (!this.started) return;
-      const isLate = !dueIds.has(sched.id);
       try {
-        this.dispatchScheduled(
-          sched,
-          nowMs,
-          isLate ? 'missed_catchup' : 'dispatched',
-          isLate ? 'The computer was asleep at its time' : undefined,
-          missedSlots.get(sched.id),
-        );
+        this.dispatchScheduled(sched, nowMs, whyOf(sched));
       } catch (err) {
         if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
           throw err;
@@ -1698,30 +1549,40 @@ export class ScheduleTicker {
     if (isAllDispatched) this.lastLookMs = nowMs;
   }
 
-  start(runStartupCatchup = true): void {
+  /**
+   * What came due since the last run, however long ago, runs now, once. When the user had turned schedules off in the
+   * meantime (`wasTurnedOff`), it is left out.
+   */
+  start({ wasTurnedOff = false }: { readonly wasTurnedOff?: boolean | undefined } = {}): void {
     this.stop();
     this.started = true;
     this.generation += 1;
     this.lastLookMs = this.currentNow().getTime();
+    if (wasTurnedOff) this.wasOff = true;
     const gen = this.generation;
     let dbClosed = false;
     try {
-      if (runStartupCatchup && this.maySchedulesStart()) {
+      if (this.maySchedulesStart()) {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
           this.store.passOverThoseOfBackup(startupTz);
+          const waited = this.store.leaveOutWaiting(wasTurnedOff ? TURNED_OFF_MEANWHILE : ENDED_MEANWHILE);
           this.runSkippedByZoneChange(startupNow, startupTz);
-          for (const missed of this.store.findMissedWithSlots(startupNow, 60, startupTz)) {
+          const missed = this.store.findMissed(startupNow, startupTz);
+          const toCatchUp: Array<readonly [ScheduleRecord, ScheduleStart]> = missed.map(({ schedule, dueAt, slotKey }) => [
+            schedule,
+            { status: 'missed_catchup', note: 'GoodVibes was not running then', dueAt, slotKey },
+          ]);
+          const missedIds = new Set(missed.map(({ schedule }) => schedule.id));
+          for (const [scheduleId, dueAt] of wasTurnedOff ? [] : waited) {
+            const schedule = missedIds.has(scheduleId) ? undefined : this.store.get(scheduleId);
+            if (schedule?.enabled) toCatchUp.push([schedule, { status: 'missed_catchup', note: 'GoodVibes ended while it waited', dueAt }]);
+          }
+          for (const [schedule, start] of toCatchUp) {
             if (!this.started || gen !== this.generation) return;
             try {
-              this.dispatchScheduled(
-                missed.schedule,
-                startupNow.getTime(),
-                'missed_catchup',
-                'GoodVibes was not running at its time',
-                missed.missedSlotKey,
-              );
+              this.dispatchScheduled(schedule, startupNow.getTime(), start);
             } catch (err) {
               if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
                 dbClosed = true;
@@ -1736,15 +1597,11 @@ export class ScheduleTicker {
           }
           // Isolate transient DB errors (e.g. SQLITE_BUSY) during startup catchup so wake timer still arms
         }
-        if (!dbClosed && this.started && gen === this.generation) {
-          try {
-            this.store.reconcileExpiredMissed(startupNow, 60);
-          } catch (err) {
-            if (err instanceof Error && /database.*closed|closed database/i.test(err.message)) {
-              dbClosed = true;
-            }
-            // Isolate transient DB errors during startup reconciliation so wake timer still arms
-          }
+      } else {
+        try {
+          this.store.leaveOutWaiting(TURNED_OFF_MEANWHILE);
+        } catch {
+          // Isolate transient DB errors, so that the wake timer still arms
         }
       }
     } finally {
@@ -1759,8 +1616,10 @@ export class ScheduleTicker {
     }
   }
 
+  /** To be called when a schedule was made, turned on or off, or deleted. */
   reschedule(): void {
     if (!this.started) return;
+    this.leaveOutWaiting(TURNED_OFF_ITSELF, ({ id }) => !this.store.get(id)?.enabled);
     this.scheduleNextWake(this.generation);
   }
 
@@ -1768,20 +1627,10 @@ export class ScheduleTicker {
     this.started = false;
     this.generation += 1;
     this.clearTimer();
-    for (const [scheduleId, queued] of [...this.queuedNext.entries()]) {
-      try {
-        this.store.updateRunStatus(
-          queued.runId,
-          'skipped_overlap',
-          'GoodVibes ended before its turn came',
-        );
-        this.store.rollbackQueuedFiringMarkers(scheduleId, queued.latestMarkerMs, queued.previousMarkers);
-      } catch {
-        // Ignore if DB already closed during shutdown
-      }
-    }
-    this.queuedNext.clear();
-    this.runningCounts.clear();
+    // In the history they go on waiting, and the next start catches them up.
+    for (const { leaveLine } of this.waiting.values()) leaveLine();
+    this.waiting.clear();
+    this.places = new RunPlaces(this.maxConcurrentRuns);
     for (const ctrl of [...this.activeRunControllers]) {
       try { ctrl.abort(); } catch { /* ignore */ }
     }
@@ -1892,6 +1741,8 @@ export function createSchedulesModule(
     /** The switch for schedules and watchers, and how to hear that it was changed. */
     readonly isOn?: (() => boolean) | undefined;
     readonly onSwitch?: ((listener: () => void) => () => void) | undefined;
+    /** Whether the module begins with GoodVibes itself, and was not turned on by the user. */
+    readonly isServiceStarting?: (() => boolean) | undefined;
   },
 ): GoodVibesModule {
   const isOn = (): boolean => options?.isOn?.() ?? true;
@@ -1946,12 +1797,13 @@ export function createSchedulesModule(
           },
           getTimeZone: userZone,
           isOn,
+          onWaitingChanged: (schedule, isRunning) => publishScheduleStatusEvent(ctx, schedule, isRunning ? 'running' : 'idle'),
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
           now: options.now,
         });
-        ticker.start(true);
+        ticker.start({ wasTurnedOff: options.isServiceStarting?.() === false });
         stopListening?.();
         stopListening = options.onSwitch?.(() => ticker?.followSwitch());
         options.onTickerReady?.(ticker);
@@ -2033,7 +1885,7 @@ export function createSchedulesModule(
               ? `"${found.name}" has ${total === 0 ? 'not run yet' : `only ${total === 1 ? '1 run' : `${total} runs`}`}.`
               : `Runs ${offset + 1}-${last} of ${total} of "${found.name}", newest first.${last < total ? ` The next ones: offset ${last}.` : ''} Times are in ${zone}.`;
             return {
-              output: [head, ...runs.map((run) => `- ${clockText(run.ranAt, zone)} ${scheduleRunText(run.status)}${run.note ? `: ${run.note}` : ''}`)].join('\n'),
+              output: [head, ...runs.map((run) => `- ${clockText(run.ranAt, zone)} ${[scheduleRunText(run.status), scheduleRunNote(run, (at) => clockText(at, zone))].filter(Boolean).join(': ')}`)].join('\n'),
               detail: `${total} runs`,
             };
           }

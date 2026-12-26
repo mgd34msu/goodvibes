@@ -14,7 +14,7 @@ export const toSlack = (text: string): string => text.replace(/[&<>]/g, (sign) =
 /** How much of a message of Slack a text takes. */
 export const sizeInSlack = (text: string): number => toSlack(text).length;
 
-const signs = (text: string): string => text.replace(/&(amp|lt|gt);/g, (_, name: string) => MEANT[name]!);
+export const signs = (text: string): string => text.replace(/&(amp|lt|gt);/g, (_, name: string) => MEANT[name]!);
 
 /** What a person sees of it: the address, and the words it stands behind when those are others. */
 function link(address: string, words: string): string {

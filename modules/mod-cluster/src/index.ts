@@ -469,7 +469,7 @@ export class ClusterService {
       isListening: () => this.wsMesh?.getListeningInfo() != null,
       listen: (place) => { this.openListener(place); },
       connectedPeerIds: () => this.wsMesh?.connectedPeerIds() ?? [],
-      connect: (peer) => this.dialPeer(peer),
+      connect: (peer, isAsked) => this.dialPeer(peer, isAsked),
       disconnect: (peerId) => this.wsMesh?.disconnectPeer(peerId),
       changed: () => this.tellChanged(),
     });
@@ -709,7 +709,7 @@ export class ClusterService {
     return this.links.open(peer);
   }
 
-  private async dialPeer(peer: WsMeshPeerConfig): Promise<void> {
+  private async dialPeer(peer: WsMeshPeerConfig, isAsked: boolean): Promise<void> {
     if (this.disposed) {
       throw new Error('ClusterService is disposed');
     }
@@ -717,7 +717,7 @@ export class ClusterService {
       throw new Error('That machine was removed from the group. Let it in again first.');
     }
     const mesh = this.ensureWsMesh();
-    await mesh.connectPeer(peer, { localNodeId: this.group.nodeId });
+    await mesh.connectPeer(peer, { localNodeId: this.group.nodeId, saysWhatIsThere: isAsked });
     if (this.disposed || this.wsMesh !== mesh) {
       mesh.disconnectPeer(peer.peerId);
       throw new Error(

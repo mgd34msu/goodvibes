@@ -6,6 +6,7 @@ import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/dri
 import { runStatements, type EventSink, type SchemaMigrationResult, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
 import type { StoredAccount } from './program-accounts.ts';
+import { takeOverUnanswered } from './unanswered-chats.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -908,6 +909,16 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN tried_at INTEGER');
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN is_notice INTEGER NOT NULL DEFAULT 0');
+    },
+  },
+  {
+    version: 17,
+    name: 'daemon_unanswered_chats_v17',
+    checksumSource: 'What a version up to 4.4.0 left open in the chats when it ended is brought to an end.',
+    up(db) {
+      // Only for a reply of such a version: whether it had noted that something was sent there since.
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN earlier_noted INTEGER');
+      takeOverUnanswered(db);
     },
   },
   {

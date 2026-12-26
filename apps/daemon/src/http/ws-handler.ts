@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { charsRead, compactWireIds } from '@goodvibes/client-runtime';
 import {
+  DEVICE_REMOVED,
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
@@ -78,7 +79,9 @@ export function createBunWebsocketHandler(
         void closeRunningBrowsers(daemon.pty.usersTerminals());
       }
       const closeSocket = (code: number, reason: string): void => {
-        try { ws.close(code, reason); } catch { /* already closed */ }
+        const isRemoved = (code === 4001 || code === 4003)
+          && auth.isOfRemovedDevice({ token: ws.data.rawToken, relayCode: ws.data.presentedRelayCode });
+        try { ws.close(code, isRemoved ? DEVICE_REMOVED : reason); } catch { /* already closed */ }
       };
       const detachAndClose = (code: number, reason: string): void => {
         ws.data.invalidateAuthCache?.();

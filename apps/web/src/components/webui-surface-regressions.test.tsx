@@ -953,7 +953,7 @@ describe('H5: QR-paired non-admin phone degrades gracefully on 403 remote.listDe
       if (method === 'remote.listDevices') {
         throw new RefusedError('FORBIDDEN', 'Paired device "dev-phone-99" lacks "admin" scope required for "remote.listDevices"');
       }
-      return {};
+      return method === 'phone.lent' ? { devices: [] } : {};
     });
     savePushDeviceId('dev-phone-99', client);
 

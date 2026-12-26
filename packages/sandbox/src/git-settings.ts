@@ -29,7 +29,7 @@ import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } fro
  * the whole file anew. So the command sees a link in its place that leads to a copy of its own. What changes in the copy
  * about the remote branches is put into the real file, while the command runs and when it ends, and nothing else is.
  */
-const SHOWN_AT = '/run/goodvibes-git-settings';
+export const SHOWN_AT = '/run/goodvibes-git-settings';
 const FILE_NAME = 'config';
 /** The settings are held several times while they are compared. A command can make its copy as large as it wants. */
 export const MEMORY_SHARE = 16;
@@ -294,7 +294,7 @@ export class GitSettingsCopy {
   /** The file in there that stands for the real one. */
   readonly copy: string;
 
-  constructor(dir: string, private readonly index: number, readonly file: string) {
+  constructor(dir: string, readonly index: number, readonly file: string) {
     this.folder = join(dir, `git-${index}`);
     this.copy = join(this.folder, FILE_NAME);
   }
@@ -331,8 +331,8 @@ export class GitSettingsCopy {
     return true;
   }
 
-  begin(): readonly Mount[] {
-    if (!this.prepare()) return [];
+  /** What shows it to a command, once it is prepared. */
+  mounts(): readonly Mount[] {
     return [
       { kind: 'bind', source: this.folder, path: `${SHOWN_AT}/${this.index}`, folder: true },
       { kind: 'link', source: `${this.folder}.link`, path: this.file, folder: false },

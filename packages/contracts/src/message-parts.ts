@@ -94,6 +94,9 @@ const WAIT_ROW = 'wait_';
 /** The id of the row that says what a turn waits for before its message goes to the model. */
 export const waitRowId = (turnId: string, what: string): string => `${WAIT_ROW}${turnId}_${what}`;
 
+/** What a turn waits for that began by itself while as many others as can run at once are at work. */
+export const PLACE_WAIT = 'place';
+
 /** Such a row stands among the calls of a reply without being one: the model made none, and nothing was done. */
 export const isWaitRow = ({ callId }: { readonly callId: string }): boolean => callId.startsWith(WAIT_ROW);
 

@@ -1,0 +1,95 @@
+/** What GoodVibes measures, sent to a program of the person's own or saved as a file, as both apps offer it. */
+import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
+import type { ProgramRpcCall } from './program-models.ts';
+
+export const MEASURING_MODULE = 'mod-observe';
+
+export interface SendingStatus {
+  readonly enabled: boolean;
+  readonly endpoint: string;
+  readonly serviceName: string;
+  readonly queuedItems: number;
+  readonly exportedTotal: number;
+  readonly failedTotal: number;
+  readonly droppedTotal: number;
+  readonly lastExportAt?: number | undefined;
+  readonly lastError?: string | undefined;
+  /** The address that the stored key is for. Missing without one. */
+  readonly headerIsFor?: string | undefined;
+}
+
+/** What is typed; as it is stored while that is missing. */
+export interface TypedSending {
+  readonly address?: string | undefined;
+  readonly name?: string | undefined;
+  /** Null removes the stored one. */
+  readonly key?: string | null | undefined;
+}
+
+export const MEASUREMENT_WORDS = {
+  isOff: 'Measuring is switched off.',
+  switch: 'Send the measurements to a program of yours',
+  about: 'How long replies and tools took and how many tokens they used, for a program that takes OpenTelemetry (OTLP over HTTP).',
+  example: 'http://127.0.0.1:4318',
+  aboutKey: 'Only if the program asks for one. It is sent as the Authorization header.',
+  name: 'Name it is sent under',
+  isOn: 'They are sent from now on.',
+  isNotSent: 'Nothing is sent any more.',
+} as const;
+
+/** The spans of time a file can be about, in hours. */
+export const MEASURED_TIMES = [[24, 'the last day'], [168, 'the last 7 days'], [720, 'the last 30 days']] as const;
+
+/** What is typed and stored, put together. */
+export function sendingAsTyped(status: SendingStatus, { address, name, key }: TypedSending): {
+  readonly endpoint: string;
+  readonly serviceName: string;
+  readonly newKey: string | null | undefined;
+  /** Whether the stored key is sent to this address. */
+  readonly hasKey: boolean;
+  readonly keyHelp: string;
+  readonly isChanged: boolean;
+} {
+  const endpoint = (address ?? status.endpoint).trim();
+  const newKey = key === null ? null : key?.trim() || undefined;
+  const hasKey = isAtServerOf(endpoint, status.headerIsFor);
+  return {
+    endpoint,
+    serviceName: (name ?? status.serviceName).trim(),
+    newKey,
+    hasKey,
+    keyHelp: status.headerIsFor && endpoint && !hasKey && newKey === undefined ? keyIsForLine(status.headerIsFor) : MEASUREMENT_WORDS.aboutKey,
+    isChanged: address !== undefined || name !== undefined || newKey !== undefined,
+  };
+}
+
+export async function saveSending(call: ProgramRpcCall, status: SendingStatus, typed: TypedSending, isOn: boolean): Promise<SendingStatus> {
+  const { endpoint, serviceName, newKey } = sendingAsTyped(status, typed);
+  const saved = await call('observe.otlp.configure', {
+    enabled: isOn, endpoint, ...(serviceName ? { serviceName } : {}), ...(newKey === undefined ? {} : { authorization: newKey }),
+  }) as { readonly status: SendingStatus };
+  return saved.status;
+}
+
+/** Sends what waits. `problem` is there when something could not be sent; why stands in the status. */
+export async function sendNow(call: ProgramRpcCall): Promise<{ readonly status: SendingStatus; readonly said: string; readonly problem?: string | undefined }> {
+  const { exported, failed, status } = await call('observe.otlp.flush', {}) as { readonly exported: number; readonly failed: number; readonly status: SendingStatus };
+  return {
+    status,
+    said: exported > 0 ? `Sent ${exported}.` : 'Nothing was waiting.',
+    problem: failed > 0 ? `${failed} could not be sent.` : undefined,
+  };
+}
+
+export function sentLine({ queuedItems, exportedTotal, failedTotal, droppedTotal, lastExportAt }: SendingStatus): string {
+  return `${[
+    `${exportedTotal} sent since the start`,
+    `${queuedItems} waiting`,
+    ...(failedTotal > 0 ? [`${failedTotal} failed`] : []),
+    ...(droppedTotal > 0 ? [`${droppedTotal} left out because too many were waiting`] : []),
+    ...(lastExportAt ? [`the last one at ${new Date(lastExportAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`] : []),
+  ].join(', ')}.`;
+}
+
+export const lastTryLine = (error: string): string => `The last try failed: ${error}`;
+export const measurementsFileName = (hours: number): string => `goodvibes-use-${hours}h.json`;

@@ -720,8 +720,12 @@ export async function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): Promise<ShellSnapshot> {
-  const { secretPrompts: _secretPrompts, failedModules, endsAfter, ...rest } = snap;
-  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}) };
+  const { secretPrompts: _secretPrompts, failedModules, endsAfter, computerName, ...rest } = snap;
+  let out: typeof snap = isOwnerPrincipal(principal) ? snap : {
+    ...rest,
+    ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}),
+    ...(isAdminPrincipal(principal) || principal?.kind === 'device' ? { computerName } : {}),
+  };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
   if (isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
@@ -925,6 +929,7 @@ export function sanitizeEventEnvelopeForPrincipal(
       // What it says depends on the pieces around it: see `CleanedReplies`.
       return { ...envelope, event: { ...sanitizedEvent, delta: '' } };
     case 'turn.tool_result':
+    case 'queue.edited':
       return { ...envelope, event: cleanWithFiles(sanitizedEvent, effectiveCtx) };
     case 'queue.enqueued':
       return { ...envelope, event: { ...sanitizedEvent, item: cleanWithFiles(sanitizedEvent.item, effectiveCtx) } };

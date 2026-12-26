@@ -43,6 +43,7 @@ import {
   PERMISSION_MODES,
   REASONING_EFFORTS,
   shownMessage,
+  splitCommandLine,
   toBranchName,
   toolCountText,
   type AutonomyLevel,
@@ -57,6 +58,7 @@ import {
   type ScheduleList,
   type SessionRecord,
   type StageResult,
+  withOtherText,
   worktreeName,
   type WorktreeLoss,
 } from '@goodvibes/contracts';
@@ -161,6 +163,7 @@ import {
   runTreeSlashCommand,
 } from './tree-and-checkpoints.ts';
 import type { CommandView } from './typed-command.ts';
+import { titleAndText, typedAfter, typedPath, wordsWithQuotes, type TypedLine } from './typed-words.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 const DELEGATE_USAGE = '/delegate [--node <machine>] [--capability <cap>...] [--fallback-local | --no-fallback-local] <title> :: <prompt>';
@@ -253,8 +256,12 @@ export type WorkspaceModalKind =
   | 'forges'
   | 'board'
   | 'proposals'
+  | 'triggers'
   | 'remote'
   | 'linked'
+  | 'chat-handover'
+  | 'tailscale'
+  | 'measurements'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -269,7 +276,7 @@ export interface WorkspaceModalOptions {
   readonly signInTo?: ProgramRef | undefined;
 }
 
-export interface SlashCommandContext {
+export interface SlashCommandContext extends TypedLine {
   readonly client: GoodVibesClient;
   /** Where a message may wait for a connection. Without them a command waits itself. */
   readonly messageHooks?: MessageHooks | undefined;
@@ -371,25 +378,10 @@ function projectFolder(ctx: SlashCommandContext): string {
   return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
 }
 
-/** The words of a typed command, with what stands in quotes as one: `--command "sleep 5"` has two. */
-function wordsWithQuotes(typed: readonly string[]): string[] {
-  const words: string[] = [];
-  let quote: string | undefined;
-  for (const word of typed) {
-    if (quote === undefined) {
-      const [, before = '', opened, rest = ''] = /^(--[\w-]+=)?(["'])(.*)$/s.exec(word) ?? [];
-      quote = opened;
-      words.push(opened === undefined ? word : before + rest);
-    } else {
-      words.push(`${words.pop()} ${word}`);
-    }
-    const last = words.at(-1) ?? '';
-    if (quote !== undefined && last.endsWith(quote)) {
-      words[words.length - 1] = last.slice(0, -1);
-      quote = undefined;
-    }
-  }
-  return quote === undefined ? words : [...typed];
+/** The folder a command names, or the one of the chat. The service knows the home folder that `~` stands for. */
+function folderNamed(ctx: SlashCommandContext, args: readonly string[]): string {
+  const path = typedPath(ctx, args);
+  return /^~(?:\/|$)/.test(path) ? path : resolve(ctx.cwd, path);
 }
 
 const SEE_STARTS = 'See how it goes in /mcp.';
@@ -665,7 +657,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Shorten what the model reads of this chat, which you can take back',
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
-        const focus = args.join(' ').trim();
+        const focus = typedAfter(ctx, args);
         const res = await ctx.client.call<{
           readonly ok?: boolean | undefined;
           readonly messagesBefore: number;
@@ -761,9 +753,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
-        const replacement = args.join(' ').trim();
+        const replacement = typedAfter(ctx, args);
         const last = await asOneMessage(ctx.client, turn.typed);
-        const isSent = await sendAgain(ctx, replacement ? { ...last, content: replacement } : last, async () => {
+        const isSent = await sendAgain(ctx, replacement ? { ...last, content: withOtherText(last.content, replacement) } : last, async () => {
           const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
             sessionId: ctx.sessionId,
             ...backToBefore(msgs, turn.start),
@@ -783,7 +775,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Tell the agent something while it works',
       usage: '/steer <instruction>',
       async run(args, ctx) {
-        const content = args.join(' ').trim();
+        const content = typedAfter(ctx, args);
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
         if (await sendFrom(ctx, 'turn.steer', { content })) ctx.write('Sent into the running reply.\n');
       },
@@ -801,7 +793,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'edit' && args[1] && args.length >= 3) {
-          await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: args.slice(2).join(' ') });
+          const text = typedAfter(ctx, args, 2);
+          const item = ctx.client.getState().queuedBySession[ctx.sessionId]?.find(({ id }) => id === args[1]);
+          await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: item ? withOtherText(item.content, text) : text });
           ctx.write('The waiting message is changed.\n');
           return;
         }
@@ -954,29 +948,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const requiredCapabilities: string[] = [];
         let fallbackLocal: boolean | undefined;
         const titleTokens: string[] = [];
-        const promptTokens: string[] = [];
-        let afterSep = false;
-        for (let i = 0; i < args.length; i += 1) {
-          const tok = args[i]!;
-          if (afterSep) {
-            promptTokens.push(tok);
-            continue;
-          }
-          if (tok === '::') {
-            afterSep = true;
-            continue;
-          }
-          const inlineSep = tok.indexOf('::');
-          if (inlineSep >= 0) {
-            const before = tok.slice(0, inlineSep);
-            const after = tok.slice(inlineSep + 2);
-            if (before) titleTokens.push(before);
-            if (after) promptTokens.push(after);
-            afterSep = true;
-            continue;
-          }
-          if (tok === '--node' && i + 1 < args.length) {
-            targetNodeId = args[i + 1]!.trim() || undefined;
+        const task = titleAndText(typedAfter(ctx, args));
+        const words = wordsWithQuotes(task?.title ?? '');
+        for (let i = 0; i < words.length; i += 1) {
+          const tok = words[i]!;
+          if (tok === '--node' && i + 1 < words.length) {
+            targetNodeId = words[i + 1]!.trim() || undefined;
             i += 1;
             continue;
           }
@@ -984,8 +961,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             targetNodeId = tok.slice('--node='.length).trim() || undefined;
             continue;
           }
-          if ((tok === '--capability' || tok === '--cap') && i + 1 < args.length) {
-            for (const cap of args[i + 1]!.split(',')) {
+          if ((tok === '--capability' || tok === '--cap') && i + 1 < words.length) {
+            for (const cap of words[i + 1]!.split(',')) {
               const clean = cap.trim();
               if (clean && !requiredCapabilities.includes(clean)) requiredCapabilities.push(clean);
             }
@@ -1011,8 +988,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           titleTokens.push(tok);
         }
         const title = titleTokens.join(' ').trim();
-        const prompt = promptTokens.join(' ').trim();
-        if (!title || !prompt) {
+        if (!title || !task) {
           ctx.write(`Usage: ${DELEGATE_USAGE}\n`);
           return;
         }
@@ -1031,7 +1007,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
-          prompt,
+          prompt: task.text,
           // Alone it means that machine and no other one.
           ...(targetNodeId && !fallbackLocal ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
@@ -1049,16 +1025,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'create'] : []),
       async run(args, ctx) {
         if (args[0] === 'create') {
-          const raw = args.slice(1).join(' ');
-          const sepIdx = raw.indexOf('::');
-          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
-          const goal = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
-          if (!title || !goal) { ctx.write('Usage: /work create <title> :: <goal>\n'); return; }
+          const contract = titleAndText(typedAfter(ctx, args, 1));
+          if (!contract) { ctx.write('Usage: /work create <title> :: <goal>\n'); return; }
           const created = await callWithAutoEnable<{ id: string; title: string }>(ctx, 'mod-contracts', 'contracts.create', {
             projectId: ctx.projectId,
-            title,
-            goal,
-            criteria: parseContractCriteria(goal),
+            title: contract.title,
+            goal: contract.text,
+            criteria: parseContractCriteria(contract.text),
           });
           ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;
@@ -1273,7 +1246,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'never-run') {
           if (args[1] === 'add' && args.length >= 3) {
-            const pattern = args.slice(2).join(' ').trim();
+            const pattern = typedAfter(ctx, args, 2);
             await ctx.client.call('permissions.neverRun.add', { pattern });
             ctx.write(`Commands with "${sanitizeDisplayText(pattern)}" never run from now on.\n`);
             return;
@@ -1412,10 +1385,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Trust a folder, this one when you name none',
       usage: '/trust [path]',
       async run(args, ctx) {
-        const rawPath = args.join(' ').trim();
-        const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
-        await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: true });
-        ctx.write(`GoodVibes trusts this folder now: ${sanitizeDisplayText(targetPath)}\n`);
+        const { path } = await ctx.client.call<{ path: string }>('workspace.trust.set', { path: folderNamed(ctx, args), trusted: true });
+        ctx.write(`GoodVibes trusts this folder now: ${sanitizeDisplayText(path)}\n`);
       },
     }),
     defineCommand({
@@ -1424,10 +1395,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Trust a folder no more, this one when you name none',
       usage: '/untrust [path]',
       async run(args, ctx) {
-        const rawPath = args.join(' ').trim();
-        const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
-        await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: false });
-        ctx.write(`GoodVibes doesn't trust this folder any more: ${sanitizeDisplayText(targetPath)}\n`);
+        const { path } = await ctx.client.call<{ path: string }>('workspace.trust.set', { path: folderNamed(ctx, args), trusted: false });
+        ctx.write(`GoodVibes doesn't trust this folder any more: ${sanitizeDisplayText(path)}\n`);
       },
     }),
 
@@ -1542,7 +1511,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'remove' && args[1]) {
-          const worktree = { repoRoot: projectFolder(ctx), worktreePath: args[1] };
+          const worktree = { repoRoot: projectFolder(ctx), worktreePath: typedPath(ctx, args, 1) };
           const loss = await ctx.client.call<WorktreeLoss>('git.worktree.inspect', worktree);
           if (loss.lost.length > 0) {
             ctx.write(`This is only in ${sanitizeDisplayText(worktreeName(loss))}, so it was not removed:\n`);
@@ -1644,7 +1613,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.call('mcp.servers.add', {
             id: args[1],
             project,
-            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
+            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: splitCommandLine(typedAfter(ctx, args, 2)), cwd: project }),
             waitForStart: false,
           });
           ctx.write(`Saved MCP server "${sanitizeDisplayText(args[1])}" for this project. Starting… ${SEE_STARTS}\n`);
@@ -1671,7 +1640,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'set', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'set' && args[1] && args[2]) {
-          await ctx.client.call('secrets.set', { key: args[1], value: args.slice(2).join(' ') });
+          await ctx.client.call('secrets.set', { key: args[1], value: typedAfter(ctx, args, 2) });
           ctx.write(`"${sanitizeDisplayText(args[1])}" is stored encrypted.\n`);
           return;
         }
@@ -1700,7 +1669,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'set' && args[1] && args[2] !== undefined) {
-          let val: unknown = args.slice(2).join(' ');
+          let val: unknown = typedAfter(ctx, args, 2);
           try { val = JSON.parse(String(val)); } catch { /* string */ }
           if (ctx.sshActive && isDisallowedSshDriverSetting(args[1], val)) {
             ctx.write(`${PROGRAM_OVER_SSH}\n`);
@@ -1729,12 +1698,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'search', 'save', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'save') {
-          const raw = args.slice(1).join(' ');
-          const sepIdx = raw.indexOf('::');
-          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
-          const content = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
-          if (!title || !content) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
-          const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title, content });
+          const memory = titleAndText(typedAfter(ctx, args, 1));
+          if (!memory) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
+          const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title: memory.title, content: memory.text });
           ctx.write(changedLine('memory', saved.id, true, 'saved'));
           return;
         }
@@ -1766,12 +1732,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['search', 'save', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'save') {
-          const raw = args.slice(1).join(' ');
-          const sepIdx = raw.indexOf('::');
-          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
-          const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
-          if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
-          const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
+          const entry = titleAndText(typedAfter(ctx, args, 1));
+          if (!entry) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
+          const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title: entry.title, body: entry.text });
           ctx.write(changedLine('entry', n.id, true, 'saved'));
           return;
         }
@@ -1854,7 +1817,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'add') {
-          const [, stage, toolPattern, action, ...rest] = wordsWithQuotes(args);
+          const [, stage, toolPattern, action, ...rest] = wordsWithQuotes(typedAfter(ctx, args));
           if (!stage || !toolPattern || !action) {
             ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] [msg...]\n');
             return;
@@ -2011,7 +1974,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
-          await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], args.slice(2).join(' '));
+          await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], typedAfter(ctx, args, 2));
           ctx.write(sentLine(args[1]));
           return;
         }
@@ -2041,7 +2004,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (args[0] === 'render' && args[1]) {
           const values: Record<string, string> = {};
           let explicitProjectId: string | undefined;
-          const tail = args.slice(2);
+          const [nameOrId = '', ...tail] = wordsWithQuotes(typedAfter(ctx, args, 1));
           for (let i = 0; i < tail.length; i += 1) {
             const tok = tail[i]!;
             if (tok === '--project' && tail[i + 1]) {
@@ -2058,7 +2021,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const resolvedProjectId = explicitProjectId ?? activeSessionProjectId;
           const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', {
-            nameOrId: args[1],
+            nameOrId,
             values,
             ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
           });
@@ -2133,11 +2096,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             import('./cli/command-in-lines.ts'), import('./ssh-host-command.ts'), import('./typed-command.ts'),
           ]);
           await runTypedCommand({
-            command: `/ssh ${args.join(' ')}`,
+            command: `/ssh ${typedAfter(ctx, args)}`,
             sessionId: ctx.sessionId,
             dataDir: ctx.dataDir,
             isRemote: true,
-            start: onSshHost(ctx.client, args[1], args.slice(2).join(' ')),
+            start: onSshHost(ctx.client, args[1], typedAfter(ctx, args, 2)),
             view: ctx.commandView ?? commandInLines({ write: ctx.write, isAtLineStart: () => true, canDraw: false, isTyped: false, drawPrompt: () => {} }),
           });
           return;
@@ -2178,7 +2141,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Show what a report of a fault should say about this installation, without keys and passwords',
       usage: '/bug [note]',
       async run(args, ctx) {
-        const note = args.join(' ').trim() || 'Generated via TUI /bug';
+        const note = typedAfter(ctx, args) || 'Generated via TUI /bug';
         const res = await callWithAutoEnable<{ bundle: Record<string, unknown> }>(ctx, 'mod-observe', 'support.bundle', { note });
         ctx.write(`${JSON.stringify(res.bundle, null, 2)}\n`);
       },
@@ -2198,7 +2161,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const lower = target.toLowerCase();
         if (args[1]) {
-          await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
+          await ctx.client.call('secrets.set', { key: target, value: typedAfter(ctx, args, 1) });
           ctx.write(`"${sanitizeDisplayText(target)}" is stored encrypted.\n`);
           return;
         }

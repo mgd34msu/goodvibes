@@ -2,7 +2,6 @@ import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   ensurePrivateDir,
@@ -53,6 +52,7 @@ import {
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
@@ -112,6 +112,25 @@ export type { PendingStreamingDelta, ReadEventsSinceResult, SearchSessionsAndMes
 
 export type OutboxReplayClass = 'replay_safe' | 'process_bound';
 
+/** The replies to a person, the replies that began by themselves, and everything that is no reply, each in a line of its own. */
+export type OutboxLine = 'person' | 'work' | 'effect';
+
+const OUTBOX_LINE_SQL = `CASE WHEN kind <> 'run_turn' THEN 'effect' WHEN json_extract(payload_json, '$.beganByItself') THEN 'work' ELSE 'person' END`;
+
+interface OutboxFilter {
+  readonly excludeKinds?: readonly string[] | undefined;
+  readonly lines?: readonly OutboxLine[] | undefined;
+}
+
+function outboxFilterSql({ excludeKinds = [], lines }: OutboxFilter = {}): { readonly sql: string; readonly params: readonly string[] } {
+  const kinds = excludeKinds.filter((kind) => kind.length > 0);
+  const marks = (values: readonly string[]): string => values.map(() => '?').join(', ');
+  return {
+    sql: `${kinds.length > 0 ? ` AND kind NOT IN (${marks(kinds)})` : ''}${lines ? ` AND ${OUTBOX_LINE_SQL} IN (${marks(lines)})` : ''}`,
+    params: [...kinds, ...(lines ?? [])],
+  };
+}
+
 export interface CommitEntry {
   readonly event: SessionEvent;
   readonly sessionId?: string | undefined;
@@ -168,6 +187,8 @@ export interface CutOffTurn {
   readonly turnId: string;
   readonly assistantMessageId: string;
   readonly explicitOwnerTurn: boolean;
+  /** No person had asked for it: a schedule, a step of a workflow or an agent had. */
+  readonly beganByItself: boolean;
   /** GoodVibes was stopped, by an update for example, and did not crash. */
   readonly isStopped: boolean;
   /** What it waited for an answer to. */
@@ -183,13 +204,14 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
 
 function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked'> | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = value as Record<string, unknown>;
+  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, beganByItself, isStopped, continuation } = value as Record<string, unknown>;
   if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
   return {
     sessionId,
     turnId,
     assistantMessageId,
     explicitOwnerTurn: explicitOwnerTurn === true,
+    beganByItself: beganByItself === true,
     isStopped: isStopped === true,
     continuation: readTurnContinuation(continuation),
   };
@@ -218,6 +240,8 @@ export interface EventSinkOptions {
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   /** What clients are told the service is called. */
   readonly serviceId?: string | undefined;
+  /** And the computer it runs on. */
+  readonly computerName?: string | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -280,13 +304,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
-  private readonly serviceId: string | undefined;
+  readonly serviceId: string | undefined;
+  private readonly computerName: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
+  readonly pluginValues: PluginValues;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -296,6 +322,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.dataDir = options?.dataDir ?? (dbPath !== ':memory:' ? dirname(dbPath) : undefined);
     this.secretValuesProvider = options?.secretValuesProvider;
     this.serviceId = options?.serviceId;
+    this.computerName = options?.computerName;
     this.retentionPolicy = options?.retentionPolicy
       ? normalizeEventRetentionPolicy(options.retentionPolicy, this.dataDir)
       : DEFAULT_EVENT_RETENTION_POLICY;
@@ -368,6 +395,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
       checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),
     });
+    this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -1182,11 +1210,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Atomically enqueue a queued message (including optional attachments persisted in `queued_messages.attachments_json`)
-   * in a single SQLite transaction.
+   * in a single SQLite transaction, together with what comes `before` it.
    */
   enqueueQueuedMessage(
     item: QueuedMessageRecord,
     attachments?: readonly AttachmentRecord[] | undefined,
+    before: readonly CommitEntry[] = [],
   ): EventEnvelope[] {
     if (this.closed) {
       throw new Error('EventSink is closed');
@@ -1199,7 +1228,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ? { ...item, attachments: effectiveAttachments }
       : item;
     return this.commitRaw(
-      [{ event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
+      [...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
       [],
       undefined,
       effectiveAttachments
@@ -1532,6 +1561,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'queue.edited':
         this.db.query('UPDATE queued_messages SET content = ? WHERE id = ? AND session_id = ?')
           .run(event.content, event.itemId, event.sessionId);
+        if (event.attachments) {
+          this.db.query('UPDATE queued_messages SET attachments_json = ? WHERE id = ? AND session_id = ?')
+            .run(event.attachments.length > 0 ? JSON.stringify(event.attachments) : null, event.itemId, event.sessionId);
+        }
         break;
       case 'queue.deleted':
       case 'queue.dequeued':
@@ -1771,13 +1804,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Number(res.lastInsertRowid);
   }
 
-  claimPendingOutbox(
-    limit = 16,
-    now = Date.now(),
-    options?: { readonly excludeKinds?: readonly string[] | undefined },
-  ): OutboxRow[] {
+  claimPendingOutbox(limit = 16, now = Date.now(), filter?: OutboxFilter): OutboxRow[] {
     if (this.closed) return [];
-    const excludeKinds = options?.excludeKinds?.filter((k) => k.length > 0) ?? [];
+    const { sql, params } = outboxFilterSql(filter);
     return this.db.transaction(() => {
       type RawOutboxDbRow = {
         id: number;
@@ -1792,17 +1821,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         next_attempt_at: number;
         last_error: string | null;
       };
-      let rows: RawOutboxDbRow[];
-      if (excludeKinds.length === 0) {
-        rows = this.db.query<RawOutboxDbRow, [number, number]>(
-          'SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = \'pending\' AND next_attempt_at <= ? ORDER BY id ASC LIMIT ?',
-        ).all(now, limit);
-      } else {
-        const placeholders = excludeKinds.map(() => '?').join(', ');
-        rows = this.db.query<RawOutboxDbRow, (number | string)[]>(
-          `SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = 'pending' AND next_attempt_at <= ? AND kind NOT IN (${placeholders}) ORDER BY id ASC LIMIT ?`,
-        ).all(now, ...excludeKinds, limit);
-      }
+      const rows = this.db.query<RawOutboxDbRow, (number | string)[]>(
+        `SELECT id, event_seq, kind, payload_json, session_id, replay_class, owner_epoch, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = 'pending' AND next_attempt_at <= ?${sql} ORDER BY id ASC LIMIT ?`,
+      ).all(now, ...params, limit);
       const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1, owner_epoch = ? WHERE id = ?');
       for (const r of rows) mark.run(this.runtimeEpoch, r.id);
       return rows.map((r) => ({
@@ -1819,6 +1840,30 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ...(r.last_error ? { lastError: r.last_error } : {}),
       }));
     })();
+  }
+
+  /** The turns that began by themselves and have not been taken up yet, the oldest first. */
+  listWaitingWork(now = Date.now()): readonly { readonly id: number; readonly sessionId: string; readonly turnId: string }[] {
+    if (this.closed) return [];
+    return this.db.query<{ id: number; sessionId: string; turnId: string }, [number]>(
+      `SELECT id, session_id AS sessionId, json_extract(payload_json, '$.turnId') AS turnId FROM outbox WHERE status = 'pending' AND next_attempt_at <= ? AND ${OUTBOX_LINE_SQL} = 'work' ORDER BY id`,
+    ).all(now);
+  }
+
+  /** Whether the turn a session is at, or waits to begin, began by itself. */
+  hasBegunByItself(sessionId: string): boolean {
+    if (this.closed) return false;
+    return this.db.query<{ line: OutboxLine }, [string]>(
+      `SELECT ${OUTBOX_LINE_SQL} AS line FROM outbox WHERE session_id = ? AND kind = 'run_turn' AND status IN ('pending', 'running') ORDER BY id DESC LIMIT 1`,
+    ).get(sessionId)?.line === 'work';
+  }
+
+  /** Lets the turn of a session begin that waits for a place among those that began by themselves. */
+  takeOutOfWorkLine(sessionId: string): boolean {
+    if (this.closed) return false;
+    return this.db.query(
+      `UPDATE outbox SET payload_json = json_remove(payload_json, '$.beganByItself') WHERE session_id = ? AND status = 'pending' AND ${OUTBOX_LINE_SQL} = 'work'`,
+    ).run(sessionId).changes > 0;
   }
 
   markOutboxDone(id: number): void {
@@ -1868,19 +1913,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     })();
   }
 
-  getNextOutboxDelayMs(
-    now = Date.now(),
-    options?: { readonly excludeKinds?: readonly string[] | undefined },
-  ): number | null {
+  getNextOutboxDelayMs(now = Date.now(), filter?: OutboxFilter): number | null {
     if (this.closed) return null;
-    const excludeKinds = options?.excludeKinds?.filter((k) => k.length > 0) ?? [];
-    const row = excludeKinds.length === 0
-      ? this.db.query<{ next_at: number | null }, []>(
-          'SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = \'pending\'',
-        ).get()
-      : this.db.query<{ next_at: number | null }, string[]>(
-          `SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = 'pending' AND kind NOT IN (${excludeKinds.map(() => '?').join(', ')})`,
-        ).get(...excludeKinds);
+    const { sql, params } = outboxFilterSql(filter);
+    const row = this.db.query<{ next_at: number | null }, string[]>(
+      `SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = 'pending'${sql}`,
+    ).get(...params);
     if (!row || row.next_at === null) return null;
     return Math.max(0, row.next_at - now);
   }
@@ -2184,6 +2222,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
   }
 
+  /** The same as part of a commit that does more in the one step. */
+  rewindEntry(sessionId: string, upToMessageId: string | null): CommitEntry {
+    return treeDurable.rewindEntryWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
+  }
+
   // -------------------------------------------------------------------------
   // Settings
   // -------------------------------------------------------------------------
@@ -2297,6 +2340,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
     ).get(sessionId, turnId);
     return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
+  }
+
+  /** The newest turn with a call of this id, which the program that made it gave. */
+  turnOfCall(sessionId: string, callId: string): string | undefined {
+    return this.db.query<{ turn_id: string }, [string, string]>(`
+      SELECT turn_id FROM messages
+      WHERE session_id = ?1 AND role = 'assistant' AND turn_id IS NOT NULL AND INSTR(tools_json, ?2) > 0
+        AND EXISTS (SELECT 1 FROM json_each(tools_json) WHERE json_extract(value, '$.callId') = ?2)
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(sessionId, callId)?.turn_id;
   }
 
   /** The calls of a turn that still run. */
@@ -2727,6 +2780,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return {
       cursor: this.getCurrentSeq(),
       serviceId: this.serviceId,
+      computerName: this.computerName,
       permissionMode,
       autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
@@ -2905,6 +2959,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return {
         ...data,
         serviceId: this.serviceId,
+        computerName: this.computerName,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
@@ -2982,112 +3037,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.db.query(
       "DELETE FROM external_protocol_runs WHERE status IN ('completed', 'failed', 'canceled') AND updated_at < ?",
     ).run(endedBefore).changes;
-  }
-
-  /**
-   * Plugin-scoped persistent key-value storage (`plugin_kv_storage`) with strict
-   * per-plugin namespace isolation and key/byte quotas.
-   */
-  getPluginKv(pluginId: string, key: string): unknown {
-    if (this.closed) return undefined;
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    const row = this.db.query<{ value_json: string }, [string, string]>(
-      'SELECT value_json FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-    ).get(pid, k);
-    if (!row) return undefined;
-    try {
-      return parseJsonExactly(row.value_json);
-    } catch {
-      return undefined;
-    }
-  }
-
-  setPluginKv(pluginId: string, key: string, value: unknown, now = Date.now()): void {
-    if (this.closed) throw new Error('EventSink is closed');
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    if (value === undefined) {
-      throw new Error('Plugin storage value cannot be undefined (use delete() to remove a key)');
-    }
-    let serialized: string;
-    try {
-      const json = JSON.stringify(value);
-      if (typeof json !== 'string') {
-        throw new Error('Plugin storage value must be JSON-serializable');
-      }
-      serialized = json;
-    } catch (err) {
-      throw new Error(`Plugin storage value must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    const sizeBytes = Buffer.byteLength(serialized, 'utf8');
-    if (sizeBytes > MAX_PLUGIN_KV_VALUE_BYTES) {
-      throw new Error(`Plugin storage value for "${k}" exceeds ${MAX_PLUGIN_KV_VALUE_BYTES} byte limit`);
-    }
-    this.db.transaction(() => {
-      const existing = this.db.query<{ size_bytes: number }, [string, string]>(
-        'SELECT size_bytes FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-      ).get(pid, k);
-      const stats = this.db.query<{ cnt: number; total_bytes: number | null }, [string]>(
-        'SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM plugin_kv_storage WHERE plugin_id = ?',
-      ).get(pid);
-      const currentCount = stats?.cnt ?? 0;
-      const currentTotal = stats?.total_bytes ?? 0;
-      const prevBytes = existing?.size_bytes ?? 0;
-      if (!existing && currentCount >= MAX_PLUGIN_KV_KEYS_PER_PLUGIN) {
-        throw new Error(
-          `Plugin "${pid}" exceeded maximum storage key limit (${MAX_PLUGIN_KV_KEYS_PER_PLUGIN} keys)`,
-        );
-      }
-      const nextTotal = currentTotal - prevBytes + sizeBytes;
-      if (nextTotal > MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN) {
-        throw new Error(
-          `Plugin "${pid}" exceeded maximum total storage quota (${MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN} bytes)`,
-        );
-      }
-      this.db.query(
-        `INSERT INTO plugin_kv_storage (plugin_id, key, value_json, size_bytes, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(plugin_id, key) DO UPDATE SET
-           value_json = excluded.value_json,
-           size_bytes = excluded.size_bytes,
-           updated_at = excluded.updated_at`,
-      ).run(pid, k, serialized, sizeBytes, Math.floor(now));
-    })();
-  }
-
-  deletePluginKv(pluginId: string, key: string): boolean {
-    if (this.closed) return false;
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    const res = this.db.query(
-      'DELETE FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-    ).run(pid, k);
-    return res.changes > 0;
-  }
-
-  listPluginKvKeys(pluginId: string, prefix?: string): string[] {
-    if (this.closed) return [];
-    const pid = validatePluginKvId(pluginId);
-    if (prefix !== undefined) {
-      if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.length > MAX_PLUGIN_KV_KEY_CHARS) {
-        throw new Error(`Plugin storage key prefix must be a string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
-      }
-    }
-    const rows = this.db.query<{ key: string }, [string]>(
-      'SELECT key FROM plugin_kv_storage WHERE plugin_id = ? ORDER BY key ASC',
-    ).all(pid);
-    if (prefix && prefix.length > 0) {
-      return rows.map((r) => r.key).filter((k) => k.startsWith(prefix));
-    }
-    return rows.map((r) => r.key);
-  }
-
-  clearPluginKv(pluginId: string): number {
-    if (this.closed) return 0;
-    const pid = validatePluginKvId(pluginId);
-    const res = this.db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(pid);
-    return res.changes;
   }
 
   getWorkspaceTrust(rawPath: string): 'trusted' | 'untrusted' | 'unknown' {
@@ -3176,34 +3125,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.getSessionDetail(sessionId, part);
     }
   }
-}
-
-export const MAX_PLUGIN_KV_KEY_CHARS = 256;
-export const MAX_PLUGIN_KV_VALUE_BYTES = 64 * 1024;
-export const MAX_PLUGIN_KV_KEYS_PER_PLUGIN = 500;
-export const MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
-
-export interface PluginKvStore {
-  get(pluginId: string, key: string): unknown;
-  set(pluginId: string, key: string, value: unknown): void;
-  delete(pluginId: string, key: string): boolean;
-  list(pluginId: string, prefix?: string): string[];
-  clear(pluginId: string): number;
-}
-
-function validatePluginKvId(pluginId: string): string {
-  const trimmed = typeof pluginId === 'string' ? pluginId.trim() : '';
-  if (!trimmed || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
-    throw new Error('Plugin storage requires a valid non-empty pluginId (<= 128 chars)');
-  }
-  return trimmed;
-}
-
-function validatePluginKvKey(key: string): string {
-  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_PLUGIN_KV_KEY_CHARS || key.includes('\0')) {
-    throw new Error(`Plugin storage key must be a non-empty string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
-  }
-  return key;
 }
 
 export type ExternalProtocolRunKind = 'run' | 'a2a';

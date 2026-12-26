@@ -25,8 +25,8 @@ import { insertMention, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
+  chooseListRow,
   getSettingsTopics,
-  goToListedChat,
   handleHostsModalHit,
   handleWorkspaceModalKey,
   showSelectedChange,
@@ -51,7 +51,7 @@ import {
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { shownContextUse } from './context-use.ts';
-import { searchMessages, shownSessions } from './found-chats.ts';
+import { firstRow, listRows, searchMessages } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -63,11 +63,12 @@ import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { clickPurchase } from './purchase-screen.ts';
-import { getActiveSlashCompletions } from './render-frame.ts';
+import { getActiveSlashCompletions, renderTuiFrame } from './render-frame.ts';
 import {
   ClipboardSilentError, copyToClipboard, formatCopyReceipt, readClipboard, SelectionManager, type ClipboardContent,
 } from './selection-clipboard.ts';
 import {
+  bringNextProblem,
   dropSentPrompt,
   forgetDraft,
   getActiveSession,
@@ -78,11 +79,11 @@ import {
   isMeantForAnother,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
-  lastVisibleTreeRow,
   offeredNextMessage,
   persistSessionFolds,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
+  rowToSelect,
   scrollToTreeRow,
   shownTreeRow,
   showKeptNote,
@@ -226,11 +227,13 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
   };
   if (action.bookmarkBlock) {
     const blk = action.bookmarkBlock;
+    // The names of tables and code come from what they say, which can be in another chat as well.
+    const key = blk.table || blk.code ? `${tui.activeSessionId}:${blk.id}` : blk.id;
     onDisk('The bookmark', () => {
-      const res = tui.bookmarks.toggle(blk.id, blk.rawContent.split('\n')[0] ?? blk.id);
+      const res = tui.bookmarks.toggle(key, blk.rawContent.split('\n')[0] ?? blk.id);
       actions.setTransientStatus(res.bookmarked ? `Bookmarked ${named(blk)}` : `Removed bookmark ${named(blk)}`);
       if (!res.bookmarked) return;
-      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', blk.id); }));
+      withBlockText(tui, blk, (text) => onDisk('Its text', () => { tui.bookmarks.saveToFile(text, 'txt', key); }));
     });
   } else if (action.saveBlock) {
     const blk = action.saveBlock;
@@ -430,10 +433,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const hit = clickedOn(frame, ev);
         if (hit) {
           if (hit.id === 'escape') {
-            if (tui.activeWorkspaceModal?.kind === 'theme') {
-              actions.setThemeId(tui.activeWorkspaceModal.originalThemeId);
-            }
-            actions.closeModal(null);
+            // One step back, as the key does: a form asks before it drops what was typed.
+            if (tui.activeWorkspaceModal) handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'escape' }, 'back');
+            else actions.closeModal(null);
           } else if (hit.id.startsWith('picker:') && tui.modal.kind === 'picker') {
             const idx = Number.parseInt(hit.id.slice('picker:'.length), 10);
             const filtered = filterPickerItems(tui.modal.items, tui.modal.query);
@@ -505,10 +507,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             }
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
-            const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
+            const target = Number.isFinite(idx) ? listRows(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
-                goToListedChat(tui, actions, target);
+                chooseListRow(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.renderNow();
@@ -1023,7 +1025,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
-        if (wm.kind === 'sessions') searchMessages(tui, actions, wm);
+        if (wm.kind === 'sessions') {
+          wm.selectedIndex = firstRow(wm, tui.activeSessionId);
+          searchMessages(tui, actions, wm);
+        }
         actions.renderNow();
       } else if (wm.kind === 'setup') {
         const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
@@ -1388,6 +1393,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   // 4. Live Work Tree keyboard focus (`Alt+Up` or rebound `work-tree.focus`)
   let exitedWorkTreeThisEvent = false;
   if (tui.workTreeFocus.isFocused()) {
+    if (keyInput.name === 'n' && bringNextProblem(tui)) renderTuiFrame(tui);
     const wtAction = tui.workTreeFocus.handleKey(keyInput, tui.cachedWorkTree.blocks);
     if (runTreeAction(tui, actions, wtAction)) return;
     if (wtAction.passThrough) {
@@ -1396,7 +1402,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
 
   if (resolvedAction === 'work-tree.focus') {
-    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, lastVisibleTreeRow(tui))) {
+    const row = rowToSelect(tui, () => renderTuiFrame(tui));
+    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, row)) {
       const focusedBlk = tui.workTreeFocus.findFocused(tui.cachedWorkTree.blocks);
       if (focusedBlk) scrollToTreeRow(tui, focusedBlk.startRow);
       actions.setTransientStatus(TREE_KEYS_HINT);

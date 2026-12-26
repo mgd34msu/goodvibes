@@ -4,7 +4,7 @@ import type { RuleWarning } from '@goodvibes/policy';
 import { roundLongNumbers } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import type { BundleActivationCallbacks, PluginHookStage } from './bundle-activation.ts';
-import type { BundleCapabilityGuard, BundleKind } from './bundles.ts';
+import type { BundleCapabilities, BundleCapabilityGuard, BundleKind, BundleManifestV1 } from './bundles.ts';
 import type { EventsForPlugin } from './host-calls.ts';
 import type {
   BridgedPluginHookAction,
@@ -437,15 +437,35 @@ export interface PluginRuntimeStatus {
   readonly events?: readonly string[] | undefined;
 }
 
+export interface PluginUnloadState {
+  /** It is there for nobody any more. It may still save what it wants to keep. */
+  unloaded: boolean;
+  /** It ends because it lost its rights: only its own storage is left to it. */
+  hasNoFiles?: boolean | undefined;
+}
+
+/** What a plugin is started with, besides its files. */
+export interface PluginStart {
+  readonly manifest: BundleManifestV1;
+  readonly allowedDomains: readonly string[] | undefined;
+  readonly tier: PluginTrustTier;
+  readonly granted: BundleCapabilities;
+  readonly installDir: string;
+  readonly entryFile: string;
+  readonly fingerprint: string;
+}
+
 export interface ActivePluginRecord {
   readonly id: string;
   readonly displayName: string;
   readonly version: string;
   readonly trustTier: PluginTrustTier;
-  readonly fingerprint: string;
+  readonly start: PluginStart;
+  /** The newer version that did not start, while this one goes on running. */
+  newer?: { readonly fingerprint: string; readonly why: string } | undefined;
   readonly guard: BundleCapabilityGuard;
   readonly instance: SandboxedPluginInstance;
-  readonly unloadState: { unloaded: boolean };
+  readonly unloadState: PluginUnloadState;
   readonly events: EventsForPlugin;
   readonly tools: readonly PluginRuntimeToolRegistration[];
   readonly commands: readonly PluginRuntimeCommandRegistration[];

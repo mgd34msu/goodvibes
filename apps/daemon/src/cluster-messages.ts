@@ -58,6 +58,8 @@ const AskSchema = z.discriminatedUnion('what', [
     sender: z.string().max(MAX_SENDER_CHARS),
     content: z.string().max(PART_CHARS).optional(),
     textId: z.string().max(64).optional(),
+    /** Where its files are, sent like a long text. */
+    filesId: z.string().max(64).optional(),
     isGroup: z.boolean().optional(),
     isDirect: z.boolean().optional(),
     writtenAt: z.string().max(64).optional(),
@@ -454,8 +456,8 @@ export class SharedMessages implements MessageSharing {
     for (;;) {
       const { svc } = this;
       const taker = this.takerOf(digest)?.taker;
-      if (!svc) return taker?.accepts(message) === true && await this.takeAlone(message, taker);
       if (taker?.isTaken(message) || this.leftToEarlier.has(key)) return true;
+      if (!svc) return taker?.accepts(message) === true && await this.takeAlone(message, taker);
       const order = this.order(svc, digest, 'places').filter((nodeId) => !tried.has(nodeId));
       const unclear = this.firstUnclear(svc, order);
       if (unclear !== undefined) {
@@ -612,13 +614,13 @@ export class SharedMessages implements MessageSharing {
    * one of `waiting`.
    */
   private async takeHere({ read, ...arrived }: ArrivedMessage, taker: MessageTaker, isLast: boolean, waiting: readonly string[] = []): Promise<boolean> {
-    const content = read ? await read() : arrived.content;
-    if (content === undefined) {
+    const said = read ? await read() : arrived;
+    if (said === undefined) {
       taker.noteTaken(arrived);
       return true;
     }
-    const message = { ...arrived, content };
-    if (message.isDirect && !taker.isTaken(message)) {
+    const message = { ...arrived, content: said.content, files: said.files };
+    if (message.isDirect && !message.files && !taker.isTaken(message)) {
       const isHere = taker.isReplyAwaited?.() === true;
       const isOneOfSeveral = waiting.length + Number(isHere) > 1;
       const place = digestOf(message.place);
@@ -637,7 +639,7 @@ export class SharedMessages implements MessageSharing {
 
   /** Hands the message to another machine; false when that one can't answer it or isn't there. */
   private async offer(nodeId: string, message: ArrivedMessage, place: string): Promise<boolean> {
-    const { id, content, read, isGroup, isDirect, writtenAt, cameAt, isSeen } = message;
+    const { id, content, files, read, isGroup, isDirect, writtenAt, cameAt, isSeen } = message;
     const about = {
       what: 'offer', place, id, sender: firstChars(message.sender, MAX_SENDER_CHARS),
       ...(isGroup ? { isGroup } : {}), ...(isDirect ? { isDirect } : {}), ...(writtenAt ? { writtenAt } : {}),
@@ -645,8 +647,11 @@ export class SharedMessages implements MessageSharing {
       ...(this.claimed.has(claimKey(place, id)) ? { isClaimed: true } : {}),
     };
     // Without its text the other one takes it only when it is at work on it already.
-    const answer = await this.ask(nodeId, () =>
-      ({ ...about, ...(read ? {} : content.length > PART_CHARS ? { textId: this.sendText(nodeId, content) } : { content }) }));
+    const answer = await this.ask(nodeId, () => ({
+      ...about,
+      ...(read ? {} : content.length > PART_CHARS ? { textId: this.sendText(nodeId, content) } : { content }),
+      ...(files && !read ? { filesId: this.sendText(nodeId, JSON.stringify(files)) } : {}),
+    }));
     if (answer?.isClaimed) this.noteClaimed(place, id);
     return answer?.has === true;
   }
@@ -699,9 +704,12 @@ export class SharedMessages implements MessageSharing {
       if (ask.isClaimed) this.noteClaimed(ask.place, id);
       this.left.delete(key);
       const content = ask.content ?? this.textOf(nodeId, ask.textId);
+      const about = ask.filesId === undefined ? undefined : this.textOf(nodeId, ask.filesId);
+      const isWhole = content !== undefined && (ask.filesId === undefined || about !== undefined);
       // Asked for the second time, its text is no longer there, but it is still being answered.
-      const has = await (claim ? claim.done
-        : content !== undefined && this.claim({ place, id, sender, content, isGroup, isDirect, writtenAt, cameAt, isSeen }, ask.place));
+      const has = await (claim ? claim.done : isWhole && this.claim({
+        place, id, sender, content, files: about === undefined ? undefined : taker.readFiles?.(about), isGroup, isDirect, writtenAt, cameAt, isSeen,
+      }, ask.place));
       return { has, ...isClaimed() };
     }
     // Both want it at the same time: the one with the first id goes on.

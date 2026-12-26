@@ -1212,29 +1212,53 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       const tooDeep = (await rpcs.get('workflows.run')!({ workflowId: 'wf_chain_1' })) as { status: string };
       expect(tooDeep.status).toBe('failed');
 
-      // 4. Concurrent run ceiling blocks launches beyond capacity and recovers once runs finish
-      expect(MAX_CONCURRENT_WORKFLOW_RUNS).toBe(32);
-      const boundedEng = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
-      boundedEng.define({
-        id: 'wf_gate',
-        name: 'Gate',
-        steps: [{ id: 'hold', name: 'Hold', prompt: 'wait' }],
-      });
-      const releases: Array<() => void> = [];
-      const gatedRunner = async (): Promise<string> => new Promise<string>((resolve) => {
-        releases.push(() => resolve('ok'));
-      });
-      const r1 = boundedEng.start('wf_gate', gatedRunner);
-      const r2 = boundedEng.start('wf_gate', gatedRunner);
-      expect(() => boundedEng.start('wf_gate', gatedRunner)).toThrow(/maximum concurrent workflow runs/i);
-      await expect(boundedEng.run('wf_gate', gatedRunner)).rejects.toThrow(/maximum concurrent workflow runs/i);
-      releases.shift()?.();
-      await boundedEng.waitForRun(r1.runId);
-      const r3 = boundedEng.start('wf_gate', gatedRunner);
-      while (releases.length > 0) releases.shift()?.();
-      await Promise.all([boundedEng.waitForRun(r2.runId), boundedEng.waitForRun(r3.runId)]);
-
       mod.dispose?.();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('a run that finds all places taken waits for one, also over a restart, unless it is cancelled; one that another run calls never waits', async () => {
+    expect(MAX_CONCURRENT_WORKFLOW_RUNS).toBe(32);
+    const db = new Database(':memory:');
+    try {
+      const eng = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
+      eng.define({ id: 'wf_hold', name: 'Hold', steps: [{ id: 'hold', name: 'Hold', prompt: 'wait' }] });
+      eng.define({ id: 'wf_child', name: 'Child', steps: [{ id: 'work', name: 'Work', prompt: 'work' }] });
+      eng.define({ id: 'wf_parent', name: 'Parent', steps: [{ id: 'call', name: 'Call', prompt: 'call' }] });
+      const holding = new Map<string, () => void>();
+      const hold = (_step: unknown, _prior: unknown, _signal: unknown, context?: { readonly runId?: string | undefined }): Promise<string> =>
+        new Promise((resolve) => { holding.set(context?.runId ?? '', () => resolve('ok')); });
+      const [first, second, third, fourth, last] = [1, 2, 3, 4, 5].map(() => eng.start('wf_hold', hold).runId) as [string, string, string, string, string];
+      const waiting = (of: WorkflowEngine): string[] => of.listRuns('wf_hold').filter((run) => run.waitsOn?.startsWith('Waits for a free place')).map((run) => run.runId).sort();
+      expect([...holding.keys()]).toEqual([first, second]);
+      expect(waiting(eng)).toEqual([third, fourth, last].sort());
+
+      expect(eng.cancelRun(fourth)).toBe(true);
+      expect((await eng.waitForRun(fourth))?.status).toBe('cancelled');
+      holding.get(first)!();
+      expect((await eng.waitForRun(first))?.status).toBe('completed');
+      while (holding.size < 3) await Promise.resolve();
+      expect([...holding.keys()]).toEqual([first, second, third]);
+      expect(waiting(eng)).toEqual([last]);
+
+      eng.dispose();
+      holding.clear();
+      const again = new WorkflowEngine(db, { maxConcurrentRuns: 2 });
+      const resumed = again.resumeInterruptedRuns(hold);
+      await Promise.resolve();
+      expect([...holding.keys()].sort()).toEqual([second, third].sort());
+      expect(waiting(again)).toEqual([last]);
+      for (const runId of [second, third]) holding.get(runId)!();
+      await again.waitForRun(second);
+      await again.waitForRun(third);
+      while (!holding.has(last)) await Promise.resolve();
+      holding.get(last)!();
+      expect((await resumed).map(({ status }) => status)).toEqual(['completed', 'completed', 'completed']);
+
+      const parents = [1, 2].map(() => again.run('wf_parent', async (_step, _prior, _signal, context) =>
+        (await again.run('wf_child', async () => 'done', { parentRunId: context!.runId })).status));
+      expect((await Promise.all(parents)).map((run) => run.results[0]?.output)).toEqual(['completed', 'completed']);
     } finally {
       db.close();
     }
@@ -1489,13 +1513,16 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       });
 
       // Trigger parent via workflows_run from an exposed owner session
-      const topToolRes = await tools.get('workflows_run')!(
+      const topCall = tools.get('workflows_run')!(
         { workflowId: 'wf_parent' },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_exposed_owner' },
-      );
-      expect(topToolRes.isError).toBeFalsy();
-      const parentRunId = topToolRes.detail!;
-      const parentRun = engineRef!.getRunDetail(parentRunId)!;
+      ).catch((err: unknown) => String(err));
+      while (engineRef!.listRuns('wf_parent', 1)[0]?.waitsOn === undefined) await Promise.resolve();
+      // The question in the grandchild keeps everything above it waiting.
+      const parentRun = engineRef!.listRuns('wf_parent', 1)[0]!;
+      const parentRunId = parentRun.runId;
+      expect(parentRun.status).toBe('running');
+      expect(parentRun.waitsOn).toBe('Waits for your answer in the workflow "Grandchild"');
       expect(parentRun.callerSessionId).toBe('sess_exposed_owner');
 
       // Parent tool step saw callerSessionId='sess_exposed_owner'
@@ -1517,6 +1544,8 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
       expect(gcRun.callerSessionId).toBe('sess_child_step');
       expect(gcRun.parentRunId).toBe(childRunId);
 
+      mod.dispose?.();
+      expect(await topCall).toContain('The workflows were switched off');
       const restarted = new WorkflowEngine(db);
       const resumedObserved: Array<{
         callerSessionId?: string | undefined;
@@ -1545,7 +1574,19 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         },
       ]);
 
-      mod.dispose?.();
+      // The runs above it go on and get what came of it, without starting another one.
+      const callAgain = async (workflowId: string, callerSessionId: string): Promise<string> =>
+        (await restarted.call(workflowId, resumedRunner, { callerSessionId })).run.status;
+      const resumedRunner = async (): Promise<string> => callAgain('wf_grandchild', 'sess_child_step');
+      const resumed = await restarted.resumeInterruptedRuns(resumedRunner, {
+        toolRunner: async () => callAgain('wf_child', 'sess_parent_tool_step'),
+      });
+      expect(resumed.map((run) => [run.workflowId, run.results[0]?.output]).sort()).toEqual([['wf_child', 'completed'], ['wf_parent', 'completed']]);
+      expect(['wf_child', 'wf_grandchild'].map((id) => restarted.countRuns(id))).toEqual([1, 1]);
+      // What is called after that is a run of its own.
+      void restarted.call('wf_grandchild', resumedRunner, { callerSessionId: 'sess_child_step' }).catch(() => {});
+      expect(restarted.countRuns('wf_grandchild')).toBe(2);
+      restarted.dispose();
     } finally {
       db.close();
     }

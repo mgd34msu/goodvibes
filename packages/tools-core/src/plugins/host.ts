@@ -19,6 +19,7 @@ import {
   sendPluginChannelMessage,
 } from './host-dispatch.ts';
 import {
+  endPlugin,
   performPluginReload,
   performUnloadPlugin,
   unregisterActiveSynchronously,
@@ -67,6 +68,7 @@ import {
   type PluginCapability,
   type PluginTrustTier,
 } from './trust.ts';
+import { ValuesInMemory } from './values-in-memory.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
 const pluginIdOf = (key: string): string | undefined => (key.startsWith('plugin:') ? key.slice('plugin:'.length) : undefined);
@@ -97,7 +99,9 @@ export class PluginRuntimeHost {
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
-  private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
+  private readonly replacing = new Map<string, readonly string[]>();
+  private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
+  private readonly valuesInMemory = new ValuesInMemory();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
@@ -156,13 +160,15 @@ export class PluginRuntimeHost {
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
       ...(this.useWorker !== undefined ? { useWorker: this.useWorker } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
-      fallbackPluginKv: this.fallbackPluginKv,
+      valuesInMemory: this.valuesInMemory,
       callbacks: this.callbacks,
       bundleLoader: this.bundleLoader,
       activePlugins: this.activePlugins,
       statuses: this.statuses,
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
+      replacing: this.replacing,
+      saving: this.saving,
       hostEventListeners: this.hostEventListeners,
       hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
@@ -332,6 +338,11 @@ export class PluginRuntimeHost {
       this.statuses.get(id)?.state === 'loading' && own.some((capability) => capabilities.includes(capability)));
   }
 
+  /** Whether a plugin with one of these capabilities, or any, is gone only until its new version has begun. */
+  isReplacingAnyWith(capabilities?: readonly PluginCapability[]): boolean {
+    return [...this.replacing.values()].some((own) => !capabilities || capabilities.some((capability) => own.includes(capability)));
+  }
+
   /**
    * Load all eligible installed plugin and non-plugin bundles.
    */
@@ -374,15 +385,22 @@ export class PluginRuntimeHost {
    * Atomically reload installed plugin bundles and non-plugin bundles (`skill`, `hook-pack`, `policy-pack`):
    * - Unloads removed, revoked, or tampered bundles immediately.
    * - Loads new or changed trusted/limited plugins in fresh QuickJS sandboxes.
-   * - Preserves prior working instances if a reloaded bundle fails to parse or evaluate.
-   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at.
+   * - Ends the version that runs once the new one's script has been read, and lets the new one begin when the other has saved
+   *   what it wants to keep. If the new one fails then, the other starts again.
+   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at. A new version that
+   * did not start before is tried again when it is `askedFor`.
    */
-  async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
+  async reload(
+    wanted: 'all' | readonly string[] = 'all',
+    only?: string,
+    askedFor: 'all' | readonly string[] = wanted,
+  ): Promise<readonly PluginRuntimeStatus[]> {
     this.want(wanted);
     const isMeant = (key: string): boolean => only === undefined || isNamed(key, only);
+    const isAskedFor = (key: string): boolean => askedFor === 'all' || askedFor.some((id) => isNamed(key, id));
     const run = this.pendingOp.then(async () => {
       const ran = [...this.activePlugins.keys()];
-      const statuses = await performPluginReload(this.internalCtx, isMeant);
+      const statuses = await performPluginReload(this.internalCtx, isMeant, isAskedFor);
       this.tellEnded(ran);
       this.hotReloadWatcher?.syncWatches();
       return statuses;
@@ -395,9 +413,9 @@ export class PluginRuntimeHost {
   }
 
   /**
-   * Immediately unload a plugin (or non-plugin bundle): calls `instance.dispose()` to terminate
-   * and free the QuickJS WASM VM immediately, unregisters all 10 callback surfaces owned by the
-   * plugin, removes it from active maps, and marks its status `'disabled'`.
+   * Unload a plugin (or non-plugin bundle): unregisters all 10 callback surfaces owned by the plugin at once, removes it
+   * from active maps and marks its status `'disabled'`. Settles when the plugin has saved what it wants to keep and its
+   * QuickJS WASM VM is freed.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
     return (await this.unload(pluginId)).length > 0;
@@ -418,15 +436,21 @@ export class PluginRuntimeHost {
     // One whose files have changed is being loaded anew beside itself: that has to be over first.
     const isBeingReplaced = running.some((key) => this.beingLoaded.has(pluginIdOf(key) ?? ''));
     const run = (isBeingReplaced ? this.pendingOp : Promise.resolve()).then(async () => {
-      for (const key of running) {
-        await performUnloadPlugin(this.internalCtx, key);
-        const pluginId = pluginIdOf(key);
-        if (pluginId !== undefined) this.tellEnded([pluginId]);
-      }
+      const plugins = running.map(pluginIdOf).filter((pluginId) => pluginId !== undefined);
+      // All at the same time, as each may take a while to save what it wants to keep. What it had is gone before that.
+      const ending = Promise.all(plugins.map(async (pluginId) => {
+        await performUnloadPlugin(this.internalCtx, `plugin:${pluginId}`);
+        this.tellEnded([pluginId]);
+      }));
+      this.tellEnded(plugins);
+      for (const key of running) if (pluginIdOf(key) === undefined) await performUnloadPlugin(this.internalCtx, key);
+      await ending;
     });
     // What is loaded after this waits for it.
     this.pendingOp = Promise.allSettled([this.pendingOp, run]).then(() => undefined);
     await run;
+    // It may have been stopped before and still save.
+    await Promise.all([...this.saving].map(([active, saved]) => (id === undefined || isNamed(`plugin:${active.id}`, id) ? saved : undefined)));
     return ended;
   }
 
@@ -634,26 +658,28 @@ export class PluginRuntimeHost {
     return emitPluginEvent(this.internalCtx, eventName, payload, sourcePluginId, internalOpts);
   }
 
+  /** The names of those that end and still save what they want to keep. */
+  get stillSaving(): readonly string[] {
+    return [...this.saving.keys()].map(({ displayName }) => displayName);
+  }
+
   /**
-   * Immediately unload all active sandboxed plugins and non-plugin bundles and unregister all surfaces.
+   * Unload all active sandboxed plugins and non-plugin bundles and unregister all surfaces at once. Settles when each
+   * plugin has saved what it wants to keep.
    */
-  dispose(): void {
-    if (this.disposed) return;
+  async dispose(): Promise<void> {
+    if (!this.disposed) this.end();
+    await Promise.all(this.saving.values());
+  }
+
+  private end(): void {
     this.disposed = true;
     if (this.hotReloadWatcher) {
       this.hotReloadWatcher.close();
       this.hotReloadWatcher = null;
     }
     for (const load of this.beingLoaded.values()) load.abort();
-    for (const [pluginId, active] of [...this.activePlugins.entries()]) {
-      unregisterActiveSynchronously(this.internalCtx, active);
-      try {
-        active.instance.dispose();
-      } catch {
-        // ignore disposal errors during teardown
-      }
-      this.activePlugins.delete(pluginId);
-    }
+    for (const active of [...this.activePlugins.values()]) void endPlugin(this.internalCtx, active);
     this.statuses.clear();
     this.hostEventListeners.clear();
     this.bundleLoader.dispose();

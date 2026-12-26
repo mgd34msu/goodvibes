@@ -31,7 +31,7 @@ import {
   type ModalNav,
 } from './modal-keys/loaders.ts';
 import { dayOrTime, oneLine } from './modals/mail.ts';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import { PagedRows, type RowsView } from './paged-rows.ts';
 import {
   escapeOnPage,
@@ -39,6 +39,7 @@ import {
   PagesVisit,
   pressOnPage,
   rowOfHit,
+  stillDoing,
   typeOnPage,
   type Pages,
   type PagesOnScreen,
@@ -62,8 +63,8 @@ export interface ChannelScreen extends Pages<ChannelPage, ChannelVisit> {
   readonly channelId: string;
   readonly undelivered: PagedRows<UndeliveredMessage>;
   readonly held: PagedRows<HeldMessage>;
-  /** Something is being sent, decided or saved. */
-  isBusy?: boolean | undefined;
+  /** What is being sent, decided or saved now. */
+  doing?: string | undefined;
 }
 
 type Row = PagesRow<ChannelVisit>;
@@ -102,6 +103,8 @@ export function refreshChannels(tui: TuiSessionState, actions: Actions): void {
 }
 
 class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> {
+  readonly name = 'Channels';
+
   leave(notice?: string): void {
     if (this.isOver()) return;
     const { list } = this.screen;
@@ -122,37 +125,44 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   }
 
   /** What is typed stays open until the service has taken it. */
-  private save(work: () => Promise<unknown>, saving: string, said: string): void {
+  private save(work: () => Promise<unknown>, doing: string, said: string): void {
     const { screen } = this;
-    if (screen.isBusy) return;
-    screen.isBusy = true;
-    this.say(saving);
+    if (!this.begins(doing)) return;
     this.attempt(async () => {
       try {
         await work();
         screen.editor = undefined;
         await reload(this.tui, screen.list);
       } finally {
-        screen.isBusy = false;
+        screen.doing = undefined;
       }
     }, said);
   }
 
+  /** One thing after the other. */
+  private begins(doing: string): boolean {
+    const { screen } = this;
+    const isFree = screen.doing === undefined;
+    this.say(isFree || screen.doing === doing ? `${doing}…` : stillDoing(screen.doing));
+    screen.doing ??= doing;
+    return isFree;
+  }
+
   change(change: Parameters<typeof changeChannel>[2], said: string): void {
-    this.save(() => changeChannel(this.call, this.screen.channelId, change), 'Saving…', said);
+    this.save(() => changeChannel(this.call, this.screen.channelId, change), 'Saving', said);
   }
 
   createCode(channel: MessagingChannel): void {
     const said = waitingCode(channel) ? 'Made a new code. The one before no longer works.' : 'Made a code';
-    this.save(() => this.call('channels.createAccountCode', { channelId: channel.id }), 'Making a code…', said);
+    this.save(() => this.call('channels.createAccountCode', { channelId: channel.id }), 'Making a code', said);
   }
 
   setListening({ id, label }: MessagingChannel, method: string, isOn: boolean): void {
-    this.save(() => this.call(method, { channelId: id }), isOn ? 'Starting…' : 'Stopping…', isOn ? `GoodVibes listens to ${label}` : `GoodVibes no longer listens to ${label}`);
+    this.save(() => this.call(method, { channelId: id }), isOn ? 'Starting' : 'Stopping', isOn ? `GoodVibes listens to ${label}` : `GoodVibes no longer listens to ${label}`);
   }
 
   send({ id, label }: MessagingChannel, text: string): void {
-    this.save(() => sendToChannel(this.call, id, text), 'Sending…', `Sent to ${label}`);
+    this.save(() => sendToChannel(this.call, id, text), 'Sending', `Sent to ${label}`);
   }
 
   async readWaiting(): Promise<void> {
@@ -162,9 +172,7 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   /** Does something with the message that is open. Its list is shown again when that worked. */
   private settle(doing: string, pages: number, work: () => Promise<string | undefined>): void {
     const { screen } = this;
-    if (screen.isBusy) return;
-    screen.isBusy = true;
-    this.say(doing);
+    if (!this.begins(doing)) return;
     const page = screen.path.at(-1)?.page;
     void work().then(async (said) => {
       if (said === undefined) return;
@@ -173,16 +181,16 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
       this.say(doneNotice(said));
     }, async (err: unknown) => {
       await this.readWaiting();
-      this.say(failure(err));
-    }).finally(() => { screen.isBusy = false; });
+      this.sayFailure(err);
+    }).finally(() => { screen.doing = undefined; });
   }
 
   sendAgain({ id }: UndeliveredMessage, label: string, toNewAddress = false): void {
-    this.settle('Sending…', toNewAddress ? 2 : 1, async () => {
+    this.settle('Sending', toNewAddress ? 2 : 1, async () => {
       if (await sendMessageAgain(this.call, id, toNewAddress)) return `Sent to ${label}`;
       const page = this.screen.path.at(-1)?.page;
       if (page?.at === 'undelivered-message' && page.id === id) this.open({ at: 'new-address', id });
-      else this.say(failedNotice(newAddressText(label)));
+      else this.sayEnd(failedNotice(newAddressText(label)), newAddressText(label));
       return undefined;
     });
   }
@@ -190,8 +198,8 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   decide({ id, sender, isFromBackup }: HeldMessage, decision: 'approved' | 'denied'): void {
     const isApproved = decision === 'approved';
     const [doing, done] = isFromBackup
-      ? isApproved ? ['Passing it on…', 'The agent answers the message'] : ['Removing…', 'The message was removed']
-      : [isApproved ? 'Approving…' : 'Rejecting…', `${isApproved ? 'Approved' : 'Rejected'} the message from ${sender}`];
+      ? isApproved ? ['Passing it on', 'The agent answers the message'] : ['Removing it', 'The message was removed']
+      : [isApproved ? 'Approving it' : 'Rejecting it', `${isApproved ? 'Approved' : 'Rejected'} the message from ${sender}`];
     this.settle(doing, 1, async () => {
       await decideHeldMessage(this.call, id, decision);
       return done;

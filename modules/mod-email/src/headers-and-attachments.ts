@@ -11,6 +11,7 @@ import {
   type InboundTriageNotice,
 } from './inbound-supervisor.ts';
 import type { WriteInSteps } from './kept-files.ts';
+import { addressOnTheWay, sameForAddress } from './mail-address.ts';
 import {
   decodeRfc2047,
   sanitizeMimeContentType,
@@ -52,6 +53,10 @@ export interface EmailMessageRecord {
   readonly attachments?: readonly ListedAttachment[] | undefined;
   /** Only of a mail that is read: whether its mail server has not sent all of its text or said what is attached. */
   readonly isIncomplete?: boolean | undefined;
+  /** Of a draft: it was sent, and it is not known whether it went out. */
+  readonly mayBeOut?: boolean | undefined;
+  /** Of a sent mail: why its mail account could not get a copy of it yet. */
+  readonly noCopyBecause?: string | undefined;
 }
 
 export interface StoredEmailAttachment extends ListedAttachment {
@@ -79,6 +84,8 @@ export interface EmailTransportOptions {
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly warmSecrets?: (() => Promise<void>) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
+  /** The server that a saved password was saved for. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -100,7 +107,7 @@ export interface EmailTransportOptions {
   /** Reads the text in an Office file; `undefined` when it is another kind of file. Fails with the reason when it can't be read. */
   readonly officeText?: ((filename: string, bytes: Uint8Array, signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
-  readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
+  readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion, signal?: AbortSignal) => Promise<object>) | undefined;
   /** Gives a viewer one page of a picture as PNG or JPEG. */
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
   /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
@@ -202,9 +209,12 @@ function formatMailbox(name: string, address: string): string {
 
 /** A person or a list a mail goes to. */
 export interface Mailbox {
+  /** As it was written, which is how it is shown. */
   readonly address: string;
+  /** What a mail service is told. */
+  readonly sentTo: string;
   readonly name: string;
-  /** Both as they are written in a mail. */
+  /** The name and the address as they were written. */
   readonly header: string;
 }
 
@@ -256,21 +266,24 @@ function splitAddresses(header: string): string[] {
 
 /** One person, given as `name@host` or `Name <name@host>`; undefined for anything else. */
 function parseMailbox(entry: string): Mailbox | undefined {
-  if (SINGLE_EMAIL_RE.test(entry)) return { address: entry, name: '', header: entry };
+  const mailbox = (address: string, name = ''): Mailbox | undefined => {
+    const sentTo = addressOnTheWay(address);
+    return sentTo === undefined ? undefined : { address, sentTo, name, header: formatMailbox(name, address) };
+  };
+  if (SINGLE_EMAIL_RE.test(entry)) return mailbox(entry);
   const canonical = extractCanonicalEmailAddress(entry);
   if (!canonical) return undefined;
   const open = findTopLevelAngleOpen(entry);
-  if (open === -1) return { address: canonical, name: '', header: canonical };
+  if (open === -1) return mailbox(canonical);
   const address = entry.slice(open + 1, entry.indexOf('>', open)).trim();
   if (address.toLowerCase() !== canonical) return undefined;
-  const name = unquoteDisplayPrefix(entry.slice(0, open));
-  return { address, name, header: formatMailbox(name, address) };
+  return mailbox(address, unquoteDisplayPrefix(entry.slice(0, open)));
 }
 
 /** Each address once. */
 function eachOnce(mailboxes: readonly Mailbox[]): Mailbox[] {
   const known = new Set<string>();
-  return mailboxes.filter((m) => known.size < known.add(m.address.toLowerCase()).size);
+  return mailboxes.filter((m) => known.size < known.add(m.sentTo.toLowerCase()).size);
 }
 
 const headerOf = (mailboxes: readonly Mailbox[]): string => mailboxes.map((m) => m.header).join(', ');
@@ -291,7 +304,7 @@ export function parseRecipients(raw: string): { readonly mailboxes: readonly Mai
 export function replyAddresses(replyTo: string | undefined, from: string): string | undefined {
   const mailboxes = eachOnce(splitAddresses(sanitizeInboundHeader(replyTo ?? ''))
     .flatMap((entry) => parseMailbox(formatDecodedAddressHeader(entry)) ?? []));
-  const isSender = mailboxes.length === 1 && mailboxes[0]!.address.toLowerCase() === extractCanonicalEmailAddress(from);
+  const isSender = mailboxes.length === 1 && mailboxes[0]!.sentTo.toLowerCase() === sameForAddress(extractCanonicalEmailAddress(from));
   return mailboxes.length > 0 && !isSender ? headerOf(mailboxes) : undefined;
 }
 

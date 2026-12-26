@@ -8,16 +8,16 @@ import {
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ArrivedFile } from '@goodvibes/mod-channels';
 import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
-import type { TriggerRule } from '@goodvibes/mod-triggers';
+import type { TriggeredChat } from '@goodvibes/mod-triggers';
 import type { WatcherChange } from '@goodvibes/mod-watchers';
 import {
   createProtectedSourceOwner,
@@ -34,6 +34,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import { getFiles, type GotFiles } from './channel-files.ts';
 import { chatLine, type ChannelReplies } from './channel-replies.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
@@ -46,6 +47,7 @@ import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { attachFiles, removeFiles } from './program-messages.ts';
 import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -54,6 +56,15 @@ const PUSH_TITLE_CHARS = 120;
 const PUSH_BODY_CHARS = 180;
 /** How much of a text is read for that. */
 const PUSH_READ_CHARS = 4_000;
+/** What the history of a trigger says about an event. All of it stands in its chat. */
+const TRIGGER_ABOUT_CHARS = 300;
+
+/** What a session gets of a message from a chat. */
+interface Taken extends Pick<GotFiles, 'files' | 'missing'> {
+  readonly text: string;
+  /** Why it is kept away from the agent. */
+  readonly holdReason: string | undefined;
+}
 
 export interface DaemonChannelBridge {
   /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
@@ -78,6 +89,8 @@ export interface DaemonChannelBridge {
       readonly channelId: string;
       readonly sender: string;
       readonly content: string;
+      /** They are at the chat service until a session takes the message. */
+      readonly files?: readonly ArrivedFile[] | undefined;
       readonly sessionId?: string | undefined;
       readonly fromReview?: true | undefined;
     },
@@ -98,14 +111,8 @@ export interface DaemonChannelBridge {
     runCtx?: ScheduleRunContext,
   ) => Promise<void>;
   readonly handleWatcherChanges: (changes: readonly WatcherChange[]) => void;
-  readonly handlePromptTrigger: (
-    outcome: { readonly rule: TriggerRule; readonly firingId: string },
-    dispatchCtx: {
-      readonly isDisposed: () => boolean;
-      readonly transferSlotOwnership: () => boolean;
-      readonly releaseSlot: () => void;
-    },
-  ) => Promise<void>;
+  /** Settles when the reply has ended. */
+  readonly handlePromptTrigger: (chat: TriggeredChat) => Promise<void>;
   readonly handleHomeAssistantTurn: (req: {
     readonly text: string;
     readonly deviceId?: string | undefined;
@@ -115,6 +122,7 @@ export interface DaemonChannelBridge {
 }
 
 export function createDaemonChannelBridge(deps: {
+  readonly dataDir: string;
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly channelReplies: ChannelReplies;
@@ -123,7 +131,6 @@ export function createDaemonChannelBridge(deps: {
   readonly exposure: ExposureTracker;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
-  readonly nativeDriver: NativeAgentDriver | undefined;
   readonly sharedCardRedactor: CardMaterialRedactor;
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
@@ -139,7 +146,6 @@ export function createDaemonChannelBridge(deps: {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly activeTriggerSlotSessions: Set<string>;
   readonly getInMemoryTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
@@ -156,9 +162,8 @@ export function createDaemonChannelBridge(deps: {
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
-  readonly tryAcquireTriggerSlotForSession: (sessionId: string) => boolean;
-  readonly registerTransferredTriggerSlot: (sessionId: string, releaseSlot: () => void) => void;
-  readonly releaseTriggerSlotForSession: (sessionId: string) => void;
+  readonly whenTriggerReplyEnded: (sessionId: string) => Promise<void>;
+  readonly triggerReplyEnded: (sessionId: string) => void;
   readonly narrowSessionCeiling: (
     sessionId: string,
     sourceSessionId?: string,
@@ -167,6 +172,7 @@ export function createDaemonChannelBridge(deps: {
   readonly clearCoreToolSession: (sessionId: string) => void;
 }): DaemonChannelBridge {
   const {
+    dataDir,
     sink,
     engine,
     channelReplies,
@@ -175,7 +181,6 @@ export function createDaemonChannelBridge(deps: {
     exposure,
     fleet,
     pluginHost,
-    nativeDriver,
     sharedCardRedactor,
     live,
     daemonShutdownAbort,
@@ -191,7 +196,6 @@ export function createDaemonChannelBridge(deps: {
     delegatedChildSessions,
     delegationDepth,
     triggerOriginSessions,
-    activeTriggerSlotSessions,
     getInMemoryTurnInjectionHistory,
     getPersistentTurnInjectionHistory,
     secretValuesProvider,
@@ -204,9 +208,8 @@ export function createDaemonChannelBridge(deps: {
     isTriggerOrigin,
     releaseDelegatedChild,
     deleteSessionProvenance,
-    tryAcquireTriggerSlotForSession,
-    registerTransferredTriggerSlot,
-    releaseTriggerSlotForSession,
+    whenTriggerReplyEnded,
+    triggerReplyEnded,
     narrowSessionCeiling,
     clearCoreToolSession,
   } = deps;
@@ -525,13 +528,14 @@ export function createDaemonChannelBridge(deps: {
     const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
     const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
     assertNotEnding();
-    const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     // The second of two quick messages goes into the session that the first one begins.
     return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
+      let got: Taken = { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, files: [], missing: [] };
       try {
-        return await bringIntoSession(msg, { text, safeSender, fromOutside, holdReason: outside?.holdReason }, opts);
+        got = await withFiles(msg, got, fromOutside);
+        return await bringIntoSession(msg, { ...got, safeSender, fromOutside }, opts);
       } catch (err) {
         // The channel gives it again after the next start.
         assertNotEnding();
@@ -541,8 +545,31 @@ export function createDaemonChannelBridge(deps: {
           channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
         }
         return true;
+      } finally {
+        await removeFiles(got.files);
       }
     });
+  };
+
+  /** Gets the files of a message. What is said in a voice message, and why something is missing, comes into its text. */
+  const withFiles = async (
+    msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
+    before: Taken,
+    fromOutside: boolean,
+  ): Promise<Taken> => {
+    if (!msg.files || before.holdReason !== undefined || (msg.id !== undefined && isInSession(msg.id))) return before;
+    const { channelManager: channels, voice } = live;
+    if (!channels) throw new Error('The channels are turned off.');
+    const { files, spoken, missing, notWritten } = await getFiles(msg.channelId, msg.files, { dataDir, channels, voice, stop: daemonShutdownAbort.signal });
+    const said = [before.text, spoken].filter(Boolean).join('\n') || (files.length > 0 ? `Attached ${files.map(({ name }) => name).join(', ')}` : '');
+    const text = [
+      said,
+      ...missing.map((sentence) => `[${sentence}${fromOutside ? '' : ' The chat was told.'}]`),
+      ...notWritten.map((sentence) => `[${sentence}]`),
+    ].filter(Boolean).join('\n');
+    if (!fromOutside) return { text, holdReason: undefined, files, missing };
+    const screened = await screenUntrustedContent(`channel:${msg.channelId}`, text);
+    return { text: screened.text, holdReason: screened.held ? screened.holdReason ?? 'protected-input' : undefined, files, missing };
   };
 
   const noteInChannelSession: DaemonChannelBridge['noteInChannelSession'] = (channelId, text) => {
@@ -561,12 +588,7 @@ export function createDaemonChannelBridge(deps: {
 
   const bringIntoSession = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
-    { text, safeSender, fromOutside, holdReason }: {
-      readonly text: string;
-      readonly safeSender: string;
-      readonly fromOutside: boolean;
-      readonly holdReason: string | undefined;
-    },
+    { text, safeSender, fromOutside, holdReason, files, missing }: Taken & { readonly safeSender: string; readonly fromOutside: boolean },
     opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
   ): Promise<boolean> => {
     // It comes once more when GoodVibes ended before its channel knew that a session has it.
@@ -668,6 +690,7 @@ export function createDaemonChannelBridge(deps: {
         }]);
         return true;
       }
+      const attachments = await attachFiles(dataDir, lockedTargetSessionId, files);
       if (fromOutside) {
         await holdOutsideSession(lockedSess, { ...chat, text }, wasAlreadyChannelBound);
         assertNotEnding();
@@ -683,12 +706,13 @@ export function createDaemonChannelBridge(deps: {
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
         chatLine(chat, text),
-        { explicitOwnerTurn: !fromOutside, messageId: msg.id },
+        { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId: msg.id, ...(attachments.length > 0 ? { attachments } : {}) },
       ));
+      if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));
       return true;
     });
     // The session was closed meanwhile: the user's message goes into another one.
-    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason }, opts));
+    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason, files, missing }, opts));
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
@@ -714,54 +738,12 @@ export function createDaemonChannelBridge(deps: {
       } catch {
         eventProject = undefined;
       }
-      const capturedTrigEngine = live.triggersEngine;
-      void capturedTrigEngine.evaluateAndExecute(ev.type, payloadText, undefined, undefined, eventProject?.path).then(async (outcomes) => {
-        if (
-          live.daemonStopped
-          || sink.isClosed()
-          || outcomes.length === 0
-          || live.triggersEngine !== capturedTrigEngine
-          || capturedTrigEngine.isDisposed()
-        ) {
-          return;
-        }
-        for (const outcome of outcomes) {
-          if (outcome.rule.grantId) continue; // Already executed via pinned action grant
-          const project = projectOfRule(outcome.rule) ?? eventProject;
-          if (!project) continue;
-          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
-          try {
-            tellWarnings = await runPreSessionHooks({
-              projectId: project.id,
-              title: `Trigger: ${outcome.rule.name}`,
-              cwd: project.path,
-              source: 'trigger',
-            });
-          } catch {
-            continue;
-          }
-          if (
-            live.daemonStopped
-            || sink.isClosed()
-            || live.triggersEngine !== capturedTrigEngine
-            || capturedTrigEngine.isDisposed()
-          ) {
-            return;
-          }
-          const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
-          if (!tryAcquireTriggerSlotForSession(sess.id)) {
-            capturedTrigEngine.markFiringStormCapped(outcome.firingId);
-            try { engine.deleteSession(sess.id); } catch { /* ignore */ }
-            continue;
-          }
-          tellWarnings(sess.id);
-          markTriggerOrigin(sess.id);
-          try {
-            engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
-          } catch {
-            releaseTriggerSlotForSession(sess.id);
-          }
-        }
+      const what = ev.type === 'turn.failed'
+        ? ev.error
+        : ev.type === 'approval.requested' ? ev.approval.summary : ev.type === 'checkpoint.created' ? ev.checkpoint.label : undefined;
+      const about = [sourceSession && `in "${sourceSession.title}"`, what].filter(Boolean).join(', ');
+      live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, {
+        source: { projectId: eventProject?.id, about: about ? firstChars(about, TRIGGER_ABOUT_CHARS) : undefined },
       }).catch(() => {});
     }
   };
@@ -975,116 +957,49 @@ export function createDaemonChannelBridge(deps: {
         previousHash: ch.previousHash,
         currentHash: ch.currentHash,
       });
-      const capturedWatcherTrigEngine = live.triggersEngine;
-      void capturedWatcherTrigEngine.evaluateAndExecute('watcher.changed', payload, undefined, undefined, eventProject?.path).then(async (outcomes) => {
-        if (
-          live.daemonStopped
-          || sink.isClosed()
-          || outcomes.length === 0
-          || live.triggersEngine !== capturedWatcherTrigEngine
-          || capturedWatcherTrigEngine.isDisposed()
-        ) {
-          return;
-        }
-        for (const outcome of outcomes) {
-          if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
-          const project = projectOfRule(outcome.rule) ?? eventProject;
-          if (!project) continue;
-          const sanitizedRawPath = resolvedChangePath
-            .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
-            .trim();
-          const screenedPath = await screenUntrustedContent(`watcher-path:${ch.watcherId}`, sanitizedRawPath);
-          if (
-            live.daemonStopped
-            || sink.isClosed()
-            || live.triggersEngine !== capturedWatcherTrigEngine
-            || capturedWatcherTrigEngine.isDisposed()
-          ) {
-            return;
-          }
-          if (screenedPath.held) {
-            continue;
-          }
-          const safeChangePath = screenedPath.text
-            .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
-            .trim();
-          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
-          try {
-            tellWarnings = await runPreSessionHooks({
-              projectId: project.id,
-              title: `Watcher: ${outcome.rule.name}`,
-              cwd: project.path,
-              source: 'watcher',
-            });
-          } catch {
-            continue;
-          }
-          if (
-            live.daemonStopped
-            || sink.isClosed()
-            || live.triggersEngine !== capturedWatcherTrigEngine
-            || capturedWatcherTrigEngine.isDisposed()
-          ) {
-            return;
-          }
-          const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
-          if (!tryAcquireTriggerSlotForSession(s.id)) {
-            capturedWatcherTrigEngine.markFiringStormCapped(outcome.firingId);
-            try { engine.deleteSession(s.id); } catch { /* ignore */ }
-            continue;
-          }
-          tellWarnings(s.id);
-          markTriggerOrigin(s.id);
-          exposure.record(s.id, 'watcher', ch.watcherId);
-          policy.taintLedger.recordRead(s.id, 'watcher', ch.watcherId, safeChangePath);
-          try {
-            engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, () => safeChangePath), { explicitOwnerTurn: false });
-          } catch {
-            releaseTriggerSlotForSession(s.id);
-          }
-        }
+      live.triggersEngine.evaluateAndExecute('watcher.changed', payload, undefined, {
+        source: { projectId: eventProject?.id, about: resolvedChangePath, watcher: { id: ch.watcherId, path: resolvedChangePath } },
       }).catch(() => {});
     }
   };
 
-  const handlePromptTrigger: DaemonChannelBridge['handlePromptTrigger'] = async (outcome, dispatchCtx) => {
-    if (live.daemonStopped || sink.isClosed() || dispatchCtx.isDisposed()) return;
-    let project: ProjectRecord | undefined;
-    try {
-      project = projectOfRule(outcome.rule) ?? resolveTargetProject(undefined, `dispatch prompt trigger "${outcome.rule.name}"`);
-    } catch {
-      return;
-    }
-    let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
-    try {
-      tellWarnings = await runPreSessionHooks({
-        projectId: project.id,
-        title: `Trigger: ${outcome.rule.name}`,
-        cwd: project.path,
-        source: 'prompt-trigger',
-      });
-    } catch {
-      return;
-    }
-    if (live.daemonStopped || sink.isClosed() || dispatchCtx.isDisposed()) return;
-    // `mod-triggers` ALREADY holds one acquired run slot (`dispatchCtx.slotAcquired === true`);
-    // transfer ownership to the session lifecycle rather than acquiring a second slot!
-    if (!dispatchCtx.transferSlotOwnership()) return;
-    let sess: SessionRecord;
-    try {
-      sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
-    } catch {
-      dispatchCtx.releaseSlot();
-      return;
-    }
-    registerTransferredTriggerSlot(sess.id, dispatchCtx.releaseSlot);
+  /** What changed, as it may stand in a prompt. */
+  const safeChangePath = async ({ id, path }: NonNullable<TriggeredChat['source']['watcher']>): Promise<string> => {
+    const onOneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim();
+    const { text, held, holdReason } = await screenUntrustedContent(`watcher-path:${id}`, onOneLine(path));
+    if (held) throw new Error(`The name of what changed was held back${holdReason ? `: ${holdReason}` : ''}`);
+    return onOneLine(text);
+  };
+
+  const handlePromptTrigger: DaemonChannelBridge['handlePromptTrigger'] = async ({ rule, source, isOver, hasBegun }) => {
+    const { projectId, watcher } = source;
+    const project = projectOfRule(rule) ?? resolveTargetProject(projectId, `dispatch trigger "${rule.name}"`);
+    const path = watcher ? await safeChangePath(watcher) : undefined;
+    if (isOver()) return;
+    const title = `${watcher ? 'Watcher' : 'Trigger'}: ${rule.name}`;
+    const tellWarnings = await runPreSessionHooks({
+      projectId: project.id,
+      title,
+      cwd: project.path,
+      source: watcher ? 'watcher' : projectId ? 'trigger' : 'prompt-trigger',
+    });
+    if (isOver()) return;
+    const sess = engine.createSession({ projectId: project.id, title });
+    hasBegun();
     markTriggerOrigin(sess.id);
     tellWarnings(sess.id);
-    try {
-      engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
-    } catch {
-      releaseTriggerSlotForSession(sess.id);
+    if (watcher && path !== undefined) {
+      exposure.record(sess.id, 'watcher', watcher.id);
+      policy.taintLedger.recordRead(sess.id, 'watcher', watcher.id, path);
     }
+    const ended = whenTriggerReplyEnded(sess.id);
+    const prompt = path === undefined ? rule.actionPrompt : rule.actionPrompt.replace(/\{\{path\}\}/g, () => path);
+    try {
+      engine.sendMessage(sess.id, prompt, { explicitOwnerTurn: false });
+    } catch {
+      triggerReplyEnded(sess.id);
+    }
+    await ended;
   };
 
   const handleHomeAssistantTurn: DaemonChannelBridge['handleHomeAssistantTurn'] = async (req) => {
@@ -1225,7 +1140,7 @@ export function createDaemonChannelBridge(deps: {
         deleteSessionCeiling(sink, ev.sessionId);
         clearCoreToolSession(ev.sessionId);
         triggerOriginSessions.delete(ev.sessionId);
-        releaseTriggerSlotForSession(ev.sessionId);
+        triggerReplyEnded(ev.sessionId);
         delegationDepth.delete(ev.sessionId);
         deleteSessionProvenance(ev.sessionId);
         pausedFleetSessions.delete(ev.sessionId);
@@ -1244,7 +1159,6 @@ export function createDaemonChannelBridge(deps: {
             }).catch(() => {});
           }
         }
-        nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
         live.activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
         live.activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
         sharedCardRedactor.disarmSession(ev.sessionId);
@@ -1293,11 +1207,8 @@ export function createDaemonChannelBridge(deps: {
           }).catch(() => {});
         }
       }
-      if (
-        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered))
-        && activeTriggerSlotSessions.has(ev.sessionId)
-      ) {
-        releaseTriggerSlotForSession(ev.sessionId);
+      if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered)) {
+        triggerReplyEnded(ev.sessionId);
       }
       if (
         (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isPaused))

@@ -3,9 +3,8 @@ import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
-import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { answerBlocks, bindsThinking, bindThinking, isReplayable, isThinkingRefused, readRequest, type AnthropicTurn } from './bound-thinking.ts';
-import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
+import { normalizedAnthropicCapKey } from './catalog.ts';
 import {
   buildVertexAnthropicUrl,
   encodeSafePathSegment,
@@ -19,12 +18,15 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
+import { budgetFor, isLevelRefused, nearestLevel, NO_THINKING, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
   errorInAnswer,
@@ -48,6 +50,9 @@ import {
   type WireMessage,
   type WirePart,
 } from './wire-shared.ts';
+
+/** What Anthropic charges for also when it refuses before a word of the answer. Any other such refusal is free, though it says how many tokens it had. */
+const PAID_REFUSALS: ReadonlySet<string> = new Set(['bio', 'frontier_llm', 'reasoning_extraction']);
 
 /** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
 const BEARER_ADDRESSES = new Set<string>();
@@ -295,16 +300,17 @@ export function mergeAnthropicBetaHeader(headers: Record<string, string>, betaTo
   headers['anthropic-beta'] = [...tokens].join(',');
 }
 
-const ANTHROPIC_EFFORT_MODEL_RE =
-  /^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[7-9]|[1-9]\d)|[5-9](?:-|$))/;
-const ANTHROPIC_PRE_37_MODEL_RE =
-  /^claude(?:$|-(?:3-5(?:$|-)|3-(?:opus|sonnet|haiku)(?:$|-)|2(?:$|-)|v\d+(?:$|-)|instant(?:$|-)))/;
+/**
+ * The Claude models that decide themselves how much to think and do it only when a request says so. The later ones
+ * think without being told; the model list doesn't tell the two apart.
+ */
+const THINKS_WHEN_ASKED_RE = /^claude-(?:opus|sonnet|haiku)-4-/;
 
-function classifyAnthropicReasoningMode(normalizedModelKey: string): 'effort' | 'budget' | 'none' {
-  if (ANTHROPIC_EFFORT_MODEL_RE.test(normalizedModelKey)) return 'effort';
-  if (ANTHROPIC_PRE_37_MODEL_RE.test(normalizedModelKey)) return 'none';
-  return 'budget';
-}
+/** The longest answer asked of a model that is not in the list. One that takes less says so, see `mostOutputSaid`. */
+const UNLISTED_MAX_OUTPUT = 64_000;
+
+/** One that is not in the list is asked for the chosen level; if it doesn't take it, it is asked without. */
+const UNLISTED_THINKING: ListedThinking = { canThink: true, canBeOff: true, levels: ['low', 'medium', 'high', 'max'] };
 
 export function resolveAnthropicReasoningParams(
   model: string,
@@ -312,33 +318,40 @@ export function resolveAnthropicReasoningParams(
   options?: {
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
-    /** How much the model can answer, as the downloaded model list has it. */
+    /** How much the model can answer, and how it thinks, as the model list has it. */
     readonly maxOutputTokens?: number | undefined;
+    readonly thinking?: ListedThinking | undefined;
   },
 ): {
   readonly mode: 'effort' | 'budget' | 'none';
   readonly maxTokens: number;
   readonly thinkingBudget: number;
-  readonly outputEffort?: Exclude<ReasoningEffort, 'none'> | undefined;
+  readonly outputEffort?: ThinkingLevel | undefined;
+  /** Whether the request asks for thinking. Its text comes only when asked for, too: most models leave it empty. */
+  readonly isAdaptive?: boolean | undefined;
+  /** Whether the request says that the model is not to think. */
+  readonly isOff?: boolean | undefined;
 } {
-  const modelName = stripProviderPrefix(model, options?.customProviderIds);
-  const modelOutputCap = options?.maxOutputTokens ?? documentedMaxOutput(model);
-  const mode = classifyAnthropicReasoningMode(normalizedAnthropicCapKey(modelName));
-  const requestedMaxTokens = options?.maxTokensOverride !== undefined
-    ? Math.max(1, Math.floor(options.maxTokensOverride))
-    : modelOutputCap;
-  const maxTokens = Math.min(modelOutputCap, requestedMaxTokens);
-  const rawThinkingBudget = reasoningEffort && Object.hasOwn(REASONING_BUDGET_TOKENS, reasoningEffort)
-    ? REASONING_BUDGET_TOKENS[reasoningEffort]
-    : 0;
-  // Compute maxTokens BEFORE thinkingBudget so Anthropic's `max_tokens > budget_tokens` invariant always holds
-  const thinkingBudget = mode === 'budget' && rawThinkingBudget > 0 && maxTokens >= 2048
-    ? Math.min(rawThinkingBudget, maxTokens - 1024)
-    : 0;
-  const outputEffort = mode === 'effort' && reasoningEffort && reasoningEffort !== 'none'
-    ? reasoningEffort
-    : undefined;
-  return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
+  const { canThink, canBeOff, levels, budget } = options?.thinking ?? UNLISTED_THINKING;
+  const modelOutputCap = options?.maxOutputTokens ?? UNLISTED_MAX_OUTPUT;
+  const maxTokens = options?.maxTokensOverride === undefined
+    ? modelOutputCap
+    : Math.min(modelOutputCap, Math.max(1, Math.floor(options.maxTokensOverride)));
+  // Those that take a budget and don't know the level `max` think only by the budget.
+  const hasOnlyBudget = budget !== undefined && !levels.includes('max');
+  const mode = !canThink ? 'none' : hasOnlyBudget ? 'budget' : levels.length > 0 ? 'effort' : 'none';
+  const isOff = canThink && canBeOff && reasoningEffort === 'none' && options?.thinking !== undefined;
+  if (mode === 'none' || isOff) return { mode, maxTokens, thinkingBudget: 0, ...(isOff ? { isOff } : {}) };
+  if (mode === 'budget') {
+    // Anthropic takes a budget only below the longest answer.
+    const isAsked = budget !== undefined && reasoningEffort !== undefined && reasoningEffort !== 'none' && maxTokens >= 2048;
+    return { mode, maxTokens, thinkingBudget: isAsked ? Math.min(budgetFor(budget, reasoningEffort), maxTokens - 1024) : 0 };
+  }
+  const outputEffort = reasoningEffort && !(canBeOff && reasoningEffort === 'none') ? nearestLevel(levels, reasoningEffort) : undefined;
+  const thinksUntold = options?.thinking !== undefined
+    && !THINKS_WHEN_ASKED_RE.test(normalizedAnthropicCapKey(stripProviderPrefix(model, options.customProviderIds)));
+  const isAdaptive = outputEffort !== undefined || (reasoningEffort === undefined && thinksUntold);
+  return { mode, maxTokens, thinkingBudget: 0, ...(outputEffort ? { outputEffort } : {}), ...(isAdaptive ? { isAdaptive } : {}) };
 }
 
 function anthropicPart(part: WirePart): Record<string, unknown> {
@@ -446,15 +459,47 @@ function anthropicTurns(
 const signedBlocks = (messages: readonly WireMessage[]): number =>
   messages.reduce((sum, m) => sum + (m.thinkingBlocks ?? []).filter(isReplayable).length, 0);
 
-/** Sends a request. When it is refused because of the thinking in it, it goes out once more without any. */
+/** The longest answer of models that said it in a refusal, and the models that take no thinking level, by address and name. */
+const MOST_OUTPUT = new Map<string, number>();
+const WITHOUT_LEVEL = new Set<string>();
+
+/** "max_tokens: 64000 > 8192, which is the maximum allowed number of output tokens for …" */
+const MOST_OUTPUT_WORDINGS = [/max_tokens\D{0,20}\d[\d,_]*\s*>\s*(\d[\d,_]*), which is the maximum/i, /exceeds the model limit of (\d[\d,_]*)/i];
+
+function mostOutputSaid(error: unknown): number | undefined {
+  if (!(error instanceof ProviderHttpError) || error.statusCode !== 400) return undefined;
+  const text = `${error.message} ${error.body}`;
+  const said = MOST_OUTPUT_WORDINGS.map((wording) => wording.exec(text)?.[1]).find((found) => found !== undefined);
+  return said === undefined ? undefined : Number.parseInt(said.replace(/[,_]/g, ''), 10) || undefined;
+}
+
+/**
+ * Sends a request. When it is refused because of the thinking in it, it goes out once more without any; when the model
+ * takes no thinking level or only a shorter answer than the list says, once more without the level or with that length.
+ */
 export async function callAnthropic(...request: Parameters<typeof askAnthropic>): Promise<ParsedLlmResponse> {
-  try {
-    return await askAnthropic(...request);
-  } catch (error) {
-    const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
-    if (!isThinkingRefused(error) || options?.isWithoutThinking || signedBlocks(messages) === 0) throw error;
-    options?.onThinkingRefused?.();
-    return askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, { ...options, isWithoutThinking: true }, secrets);
+  const [endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts, options, secrets] = request;
+  const name = `${endpoint.baseUrl} ${stripProviderPrefix(model, options?.customProviderIds)}`;
+  let isWithoutThinking = options?.isWithoutThinking;
+  for (;;) {
+    const maxOutputTokens = Math.min(options?.maxOutputTokens ?? UNLISTED_MAX_OUTPUT, MOST_OUTPUT.get(name) ?? Number.POSITIVE_INFINITY);
+    const thinking = WITHOUT_LEVEL.has(name) ? NO_THINKING : options?.thinking;
+    try {
+      return await askAnthropic(endpoint, model, messages, tools, callbacks, signal, fetchImpl, effort, retryOpts,
+        { ...options, isWithoutThinking, maxOutputTokens, thinking }, secrets);
+    } catch (error) {
+      const most = mostOutputSaid(error);
+      if (isThinkingRefused(error) && !isWithoutThinking && signedBlocks(messages) > 0) {
+        isWithoutThinking = true;
+        options?.onThinkingRefused?.();
+      } else if (most !== undefined && most < maxOutputTokens) {
+        MOST_OUTPUT.set(name, most);
+      } else if (thinking !== NO_THINKING && isLevelRefused(error)) {
+        WITHOUT_LEVEL.add(name);
+      } else {
+        throw error;
+      }
+    }
   }
 }
 
@@ -475,7 +520,9 @@ async function askAnthropic(
     readonly providerId?: string | undefined;
     readonly maxTokensOverride?: number | undefined;
     readonly customProviderIds?: ReadonlySet<string> | undefined;
+    /** How much the model can answer, and how it thinks, as the model list has it. */
     readonly maxOutputTokens?: number | undefined;
+    readonly thinking?: ListedThinking | undefined;
     /** None of the thinking in the messages goes along. */
     readonly isWithoutThinking?: boolean | undefined;
     /** The thinking in the messages is of no use any more. */
@@ -501,10 +548,11 @@ async function askAnthropic(
   }
 
   const modelName = stripProviderPrefix(model, cacheOpts?.customProviderIds);
-  const { maxTokens, thinkingBudget, outputEffort } = resolveAnthropicReasoningParams(model, reasoningEffort, {
+  const { maxTokens, thinkingBudget, outputEffort, isAdaptive, isOff } = resolveAnthropicReasoningParams(model, reasoningEffort, {
     maxTokensOverride: cacheOpts?.maxTokensOverride,
     customProviderIds: cacheOpts?.customProviderIds,
     maxOutputTokens: cacheOpts?.maxOutputTokens,
+    thinking: cacheOpts?.thinking,
   });
 
   const headers: Record<string, string> = {
@@ -561,7 +609,9 @@ async function askAnthropic(
     ...(placement.body.system ? { system: placement.body.system } : {}),
     messages: placement.body.messages,
     ...(placement.body.tools && placement.body.tools.length > 0 ? { tools: placement.body.tools } : {}),
+    ...(isAdaptive ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
+    ...(isOff ? { thinking: { type: 'disabled' } } : {}),
     ...(outputEffort ? { output_config: { effort: outputEffort } } : {}),
   };
 
@@ -683,7 +733,7 @@ async function askAnthropic(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
@@ -814,7 +864,25 @@ async function askAnthropic(
       let cacheWriteLongTokens = 0;
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      let whyRefused: string | undefined;
+      let refusedFor: string | undefined;
+      const readRefusal = (details: unknown): void => {
+        whyRefused = nonEmptyString(asRecord(details)?.['explanation']) ?? whyRefused;
+        refusedFor = nonEmptyString(asRecord(details)?.['category']) ?? refusedFor;
+      };
       let sawMessageStop = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheWriteLongTokens,
+        ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+      });
+      // The input is said at the start, and the length of the answer only together with its end.
+      usesNow(() => (finishReason === 'refusal' && last === undefined && kept.length === 0 && !PAID_REFUSALS.has(refusedFor ?? '')
+        ? { uncounted: 0 }
+        : { said: usage(), uncounted: finishReason === undefined ? kept.length : 0 }));
 
       type AnthropicUsageWire = {
         input_tokens?: number | null;
@@ -874,6 +942,7 @@ async function askAnthropic(
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
           if (stopReason) finishReason = stopReason;
+          readRefusal(deltaRec?.['stop_details']);
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
@@ -1005,6 +1074,7 @@ async function askAnthropic(
           type?: string;
           error?: { type?: string; message?: string };
           stop_reason?: string;
+          stop_details?: unknown;
           content?: Array<{ type: string; text?: string; thinking?: string; signature?: string; data?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
           usage?: AnthropicUsageWire;
         };
@@ -1014,6 +1084,7 @@ async function askAnthropic(
           throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
+        readRefusal(json.stop_details);
         if (!Array.isArray(json.content)) {
           const said = errorInAnswer(rawJson);
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
@@ -1076,7 +1147,6 @@ async function askAnthropic(
         if (json.usage) applyAnthropicUsage(json.usage, false);
       }
 
-      const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
       const bound = (): ThinkingBlockRecord[] => bindThinking(
         (whole ?? readRequest(systemText, toolPayload, wireMessages, thinking)).prefix,
         [...thinking.values()].at(-1),
@@ -1084,21 +1154,14 @@ async function askAnthropic(
         toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),
         thinkingBlocks,
       );
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens: totalInputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheWriteTokens,
-          cacheWriteLongTokens,
-          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyRefused, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

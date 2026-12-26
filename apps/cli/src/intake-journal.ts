@@ -1,19 +1,18 @@
-import { randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { closeSync, lstatSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { ensurePrivateStateDir, writePrivateJsonAtomic } from './private-state-file.ts';
+import { isProcessRunning, processName } from '@goodvibes/sandbox';
+import { assertNotSymlinkOrDir, ensurePrivateStateDir, writePrivateJsonAtomic } from './private-state-file.ts';
 
 /**
- * Durable headless `goodvibes run` intake recovery journal (`NativeConversationIntakeJournal`)
- * with optimistic-concurrency CAS, credential-free binding validation, and complete `stopReason`
- * & exit-code taxonomy, lifted from `main@0793f5bee:terminal-shell/src/native/native-conversation-intake*.ts`.
+ * What is kept of each `goodvibes run` until it is over, so that one that was cut off can be sent again or gone on with
+ * (`--intake-status`, `--intake-retry`, `--intake-resume`, `--intake-cancel`). Also the reasons a run ends with, and their exit codes.
  */
 
 export const HEADLESS_SCHEMA_VERSION = 1;
-export const NATIVE_INTAKE_JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
-export const NATIVE_CONVERSATION_MAX_PROPOSALS = 3;
-export const NATIVE_CONVERSATION_MAX_DECISIONS = 32;
-export const MAX_BINDING_FIELD_LEN = 4096;
+const MAX_BINDING_FIELD_LEN = 4096;
+/** Writing takes a few milliseconds. Whoever has the lock for longer hangs. */
+const LOCK_WAIT_MS = 30_000;
 
 export type HeadlessStopReason =
   | 'completed'
@@ -76,6 +75,7 @@ export type NativeIntakeStage = 'routing' | 'extracting' | 'checking' | 'decidin
 export type NativeIntakeRoute = 'converse' | 'answer' | 'contract' | null;
 export type NativeIntakeReason = 'unsupported-source' | 'missing-context' | 'semantic' | 'exhausted' | 'decision-model' | null;
 
+/** Where a run was started: which GoodVibes, which folder, which user. */
 export interface IntakeBinding {
   readonly endpoint: string;
   readonly projectId: string;
@@ -106,6 +106,8 @@ export interface NativeIntakeJournalRecord {
   readonly dispatch?: { readonly sourceRevision: number } | undefined;
   readonly execution?: { readonly sourceRevision: number; readonly target: string } | undefined;
   readonly updatedAt: string;
+  /** The process that does the run (see `processName`). While it lives, the run isn't cut off. Missing in what 4.4.0 wrote. */
+  readonly process?: string | undefined;
 }
 
 export type NativeIntakeStatusKind = 'pending' | 'recorded' | 'unknown' | 'invalid' | 'unavailable';
@@ -114,51 +116,55 @@ export type NativeIntakeNextStep = 'retry' | 'resume' | 'inspect' | 'cancel';
 export interface NativeIntakeStatusReport {
   readonly status: NativeIntakeStatusKind;
   readonly nextStep: NativeIntakeNextStep;
+  /** The newest of them. */
   readonly record?: NativeIntakeJournalRecord | undefined;
   readonly notSent?: boolean | undefined;
+  /** How many runs of this folder were cut off. */
+  readonly runs?: number | undefined;
   readonly message: string;
 }
 
 export class NativeIntakeJournalError extends Error {
-  readonly code: 'conflict' | 'invalid-binding' | 'oversize' | 'mismatch';
+  readonly code: 'conflict' | 'invalid-binding' | 'mismatch';
 
-  constructor(code: 'conflict' | 'invalid-binding' | 'oversize' | 'mismatch', message: string) {
+  constructor(code: 'conflict' | 'invalid-binding' | 'mismatch', message: string) {
     super(message);
     this.name = 'NativeIntakeJournalError';
     this.code = code;
   }
 }
 
-/**
- * Validate a credential-free intake binding (`endpoint` must be `http:`/`https:` with zero
- * `username`, `password`, `search`, or `hash`, and all fields non-empty `<= 4096` chars).
- */
+/** The sentence goes on from "What was kept of the runs that were cut off can't be read: ". */
+const damaged = (what: string): NativeIntakeJournalError =>
+  new NativeIntakeJournalError('mismatch', `its file is damaged (${what}).`);
+
+/** Refuses an address with a password or anything else in it that has no place in a file. */
 export function validateIntakeBinding(binding: IntakeBinding): IntakeBinding {
   const fields: ReadonlyArray<[string, string]> = [
-    ['endpoint', binding.endpoint],
-    ['projectId', binding.projectId],
-    ['workspace', binding.workspace],
-    ['principalId', binding.principalId],
+    ['the address of GoodVibes', binding.endpoint],
+    ['the name of the folder', binding.projectId],
+    ['the path of the folder', binding.workspace],
+    ['the user name', binding.principalId],
   ];
-  for (const [k, v] of fields) {
-    if (typeof v !== 'string' || v.trim().length === 0 || v.length > MAX_BINDING_FIELD_LEN) {
-      throw new NativeIntakeJournalError('invalid-binding', `Intake binding field "${k}" must be non-empty and <= ${MAX_BINDING_FIELD_LEN} chars.`);
+  for (const [what, value] of fields) {
+    if (typeof value !== 'string' || value.trim().length === 0 || value.length > MAX_BINDING_FIELD_LEN) {
+      throw new NativeIntakeJournalError('invalid-binding', `${what} is empty or longer than ${MAX_BINDING_FIELD_LEN} characters.`);
     }
-    if (/[\x00-\x1f\x7f]/.test(v)) {
-      throw new NativeIntakeJournalError('invalid-binding', `Intake binding field "${k}" must not contain control characters.`);
+    if (CONTROL_CHAR_RE.test(value)) {
+      throw new NativeIntakeJournalError('invalid-binding', `${what} has a line break or another control character in it.`);
     }
   }
   let parsed: URL;
   try {
     parsed = new URL(binding.endpoint);
   } catch {
-    throw new NativeIntakeJournalError('invalid-binding', `Invalid intake binding endpoint URL: "${binding.endpoint}"`);
+    throw new NativeIntakeJournalError('invalid-binding', `"${binding.endpoint}" is not an address.`);
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new NativeIntakeJournalError('invalid-binding', `Intake binding endpoint must use http: or https: (got "${parsed.protocol}")`);
+    throw new NativeIntakeJournalError('invalid-binding', `the address of GoodVibes has to begin with http:// or https://, not with ${parsed.protocol}//`);
   }
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new NativeIntakeJournalError('invalid-binding', 'Intake binding endpoint must not include credentials, query params, or hash fragments.');
+    throw new NativeIntakeJournalError('invalid-binding', 'the address of GoodVibes may have no name, no password and nothing after ? or # in it.');
   }
   return {
     endpoint: `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`,
@@ -172,7 +178,7 @@ function bindingKey(b: IntakeBinding): string {
   return JSON.stringify([b.endpoint, b.projectId, b.workspace, b.principalId]);
 }
 
-export const VALID_INTAKE_STATES: ReadonlySet<NativeIntakeState> = new Set<NativeIntakeState>([
+const VALID_INTAKE_STATES: ReadonlySet<NativeIntakeState> = new Set<NativeIntakeState>([
   'captured',
   'processing',
   'turn',
@@ -215,13 +221,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
-  if (!isPlainRecord(raw)) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: expected plain object.');
-  }
+  if (!isPlainRecord(raw)) throw damaged('an entry is no object');
   const rawBinding = raw['binding'];
-  if (!isPlainRecord(rawBinding)) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: missing or invalid binding.');
-  }
+  if (!isPlainRecord(rawBinding)) throw damaged('binding');
   let binding: IntakeBinding;
   try {
     binding = validateIntakeBinding({
@@ -231,53 +233,35 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
       principalId: rawBinding['principalId'] as string,
     });
   } catch (err) {
-    throw new NativeIntakeJournalError(
-      'mismatch',
-      `Corrupt intake journal record binding: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    throw damaged(`binding: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const rawCommand = raw['command'];
-  if (!isPlainRecord(rawCommand)) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: missing or invalid command.');
-  }
+  if (!isPlainRecord(rawCommand)) throw damaged('command');
   if (
     !isValidIntakeIdentifier(rawCommand['requestId'])
     || !isValidIntakeIdentifier(rawCommand['inputId'])
     || typeof rawCommand['text'] !== 'string'
   ) {
-    throw new NativeIntakeJournalError(
-      'mismatch',
-      'Corrupt intake journal record: command must include non-empty control-char-free requestId, non-empty control-char-free inputId, and string text.',
-    );
+    throw damaged('command.requestId, command.inputId or command.text');
   }
-  if (rawCommand['continuation'] !== undefined && typeof rawCommand['continuation'] !== 'string') {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: invalid command.continuation.');
-  }
+  if (rawCommand['continuation'] !== undefined && typeof rawCommand['continuation'] !== 'string') throw damaged('command.continuation');
   if (
     rawCommand['attachments'] !== undefined
     && (!Array.isArray(rawCommand['attachments']) || !rawCommand['attachments'].every((a) => typeof a === 'string'))
   ) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: invalid command.attachments.');
+    throw damaged('command.attachments');
   }
 
   const rawState = raw['state'];
-  if (typeof rawState !== 'string' || !VALID_INTAKE_STATES.has(rawState as NativeIntakeState)) {
-    throw new NativeIntakeJournalError('mismatch', `Corrupt intake journal record: invalid state "${String(rawState)}".`);
-  }
+  if (typeof rawState !== 'string' || !VALID_INTAKE_STATES.has(rawState as NativeIntakeState)) throw damaged(`state: ${String(rawState)}`);
 
-  if (raw['sessionId'] !== undefined && !isValidIntakeIdentifier(raw['sessionId'])) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: sessionId must be a non-empty control-char-free string.');
-  }
-  if (raw['turnId'] !== undefined && !isValidIntakeIdentifier(raw['turnId'])) {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: turnId must be a non-empty control-char-free string.');
-  }
+  if (raw['sessionId'] !== undefined && !isValidIntakeIdentifier(raw['sessionId'])) throw damaged('sessionId');
+  if (raw['turnId'] !== undefined && !isValidIntakeIdentifier(raw['turnId'])) throw damaged('turnId');
 
   let settled: boolean | undefined;
   if (raw['settled'] !== undefined) {
-    if (typeof raw['settled'] !== 'boolean') {
-      throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: settled must be a boolean.');
-    }
+    if (typeof raw['settled'] !== 'boolean') throw damaged('settled');
     settled = raw['settled'];
   }
 
@@ -288,7 +272,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     } else if (typeof raw['stage'] === 'string' && VALID_INTAKE_STAGES.has(raw['stage'] as Exclude<NativeIntakeStage, null>)) {
       stage = raw['stage'] as NativeIntakeStage;
     } else {
-      throw new NativeIntakeJournalError('mismatch', `Corrupt intake journal record: invalid stage "${String(raw['stage'])}".`);
+      throw damaged(`stage: ${String(raw['stage'])}`);
     }
   }
 
@@ -299,7 +283,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     } else if (typeof raw['route'] === 'string' && VALID_INTAKE_ROUTES.has(raw['route'] as Exclude<NativeIntakeRoute, null>)) {
       route = raw['route'] as NativeIntakeRoute;
     } else {
-      throw new NativeIntakeJournalError('mismatch', `Corrupt intake journal record: invalid route "${String(raw['route'])}".`);
+      throw damaged(`route: ${String(raw['route'])}`);
     }
   }
 
@@ -310,23 +294,19 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     } else if (typeof raw['reason'] === 'string' && VALID_INTAKE_REASONS.has(raw['reason'] as Exclude<NativeIntakeReason, null>)) {
       reason = raw['reason'] as NativeIntakeReason;
     } else {
-      throw new NativeIntakeJournalError('mismatch', `Corrupt intake journal record: invalid reason "${String(raw['reason'])}".`);
+      throw damaged(`reason: ${String(raw['reason'])}`);
     }
   }
 
   let delivery: 'hosted' | undefined;
   if (raw['delivery'] !== undefined) {
-    if (raw['delivery'] !== 'hosted') {
-      throw new NativeIntakeJournalError('mismatch', `Corrupt intake journal record: invalid delivery "${String(raw['delivery'])}".`);
-    }
+    if (raw['delivery'] !== 'hosted') throw damaged(`delivery: ${String(raw['delivery'])}`);
     delivery = 'hosted';
   }
 
   let hostedSource: string | undefined;
   if (raw['hostedSource'] !== undefined) {
-    if (!isValidIntakeIdentifier(raw['hostedSource'])) {
-      throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: hostedSource must be a non-empty control-char-free string.');
-    }
+    if (!isValidIntakeIdentifier(raw['hostedSource'])) throw damaged('hostedSource');
     hostedSource = raw['hostedSource'];
   }
 
@@ -338,10 +318,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
       || !Number.isInteger(raw['dispatch']['sourceRevision'])
       || raw['dispatch']['sourceRevision'] < 1
     ) {
-      throw new NativeIntakeJournalError(
-        'mismatch',
-        'Corrupt intake journal record: dispatch must include a positive integer sourceRevision.',
-      );
+      throw damaged('dispatch');
     }
     dispatch = { sourceRevision: raw['dispatch']['sourceRevision'] };
   }
@@ -355,10 +332,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
       || raw['execution']['sourceRevision'] < 1
       || !isValidIntakeIdentifier(raw['execution']['target'])
     ) {
-      throw new NativeIntakeJournalError(
-        'mismatch',
-        'Corrupt intake journal record: execution must include a positive integer sourceRevision and non-empty control-char-free string target.',
-      );
+      throw damaged('execution');
     }
     execution = {
       sourceRevision: raw['execution']['sourceRevision'],
@@ -366,15 +340,10 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     };
   }
 
-  if (dispatch && (execution || delivery === 'hosted')) {
-    throw new NativeIntakeJournalError(
-      'mismatch',
-      'Corrupt intake journal record: local dispatch fence is mutually exclusive with execution/hosted delivery.',
-    );
-  }
-  if (raw['updatedAt'] !== undefined && typeof raw['updatedAt'] !== 'string') {
-    throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal record: updatedAt must be a string.');
-  }
+  // One says that the message was on its way, the other that it had arrived.
+  if (dispatch && (execution || delivery === 'hosted')) throw damaged('dispatch beside execution or delivery');
+  if (raw['updatedAt'] !== undefined && typeof raw['updatedAt'] !== 'string') throw damaged('updatedAt');
+  if (raw['process'] !== undefined && typeof raw['process'] !== 'string') throw damaged('process');
 
   const command: IntakeCommandPayload = {
     requestId: rawCommand['requestId'],
@@ -399,6 +368,7 @@ export function validateJournalRecord(raw: unknown): NativeIntakeJournalRecord {
     ...(dispatch !== undefined ? { dispatch } : {}),
     ...(execution !== undefined ? { execution } : {}),
     updatedAt: typeof raw['updatedAt'] === 'string' ? raw['updatedAt'] : '',
+    ...(raw['process'] !== undefined ? { process: raw['process'] } : {}),
   };
 }
 
@@ -407,340 +377,88 @@ interface JournalFileShape {
   readonly records: NativeIntakeJournalRecord[];
 }
 
-/**
- * Durable optimistic-concurrency intake journal (`~/.goodvibes/v4/headless-intake-journal.json`, `0o600`).
- * One in-flight record per `(endpoint, projectId, workspace, principalId)` binding; CAS-checked writes.
- */
+let ownName: string | null | undefined;
+const thisProcess = (): string | null => (ownName ??= processName(process.pid));
+
+/** `~/.goodvibes/v4/headless-intake-journal.json`: a record for each run that isn't over, also for several in one folder. */
 export class NativeConversationIntakeJournal {
   constructor(readonly filePath: string) {}
 
   private load(): JournalFileShape {
-    let st;
-    try {
-      st = lstatSync(this.filePath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { version: 1, records: [] };
-      }
-      throw err;
-    }
+    const st = lstatSync(this.filePath, { throwIfNoEntry: false });
+    if (!st) return { version: 1, records: [] };
     if (st.isSymbolicLink() || !st.isFile()) {
-      throw new NativeIntakeJournalError('mismatch', 'Intake journal path is not a regular file.');
-    }
-    if (st.size > NATIVE_INTAKE_JOURNAL_MAX_BYTES) {
-      throw new NativeIntakeJournalError('oversize', `Intake journal exceeds ${NATIVE_INTAKE_JOURNAL_MAX_BYTES} byte limit.`);
+      throw new NativeIntakeJournalError('mismatch', `${this.filePath} is not a regular file.`);
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
     } catch (err) {
-      throw new NativeIntakeJournalError(
-        'mismatch',
-        `Corrupt intake journal JSON: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      throw damaged(err instanceof Error ? err.message : String(err));
     }
-    if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['records'])) {
-      throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal format.');
-    }
-    const seenBindings = new Set<string>();
-    const records = (parsed['records'] as unknown[]).map((entry) => {
-      const validated = validateJournalRecord(entry);
-      const key = bindingKey(validated.binding);
-      if (seenBindings.has(key)) {
-        throw new NativeIntakeJournalError('mismatch', 'Corrupt intake journal: duplicate record for the same binding.');
-      }
-      seenBindings.add(key);
-      return validated;
-    });
-    return { version: 1, records };
+    if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['records'])) throw damaged('version or records');
+    return { version: 1, records: (parsed['records'] as unknown[]).map(validateJournalRecord) };
   }
 
   private persist(data: JournalFileShape): void {
-    const serialized = `${JSON.stringify(data, null, 2)}\n`;
-    if (Buffer.byteLength(serialized, 'utf8') > NATIVE_INTAKE_JOURNAL_MAX_BYTES) {
-      throw new NativeIntakeJournalError('oversize', `Intake journal exceeds ${NATIVE_INTAKE_JOURNAL_MAX_BYTES} byte limit.`);
-    }
-    writePrivateJsonAtomic(this.filePath, serialized, 'intake journal');
+    writePrivateJsonAtomic(this.filePath, `${JSON.stringify(data, null, 2)}\n`, 'intake journal');
   }
 
+  /** The runs of this folder that were cut off, the newest first. Those that another process still works on are left out. */
+  cutOff(rawBinding: IntakeBinding): NativeIntakeJournalRecord[] {
+    const key = bindingKey(validateIntakeBinding(rawBinding));
+    return this.load().records
+      .filter((r) => bindingKey(r.binding) === key && !(r.process && r.process !== thisProcess() && isProcessRunning(r.process)))
+      .reverse()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  /** The newest of them. */
   get(rawBinding: IntakeBinding): NativeIntakeJournalRecord | undefined {
-    const binding = validateIntakeBinding(rawBinding);
-    const key = bindingKey(binding);
-    return this.load().records.find((r) => bindingKey(r.binding) === key);
+    return this.cutOff(rawBinding)[0];
   }
 
+  /** Runs that begin or end at the same moment wait for each other. SQLite's lock ends with the process that has it, however that ends. */
   private withLock<T>(fn: () => T): T {
     ensurePrivateStateDir(dirname(this.filePath), 'intake journal');
-    const lockPath = `${this.filePath}.lock`;
-    const reclaimPath = `${this.filePath}.lock.reclaim`;
-    const staleMs = 10_000;
-    let fd: number | undefined;
-    let lockDev = -1;
-    let lockIno = -1;
-
-    const recordOwnedFd = (openedFd: number): void => {
-      fd = openedFd;
-      const owned = fstatSync(openedFd);
-      lockDev = owned.dev;
-      lockIno = owned.ino;
-    };
-
+    const lockPath = `${this.filePath}.lock.sqlite`;
+    assertNotSymlinkOrDir(lockPath, 'intake journal');
+    closeSync(openSync(lockPath, 'a', 0o600));
+    const lock = new Database(lockPath);
     try {
-      recordOwnedFd(openSync(lockPath, 'wx', 0o600));
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') throw err;
-
-      // Check whether the existing lock appears stale before entering serialized reclamation.
-      let initiallyStale = false;
+      lock.exec(`PRAGMA busy_timeout = ${LOCK_WAIT_MS};`);
       try {
-        const st = lstatSync(lockPath);
-        initiallyStale = Date.now() - st.mtimeMs > staleMs;
-      } catch (statErr) {
-        if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') {
-          try {
-            recordOwnedFd(openSync(lockPath, 'wx', 0o600));
-          } catch (retryErr) {
-            if ((retryErr as NodeJS.ErrnoException).code === 'EEXIST') {
-              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-            }
-            throw retryErr;
-          }
-        } else {
-          throw statErr;
-        }
+        lock.exec('BEGIN EXCLUSIVE;');
+      } catch (err) {
+        if ((err as { code?: unknown }).code !== 'SQLITE_BUSY') throw err;
+        throw new NativeIntakeJournalError('conflict', `Another \`goodvibes run\` has held ${lockPath} for ${LOCK_WAIT_MS / 1000} seconds. It seems to hang.`);
       }
-
-      if (fd === undefined) {
-        if (!initiallyStale) {
-          throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-        }
-
-        // Serialize stale-lock reclamation via an exclusive `.lock.reclaim` gate so two processes
-        // cannot simultaneously observe the same stale lock and unlink each other's fresh lock.
-        let reclaimFd: number | undefined;
-        let reclaimDev = -1;
-        let reclaimIno = -1;
-        try {
-          reclaimFd = openSync(reclaimPath, 'wx', 0o600);
-        } catch (rErr) {
-          if ((rErr as NodeJS.ErrnoException).code !== 'EEXIST') throw rErr;
-          let reclaimedStaleGate = false;
-          try {
-            const rst = lstatSync(reclaimPath);
-            if (Date.now() - rst.mtimeMs > staleMs) {
-              // Serialize reclamation of this specific stale `(dev, ino)` gate so two processes
-              // observing the same stale `.lock.reclaim` cannot race and unlink each other's fresh gate.
-              const cleanGatePath = `${reclaimPath}.clean.${rst.dev}.${rst.ino}`;
-              let cleanGateFd: number | undefined;
-              try {
-                cleanGateFd = openSync(cleanGatePath, 'wx', 0o600);
-              } catch (cErr) {
-                if ((cErr as NodeJS.ErrnoException).code !== 'EEXIST') throw cErr;
-                // Only clear an abandoned `.clean.<dev>.<ino>` if it is itself stale while the same
-                // stale `(dev, ino)` reclaim gate is still present.
-                try {
-                  const cst = lstatSync(cleanGatePath);
-                  const curRst = lstatSync(reclaimPath);
-                  if (
-                    Date.now() - cst.mtimeMs > staleMs
-                    && curRst.dev === rst.dev
-                    && curRst.ino === rst.ino
-                  ) {
-                    const staleCleanTombstone = `${cleanGatePath}.stale.${process.pid}.${randomUUID()}`;
-                    renameSync(cleanGatePath, staleCleanTombstone);
-                    try {
-                      const movedClean = lstatSync(staleCleanTombstone);
-                      if (movedClean.dev === cst.dev && movedClean.ino === cst.ino) {
-                        unlinkSync(staleCleanTombstone);
-                      } else {
-                        try { linkSync(staleCleanTombstone, cleanGatePath); } catch { /* ignore */ }
-                        try { unlinkSync(staleCleanTombstone); } catch { /* ignore */ }
-                      }
-                    } catch { /* ignore */ }
-                    cleanGateFd = openSync(cleanGatePath, 'wx', 0o600);
-                  }
-                } catch {
-                  // Another process is actively cleaning or finished
-                }
-              }
-              if (cleanGateFd !== undefined) {
-                const cleanSt = fstatSync(cleanGateFd);
-                try {
-                  const curRst = lstatSync(reclaimPath);
-                  if (
-                    curRst.dev === rst.dev
-                    && curRst.ino === rst.ino
-                    && Date.now() - curRst.mtimeMs > staleMs
-                  ) {
-                    const staleGateTombstone = `${reclaimPath}.stale.${process.pid}.${randomUUID()}`;
-                    renameSync(reclaimPath, staleGateTombstone);
-                    try {
-                      const movedSt = lstatSync(staleGateTombstone);
-                      if (movedSt.dev === rst.dev && movedSt.ino === rst.ino) {
-                        unlinkSync(staleGateTombstone);
-                        reclaimedStaleGate = true;
-                      } else {
-                        // Inode changed between stat and rename — restore peer's fresh gate and abort.
-                        try { linkSync(staleGateTombstone, reclaimPath); } catch { /* ignore */ }
-                        try { unlinkSync(staleGateTombstone); } catch { /* ignore */ }
-                      }
-                    } catch { /* ignore */ }
-                  }
-                } catch {
-                  // Reclaim gate disappeared concurrently
-                } finally {
-                  try {
-                    const curClean = lstatSync(cleanGatePath);
-                    if (curClean.dev === cleanSt.dev && curClean.ino === cleanSt.ino) {
-                      unlinkSync(cleanGatePath);
-                    }
-                  } catch { /* ignore */ }
-                  try { closeSync(cleanGateFd); } catch { /* ignore */ }
-                }
-              }
-            }
-          } catch {
-            // Reclaim gate disappeared or was moved concurrently
-          }
-          if (!reclaimedStaleGate) {
-            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-          }
-          try {
-            reclaimFd = openSync(reclaimPath, 'wx', 0o600);
-          } catch (rErr2) {
-            if ((rErr2 as NodeJS.ErrnoException).code === 'EEXIST') {
-              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-            }
-            throw rErr2;
-          }
-        }
-        const reclaimSt = fstatSync(reclaimFd);
-        reclaimDev = reclaimSt.dev;
-        reclaimIno = reclaimSt.ino;
-
-        try {
-          // Verify our reclaim gate is still intact and re-verify lock staleness INSIDE the serialized gate.
-          const verifyReclaimOwned = (): boolean => {
-            try {
-              const curR = lstatSync(reclaimPath);
-              return curR.dev === reclaimDev && curR.ino === reclaimIno;
-            } catch {
-              return false;
-            }
-          };
-          if (!verifyReclaimOwned()) {
-            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-          }
-          let currentSt: ReturnType<typeof lstatSync> | null = null;
-          try {
-            currentSt = lstatSync(lockPath);
-          } catch (stErr) {
-            if ((stErr as NodeJS.ErrnoException).code !== 'ENOENT') throw stErr;
-          }
-          if (currentSt !== null) {
-            if (Date.now() - currentSt.mtimeMs <= staleMs) {
-              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-            }
-            const tombstone = `${lockPath}.stale.${process.pid}.${randomUUID()}`;
-            try {
-              renameSync(lockPath, tombstone);
-              try {
-                const movedSt = lstatSync(tombstone);
-                if (movedSt.dev === currentSt.dev && movedSt.ino === currentSt.ino) {
-                  unlinkSync(tombstone);
-                } else {
-                  try { linkSync(tombstone, lockPath); } catch { /* ignore */ }
-                  try { unlinkSync(tombstone); } catch { /* ignore */ }
-                  throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-                }
-              } catch (mvCheckErr) {
-                if (mvCheckErr instanceof NativeIntakeJournalError) throw mvCheckErr;
-              }
-            } catch (mvErr) {
-              if (mvErr instanceof NativeIntakeJournalError) throw mvErr;
-              if ((mvErr as NodeJS.ErrnoException).code !== 'ENOENT') throw mvErr;
-            }
-          }
-          if (!verifyReclaimOwned()) {
-            throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-          }
-          try {
-            recordOwnedFd(openSync(lockPath, 'wx', 0o600));
-          } catch (acqErr) {
-            if ((acqErr as NodeJS.ErrnoException).code === 'EEXIST') {
-              throw new NativeIntakeJournalError('conflict', 'Another headless CLI process is currently mutating the intake journal.');
-            }
-            throw acqErr;
-          }
-        } finally {
-          try {
-            const curReclaim = lstatSync(reclaimPath);
-            if (curReclaim.dev === reclaimDev && curReclaim.ino === reclaimIno) {
-              unlinkSync(reclaimPath);
-            }
-          } catch { /* ignore */ }
-          try { closeSync(reclaimFd); } catch { /* ignore */ }
-        }
-      }
-    }
-
-    if (fd === undefined) {
-      throw new NativeIntakeJournalError('conflict', 'Unable to acquire headless intake journal lock.');
-    }
-    try {
       return fn();
     } finally {
-      // Verify inode identity BEFORE unlinking (while keeping `fd` open so the inode cannot be recycled)
-      // so a slow process can never delete a peer's freshly reclaimed lock.
-      try {
-        const curLock = lstatSync(lockPath);
-        if (curLock.dev === lockDev && curLock.ino === lockIno) {
-          unlinkSync(lockPath);
-        }
-      } catch { /* ignore */ }
-      try { closeSync(fd); } catch { /* ignore */ }
+      lock.close();
     }
   }
 
-  /**
-   * Optimistic-concurrency CAS save: `expectedRequestId` must match the existing record's `requestId`
-   * (or `null` when inserting a new in-flight record). Throws `NativeIntakeJournalError('conflict')` on mismatch.
-   */
+  /** Writes the record of a run. With `expectedRequestId` it has to be there already; `null` begins a new one. */
   save(
     rawBinding: IntakeBinding,
-    record: Omit<NativeIntakeJournalRecord, 'binding' | 'updatedAt'>,
+    record: Omit<NativeIntakeJournalRecord, 'binding' | 'updatedAt' | 'process'>,
     expectedRequestId: string | null,
   ): NativeIntakeJournalRecord {
     const binding = validateIntakeBinding(rawBinding);
-    if (record.dispatch && (record.execution || record.delivery === 'hosted')) {
-      throw new NativeIntakeJournalError('mismatch', 'Local dispatch fence is mutually exclusive with execution/hosted delivery.');
-    }
     return this.withLock(() => {
       const data = this.load();
-      const key = bindingKey(binding);
-      const idx = data.records.findIndex((r) => bindingKey(r.binding) === key);
-      const existing = idx >= 0 ? data.records[idx] : undefined;
-
-      if (expectedRequestId === null && existing !== undefined) {
-        throw new NativeIntakeJournalError(
-          'conflict',
-          `Binding already has an in-flight intake record (${existing.command.requestId}). Inspect with --intake-status.`,
-        );
+      const idx = expectedRequestId === null ? -1 : this.indexOf(data, binding, expectedRequestId);
+      if (expectedRequestId !== null && idx < 0) {
+        throw new NativeIntakeJournalError('conflict', 'The run that was cut off is no longer kept. Another command has removed it.');
       }
-      if (expectedRequestId !== null && existing?.command.requestId !== expectedRequestId) {
-        throw new NativeIntakeJournalError(
-          'conflict',
-          `CAS mismatch: expected requestId "${expectedRequestId}", found "${existing?.command.requestId ?? '(none)'}".`,
-        );
-      }
-
-      const candidate: NativeIntakeJournalRecord = {
+      const name = thisProcess();
+      const full = validateJournalRecord({
         ...record,
         binding,
         updatedAt: new Date().toISOString(),
-      };
-      const full = validateJournalRecord(candidate);
+        ...(name ? { process: name } : {}),
+      });
       if (idx >= 0) data.records[idx] = full;
       else data.records.push(full);
       this.persist(data);
@@ -748,17 +466,20 @@ export class NativeConversationIntakeJournal {
     });
   }
 
-  /** Remove an in-flight record only if `requestId` and `inputId` match exactly. */
+  private indexOf(data: JournalFileShape, binding: IntakeBinding, requestId: string): number {
+    const key = bindingKey(binding);
+    return data.records.findIndex((r) => bindingKey(r.binding) === key && r.command.requestId === requestId);
+  }
+
+  /** Whether the run was still kept. */
   remove(rawBinding: IntakeBinding, requestId: string, inputId: string): boolean {
     const binding = validateIntakeBinding(rawBinding);
     return this.withLock(() => {
       const data = this.load();
-      const key = bindingKey(binding);
-      const idx = data.records.findIndex((r) => bindingKey(r.binding) === key);
+      const idx = this.indexOf(data, binding, requestId);
       if (idx < 0) return false;
-      const existing = data.records[idx]!;
-      if (existing.command.requestId !== requestId || existing.command.inputId !== inputId) {
-        throw new NativeIntakeJournalError('mismatch', 'Cannot remove intake record: requestId/inputId payload mismatch.');
+      if (data.records[idx]!.command.inputId !== inputId) {
+        throw new NativeIntakeJournalError('mismatch', 'The run is kept with another message by now.');
       }
       data.records.splice(idx, 1);
       this.persist(data);
@@ -766,45 +487,27 @@ export class NativeConversationIntakeJournal {
     });
   }
 
-  /**
-   * Acquire the journal lock (failing closed with `conflict` if another process is actively mutating)
-   * and unlink `filePath` ONLY if the file is still corrupt or oversize under the lock.
-   * Returns `true` if the corrupt journal was reset, `false` if it became valid/absent concurrently.
-   */
+  /** Removes the file when it is damaged. `false` when it isn't any longer. */
   resetCorruptJournal(): boolean {
     return this.withLock(() => {
-      let preSt;
-      try {
-        preSt = lstatSync(this.filePath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw err;
-      }
-      if (preSt.isSymbolicLink() || preSt.isDirectory()) {
-        throw new Error(`Refusing to reset symlink or directory intake journal at ${this.filePath}`);
-      }
-      let corrupt = false;
+      assertNotSymlinkOrDir(this.filePath, 'intake journal');
       try {
         this.load();
+        return false;
       } catch (err) {
-        if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
-          corrupt = true;
-        } else {
-          throw err;
-        }
+        if (!(err instanceof NativeIntakeJournalError)) throw err;
       }
-      if (!corrupt) return false;
       rmSync(this.filePath, { force: true });
       return true;
     });
   }
 
-  /** Compute actionable recovery status for `--intake-status` (never throws on corrupt/oversize journals). */
+  /** What `--intake-status` says. */
   inspectStatus(rawBinding: IntakeBinding): NativeIntakeStatusReport {
     const forget = 'To forget it: goodvibes run --intake-cancel';
-    let existing: NativeIntakeJournalRecord | undefined;
+    let all: readonly NativeIntakeJournalRecord[];
     try {
-      existing = this.get(rawBinding);
+      all = this.cutOff(rawBinding);
     } catch (err) {
       return {
         status: 'invalid',
@@ -812,43 +515,46 @@ export class NativeConversationIntakeJournal {
         message: `What was kept of the runs that were cut off can't be read: ${err instanceof Error ? err.message : String(err)}\n${forget}`,
       };
     }
-    if (!existing) {
+    const [newest] = all;
+    if (!newest) {
       return {
         status: 'recorded',
         nextStep: 'inspect',
         message: 'No run was cut off in this folder.',
       };
     }
-    if (existing.state === 'captured') {
+    const found = { record: newest, runs: all.length };
+    const several = all.length > 1 ? `${all.length} runs were cut off in this folder. This is about the newest; the others come after it.\n` : '';
+    if (newest.state === 'captured') {
       return {
+        ...found,
         status: 'pending',
         nextStep: 'retry',
-        record: existing,
         notSent: true,
-        message: `A run was cut off before its message was sent. To send it: goodvibes run --intake-retry\n${forget}`,
+        message: `${several}A run was cut off before its message was sent. To send it: goodvibes run --intake-retry\n${forget}`,
       };
     }
-    if (existing.state === 'processing' || (existing.state === 'turn' && !existing.settled)) {
+    if (newest.state === 'processing' || (newest.state === 'turn' && !newest.settled)) {
       return {
+        ...found,
         status: 'unknown',
         nextStep: 'resume',
-        record: existing,
         notSent: false,
-        message: `A run was cut off after its message was sent. To go on with it, or for the answer that came: goodvibes run --intake-resume\n${forget}`,
+        message: `${several}A run was cut off after its message was sent. To go on with it, or for the answer that came: goodvibes run --intake-resume\n${forget}`,
       };
     }
-    if (existing.state === 'blocked' || existing.state === 'refused') {
+    if (newest.state === 'blocked' || newest.state === 'refused') {
       return {
+        ...found,
         status: 'invalid',
         nextStep: 'cancel',
-        record: existing,
-        message: `The message of a run was refused${existing.reason ? ` (${existing.reason})` : ''}.\n${forget}`,
+        message: `${several}The message of a run was refused${newest.reason ? ` (${newest.reason})` : ''}.\n${forget}`,
       };
     }
     return {
+      ...found,
       status: 'recorded',
       nextStep: 'inspect',
-      record: existing,
       message: 'The last run in this folder is done.',
     };
   }

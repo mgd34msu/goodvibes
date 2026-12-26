@@ -92,11 +92,11 @@ const SERVICE_SETTINGS: ReadonlySet<string> = new Set([
   PROJECT_PLACES_SETTING,
 ]);
 
-/** An empty cursor asks for the first page, like none. */
 const NEVER_RUN_HAS_ITS_OWN = 'The never-run list is changed rule by rule, in Settings under Permissions.';
 const CHAT_HAS_ITS_OWN = 'What is set for a chat is changed in that chat.';
 const keptByGoodVibes = (key: string): string => `GoodVibes keeps ${key} itself, so it can't be changed here.`;
 
+/** An empty cursor asks for the first page, like none. */
 const OutboxPageInputSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),

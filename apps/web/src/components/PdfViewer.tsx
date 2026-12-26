@@ -107,9 +107,10 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
     // It was opened with a press.
     if (isOpening.current) showIt();
     isOpening.current = false;
-    pdf.connect((question) => newestAsk.current?.quietly(question) ?? Promise.reject(new Error('there is no connection.')));
+    pdf.connect((question, signal) => newestAsk.current?.quietly(question, signal) ?? Promise.reject(new Error('there is no connection.')));
     return () => pdf.connect(undefined);
   }, [canAsk, pdf]);
+  useEffect(() => () => pdf.close(), [pdf]);
 
   const { sizes } = pdf.read;
   const layout = useMemo(() => (sizes && room > 0 ? layoutOf(sizes, room, zoom) : undefined), [sizes, room, zoom]);

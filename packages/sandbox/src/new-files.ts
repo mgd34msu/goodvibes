@@ -22,15 +22,18 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
-import { GitSettingsCopy } from './git-settings.ts';
+import { GitSettingsCopy, SHOWN_AT } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
+import { openOrMakeFolder } from './held-folder.ts';
+import { HelperQuestions } from './helper-questions.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveToFreeName } from './move-entry.ts';
 import { isStandInContentPath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { FolderRights, openForOwner, OWNER, removeAllSync, removeIfPossible, whileOpen } from './rights.ts';
 import { MADE, removeMadeFolders, RULES } from './seatbelt-start.ts';
-import { WorktreeCheck } from './worktree-check.ts';
+import { openWorktrees, rightsOfWorktrees, WorktreeCheck } from './worktree-check.ts';
+import { type GitFolder, settingsFileOf, worktreesOf } from './worktree-git.ts';
 
 /**
  * New files a contained command makes directly in a folder that holds protected entries.
@@ -80,6 +83,8 @@ const KEPT_NAME = 'mounts';
 const WORKTREES_NAME = 'worktrees.json';
 /** Names the process that goes on with the folders when GoodVibes is killed. */
 const USER_NAME = 'used-by';
+/** Empty folders to show the copies of Git's settings in. */
+const SETTINGS_PLACES = 'settings';
 const LOOK_EVERY_MS = 500;
 /** The name under which the helper prepares what it is about to show. Nothing of that name is carried over. */
 const HELPER_NAME = '.goodvibes-next';
@@ -151,7 +156,7 @@ function withFolder<T>(path: string, use: (at: string) => T): T {
 
 /** The same for a folder known by its real path. It is made if it doesn't exist, and refused if it is no longer there. */
 function withRealFolder<T>(path: string, use: (at: string) => T): T {
-  if (!lstatOrNull(path)) mkdirSync(path, { recursive: true });
+  if (!lstatOrNull(path)) openOrMakeFolder(path).close();
   return withFolder(path, (at) => {
     if (readlinkSync(at) !== path) throw new Error(`${path} is not the same folder any more`);
     return use(at);
@@ -282,6 +287,9 @@ export class StandInFolders {
   private gitReports: GitReports | undefined;
   private gitSteps: GitSteps | undefined;
   private worktrees: WorktreeCheck | undefined;
+  private questions: HelperQuestions | undefined;
+  /** For the submodules that were asked about: the permissions of their worktrees at that moment, by the folder with those. */
+  private readonly rightsLater = new Map<string, FolderRights>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
@@ -289,6 +297,11 @@ export class StandInFolders {
   /** `key` says for which places the folders are. Without it they are what another process has left behind. */
   private constructor(private readonly dir: string, private readonly key: string | null, folders: readonly StandInFolder[] = []) {
     this.folders = [...folders];
+  }
+
+  /** Whether GoodVibes can have folders for a command here at all. */
+  static areUsable(homeDir: string): boolean {
+    return listStandInRoots(homeDir).length > 0 && (ownName ??= processName(process.pid)) !== null;
   }
 
   /** The folders of one command for these places, or null where that isn't possible. */
@@ -359,10 +372,66 @@ export class StandInFolders {
     }
   }
 
-  /** The mounts that show the command a copy of its own in place of each of these settings files of Git. */
-  showGitSettings(files: readonly string[]): readonly Mount[] {
-    this.setGitSettings(files);
-    return this.gitSettings.flatMap((copy) => copy.begin());
+  /**
+   * The mounts that show the command a copy of its own in place of the settings of each of these Git folders, and the folders
+   * with these copies. `mayBeMore`: also for others while it runs. Nobody can make a folder for them in its sandbox then, so it
+   * sees one on disk where they are to be.
+   */
+  showGitSettings(gitFolders: readonly string[], mayBeMore: boolean): { readonly mounts: readonly Mount[]; readonly folders: ReadonlyMap<string, string> } {
+    const folders = this.copyGitSettings(gitFolders);
+    const copies = this.gitSettings.filter(({ file }) => folders.has(dirname(file)));
+    const places = join(this.dir, SETTINGS_PLACES);
+    if (mayBeMore) for (const name of ['', ...copies.map(({ index }) => String(index))]) mkdirSync(join(places, name), { recursive: true });
+    return {
+      mounts: [
+        ...(mayBeMore ? [{ kind: 'ro-bind', source: places, path: SHOWN_AT, folder: true } as const] : []),
+        ...copies.flatMap((copy) => copy.mounts()),
+      ],
+      folders,
+    };
+  }
+
+  /**
+   * Lets the helper ask about the submodules of these repositories, each when the command first changes something in it.
+   * `tell` says what there is to know about one that the command may write to. With `isOfSession`, it gets a copy of the
+   * settings too. Returns where to ask, or nothing if there is nothing to ask about.
+   */
+  answerAbout(
+    repositories: readonly GitFolder[],
+    isOfSession: boolean,
+    tell: (submodule: GitFolder, settings: GitSettingsCopy | undefined) => string,
+  ): string | undefined {
+    const withSubmodules = repositories.filter((git) => git.submoduleAt);
+    if (withSubmodules.length === 0) return undefined;
+    const questions = new HelperQuestions(this.dir, (path) => {
+      for (const { submoduleAt } of withSubmodules) {
+        const submodule = submoduleAt?.(path);
+        if (!submodule) continue;
+        const trees = worktreesOf(submodule);
+        if (!this.rightsLater.has(trees)) this.rightsLater.set(trees, rightsOfWorktrees([trees]));
+        return tell(submodule, isOfSession ? this.settingsLater(settingsFileOf(submodule)) : undefined);
+      }
+      return '';
+    });
+    if (!questions.begin()) return undefined;
+    this.questions = questions;
+    return questions.path;
+  }
+
+  /** The copy of a settings file for a command that runs already. */
+  private settingsLater(file: string): GitSettingsCopy | undefined {
+    const known = this.gitSettings.find((copy) => copy.file === file);
+    if (known) {
+      known.look();
+      return known;
+    }
+    const copy = new GitSettingsCopy(this.dir, this.gitSettings.length, file);
+    if (!copy.prepare()) return undefined;
+    this.gitSettings.push(copy);
+    const places = join(this.dir, SETTINGS_PLACES);
+    if (lstatOrNull(places)) mkdirSync(join(places, String(copy.index)), { recursive: true });
+    this.lookOften();
+    return copy;
   }
 
   private setGitSettings(files: readonly string[]): void {
@@ -374,7 +443,7 @@ export class StandInFolders {
     });
   }
 
-  /** The same for Landlock: for each of these Git folders, the folder with the copy that its helper uses instead. */
+  /** For each of these Git folders, the folder with the copy of its settings that the helper uses instead. */
   copyGitSettings(gitFolders: readonly string[]): ReadonlyMap<string, string> {
     this.setGitSettings(gitFolders.map((folder) => join(folder, 'config')));
     return new Map(this.gitSettings.flatMap((copy) => (copy.prepare() ? [[dirname(copy.file), copy.folder] as const] : [])));
@@ -477,11 +546,13 @@ export class StandInFolders {
     running.add(this);
     this.worktrees?.begin();
     this.isLeftToHelper = isLeftToHelper;
-    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) {
-      this.timer = setInterval(() => this.look(), LOOK_EVERY_MS);
-      this.timer.unref();
-    }
+    if (!isLeftToHelper || this.gitSettings.length > 0 || this.worktrees) this.lookOften();
     return mounts.filter((mount) => !linked.has(mount));
+  }
+
+  private lookOften(): void {
+    this.timer ??= setInterval(() => this.look(), LOOK_EVERY_MS);
+    this.timer.unref();
   }
 
   /** What the helper has to know about the folders. */
@@ -676,6 +747,10 @@ export class StandInFolders {
    * Returns what the person or the model should know, such as a name that was taken twice.
    */
   finish(): readonly string[] {
+    this.questions?.finish();
+    this.questions = undefined;
+    for (const [trees, rights] of this.rightsLater) openWorktrees([trees], rights);
+    this.rightsLater.clear();
     clearInterval(this.timer);
     this.timer = undefined;
     this.isLeftToHelper = false;
@@ -826,7 +901,9 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part))) rmSync(part, { force: true });
+      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      }
       unlinkSync(note);
     } catch {
       // There is none.
@@ -837,7 +914,8 @@ export class StandInFolders {
   private remove(): void {
     const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
     for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
-    for (const name of [GIT_COMMAND_FOLDER, STEPS]) removeIfPossible(join(this.dir, name));
+    for (const name of [GIT_COMMAND_FOLDER, STEPS, SETTINGS_PLACES]) removeIfPossible(join(this.dir, name));
+    HelperQuestions.remove(this.dir);
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {

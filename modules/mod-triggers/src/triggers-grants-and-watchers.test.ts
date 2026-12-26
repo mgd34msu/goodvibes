@@ -28,6 +28,13 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     expect(extractValue(payload, { kind: 'jsonpath', path: '$.deploy.status' })).toBe('failed');
     expect(extractValue(payload, { kind: 'jsonpath', path: '$.items[*].name' })).toEqual(['a', 'b']);
     expect(extractValue(payload, { kind: 'jq', expr: '.items | select(.ok == false) | length' })).toBe(1);
+    const numbers = JSON.stringify([1, 2, 3].map((n) => ({ n, text: `part (${n})`, said: `"${n}"` })));
+    for (const [condition, found] of [
+      ['.n >= 2', [2, 3]], ['.n <= 2', [1, 2]], ['.n > 2', [3]], ['.n < 2', [1]], ['.n != 2', [1, 3]],
+      ['.text == "part (2)"', [2]], [".text != 'part (2)' ", [1, 3]], ['.said == "\\"3\\""', [3]],
+    ] as const) {
+      expect(extractValue(numbers, { kind: 'jq', expr: `. | select(${condition})` })).toEqual(found.map((n) => expect.objectContaining({ n })));
+    }
     expect(extractValue('ERROR code=503 upstream timeout', { kind: 'regex', pattern: 'code=(\\d+)', group: 1 })).toBe('503');
   });
 
@@ -134,7 +141,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const refused = await engine.evaluateAndExecute('ping', 'go');
       expect(refused.length).toBe(1);
       expect(refused[0]!.grantResult?.ok).toBe(false);
-      expect(refused[0]!.grantResult?.error).toContain('does not match');
+      expect(refused[0]!.grantResult?.error).toContain('was changed');
 
       // Direct SQLite tampering of command + approved_action_json without changing digest MUST fail verification!
       const gTamper = engine.registerGrant({
@@ -201,7 +208,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const blockedRes = await engine.executeGrant(gBlocked.id, gBlocked.digest);
       expect(blockedRes.ok).toBe(false);
       expect(blockedRes.refused).toBe(true);
-      expect(blockedRes.error).toContain('never-run');
+      expect(blockedRes.error).toContain('never runs');
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
@@ -360,13 +367,12 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         override async executeGrant(
           grantId: string,
           expectedDigest: string,
-          timeoutMs?: number,
           pinnedAction?: TriggerApprovedAction,
         ) {
           if (grantId === 'crash-grant') {
             throw new Error('Simulated spawn crash');
           }
-          return super.executeGrant(grantId, expectedDigest, timeoutMs, pinnedAction);
+          return super.executeGrant(grantId, expectedDigest, pinnedAction);
         }
       }
       const engine = new FlakyGrantEngine(db);
@@ -497,8 +503,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(engine.evaluateDetailed('long.ev', `${longPayload}-changed`, 30_000)).toHaveLength(1);
       expect(engine.listFirings(changedRule.id, 5)[0]!.observationSample.length).toBeLessThanOrEqual(512);
 
-      // 2. The reason of a failed grant holds at most 200 characters of its error output
-      const boundaryStderr = `${'e'.repeat(174)} ${'f'.repeat(40)} stderr-tail`;
+      // 2. The history of a failed command has the end of what it wrote, where the reason stands
+      const longStderr = `${'e'.repeat(5_000)} the reason`;
       class FailingStderrGrantEngine extends TriggerEngine {
         override async executeGrant() {
           return {
@@ -506,7 +512,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
             refused: false,
             exitCode: 2,
             stdout: '',
-            stderr: boundaryStderr,
+            stderr: longStderr,
           };
         }
       }
@@ -534,7 +540,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(execOutcomes).toHaveLength(1);
       const persisted = stderrEngine.listFirings(grantRule.id, 5)[0]!;
       expect(persisted.status).toBe('grant_failed');
-      expect(persisted.detail).toBe(`exit=2: ${boundaryStderr.slice(0, 200)}`);
+      expect(persisted.detail).toBe(`Exit code 2\n…${longStderr.slice(-4_000)}`);
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
@@ -620,23 +626,21 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('regression: dispose() suppresses post-dispose onPromptTrigger, halts sequential grant loop, and blocks post-dispose DB writes', async () => {
-    // 1. Sequential grant loop halts on dispose() and does not touch closed DB or execute second grant
+  test('regression: dispose() suppresses post-dispose onPromptTrigger, and blocks post-dispose DB writes', async () => {
+    // 1. The commands of one event run side by side, and end with dispose() without touching the closed DB
     const db1 = new Database(':memory:');
     try {
       const calls: string[] = [];
-      let enteredGrant1!: () => void;
-      const grant1Started = new Promise<void>((r) => { enteredGrant1 = r; });
-      let releaseGrant1!: () => void;
-      const grant1Gate = new Promise<void>((r) => { releaseGrant1 = r; });
+      let enteredGrants!: () => void;
+      const grantsStarted = new Promise<void>((r) => { enteredGrants = r; });
+      let releaseGrants!: () => void;
+      const grantsGate = new Promise<void>((r) => { releaseGrants = r; });
 
       class DeferredGrantEngine extends TriggerEngine {
         override async executeGrant(grantId: string) {
           calls.push(grantId);
-          if (calls.length === 1) {
-            enteredGrant1();
-            await grant1Gate;
-          }
+          if (calls.length === 2) enteredGrants();
+          await grantsGate;
           return { ok: true, refused: false, exitCode: 0, stdout: 'ok', stderr: '' };
         }
       }
@@ -662,26 +666,25 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       });
 
       const evalPromise = engine.evaluateAndExecute('r15.ev', 'boom');
-      await grant1Started;
-      // Check firing rows while open: both start as 'pending'
+      await grantsStarted;
       const beforeStatuses = db1.query<{ grant_id: string; status: string }, []>(
         'SELECT grant_id, status FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
       expect(beforeStatuses.every((r) => r.status === 'pending')).toBe(true);
 
       engine.dispose();
-      // dispose() immediately finalizes pending firings to 'grant_failed' so they never orphan
+      // dispose() says at once that what ran was stopped
       const disposedStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
         'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
-      expect(disposedStatuses.every((r) => r.status === 'grant_failed')).toBe(true);
-      expect(disposedStatuses.every((r) => r.detail === 'TriggerEngine disposed while action grant was pending')).toBe(true);
+      expect(disposedStatuses.every((r) => r.status === 'stopped')).toBe(true);
+      expect(disposedStatuses.every((r) => r.detail === 'Triggers were turned off while it ran')).toBe(true);
 
-      releaseGrant1();
+      releaseGrants();
       const outcomes = await evalPromise;
-      expect(calls).toEqual(['g_r15_2']);
+      expect(calls).toEqual(['g_r15_2', 'g_r15_1']);
       expect(outcomes).toEqual([]);
-      // Post-dispose grant completion MUST NOT overwrite 'grant_failed' with 'grant_executed'
+      // Post-dispose grant completion MUST NOT overwrite 'stopped' with 'grant_executed'
       const afterStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
         'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
@@ -689,7 +692,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
 
       // Post-dispose evaluateAndExecute returns [] without running grants
       expect(await engine.evaluateAndExecute('r15.ev', 'boom')).toEqual([]);
-      expect(calls).toEqual(['g_r15_2']);
+      expect(calls).toHaveLength(2);
     } finally {
       db1.close();
     }
@@ -728,7 +731,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       try { dbClosed.close(); } catch { /* already closed */ }
     }
 
-    // 3. createTriggersModule: dispose() suppresses queued/subsequent onPromptTrigger callbacks
+    // 3. createTriggersModule: what waits for a place does not begin after dispose()
     const dbMod = new Database(':memory:');
     try {
       const promptHits: string[] = [];
@@ -743,12 +746,11 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         dbMod,
         (eng) => { liveEngine = eng; },
         {
-          onPromptTrigger: async (outcome) => {
-            promptHits.push(outcome.rule.name);
-            if (promptHits.length === 1) {
-              enteredFirstPrompt();
-              await firstPromptGate;
-            }
+          maxConcurrentTriggerRuns: 1,
+          onPromptTrigger: async (chat) => {
+            promptHits.push(chat.rule.name);
+            enteredFirstPrompt();
+            await firstPromptGate;
           },
         },
       );
@@ -782,60 +784,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       releaseFirstPrompt();
       await evalRpcPromise;
 
-      // Second prompt rule MUST NOT fire after dispose()!
       expect(promptHits).toHaveLength(1);
-
-      // 4. In-flight executeGrants RPC disposed before completion never dispatches onPromptTrigger afterward
-      promptHits.length = 0;
-      mod.setup({
-        registerRpc: (def) => {
-          rpcHandlers.set(def.method, def.handler as (input: unknown) => Promise<unknown>);
-        },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-      expect(liveEngine).not.toBeNull();
-      let enteredGrantRpc!: () => void;
-      const grantRpcStarted = new Promise<void>((r) => { enteredGrantRpc = r; });
-      let releaseGrantRpc!: () => void;
-      const grantRpcGate = new Promise<void>((r) => { releaseGrantRpc = r; });
-      const activeEng = liveEngine!;
-      activeEng.executeGrant = async () => {
-        enteredGrantRpc();
-        await grantRpcGate;
-        return { ok: true, refused: false, exitCode: 0, stdout: 'ok', stderr: '' };
-      };
-      const gRpc = activeEng.registerGrant({
-        id: 'g_r15_rpc',
-        description: 'RPC grant',
-        command: 'echo',
-        args: ['ok'],
-        confirmedBy: 'owner',
-      });
-      activeEng.create({
-        name: 'Grant Rule RPC',
-        eventType: 'r15.mixed',
-        contains: 'go',
-        actionPrompt: 'Grant',
-        grantId: gRpc.id,
-        grantDigest: gRpc.digest,
-      });
-      activeEng.create({
-        name: 'Prompt Rule RPC',
-        eventType: 'r15.mixed',
-        contains: 'go',
-        actionPrompt: 'Prompt',
-      });
-
-      const mixedPromise = rpcHandlers.get('triggers.evaluate')!({
-        eventType: 'r15.mixed',
-        payloadText: 'go',
-        executeGrants: true,
-      });
-      await grantRpcStarted;
-      mod.dispose?.();
-      releaseGrantRpc();
-      await mixedPromise;
-      expect(promptHits).toEqual([]);
     } finally {
       dbMod.close();
     }
@@ -927,7 +876,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
   });
 
   test('regressions: post-dispose guards across TriggerEngine & its RPCs, startup pending firing recovery, and 1-hour window preservation during firing prune', async () => {
-    // 1. Finding 5: Startup orphan recovery transitions leftover 'pending' firings to 'grant_failed'
+    // 1. What ran when GoodVibes ended counts as stopped after the next start
     const dbOrphan = new Database(':memory:');
     try {
       const e1 = new TriggerEngine(dbOrphan);
@@ -945,9 +894,9 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const e2 = new TriggerEngine(dbOrphan);
       const firings = e2.listFirings('trig_1', 10);
       const byId = new Map(firings.map((f) => [f.id, f]));
-      expect(byId.get('fire_orphan_null')?.status).toBe('grant_failed');
-      expect(byId.get('fire_orphan_null')?.detail).toBe('Daemon restarted while action grant was pending');
-      expect(byId.get('fire_orphan_detail')?.status).toBe('grant_failed');
+      expect(byId.get('fire_orphan_null')?.status).toBe('stopped');
+      expect(byId.get('fire_orphan_null')?.detail).toBe('GoodVibes ended while it ran');
+      expect(byId.get('fire_orphan_detail')?.status).toBe('stopped');
       expect(byId.get('fire_orphan_detail')?.detail).toBe('existing detail');
       expect(byId.get('fire_done')?.status).toBe('grant_executed');
       e2.dispose();
@@ -1064,6 +1013,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         ['triggers.evaluate', { eventType: 'ev', payloadText: 'x' }],
         ['triggers.setGrant', { id: rule.id, grantId: grant.id }],
         ['triggers.delete', { id: rule.id }],
+        ['triggers.stop', { id: 'fire_1' }],
+        ['triggers.takeOutWaiting', { triggerId: rule.id }],
         ['triggers.firings', {}],
         ['triggers.grants.register', { id: 'g2', description: 'd', command: 'echo', confirmedBy: 'owner' }],
         ['triggers.grants.list', {}],
@@ -1082,12 +1033,11 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     }
   });
 
-  test('persistent mod_trigger_origin_sessions loop-breaker survives restart with TTL pruning and global maxConcurrentTriggerRuns storm cap', async () => {
+  test('persistent mod_trigger_origin_sessions loop-breaker survives restart with TTL pruning', () => {
     const db = new Database(':memory:');
     try {
       const baseNow = Date.now() - 10_000;
-      const eng1 = new TriggerEngine(db, { originSessionTtlMs: 60_000, maxConcurrentTriggerRuns: 2 });
-      expect(eng1.getMaxConcurrentTriggerRuns()).toBe(2);
+      const eng1 = new TriggerEngine(db, { originSessionTtlMs: 60_000 });
 
       const rule = eng1.create({
         name: 'Build failure alert',
@@ -1102,7 +1052,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(eng1.propagateTriggerOriginSession('sess_non_trigger', 'sess_other', { now: baseNow + 1_000 })).toBe(false);
 
       // Re-instantiate TriggerEngine against same SQLite DB (simulating daemon restart)
-      const eng2 = new TriggerEngine(db, { originSessionTtlMs: 60_000, maxConcurrentTriggerRuns: 2 });
+      const eng2 = new TriggerEngine(db, { originSessionTtlMs: 60_000 });
       expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 5_000)).toBe(true);
       expect(eng2.isTriggerOriginSession('sess_trig_child', baseNow + 5_000)).toBe(true);
       expect(eng2.isTriggerOriginSession('sess_normal_user', baseNow + 5_000)).toBe(false);
@@ -1117,139 +1067,59 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(eng2.isTriggerOriginSession('sess_trig_root', baseNow + 61_000)).toBe(false);
       expect(eng2.pruneExpiredOriginSessions(baseNow + 61_000)).toBe(2);
       expect(eng2.listTriggerOriginSessions(baseNow + 61_000)).toEqual([]);
-
-      // 2. Global maxConcurrentTriggerRuns storm cap bounds concurrent prompt trigger runs
-      let activeEngine: TriggerEngine | null = null;
-      const gates: Array<() => void> = [];
-      const startedPrompts: string[] = [];
-      const stormCapped: string[] = [];
-      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-      const mod = createTriggersModule(
-        db,
-        (e) => { activeEngine = e; },
-        {
-          maxConcurrentTriggerRuns: 2,
-          onPromptTrigger: async (outcome) => {
-            startedPrompts.push(outcome.firingId);
-            await new Promise<void>((r) => { gates.push(r); });
-          },
-          onStormCapped: (outcome) => {
-            stormCapped.push(outcome.firingId);
-          },
-        },
-      );
-      mod.setup({
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
-      });
-
-      // Launch 3 concurrent trigger evaluations while maxConcurrentTriggerRuns === 2
-      const p1 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 1' });
-      const p2 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 2' });
-      const p3 = rpcs.get('triggers.evaluate')!({ eventType: 'build.failed', payloadText: 'error 3' });
-
-      // Nothing runs for the third, so it is answered at once
-      await p3;
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(2);
-      expect(startedPrompts).toHaveLength(2);
-      expect(stormCapped).toHaveLength(1);
-
-      // Also verify grant execution refuses when all slots are saturated
-      const grant = activeEngine!.registerGrant({
-        id: 'grant_storm_test',
-        description: 'Echo test',
-        command: 'echo',
-        args: ['hi'],
-        confirmedBy: 'owner',
-      });
-      activeEngine!.create({
-        name: 'Grant storm rule',
-        eventType: 'grant.storm',
-        contains: 'go',
-        actionPrompt: 'Run echo',
-        grantId: grant.id,
-        grantDigest: grant.digest,
-      });
-      const grantStorm = await activeEngine!.evaluateAndExecute('grant.storm', 'go');
-      expect(grantStorm).toHaveLength(1);
-      expect(grantStorm[0]!.grantResult?.ok).toBe(false);
-      expect(grantStorm[0]!.grantResult?.refused).toBe(true);
-      expect(grantStorm[0]!.grantResult?.error).toMatch(/storm cap/i);
-
-      // Release slots -> count returns to 0
-      while (gates.length > 0) gates.shift()!();
-      await Promise.all([p1, p2, p3]);
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
-
-      mod.dispose?.();
     } finally {
       db.close();
     }
   });
 
-  test('onPromptTrigger acquires exactly one slot (working at maxConcurrentTriggerRuns === 1) and supports transferSlotOwnership + idempotent releaseSlot', async () => {
+  test('what fires while all places are taken waits for one, also over a restart, unless its trigger is deleted', async () => {
     const db = new Database(':memory:');
     try {
-      let activeEngine: TriggerEngine | null = null;
-      const dispatched: Array<{ readonly firingId: string; readonly releaseSlot: () => void }> = [];
-      const capped: string[] = [];
-      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-      const mod = createTriggersModule(
-        db,
-        (e) => { activeEngine = e; },
-        {
-          maxConcurrentTriggerRuns: 1,
-          onPromptTrigger: (outcome, ctx) => {
-            expect(ctx.slotAcquired).toBe(true);
-            // Slot 1/1 is held by mod-triggers; no second acquisition needed
-            expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
-            ctx.transferSlotOwnership();
-            dispatched.push({ firingId: outcome.firingId, releaseSlot: ctx.releaseSlot });
-          },
-          onStormCapped: (outcome) => {
-            capped.push(outcome.firingId);
-          },
-        },
-      );
-      mod.setup({
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
+      let isEnding = false;
+      let ends: Array<() => void> = [];
+      let begun: Array<string | undefined> = [];
+      const start = (): TriggerEngine => new TriggerEngine(db, {
+        maxConcurrentTriggerRuns: 1,
+        isEnding: () => isEnding,
+        onPromptTrigger: ({ source, isOver, hasBegun }) => new Promise<void>((resolve) => {
+          if (isOver()) return resolve();
+          hasBegun();
+          begun.push(source.projectId);
+          ends.push(resolve);
+        }),
       });
+      const engine = start();
+      const rule = engine.create({ name: 'Deploys', eventType: 'deploy', actionPrompt: 'Look into it' });
+      const deploy = async (projectId: string): Promise<void> => { await engine.evaluateAndExecute('deploy', 'failed', undefined, { source: { projectId } }); };
+      const statuses = (): string[] => db.query<{ status: string }, []>('SELECT status FROM mod_trigger_firings ORDER BY rowid').all().map(({ status }) => status);
+      await deploy('p1');
+      await deploy('p2');
+      await deploy('p3');
+      expect(begun).toEqual(['p1']);
+      expect(statuses()).toEqual(['fired', 'waiting', 'waiting']);
 
-      await rpcs.get('triggers.create')!({
-        name: 'Single slot trigger',
-        eventType: 'deploy.alert',
-        operator: 'contains',
-        targetValue: 'FAIL',
-        actionPrompt: 'Investigate failure',
-        cooldownMs: 0,
-      });
+      ends.shift()!();
+      await Promise.resolve().then(() => {}).then(() => {});
+      expect(begun).toEqual(['p1', 'p2']);
 
-      // 1. First trigger acquires the single slot and transfers ownership to the detached turn
-      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #1' });
-      expect(dispatched).toHaveLength(1);
-      expect(capped).toHaveLength(0);
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
+      isEnding = true;
+      ends.shift()!();
+      engine.dispose();
+      expect(statuses()).toEqual(['fired', 'fired', 'waiting']);
 
-      // 2. While the detached turn still owns slot 1/1, a second trigger is storm-capped
-      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #2' });
-      expect(dispatched).toHaveLength(1);
-      expect(capped).toHaveLength(1);
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
-
-      // 3. Releasing via releaseSlot() (including duplicate calls) returns active count to 0
-      dispatched[0]!.releaseSlot();
-      dispatched[0]!.releaseSlot();
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
-
-      // 4. Subsequent trigger now fires cleanly
-      await rpcs.get('triggers.evaluate')!({ eventType: 'deploy.alert', payloadText: 'FAIL #3' });
-      expect(dispatched).toHaveLength(2);
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(1);
-      dispatched[1]!.releaseSlot();
-      expect(activeEngine!.getActiveTriggerRunCount()).toBe(0);
-
-      mod.dispose?.();
+      isEnding = false;
+      begun = [];
+      ends = [];
+      const next = start();
+      await next.evaluateAndExecute('deploy', 'failed', undefined, { source: { projectId: 'p4' } });
+      next.goOnWaiting();
+      expect(begun).toEqual(['p4']);
+      next.delete(rule.id);
+      ends.shift()!();
+      await Promise.resolve().then(() => {}).then(() => {});
+      expect(begun).toEqual(['p4']);
+      expect(statuses()).toEqual(['fired', 'fired', 'not_run', 'fired']);
+      next.dispose();
     } finally {
       db.close();
     }

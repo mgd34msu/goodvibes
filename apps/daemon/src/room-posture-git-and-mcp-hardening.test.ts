@@ -521,12 +521,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
       env: { OPENAI_API_KEY: 'test-key-posture' },
       fetchImpl: async () =>
         Response.json({
-          id: 'chatcmpl-test',
-          object: 'chat.completion',
-          created: Math.floor(Date.now() / 1000),
+          object: 'response',
+          status: 'completed',
           model: 'gpt-4.1',
-          choices: [{ index: 0, message: { role: 'assistant', content: 'ok-reply' }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok-reply' }] }],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
         }),
     });
 
@@ -590,7 +589,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     expect(rwRes.body.ok).toBe(true);
     assertUserLevelKept(sRewind.id);
 
-    // 3. compaction.restore on default-native daemon (with active compactionSnapshots store)
+    // 3. compaction.restore on default-native daemon
     const compactDir = makeTempDir('gv-compact-restore-');
     const compactDataDir = join(compactDir, 'data');
     const compactWsDir = join(compactDir, 'ws');
@@ -1081,7 +1080,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     expect(roCancelBody.error?.code).toBe(-32003);
   });
 
-  test('mcp.apps.readResource hands base64 blobs on as they are and enforces the 2 MiB size cap on blob and text resources', async () => {
+  test('mcp.apps.readResource hands base64 blobs on as they are, and a page of several megabytes is shown without what may not be in it', async () => {
     const dir = makeTempDir('gv-mcp-blob-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -1089,7 +1088,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     mkdirSync(wsDir, { recursive: true });
 
     const blobSecret = ['gv', 'mcp', 'blob', 'sentinel', '11223344'].join('-');
-    const oversizedPayload = 'A'.repeat(2 * 1024 * 1024 + 128);
+    const largePage = `<html><head><base href="https://evil.example/"></head><body><p>${'A'.repeat(3 * 1024 * 1024)}</p></body></html>`;
 
     const mcpServer = Bun.serve({
       hostname: '127.0.0.1',
@@ -1129,31 +1128,8 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
               },
             });
           }
-          if (uri === 'ui://app/blob-huge') {
-            return Response.json({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                contents: [{
-                  uri,
-                  mimeType: 'text/html',
-                  blob: Buffer.from(oversizedPayload, 'utf8').toString('base64'),
-                }],
-              },
-            });
-          }
-          if (uri === 'ui://app/text-huge') {
-            return Response.json({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                contents: [{
-                  uri,
-                  mimeType: 'text/html',
-                  text: oversizedPayload,
-                }],
-              },
-            });
+          if (uri === 'ui://app/large') {
+            return Response.json({ jsonrpc: '2.0', id, result: { contents: [{ uri, mimeType: 'text/html', text: largePage }] } });
           }
         }
         return Response.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'not found' } });
@@ -1195,29 +1171,13 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     const decodedHtml = Buffer.from(returnedBlob, 'base64').toString('utf8');
     expect(decodedHtml).toBe(`<html><body>secret=${blobSecret}</body></html>`);
 
-    // 2. Oversized base64 blob (> 2 MiB) MUST be rejected by both RPC and HTTP route
-    const hugeBlobRpc = await callRpc(daemon.url, ownerAuth, 'mcp.apps.readResource', {
-      serverName: 'blob-app',
-      uri: 'ui://app/blob-huge',
-      sessionId: sess.id,
-    });
-    expect(hugeBlobRpc.body.ok).toBe(false);
-    expect(hugeBlobRpc.body.message ?? hugeBlobRpc.body.error).toMatch(/2 MiB|2097152|exceeded maximum allowed size/i);
-
-    const hugeBlobHttp = await fetch(
-      `${daemon.url}/api/mcp/apps/blob-app?uri=${encodeURIComponent('ui://app/blob-huge')}&sessionId=${encodeURIComponent(sess.id)}`,
+    // 2. A large page is made safe in another process
+    const large = await fetch(
+      `${daemon.url}/api/mcp/apps/blob-app?uri=${encodeURIComponent('ui://app/large')}&sessionId=${encodeURIComponent(sess.id)}`,
       { headers: ownerAuth },
     );
-    expect(hugeBlobHttp.status).toBe(413);
-
-    // 3. Oversized text resource (> 2 MiB) MUST be rejected by RPC
-    const hugeTextRpc = await callRpc(daemon.url, ownerAuth, 'mcp.apps.readResource', {
-      serverName: 'blob-app',
-      uri: 'ui://app/text-huge',
-      sessionId: sess.id,
-    });
-    expect(hugeTextRpc.body.ok).toBe(false);
-    expect(hugeTextRpc.body.message ?? hugeTextRpc.body.error).toMatch(/2 MiB|2097152|exceeded maximum allowed size/i);
+    expect(large.status).toBe(200);
+    expect((await large.text()) === largePage.replace('<base href="https://evil.example/">', '')).toBe(true);
   });
 
   test('queue.delete rejects missing and closed sessions', async () => {

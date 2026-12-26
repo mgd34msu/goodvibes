@@ -11,7 +11,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -39,7 +39,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
-import { programOf } from '../program-models.ts';
+import { programOf, programTitle } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
 import { buildMailModal } from './modals/mail.ts';
 import { buildPagesModal } from './modals/pages.ts';
@@ -59,6 +59,7 @@ import {
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
+  hasFarReplyOnScreen,
   isAnswering,
   isTurnRunning,
   describeRunning,
@@ -144,6 +145,8 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
+  /** The outside program of the chat. Its instructions, its tools and how much it can take are known to it alone. */
+  readonly program?: string | undefined;
   /** Missing until the service has told it. */
   readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
@@ -171,12 +174,7 @@ export function getContextInspectorData(s: TuiSessionState): {
       warnCompact: use !== undefined && use.usedTokens >= use.contextWindow * 0.8,
     };
   }
-  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
-  const systemTokens = 1_200;
-  const toolSchemaTokens = s.toolCount * 110;
-  const totalMsgTokens = messages.reduce((a, m) => a + m.tokens, 0);
-  const totalTokens = systemTokens + toolSchemaTokens + totalMsgTokens;
-  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: totalTokens >= contextWindow * 0.8 };
+  return { program: programTitle(programOf(cur) ?? cur), systemTokens: 0, toolSchemaTokens: 0, messages, warnCompact: false };
 }
 
 const listNumbers = new WeakMap<object, number>();
@@ -335,6 +333,7 @@ function buildWorkspaceModalLayerUncached(
     const layer = buildContextInspectorModal({
       cols,
       rows,
+      program: ctxData.program,
       contextWindow: ctxData.contextWindow,
       systemTokens: ctxData.systemTokens,
       toolSchemaTokens: ctxData.toolSchemaTokens,
@@ -622,6 +621,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: shownSessions(wm),
+      hasHandoverRow: hasHandoverRow(wm),
       count: sessionsCount(wm),
       isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,
@@ -736,8 +736,9 @@ function buildWorkspaceModalLayerUncached(
 export function renderTuiFrame(s: TuiSessionState): void {
   const links = countLinkChanges();
   drawFrame(s);
-  // Drawing a part of a long text can show rows to select in it. With a second look the keys and clicks know them.
-  if (countLinkChanges() !== links) drawFrame(s);
+  // Drawing a part of a long text can show rows to select in it, and those of a reply that just came on the screen aren't
+  // known either. With a second look the keys and clicks know them.
+  if (countLinkChanges() !== links || hasFarReplyOnScreen(s)) drawFrame(s);
 }
 
 function drawFrame(s: TuiSessionState): void {

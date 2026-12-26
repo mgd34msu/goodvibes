@@ -1,7 +1,7 @@
 /**
  * Shared deterministic provider & model ranking used by both WebUI and CLI/TUI
  * pickers so ordering is identical across surfaces:
- * Configured > Subscription > Pinned/Recent > Exact/Prefix Match > Alphabetical.
+ * Configured > Subscription > Pinned/Recent > Exact/Prefix Match > Newest > Alphabetical.
  */
 
 export interface RankableProvider {
@@ -19,6 +19,8 @@ export interface RankableModel {
   readonly subscriptionProvider?: boolean | undefined;
   readonly pinned?: boolean | undefined;
   readonly recentRank?: number | undefined;
+  /** When it came out (`YYYY-MM-DD`), as models.dev has it. */
+  readonly releaseDate?: string | undefined;
 }
 
 export interface ModelRankOptions {
@@ -64,7 +66,7 @@ export function rankProviders<T extends RankableProvider>(
 /**
  * Deterministic model comparator:
  * Configured (+1000) > Subscription (+500) > Pinned (+300) > Recent (+100..+200) >
- * Query exact/prefix/substring (+40/+25/+10) > Alphabetical.
+ * Query exact/prefix/substring (+40/+25/+10) > Newest > Alphabetical.
  */
 export function rankModels<T extends RankableModel>(
   models: readonly T[],
@@ -93,6 +95,8 @@ export function rankModels<T extends RankableModel>(
   return [...models].sort((a, b) => {
     const diff = scoreOf(b) - scoreOf(a);
     if (diff !== 0) return diff;
-    return (a.name ?? a.id).localeCompare(b.name ?? b.id) || a.id.localeCompare(b.id);
+    return (b.releaseDate ?? '').localeCompare(a.releaseDate ?? '')
+      || (a.name ?? a.id).localeCompare(b.name ?? b.id)
+      || a.id.localeCompare(b.id);
   });
 }

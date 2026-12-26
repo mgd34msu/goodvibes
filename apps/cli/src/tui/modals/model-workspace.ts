@@ -64,6 +64,7 @@ export interface ModelCatalogEntry {
     readonly multimodal?: boolean | undefined;
   } | undefined;
   readonly source?: 'live' | 'models.dev' | 'cache' | 'builtin' | 'synthetic' | undefined;
+  readonly releaseDate?: string | undefined;
   readonly listedAt?: number | undefined;
   readonly available: boolean;
   readonly pinned?: boolean | undefined;
@@ -239,6 +240,7 @@ function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string):
       subscriptionProvider: m.pricingTier === 'subscription',
       pinned: Boolean(m.pinned),
       ...(m.recent ? { recentRank: 0 } : {}),
+      releaseDate: m.releaseDate,
       entry: m,
     })),
     { query },

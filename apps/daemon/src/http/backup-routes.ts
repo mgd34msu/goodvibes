@@ -136,10 +136,11 @@ function streamOf(backup: HomeBackup, close: () => void): ReadableStream<Uint8Ar
 export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHandlers {
   const { dataDir, dbPath, options, sink, live, auth, secretValuesProvider } = daemon;
 
-  const verifyMandatoryRelayedBackupStepUp = async (input: {
+  const verifyBackupStepUp = async (input: {
     readonly req: Request;
     readonly boundPort: number;
     readonly validatedOrigin: string | null;
+    readonly isRelayed: boolean;
   }): Promise<Response | null> => {
     if (!live.remoteAccessService) {
       const guidance = describeStepUpRefusal('no-credentials-registered');
@@ -163,11 +164,13 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
       input.boundPort,
       input.validatedOrigin,
     );
-    const activeRid = live.relayReachabilityController?.rendezvousId ?? undefined;
+    const ridNow = (): string | undefined => (input.isRelayed ? live.relayReachabilityController?.rendezvousId ?? undefined : undefined);
+    const activeRid = ridNow();
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {
       decision = await live.remoteAccessService.stepUp.evaluateStepUp({
-        viaRelay: true,
+        viaRelay: input.isRelayed,
+        remoteTransport: !input.isRelayed,
         mutating: true,
         requireStepUp: true,
         binding: {
@@ -206,8 +209,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
         428,
       );
     }
-    const postRid = live.relayReachabilityController?.rendezvousId ?? undefined;
-    if (postRid !== activeRid) {
+    if (ridNow() !== activeRid) {
       const guidance = describeStepUpRefusal('binding-mismatch');
       return jsonNoStore(
         {
@@ -325,11 +327,13 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
 
     const reqTransport = classifyRequestTransport(liveAuth);
     const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-    if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
-      const stepUpBlock = await verifyMandatoryRelayedBackupStepUp({
+    // Over the relay a backup needs the passkey whatever is set.
+    if ((reqIsRelayed || helpers.shouldRequireStepUp(reqIsRelayed)) && relayStepUpVerifiedStorage.getStore() !== true) {
+      const stepUpBlock = await verifyBackupStepUp({
         req,
         boundPort: httpCtx.boundPort,
         validatedOrigin: allowedCorsOrigin,
+        isRelayed: reqIsRelayed,
       });
       if (req.signal.aborted) {
         return withCors(new Response('Client Closed Request', { status: 499 }));

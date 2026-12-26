@@ -26,7 +26,7 @@ import { runFullScreenTuiSession, type FullScreenTuiController } from './session
 import { SurfaceCanvas, wrapLines } from './surface-kit.ts';
 import { roleLinesToCells } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, resolveTuiTheme } from './themes.ts';
-import { appendMarkdownBlock, createInitialTuiState } from './tui-state.ts';
+import { createInitialTuiState, hydrateSessionTranscript } from './tui-state.ts';
 import { graphemeDisplayWidth } from './width.ts';
 
 function layerText(layer: SurfaceLayer): string {
@@ -714,7 +714,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     expect(wrapLines('In: /home/a/日本/b and on', 10)).toEqual(['In:', '/home/a/日', '本/b and', 'on']);
   });
 
-  test('L7: appendMarkdownBlock preserves Mermaid OSC 8 click hyperlinks', () => {
+  test('L7: a reply keeps the links of its Mermaid diagram', () => {
     const sess = makeFakeSession('sess-l7', 'L7');
     const dir = mkdtempSync(join(tmpdir(), 'gv-tui-l7-'));
     try {
@@ -722,7 +722,17 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         ...createInitialClientState(),
         connection: 'connected',
         sessions: [sess],
-        messagesBySession: { [sess.id]: [] },
+        messagesBySession: {
+          [sess.id]: [{
+            id: 'reply',
+            sessionId: sess.id,
+            role: 'assistant',
+            content: '```mermaid\ngraph LR\n  A[Docs] --> B[End]\n  click A "https://example.com/docs"\n```',
+            deliveryState: 'completed',
+            createdAt: 1,
+            updatedAt: 2,
+          }],
+        },
       });
       const cmds = createBuiltinSlashCommands();
       const state = createInitialTuiState({
@@ -747,11 +757,9 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         subscribeStdin: () => () => {},
         getSize: () => ({ cols: 100, rows: 30 }),
       });
-      appendMarkdownBlock(
-        state,
-        '```mermaid\ngraph LR\n  A[Docs] --> B[End]\n  click A "https://example.com/docs"\n```',
-      );
-      const linked = state.transcriptLines.flatMap((l) => (typeof l === 'string' || isRowGroup(l) ? [] : l.filter((c) => c.link === 'https://example.com/docs')));
+      hydrateSessionTranscript(state);
+      const cells = state.transcriptLines.flatMap((l) => (typeof l === 'string' ? [] : isRowGroup(l) ? l.rows(100).flatMap(({ line }) => line) : l));
+      const linked = cells.filter((c) => c.link === 'https://example.com/docs');
       expect(linked.map((c) => c.char).join('')).toContain('Docs');
     } finally {
       rmSync(dir, { recursive: true, force: true });

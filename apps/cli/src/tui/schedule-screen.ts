@@ -9,6 +9,7 @@ import {
   isScheduleOver,
   newScheduleOf,
   SCHEDULE_NODE_PREFIX,
+  scheduleRunNote,
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   WEEKDAYS,
@@ -44,7 +45,9 @@ const ROW_CHARS = 200;
 let zones: readonly string[] | undefined;
 const timeZones = (): readonly string[] => (zones ??= Intl.supportedValuesOf('timeZone'));
 
-const runTime = ({ ranAt }: ListedScheduleRun): string => new Date(ranAt).toLocaleString();
+const timeText = (at: number): string => new Date(at).toLocaleString();
+const runTime = ({ ranAt }: ListedScheduleRun): string => timeText(ranAt);
+const noteOf = (run: ListedScheduleRun): string => scheduleRunNote(run, timeText);
 
 class ScheduleScreen extends PagesScreen<SchedulePage> {
   readonly name = 'Schedules';
@@ -98,7 +101,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     const { sessions } = this.client.getState();
     this.draft = { ...this.draft, projectId: sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId };
     this.show();
-    this.attempt(async () => {
+    this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});
       this.defaultTimeZone = defaultTimeZone;
       if (!this.draft.timeZone && defaultTimeZone) this.change({ timeZone: defaultTimeZone });
@@ -179,7 +182,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
       case 'schedule': return this.scheduleView(schedule);
       case 'prompt': return { title: `${name}: what it does`, lines: [], rows: [], written: { text: prompt } };
       case 'history': return this.historyView(name);
-      case 'run': return { title: `${name}: ${scheduleRunText(page.run.status)}, ${runTime(page.run)}`, lines: [], rows: [], written: { text: page.run.note ?? '' } };
+      case 'run': return { title: `${name}: ${scheduleRunText(page.run.status)}, ${runTime(page.run)}`, lines: [], rows: [], written: { text: noteOf(page.run) } };
       case 'delete': return {
         title: `Delete ${name}?`,
         lines: [{ text: 'The history of its runs is deleted with it.' }],
@@ -228,7 +231,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         label: runTime(run),
         right: scheduleRunText(run.status),
         isDanger: isFailedScheduleRun(run),
-        ...(run.note ? { detail: firstChars(run.note, ROW_CHARS), run: () => this.open({ at: 'run', run }) } : {}),
+        ...(noteOf(run) ? { detail: firstChars(noteOf(run), ROW_CHARS), run: () => this.open({ at: 'run', run }) } : {}),
       })),
     };
   }

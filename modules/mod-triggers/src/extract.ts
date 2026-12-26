@@ -312,7 +312,8 @@ function splitJqPipeline(expr: string): string[] {
 }
 
 const JQ_JOIN_RE = /^join\(\s*["']([^"']*)["']\s*\)$/;
-const JQ_SELECT_RE = /^select\(\s*(\.[A-Za-z0-9_.\[\]'"]+)\s*(==|!=|>|>=|<|<=)\s*([^)]+)\)$/;
+/** A value in quotes may hold a closing bracket, and with a backslash before it a quote. */
+const JQ_SELECT_RE = /^select\(\s*(\.[A-Za-z0-9_.\[\]'"]+)\s*(==|!=|>=|<=|>|<)\s*("(?:[^"\\]|\\.)*"\s*|'(?:[^'\\]|\\.)*'\s*|[^)]+)\)$/;
 const JQ_BUILTIN_STAGES = new Set(['.', 'length', 'keys', 'first', 'last', 'tonumber', 'tostring']);
 
 function validateJqStage(stage: string): void {
@@ -449,7 +450,7 @@ function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
     const [, fieldExpr, op, rawRhs] = selectMatch;
     const rhsTrim = rawRhs!.trim();
     const rhs = (rhsTrim.startsWith('"') && rhsTrim.endsWith('"')) || (rhsTrim.startsWith("'") && rhsTrim.endsWith("'"))
-      ? rhsTrim.slice(1, -1)
+      ? rhsTrim.slice(1, -1).replace(/\\(["'\\])/g, '$1')
       : rhsTrim === 'true' ? true : rhsTrim === 'false' ? false : rhsTrim === 'null' ? null : (rhsTrim.length > 0 && Number.isFinite(Number(rhsTrim))) ? Number(rhsTrim) : rhsTrim;
     const steps = parseJsonPath(fieldExpr!);
     const testItem = (item: TriggerValue): boolean => {

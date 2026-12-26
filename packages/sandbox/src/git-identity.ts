@@ -5,6 +5,7 @@ import {
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { changesLfs, insteadOfFilter } from './command-filters.ts';
 import { relayed, relayProgram } from './git-relay.ts';
 import { openInPlace } from './held-folder.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
@@ -98,6 +99,8 @@ const FOR_COMMANDS = new Set([
 ]);
 /** The same for some branches, and for some commands. */
 const FOR_COMMANDS_BY_NAME = /^(?:gc\.[^]+\.reflogexpire(?:unreachable)?|notes\.rewrite\.\w+)$/;
+/** Where Git LFS keeps its files, and which it fetches and sends. */
+const OF_LFS = /^lfs\.(?:storage|fetchinclude|fetchexclude|skipdownloaderrors|allowincompletepush|setlockablereadonly|lockignoredfiles)$/;
 
 /** Where a path in the settings leads. Null for one in the home folder of somebody else. */
 function pathIn(value: string, file: string, home: string): string | null {
@@ -164,7 +167,7 @@ function settingOf(entry: string, file: string, home: string): readonly Setting[
     if (condition === undefined) return list === undefined ? [] : [{ list, path }];
     return [{ file: path, condition: condition === null ? null : inOneSpelling(Buffer.from(condition, 'latin1').toString(), file, home) }];
   }
-  if (!FOR_REPOSITORIES.has(key.split('.', 1)[0]!) && !FOR_COMMANDS.has(key)) return [];
+  if (!FOR_REPOSITORIES.has(key.split('.', 1)[0]!) && !FOR_COMMANDS.has(key) && !OF_LFS.test(key) && !changesLfs(key, value)) return [];
   // This can be an address, and those can hold passwords.
   if (key === 'remote.pushdefault' && value?.includes('://')) return [];
   // Now and then somebody writes a password down here.
@@ -222,6 +225,19 @@ export const systemHooksPath = (): string | null => {
   return hooksOfSystem;
 };
 
+let hasLfsOnSystem: boolean | undefined;
+/** Whether Git LFS is set up for all repositories, by the person or on the computer. */
+export function hasLfsEverywhere(home = process.env['HOME']?.trim() || homedir()): boolean {
+  let isFound = false;
+  writeOut(usedSettingsFiles(home), home, (setting) => {
+    if ('key' in setting && /^filter\.lfs\.(?:clean|process)$/.test(setting.key)) isFound = true;
+    return 'file' in setting;
+  });
+  if (isFound) return true;
+  hasLfsOnSystem ??= Boolean(askGit(['--system', '--get-regexp', '^filter\\.lfs\\.(clean|process)$']));
+  return hasLfsOnSystem;
+}
+
 /** Whether Git leaves out the settings of the computer in this environment, and whatever stands in their place. */
 export const isWithoutSystemGitSettings = (env: Readonly<Record<string, string | undefined>>): boolean =>
   !/^(?:|0+|false|no|off)$/i.test(env['GIT_CONFIG_NOSYSTEM'] ?? '');
@@ -248,6 +264,33 @@ export function withoutPersonalHooks(home = process.env['HOME']?.trim() || homed
   };
   gitSettingsFiles(home).forEach(look);
   return [...names].flatMap(withoutHook);
+}
+
+/**
+ * What the person's settings name that changes what their Git does or runs: the files that these include, whatever the condition,
+ * their attributes, and the folders with hooks for every repository and for new ones. A hook folder that isn't given by its full
+ * path is another one in every repository.
+ */
+export function namedByGitSettings(home: string): readonly { readonly path: string; readonly kind: 'file' | 'dir' }[] {
+  const found = new Map<string, 'file' | 'dir'>([[usualList('attributes', home), 'file']]);
+  const seen = new Set<string>();
+  const look = (file: string): void => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const setting of readSettings(file, home)) {
+      if ('file' in setting) {
+        found.set(setting.file, 'file');
+        look(setting.file);
+      } else if ('list' in setting) {
+        if (setting.list === 'attributes' && setting.path !== '') found.set(setting.path, 'file');
+      } else if ('key' in setting && /^(?:core\.hookspath|init\.templatedir)$/.test(setting.key) && /^[~/]/.test(setting.value ?? '')) {
+        const folder = pathIn(setting.value ?? '', file, home);
+        if (folder !== null) found.set(folder, 'dir');
+      }
+    }
+  };
+  usedSettingsFiles(home).forEach(look);
+  return [...found].map(([path, kind]) => ({ path, kind }));
 }
 
 /** Flags that keep Git from running one hook from its settings, in the same environment. */
@@ -302,15 +345,24 @@ export function gitIdentityFolder(home: string, shown: readonly string[], { asSy
     const kept = keptList(kind, usualList(kind, home), home);
     return kept === null ? [] : [[kind, kept] as const];
   });
+  const isIncluded = (setting: Setting): boolean => 'file' in setting && (setting.condition === null || canApply(setting.condition, shown));
+  let isLfsAsUsual = true;
+  writeOut(usedSettingsFiles(home), home, (setting) => {
+    if ('key' in setting && changesLfs(setting.key, setting.value)) isLfsAsUsual = false;
+    return isIncluded(setting);
+  });
   const textsFor = (folder: string): readonly string[] => {
     const [own = '', ...included] = writeOut(usedSettingsFiles(home), home, (setting, file) => {
       if ('list' in setting) return listIn(folder, setting.list, setting.path === '' ? null : keptList(setting.list, setting.path, home));
       if ('key' in setting) {
-        const isTold = NAME_OR_EMAIL.test(setting.key) || FOR_COMMANDS.has(setting.key) || FOR_COMMANDS_BY_NAME.test(setting.key)
-          || (setting.key === 'safe.directory' && isShownAsSafe(setting.value, file, home, shown));
-        return isTold ? lineFor(setting.key, setting.value) : '';
+        const { key, value } = setting;
+        if (NAME_OR_EMAIL.test(key) || FOR_COMMANDS.has(key) || FOR_COMMANDS_BY_NAME.test(key) || OF_LFS.test(key)
+          || (key === 'safe.directory' && isShownAsSafe(value, file, home, shown))) return lineFor(key, value);
+        if (isLfsAsUsual && key.startsWith('filter.lfs.')) return lineFor(key, value);
+        const instead = insteadOfFilter(key);
+        return instead === null ? '' : lineFor(key, instead);
       }
-      return 'file' in setting && (setting.condition === null || canApply(setting.condition, shown));
+      return isIncluded(setting);
     });
     // Git finds the usual lists by itself, but it may not be able to read them there.
     const first = usual.map(([kind, kept]) => listIn(folder, kind, kept)).join('');

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, noKeyYet, noProviderFor, ReasoningEffortSchema, toolsFailed, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -39,7 +39,6 @@ import {
 import {
   CompactionManager,
   CompactionQualityError,
-  CompactionSnapshotStore,
   estimateConversationTokens,
   estimateTextTokens,
   extractCumulativeTrackedFiles,
@@ -50,6 +49,7 @@ import {
   shortenResults,
   shouldAutoCompact,
   type CompactableMessage,
+  type CompactionSnapshot,
   type CompactionStrategy,
   type ContextEditEntry,
   type ContextEditInput,
@@ -87,6 +87,8 @@ import {
   statedRoomForAnswer,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
+import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { providerName } from './provider-error.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { callWithModelNames } from './model-tool-names.ts';
@@ -111,11 +113,11 @@ import {
   type NativeDriverSession,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type UsedSoFar,
   type WireMessage,
 } from './wire-shared.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
-import { callOpenAiCompatible, forgetRefusedFields } from './wire-openai-chat.ts';
-import { callOpenAiResponses } from './wire-openai-responses.ts';
+import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import {
@@ -164,6 +166,7 @@ export {
 } from './provider-catalog.ts';
 export * from './catalog.ts';
 export * from './model-catalog-service.ts';
+export * from './listed-thinking.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
@@ -193,6 +196,7 @@ export {
   type ThinkingBlockRecord,
   type TruncatedToolCallResult,
 } from './wire-shared.ts';
+export { withoutStopped } from './answer-end.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
@@ -212,12 +216,16 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userText?: string | undefined;
   /**
    * What the model's conversation got since the last call: before every request after the first, and
-   * when the turn has ended in any way. With `summaryId` it is the whole conversation, which a
-   * summary has just made shorter; the id is that of its snapshot, or empty.
+   * when the turn has ended in any way. With `shortened` it is the whole conversation, which has just
+   * been made shorter: with this summary, or only cut.
    */
-  readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
+  readonly onConversation?: ((messages: readonly ConversationMessage[], shortened?: Shortened) => void) | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
+}
+
+export interface Shortened {
+  readonly summary?: CompactionSnapshot | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -248,7 +256,6 @@ export interface NativeDriverOptions {
   readonly retryBaseDelayMs?: number | undefined;
   readonly fallbackModels?: readonly string[] | (() => readonly string[]) | undefined;
   readonly customProvidersPath?: string | undefined;
-  readonly compactionSnapshotDir?: string | undefined;
   readonly contextWindowOverridesPath?: string | undefined;
   readonly modelCatalogCacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
@@ -363,7 +370,6 @@ export class NativeAgentDriver implements AgentDriver {
 
   readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
-  readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
   private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
@@ -389,14 +395,11 @@ export class NativeAgentDriver implements AgentDriver {
       persistPath: options.contextWindowOverridesPath,
       listed: (model) => this.modelCatalog.listedLimits(model),
     });
-    this.compactionSnapshots = new CompactionSnapshotStore({
-      snapshotDir: options.compactionSnapshotDir,
-    });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
       modelsDevUrl: options.modelsDevUrl,
-      listProviders: () => this.listProviders(),
-      listProvidersAsync: () => this.listProvidersAsync(),
+      listProviders: () => listProvidersWithStatus(this.discoveryContext()),
+      listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
       discoverProviderModels: (pid) => this.discoverProviderModels(pid),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
@@ -597,7 +600,8 @@ export class NativeAgentDriver implements AgentDriver {
       codexAuth: this.codexAuth,
       copilotAuth: this.copilotAuth,
       onContextWindows: (windows) => this.contextWindows.recordProviderReportedWindows(windows),
-      onInputs: (models) => this.modelCatalog.inputs.list(models),
+      onAbout: (models) => this.modelCatalog.inputs.list(models),
+      endpointsOf: (model) => this.modelCatalog.inputs.of(model).endpoints,
     };
   }
 
@@ -646,7 +650,8 @@ export class NativeAgentDriver implements AgentDriver {
   /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
   connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
     this.providerHealth.clearProvider(id);
-    forgetRefusedFields();
+    forgetRefusals();
+    this.modelCatalog.inputs.forget(id);
     const spec = this.loadCustomProviders().find((p) => p.id === id);
     if (!spec || listed.length === 0) {
       this.modelCatalog.forgetList(id);
@@ -655,6 +660,7 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));
     this.contextWindows.recordProviderReportedWindows(listed.flatMap(({ id: model, window }) =>
       (window === undefined ? [] : [[`${id}/${model}`, window] as const])));
+    this.modelCatalog.inputs.list(listed.flatMap(({ id: model, about }) => (about ? [[`${id}/${model}`, about] as const] : [])));
   }
 
   /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
@@ -762,15 +768,18 @@ export class NativeAgentDriver implements AgentDriver {
     return resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
   }
 
-  /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
+  /** Every provider and connection with what is set up of it now, and the models it offers first. */
   listProviders(): ProviderWithStatus[] {
-    return listProvidersWithStatus(this.discoveryContext());
+    return listProvidersWithStatus(this.discoveryContext()).map(this.withFirstModels);
   }
 
   /** Async variant of `listProviders()` that resolves external secret refs such as `op://`. */
   async listProvidersAsync(): Promise<ProviderWithStatus[]> {
-    return listProvidersWithStatusAsync(this.discoveryContext());
+    return (await listProvidersWithStatusAsync(this.discoveryContext())).map(this.withFirstModels);
   }
+
+  private readonly withFirstModels = (provider: ProviderWithStatus): ProviderWithStatus =>
+    (provider.defaultModels.length > 0 ? provider : { ...provider, defaultModels: this.modelCatalog.suggestedModels(provider) });
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const configured = (await this.listProvidersAsync()).filter((p) => p.configured);
@@ -779,9 +788,7 @@ export class NativeAgentDriver implements AgentDriver {
       displayName: this.displayName,
       installed: true,
       authenticated: configured.length > 0 || Boolean(this.options.resolveEndpoint),
-      models: configured.length > 0
-        ? configured.flatMap((p) => p.defaultModels)
-        : ['openai/gpt-5.4', 'openai/gpt-4.1', 'anthropic/claude-sonnet-4-6', 'google/gemini-2.5-pro'],
+      models: configured.flatMap((p) => p.defaultModels),
       capabilities: this.capabilities,
     };
   }
@@ -839,7 +846,6 @@ export class NativeAgentDriver implements AgentDriver {
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
-      snapshotStore: this.compactionSnapshots,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -849,6 +855,8 @@ export class NativeAgentDriver implements AgentDriver {
     let lastAnswering: string | undefined;
     /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
     const answeredFor = { chosen: undefined as string | undefined, models: new Set<string>() };
+    /** What was said about thinking levels. It holds for every answer, and is said with the first. */
+    const saidOfLevels = new Set<string>();
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
     // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
     // live warming on already-running sessions immediately.
@@ -898,17 +906,22 @@ export class NativeAgentDriver implements AgentDriver {
         const ep = freshEp;
         if (ep.kind !== 'anthropic') return { cacheHit: false };
         lastWarmEndpoint = { ep: freshEp, model: mdl };
-        const projectedWarmHistory = compactionManager.projectMessages(history);
+        const projectedWarmHistory = withoutStopped(compactionManager.projectMessages(history), mdl);
         if (!projectedWarmHistory.some((m) => m.role !== 'system')) return { cacheHit: false };
         const tailMsg = projectedWarmHistory[projectedWarmHistory.length - 1];
         if (tailMsg?.role === 'assistant' && tailMsg.toolCalls && tailMsg.toolCalls.length > 0) return { cacheHit: false };
         const warmMessages: ConversationMessage[] = tailMsg?.role === 'assistant'
-          ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]' }]
+          ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]', written: '' }]
           : [...projectedWarmHistory];
         const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
         try {
           const lastSent = await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal);
-          const warmRes = await callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
+          const countWarming = (usage: ParsedLlmResponse['usage']): void => {
+            if (usage) sessionSpendUsd += this.usageCost(mdl, usage, ep) ?? 0;
+          };
+          const warmRes = await withResponseObserver({
+            onHeaders: () => {}, onBrokenOff: ({ said }) => countWarming(said),
+          }, () => callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
             ep,
             mdl,
             msgs,
@@ -920,11 +933,11 @@ export class NativeAgentDriver implements AgentDriver {
             { maxRetries: 0, baseDelayMs: 50 },
             {
               config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
-              isWithoutThinking: isThinkingRefused, onThinkingRefused,
+              isWithoutThinking: isThinkingRefused, onThinkingRefused, thinking: this.modelCatalog.thinkingOf(mdl),
             },
             this.getEffectiveSecretValues(),
-          ));
-          if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
+          )));
+          countWarming(warmRes.usage);
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
         } catch {
           return { cacheHit: false };
@@ -963,8 +976,8 @@ export class NativeAgentDriver implements AgentDriver {
             ? callbacks.assistantMessageId.trim()
             : nextMessageId();
         let toldUpTo = history.length;
-        /** The summary the conversation was made shorter with since it was last told. */
-        let summaryId: string | undefined;
+        /** When the conversation was made shorter since it was last told. */
+        let shortened: Shortened | undefined;
         history.push({
           id: turnUserMessageId,
           role: 'user',
@@ -1000,26 +1013,33 @@ export class NativeAgentDriver implements AgentDriver {
         };
         const tellConversation = (): void => {
           // A prompt for a repair can still be taken back.
-          if (pendingRepairUserMessageId || (summaryId === undefined && toldUpTo >= history.length)) return;
-          const isWhole = summaryId !== undefined;
-          const news = isWhole ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
-          callbacks.onConversation?.(news, summaryId);
-          summaryId = undefined;
+          if (pendingRepairUserMessageId || (!shortened && toldUpTo >= history.length)) return;
+          const news = shortened ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
+          callbacks.onConversation?.(news, shortened);
+          shortened = undefined;
           toldUpTo = history.length;
         };
-        const afterCompaction = (snapshotId: string | undefined): void => {
-          summaryId = snapshotId ?? '';
+        const afterCompaction = (summary?: CompactionSnapshot): void => {
+          shortened = { summary };
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
             pinnedWireTools = [...postCompactTools];
             lastToolNames = postCompactTools.map((t) => t.name);
           }
         };
+        /** Set as long as the rules of a provider have the last word, with the models that refused the message. */
+        let stoppedFor: ReadonlySet<string> | undefined;
         /** The conversation keeps the turn however it ended, so that the next one goes on from it. */
         const keepTurn = (): void => {
           cleanupOrphanedRepairPrompt();
           if (unfinishedText.trim()) addAnswer({ id: turnAssistantMessageId, content: unfinishedText });
+          if (stoppedFor) addAnswer({ id: nextMessageId(), content: '', stoppedFor: [...stoppedFor] });
           tellConversation();
+        };
+        const noteRules = (err: unknown, mdl: string): void => {
+          stoppedFor = noteStopped(stoppedFor, err, mdl);
+          // What such an answer holds stays on the screen, but the model does not get it again.
+          if (err instanceof StoppedByRules) unfinishedText = '';
         };
         try {
         if (signal.aborted) {
@@ -1188,6 +1208,7 @@ export class NativeAgentDriver implements AgentDriver {
         let pendingRepairContext: string | undefined;
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
+        let isAskedForWords = false;
         let toolRoundsExecuted = 0;
         let isComplete = false;
         let hitToolRoundLimit = false;
@@ -1216,8 +1237,19 @@ export class NativeAgentDriver implements AgentDriver {
           fullText += chunk;
         };
 
+        /** Ends a reply that could go on, in the reply itself. */
+        const sayWhyItStops = (why: string): string => {
+          const notice = `[This reply stops here: ${why} Write "continue" to go on.]`;
+          needsSemanticRepairSeparator = false;
+          const chunk = fullText.length > 0 && !fullText.endsWith('\n\n') ? `${fullText.endsWith('\n') ? '\n' : '\n\n'}${notice}` : notice;
+          appendFullText(chunk);
+          callbacks.onDelta(chunk);
+          return notice;
+        };
+
         const usageByModel = new Map<string, DriverTurnUsage>();
         let isPriceMissing = false;
+        let isEstimated = false;
         const addUsage = (before: DriverTurnUsage, usage: NonNullable<ParsedLlmResponse['usage']>, cost: number | undefined): DriverTurnUsage => {
           const sum = (known: number | undefined, more: number | undefined): number | undefined =>
             (more === undefined ? known : (known ?? 0) + more);
@@ -1236,11 +1268,23 @@ export class NativeAgentDriver implements AgentDriver {
           else if (!usedEndpoint.localOnly && !this.usedModel(model).isSubscription) isPriceMissing = true;
           usageByModel.set(model, { ...addUsage(usageByModel.get(model) ?? { inputTokens: 0, outputTokens: 0 }, usage, cost), model });
           const all = addUsage(turnUsage, usage, cost);
+          const costIs = isPriceMissing ? 'incomplete' : isEstimated ? 'estimated' : undefined;
           turnUsage = {
             ...all,
-            ...(isPriceMissing && all.costUsd !== undefined ? { costIs: 'incomplete' } : {}),
+            ...(costIs && all.costUsd !== undefined ? { costIs } : {}),
+            // The reply is named after the model that wrote it, not after the one that was asked first.
+            ...(model !== activeModel ? { model } : {}),
             byModel: [...usageByModel.values()],
           };
+        };
+        /** Providers charge for a request that was stopped or broke off too. What they had not said by then is worked out from the length of what came. */
+        const countBrokenOff = ({ said, uncounted }: UsedSoFar, model: string, usedEndpoint: NativeProviderEndpoint, inputOfRequest: () => number): void => {
+          const known = said && said.inputTokens + said.outputTokens > 0 ? said : undefined;
+          if (!known && uncounted === 0) return;
+          if (uncounted > 0) isEstimated = true;
+          const usage = known ?? { inputTokens: inputOfRequest(), outputTokens: 0 };
+          countUsage({ ...usage, outputTokens: Math.max(usage.outputTokens, Math.ceil(uncounted / 4)) }, model, usedEndpoint);
+          reportUsage();
         };
         const reportUsage = (): void => {
           try {
@@ -1336,7 +1380,7 @@ export class NativeAgentDriver implements AgentDriver {
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
-          messages: readonly ConversationMessage[],
+          conversation: readonly ConversationMessage[],
           toolList: readonly CoreToolDefinition[],
           cbs: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
           extra?: {
@@ -1345,15 +1389,13 @@ export class NativeAgentDriver implements AgentDriver {
             readonly signal?: AbortSignal | undefined;
           },
         ): Promise<ParsedLlmResponse> => {
+          const messages = withoutStopped(conversation, mdl);
           const customProviderIds = this.getCustomProviderIds();
           const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
           const normProvId = normalizeHealthProviderKey(provId);
           const extraSecrets = this.getEffectiveSecretValues();
           const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
           const callSignal = extra?.signal ?? localAbort.signal;
-          const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
-            ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
-            : ep;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
           /**
@@ -1369,9 +1411,9 @@ export class NativeAgentDriver implements AgentDriver {
           const roomForAnswer = isWindowKnown && usualAnswer !== undefined && roomLeft < usualAnswer ? Math.max(shortestRoom, roomLeft) : undefined;
           const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
             const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
-              if (epWithSession.kind === 'anthropic') {
+              if (ep.kind === 'anthropic') {
                 return callAnthropic(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1387,6 +1429,7 @@ export class NativeAgentDriver implements AgentDriver {
                     providerId: provId,
                     customProviderIds,
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+                    thinking: this.modelCatalog.thinkingOf(mdl),
                     maxTokensOverride: longestAnswer,
                     isWithoutThinking: isThinkingRefused,
                     onThinkingRefused,
@@ -1394,9 +1437,9 @@ export class NativeAgentDriver implements AgentDriver {
                   extraSecrets,
                 );
               }
-              if (epWithSession.kind === 'google') {
+              if (ep.kind === 'google') {
                 return callGemini(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1408,25 +1451,11 @@ export class NativeAgentDriver implements AgentDriver {
                   extra?.noCacheWrite ? undefined : this.geminiCache,
                   extraSecrets,
                   customProviderIds,
+                  this.modelCatalog.thinkingOf(mdl),
                 );
               }
-              if (epWithSession.kind === 'openai-responses') {
-                return callOpenAiResponses(
-                  epWithSession,
-                  mdl,
-                  msgs,
-                  wireTools,
-                  cbs,
-                  callSignal,
-                  fetchImpl,
-                  reasoningEffort,
-                  effectiveRetryOpts,
-                  { noCacheWrite: extra?.noCacheWrite, customProviderIds, longestAnswer },
-                  extraSecrets,
-                );
-              }
-              return callOpenAiCompatible(
-                epWithSession,
+              return callOpenAi(
+                ep,
                 mdl,
                 msgs,
                 wireTools,
@@ -1435,7 +1464,22 @@ export class NativeAgentDriver implements AgentDriver {
                 fetchImpl,
                 reasoningEffort,
                 effectiveRetryOpts,
-                { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds, longestAnswer },
+                {
+                  noCacheWrite: extra?.noCacheWrite,
+                  sessionId: sessionOpts.sessionId,
+                  providerId: normProvId,
+                  customProviderIds,
+                  longestAnswer,
+                  thinking: this.modelCatalog.thinkingOf(mdl),
+                  endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
+                  onNote: (note) => {
+                    if (saidOfLevels.has(note)) return;
+                    saidOfLevels.add(note);
+                    sayNote(note);
+                  },
+                  isWithoutThinking: isThinkingRefused,
+                  onThinkingRefused,
+                },
                 extraSecrets,
               );
             };
@@ -1471,6 +1515,7 @@ export class NativeAgentDriver implements AgentDriver {
               for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
+            onBrokenOff: (used) => countBrokenOff(used, mdl, ep, () => Math.round(estimate() * (countedPerEstimated.get(mdl) ?? 1))),
           }, () => this.modelFiles.send({ ...fileTarget(mdl, ep, callSignal), isNew: isNewModel(mdl) }, messages, (msgs, notes) => {
             notesOnFiles = notes;
             return callWithModelNames(msgs, toolList, runWireCall);
@@ -1584,7 +1629,7 @@ export class NativeAgentDriver implements AgentDriver {
                   const preCompactContextEdits = compactionManager.getContextEdits();
                   try {
                     const outcome = await compactionManager.run({
-                      messages: history as readonly CompactableMessage[],
+                      messages: withoutStopped(history, resolvedModel) as readonly CompactableMessage[],
                       strategy: routed.strategy,
                       trigger: routed.trigger,
                       preferDistiller: this.options.preferDistillerCompaction,
@@ -1629,7 +1674,7 @@ export class NativeAgentDriver implements AgentDriver {
                     // Undoing the summary leaves what came before it.
                     tellConversation();
                     history.splice(0, history.length, ...(outcome.messages as ConversationMessage[]));
-                    afterCompaction(outcome.snapshot?.snapshotId);
+                    afterCompaction(outcome.snapshot);
                     // If post-compaction tokens STILL exceed the proactive threshold, suppress further
                     // proactive compaction this turn so tool rounds don't thrash the handoff repeatedly.
                     const postCompactTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
@@ -1650,7 +1695,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: routed.trigger,
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(outcome.snapshot?.snapshotId ? { snapshotId: outcome.snapshot.snapshotId } : {}),
+                          snapshotId: outcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,
@@ -1681,7 +1726,7 @@ export class NativeAgentDriver implements AgentDriver {
                       history.splice(0, history.length, ...fallbackCompacted);
                       compactionManager.clearContextEdits();
                       compactionManager.invalidateCachedUsage('compaction');
-                      afterCompaction(undefined);
+                      afterCompaction();
                       if (this.options.onPostCompact) {
                         await raceHookWithAbort(
                           Promise.resolve(this.options.onPostCompact({
@@ -1846,6 +1891,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && !deliveredOutput
                 && !localAbort.signal.aborted
                 && effectivePrimaryErr instanceof ProviderHttpError
+                && !(effectivePrimaryErr instanceof StoppedByRules)
                 && CONTEXT_REFUSAL_STATUSES.has(effectivePrimaryErr.statusCode)
                 && resolveJudgmentPort() !== undefined
               ) {
@@ -1900,7 +1946,7 @@ export class NativeAgentDriver implements AgentDriver {
                     const retryEndpoint = endpoint;
                     let retryResponse: ParsedLlmResponse | undefined;
                     const makeShorter = () => compactionManager.run({
-                      messages: history as readonly CompactableMessage[],
+                      messages: withoutStopped(history, resolvedModel) as readonly CompactableMessage[],
                       strategy: 'reactive',
                       trigger: 'prompt_too_long',
                       judgmentPort: resolveJudgmentPort(),
@@ -1932,7 +1978,7 @@ export class NativeAgentDriver implements AgentDriver {
                     history.splice(0, history.length, ...compactedMessages);
                     activeWireMessageCount = compactedMessages.length;
                     preCallMutationSeq = compactionManager.getMutationSeq();
-                    afterCompaction(reactiveOutcome.snapshot?.snapshotId);
+                    afterCompaction(reactiveOutcome.snapshot);
                     noteOutcome(primaryProv);
                     if (retryResponse?.usage) {
                       accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
@@ -1946,7 +1992,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: 'prompt_too_long',
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(reactiveOutcome.snapshot?.snapshotId ? { snapshotId: reactiveOutcome.snapshot.snapshotId } : {}),
+                          snapshotId: reactiveOutcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,
@@ -1987,6 +2033,7 @@ export class NativeAgentDriver implements AgentDriver {
                   throw effectivePrimaryErr;
                 }
                 noteOutcome(primaryProv, effectivePrimaryErr);
+                noteRules(effectivePrimaryErr, resolvedModel);
                 failedModelsThisTurn.add(resolvedModel);
                 const pendingFallbacks = deliveredOutput
                   ? []
@@ -2042,6 +2089,7 @@ export class NativeAgentDriver implements AgentDriver {
                     }
                     failedModelsThisTurn.add(fbModel);
                     noteOutcome(fbProv, fbErr);
+                    noteRules(fbErr, fbModel);
                     const safeFbMsg = redactKnownValues(
                       fbErr instanceof Error ? fbErr.message : String(fbErr),
                       this.getEffectiveSecretValues(),
@@ -2101,6 +2149,8 @@ export class NativeAgentDriver implements AgentDriver {
                 res = recovered;
               }
             }
+
+            stoppedFor = undefined;
 
             if (res.usage && !recoveredUsageAccounted) {
               accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
@@ -2179,11 +2229,11 @@ export class NativeAgentDriver implements AgentDriver {
             if (
               completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
               && round + 1 < maxRounds
-              && ((truncated && res.toolCalls.length === 0) || hasMalformedToolJson)
+              && ((truncated && res.toolCalls.length === 0) || hasMalformedToolJson || isCallMissing(res))
             ) {
               completionRepairsUsed += 1;
               pendingRepairContext = `repair-round-${completionRepairsUsed}`;
-              if (hasMalformedToolJson) {
+              if (hasMalformedToolJson || isCallMissing(res)) {
                 // Preserve already-streamed preamble text in DriverTurnResult.content so persisted transcript matches streamed UI
                 appendFullText(res.text);
                 if (res.text.length > 0) {
@@ -2200,7 +2250,9 @@ export class NativeAgentDriver implements AgentDriver {
                   turnMessageId: turnAssistantMessageId,
                   role: 'user',
                   written: '',
-                  content: '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.',
+                  content: hasMalformedToolJson
+                    ? '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.'
+                    : '[Completion Repair] Your tool call could not be read and was not made. Make it once more, with the name of a tool you have and strictly valid JSON arguments, without repeating earlier prose.',
                 });
                 pendingRepairUserMessageId = malformedRepairId;
                 continue;
@@ -2231,13 +2283,36 @@ export class NativeAgentDriver implements AgentDriver {
             appendFullText(res.text);
 
             if (res.toolCalls.length === 0) {
+              const who = providerName(endpoint);
+              if (!localAbort.signal.aborted) {
+                if (isCallMissing(res)) throw new Error(endedTooSoon(who, `it could not read how the model called a tool (${res.finishReason}).`));
+                if (truncated && !fullText.trim()) throw new Error(nothingFitted(who));
+                if (!fullText.trim() && !isAskedForWords && round + 1 < maxRounds) {
+                  // Models end like this when they take their work for done, most often after a tool, and rarely write more when only asked again.
+                  isAskedForWords = true;
+                  pendingRepairContext = 'asked-for-words';
+                  const askForWordsId = nextMessageId();
+                  history.push({
+                    id: askForWordsId,
+                    turnMessageId: turnAssistantMessageId,
+                    role: 'user',
+                    written: '',
+                    content: '[Completion Repair] Your answer is finished, but there is no text in it. Write it now for the user, from what you have found and done. Do not repeat calls that were already made.',
+                  });
+                  pendingRepairUserMessageId = askForWordsId;
+                  continue;
+                }
+                // What the tools did stands in the reply also without a word.
+                if (!fullText.trim() && !toolsExecutedThisTurn) throw new Error(wroteNothing(who));
+              }
+              const written = res.text.trim() ? res.text : fullText;
               // Semantic response-completion verification when a decision model port is configured
               const judgmentPort = resolveJudgmentPort();
               if (
                 judgmentPort
                 && completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
                 && round + 1 < maxRounds
-                && res.text.trim().length > 0
+                && written.trim().length > 0
                 && !localAbort.signal.aborted
               ) {
                 try {
@@ -2268,7 +2343,7 @@ export class NativeAgentDriver implements AgentDriver {
                         request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: firstChars(res.text, 8_000),
+                        response: firstChars(written, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2304,12 +2379,19 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
 
-              addAnswer({
-                id: turnAssistantMessageId,
-                content: res.text,
-                ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
-              });
+              if (res.text.trim()) {
+                addAnswer({
+                  id: turnAssistantMessageId,
+                  content: res.text,
+                  ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
+                });
+              } else {
+                // Providers refuse a text of blanks, and thinking with nothing behind it.
+                cleanupOrphanedRepairPrompt();
+                addAnswer({ id: turnAssistantMessageId, content: '' });
+              }
               if (!localAbort.signal.aborted) {
+                if (truncated) sayWhyItStops('it reached the longest length of an answer.');
                 cacheWarmer?.touch();
               }
               isComplete = true;
@@ -2360,14 +2442,10 @@ export class NativeAgentDriver implements AgentDriver {
             }
           }
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
-            const limitNotice = `[This reply stops here: it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows. Write "continue" to go on.]`;
-            needsSemanticRepairSeparator = false;
-            const noticeChunk = fullText.length > 0 && !fullText.endsWith('\n\n')
-              ? (fullText.endsWith('\n') ? `\n${limitNotice}` : `\n\n${limitNotice}`)
-              : limitNotice;
-            appendFullText(noticeChunk);
-            callbacks.onDelta(noticeChunk);
-            addAnswer({ id: turnAssistantMessageId, content: limitNotice });
+            addAnswer({
+              id: turnAssistantMessageId,
+              content: sayWhyItStops(`it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows.`),
+            });
           }
           if (preservePrefixCache && !turnOneCompleted && assistantCommitted && !localAbort.signal.aborted) {
             turnOneCompleted = true;

@@ -6,6 +6,7 @@ import type {
   VmCallResult,
 } from 'quickjs-emscripten-core';
 import { isLongNumber } from '@goodvibes/redaction';
+import { computingTime } from '@goodvibes/sandbox';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   assertQuickJsAllocated,
@@ -16,6 +17,7 @@ import {
   type QuickJsIntrinsics,
 } from '../quickjs-values.ts';
 import { UnderWay } from './host-calls.ts';
+import { PLUGIN_WORKER_LOOKS } from './plugin-worker-protocol.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import {
   LIMITED_PLUGIN_MEMORY_BYTES,
@@ -24,14 +26,19 @@ import {
   MAX_REFUSAL_REGISTRY_ENTRIES,
   MAX_UI_PROMPT_WAIT_MS,
   tooLargeForPlugin,
+  WHOLE_PLUGIN_VALUE,
   type LoadLimitedPluginOptions,
 } from './validators.ts';
 
 interface SafeDumpVmOptions {
   readonly intrinsics?: QuickJsIntrinsics | undefined;
   readonly checkInterrupted?: (() => boolean) | undefined;
-  readonly onMissing?: ((what: string, tooLarge: boolean) => void) | undefined;
 }
+
+const RETURNED = 'What the plugin returned';
+const PRINTED = 'What the command prints';
+/** So much is added to the length of each printed line, which is kept until the command is over. */
+const LINE_BYTES = 64;
 
 function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpVmOptions): unknown {
   const checkRunning = (): void => {
@@ -39,7 +46,7 @@ function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpV
   };
   checkRunning();
   try {
-    const dumped = readQuickJsValue(ctx, handle, { intrinsics: opts?.intrinsics, checkRunning, onMissing: opts?.onMissing });
+    const dumped = readQuickJsValue(ctx, handle, { intrinsics: opts?.intrinsics, checkRunning });
     checkRunning();
     return dumped;
   } catch (err) {
@@ -63,7 +70,9 @@ export interface QuickJsVmSession {
   readonly isCpuQuarantined: () => boolean;
   readonly isHostOom: () => boolean;
   readonly getCpuQuarantineReason: () => string | undefined;
-  /** Ends what the plugin has begun: files, requests and programs. */
+  /** Aborted when the plugin is told to end. From then on it can only save: its programs, requests, events and questions end. */
+  readonly leaving: AbortController;
+  /** Aborted when nothing of it runs any more. */
   readonly ended: AbortController;
   readonly underWay: UnderWay;
   readonly getActiveWaits: (kind: PluginWait) => number;
@@ -77,6 +86,8 @@ export interface QuickJsVmSession {
   readonly dumpVm: (handle: QuickJSHandle) => unknown;
   /** Copy of a value to save or pass on. Throws when it isn't complete. */
   readonly takeVm: (handle: QuickJSHandle) => unknown;
+  /** The same for one of any size. */
+  readonly takeWhole: (handle: QuickJSHandle, what: string) => unknown;
   /** Copy of a value to pass on. Throws when it is too large. */
   readonly takeSent: (handle: QuickJSHandle, what: string) => unknown;
   /** Copy of a text, however long it is. */
@@ -94,7 +105,8 @@ export interface QuickJsVmSession {
   readonly runSettledVmStep: (step: () => void) => void;
   readonly isNonNullObject: (h: QuickJSHandle | undefined) => h is QuickJSHandle;
   readonly readTrimmedString: (h: QuickJSHandle | undefined) => string;
-  readonly callVmFunction: (fnHandle: QuickJSHandle, args: readonly unknown[]) => Promise<unknown>;
+  /** What it returns can be as large as the plugin's memory, but for a panel only as large as a panel can be. */
+  readonly callVmFunction: (fnHandle: QuickJSHandle, args: readonly unknown[], isForPanel?: boolean) => Promise<unknown>;
   readonly callVmCommand: (
     fnHandle: QuickJSHandle,
     args: string,
@@ -106,8 +118,9 @@ export interface QuickJsVmSession {
     name: string,
     impl: (...fnArgs: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | void,
   ) => void;
+  /** Has QuickJS read the script, a function that gives the plugin's exports, then runs it and what it exports as `activate`. */
   readonly runActivation: (
-    wrappedCode: string,
+    script: string,
     filename: string,
     apiObj: QuickJSHandle,
   ) => Promise<QuickJSHandle | undefined>;
@@ -131,6 +144,7 @@ export async function createQuickJsVmSession(
     1,
     Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS),
   );
+  const leaving = new AbortController();
   const ended = new AbortController();
   const underWay = options.interruptBuf ? new UnderWay(new Int32Array(options.interruptBuf, 4, 1)) : new UnderWay();
   let disposed = false;
@@ -158,7 +172,7 @@ export async function createQuickJsVmSession(
   let windowCpuTotalMs = 0;
   let detachedCpuTotalMs = 0;
 
-  const pruneCpuWindow = (now: number): void => {
+  const pruneCpuWindow = (now = performance.now()): void => {
     const cutoff = now - cpuWindowMs;
     while (windowCpuEntries.length > 0 && windowCpuEntries[0]!.at <= cutoff) {
       windowCpuTotalMs = Math.max(0, windowCpuTotalMs - windowCpuEntries.shift()!.ms);
@@ -168,21 +182,29 @@ export async function createQuickJsVmSession(
     }
   };
 
-  const getRemainingWindowCpuMs = (now: number): number => {
-    pruneCpuWindow(now);
+  const getRemainingWindowCpuMs = (): number => {
+    pruneCpuWindow();
     return Math.max(0, pluginWindowCpuBudgetMs - windowCpuTotalMs);
   };
 
-  const getRemainingDetachedCpuMs = (now: number): number => {
-    pruneCpuWindow(now);
+  const getRemainingDetachedCpuMs = (): number => {
+    pruneCpuWindow();
     return Math.max(
       0,
       Math.min(detachedWindowCpuBudgetMs - detachedCpuTotalMs, pluginWindowCpuBudgetMs - windowCpuTotalMs),
     );
   };
 
-  const recordCpuBurn = (now: number, ms: number, isDetached: boolean): void => {
+  const cumulativeBudgetExceeded = `Plugin "${options.pluginId}" exceeded cumulative CPU execution budget (${pluginWindowCpuBudgetMs}ms)`;
+  /** Says so when the script has none left of the time that all its calls together have. What runs `since` then isn't entered yet. */
+  const usedUpItsMinute = (since = computingTime()): string | undefined =>
+    getRemainingWindowCpuMs() <= computingTime() - since ? cumulativeBudgetExceeded : undefined;
+  const timedOut = (since?: number, what = 'timed out'): string =>
+    usedUpItsMinute(since) ?? `Plugin "${options.pluginId}" ${what} after ${timeoutMs}ms`;
+
+  const recordCpuBurn = (ms: number, isDetached: boolean): void => {
     if (ms <= 0) return;
+    const now = performance.now();
     pruneCpuWindow(now);
     windowCpuEntries.push({ at: now, ms });
     windowCpuTotalMs += ms;
@@ -201,17 +223,30 @@ export async function createQuickJsVmSession(
   let hostOom = false;
   let wasmFault = false;
   const externalInterruptView = options.interruptBuf ? new Int32Array(options.interruptBuf) : undefined;
-  let onFirstStep: (() => void) | undefined;
+
+  // This is asked for each value that is copied, and the thread's own clock takes twenty times as long as the usual one.
+  // The thread can't have computed for longer than has passed, so mostly the usual one is enough.
+  let computedAtLook = 0;
+  let lookedAt = -Infinity;
+  const isOverdue = (): boolean => {
+    const now = performance.now();
+    if (computedAtLook + now - lookedAt < activeDeadline) return false;
+    lookedAt = now;
+    computedAtLook = computingTime();
+    return computedAtLook >= activeDeadline;
+  };
 
   const isInterrupted = (): boolean => {
-    onFirstStep?.();
     if (disposed || cpuQuarantined || hostOom) return true;
-    if (externalInterruptView && Atomics.load(externalInterruptView, 0) !== 0) {
-      deadlineTripped = true;
-      return true;
+    if (externalInterruptView) {
+      Atomics.add(externalInterruptView, PLUGIN_WORKER_LOOKS, 1);
+      if (Atomics.load(externalInterruptView, 0) !== 0) {
+        deadlineTripped = true;
+        return true;
+      }
     }
     if (deadlineTripped) return true;
-    if (activeDeadline > 0 && performance.now() >= activeDeadline) {
+    if (activeDeadline > 0 && isOverdue()) {
       deadlineTripped = true;
       return true;
     }
@@ -234,22 +269,32 @@ export async function createQuickJsVmSession(
     return isLongNumber(value) ? value.rawJSON : value;
   };
 
-  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean, what: string): unknown => {
-    let missing: string | undefined;
-    const value = safeDumpVm(ctx, handle, {
+  const checkRunning = (): void => {
+    if (isInterrupted()) throw new Error('Plugin execution timed out');
+  };
+  /** With `goesOn`, what can't be copied at all is left out, and only what is too large is an error. */
+  const takeComplete = (handle: QuickJSHandle, what: string, { goesOn = false, isAnySize = false } = {}): unknown => {
+    let missing: { readonly part: string; readonly why?: 'size' | 'depth' | undefined } | undefined;
+    const value = readQuickJsValue(ctx, handle, {
+      ...(isAnySize ? WHOLE_PLUGIN_VALUE : {}),
       intrinsics,
-      checkInterrupted: isInterrupted,
-      onMissing: (part, tooLarge) => {
-        if (tooLarge || !onlyTooLarge) missing ??= part;
+      checkRunning,
+      onMissing: (part, why) => {
+        if (why !== undefined || !goesOn) missing ??= { part, why };
       },
     });
-    if (missing !== undefined) throw new Error(`${what} can't be passed on whole: it contains ${missing}.`);
+    checkRunning();
+    if (missing?.why === 'size' && isAnySize) throw tooLargeForPlugin(what);
+    if (missing) throw new Error(`${what} can't be passed on whole: it contains ${missing.part}.`);
     return value;
   };
-  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false, 'The value');
-  const takeSent = (handle: QuickJSHandle, what: string): unknown => takeComplete(handle, true, what);
-  /** What a function of the plugin returned. */
-  const takeResult = (handle: QuickJSHandle): unknown => takeSent(handle, 'What the plugin returned');
+  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, 'The value');
+  const takeWhole = (handle: QuickJSHandle, what: string): unknown => takeComplete(handle, what, { isAnySize: true });
+  const takeSent = (handle: QuickJSHandle, what: string): unknown => takeComplete(handle, what, { goesOn: true });
+  /** Takes what a function of the plugin returned. */
+  type Take = (handle: QuickJSHandle) => unknown;
+  const takeResult: Take = (handle) => takeComplete(handle, RETURNED, { goesOn: true, isAnySize: true });
+  const takeForPanel: Take = (handle) => takeSent(handle, RETURNED);
   const takeText = (handle: QuickJSHandle, what: string): string => {
     let isWhole = true;
     const text = readQuickJsValue(ctx, handle, {
@@ -263,11 +308,26 @@ export async function createQuickJsVmSession(
     if (typeof text !== 'string' || !isWhole) throw tooLargeForPlugin(what);
     return text;
   };
+  /** What the plugin says about an error, or what else it has thrown. */
+  const textOfError = (handle: QuickJSHandle): string => {
+    const what = 'The error of the plugin';
+    if (ctx.typeof(handle) === 'string') return takeText(handle, what);
+    if (isNonNullObject(handle)) {
+      const messageH = ctx.getProp(handle, 'message');
+      try {
+        if (ctx.typeof(messageH) === 'string') return takeText(messageH, what);
+      } finally {
+        messageH.dispose();
+      }
+    }
+    const thrown = dumpVm(handle);
+    return JSON.stringify(thrown) ?? String(thrown);
+  };
 
   // Tamper-resistant bootstrap: lock Promise intrinsics and capture genuine Array.isArray / Promise.prototype.then before guest runs
   {
     const prevD = activeDeadline;
-    activeDeadline = performance.now() + timeoutMs;
+    activeDeadline = computingTime() + timeoutMs;
     deadlineTripped = false;
     try {
       const lockRes = ctx.evalCode(
@@ -462,6 +522,7 @@ export async function createQuickJsVmSession(
     waitStateListeners.clear();
     activeCpuBudgets.clear();
     const disposeErr = new Error(cpuQuarantineReason ?? `Plugin "${options.pluginId}" disposed`);
+    leaving.abort(disposeErr);
     ended.abort(disposeErr);
     for (const reject of [...disposeRejectors]) {
       try { reject(disposeErr); } catch { /* ignore */ }
@@ -512,19 +573,19 @@ export async function createQuickJsVmSession(
     const prevTripped = deadlineTripped;
     const armedHere = activeDeadline === 0;
     const isDetached = armedHere && activeCpuBudgets.size === 0;
-    const drainStart = performance.now();
+    const drainStart = computingTime();
     let trippedDuringDrain = false;
     let executedAnyJob = false;
     if (armedHere) {
       let drainBudgetMs: number;
       if (isDetached) {
-        drainBudgetMs = getRemainingDetachedCpuMs(drainStart);
+        drainBudgetMs = getRemainingDetachedCpuMs();
       } else {
         let minActiveRemaining = Infinity;
         for (const budget of activeCpuBudgets) {
           minActiveRemaining = Math.min(minActiveRemaining, budget.getRemainingMs());
         }
-        drainBudgetMs = Math.min(minActiveRemaining, getRemainingWindowCpuMs(drainStart));
+        drainBudgetMs = Math.min(minActiveRemaining, getRemainingWindowCpuMs());
       }
       if (drainBudgetMs <= 0) {
         trippedDuringDrain = true;
@@ -552,28 +613,26 @@ export async function createQuickJsVmSession(
         }
       }
     } finally {
-      const endNow = performance.now();
-      const rawBurnedMs = Math.max(0, endNow - drainStart);
-      const burnedMs = armedHere ? Math.max(executedAnyJob ? 0.05 : 0, rawBurnedMs) : 0;
+      const burnedMs = armedHere ? Math.max(executedAnyJob ? 0.05 : 0, computingTime() - drainStart) : 0;
       if (prevDeadline > 0 && prevTripped) {
         deadlineTripped = true;
       }
       activeDeadline = prevDeadline;
       if (armedHere) {
-        recordCpuBurn(endNow, burnedMs, isDetached);
+        recordCpuBurn(burnedMs, isDetached);
         if (activeCpuBudgets.size > 0) {
           for (const budget of [...activeCpuBudgets]) {
             try { budget.onBurn(burnedMs, trippedDuringDrain); } catch { /* ignore */ }
           }
         }
         if (isDetached) {
-          if (trippedDuringDrain || getRemainingDetachedCpuMs(endNow) <= 0 || getRemainingWindowCpuMs(endNow) <= 0) {
+          if (trippedDuringDrain || getRemainingDetachedCpuMs() <= 0 || getRemainingWindowCpuMs() <= 0) {
             quarantineOnCpuExhaustion(
-              `Plugin "${options.pluginId}" exceeded detached CPU execution budget (${timeoutMs}ms)`,
+              usedUpItsMinute() ?? `Plugin "${options.pluginId}" exceeded detached CPU execution budget (${timeoutMs}ms)`,
             );
           }
-        } else if (trippedDuringDrain || getRemainingWindowCpuMs(endNow) <= 0) {
-          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        } else if (trippedDuringDrain || getRemainingWindowCpuMs() <= 0) {
+          quarantineOnCpuExhaustion(timedOut());
         }
       }
     }
@@ -590,18 +649,18 @@ export async function createQuickJsVmSession(
     const prevTripped = deadlineTripped;
     const armedHere = activeDeadline === 0;
     const isDetached = armedHere && activeCpuBudgets.size === 0;
-    const stepStart = performance.now();
+    const stepStart = computingTime();
     let tripped = false;
     if (armedHere) {
       let budgetMs: number;
       if (isDetached) {
-        budgetMs = getRemainingDetachedCpuMs(stepStart);
+        budgetMs = getRemainingDetachedCpuMs();
       } else {
         let minActiveRemaining = Infinity;
         for (const budget of activeCpuBudgets) {
           minActiveRemaining = Math.min(minActiveRemaining, budget.getRemainingMs());
         }
-        budgetMs = Math.min(minActiveRemaining, getRemainingWindowCpuMs(stepStart));
+        budgetMs = Math.min(minActiveRemaining, getRemainingWindowCpuMs());
       }
       if (budgetMs <= 0) {
         tripped = true;
@@ -627,27 +686,26 @@ export async function createQuickJsVmSession(
         tripped = true;
       }
     } finally {
-      const endNow = performance.now();
-      const burnedMs = armedHere ? Math.max(0.05, Math.max(0, endNow - stepStart)) : 0;
+      const burnedMs = armedHere ? Math.max(0.05, computingTime() - stepStart) : 0;
       if (prevDeadline > 0 && prevTripped) {
         deadlineTripped = true;
       }
       activeDeadline = prevDeadline;
       if (armedHere) {
-        recordCpuBurn(endNow, burnedMs, isDetached);
+        recordCpuBurn(burnedMs, isDetached);
         if (activeCpuBudgets.size > 0) {
           for (const budget of [...activeCpuBudgets]) {
             try { budget.onBurn(burnedMs, tripped); } catch { /* ignore */ }
           }
         }
         if (isDetached) {
-          if (tripped || getRemainingDetachedCpuMs(endNow) <= 0 || getRemainingWindowCpuMs(endNow) <= 0) {
+          if (tripped || getRemainingDetachedCpuMs() <= 0 || getRemainingWindowCpuMs() <= 0) {
             quarantineOnCpuExhaustion(
-              `Plugin "${options.pluginId}" exceeded detached CPU execution budget (${timeoutMs}ms)`,
+              usedUpItsMinute() ?? `Plugin "${options.pluginId}" exceeded detached CPU execution budget (${timeoutMs}ms)`,
             );
           }
-        } else if (tripped || getRemainingWindowCpuMs(endNow) <= 0) {
-          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        } else if (tripped || getRemainingWindowCpuMs() <= 0) {
+          quarantineOnCpuExhaustion(timedOut());
         }
       }
     }
@@ -710,7 +768,8 @@ export async function createQuickJsVmSession(
 
   const unwrapVmHandle = async (
     valHandle: QuickJSHandle,
-    deadline = performance.now() + timeoutMs,
+    deadline = computingTime() + timeoutMs,
+    take = takeResult,
   ): Promise<unknown> => {
     let pendingResolution: Promise<VmCallResult<QuickJSHandle>> | undefined;
     let settledOrRejected = false;
@@ -718,7 +777,7 @@ export async function createQuickJsVmSession(
     if (prevDeadline === 0) {
       deadlineTripped = false;
     }
-    const syncStart = performance.now();
+    const syncStart = computingTime();
     activeDeadline = prevDeadline > 0 ? Math.min(prevDeadline, deadline) : deadline;
     let syncTimedOut = false;
     try {
@@ -727,7 +786,7 @@ export async function createQuickJsVmSession(
         throw new Error(
           hostOom
             ? `Plugin "${options.pluginId}" exceeded memory limit`
-            : `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`,
+            : timedOut(syncStart),
         );
       }
       drainJobs();
@@ -736,13 +795,13 @@ export async function createQuickJsVmSession(
         throw new Error(
           hostOom
             ? `Plugin "${options.pluginId}" exceeded memory limit`
-            : `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`,
+            : timedOut(syncStart),
         );
       }
       const promiseState = ctx.getPromiseState(valHandle);
       if (promiseState.type === 'fulfilled') {
         try {
-          return takeResult(promiseState.value);
+          return take(promiseState.value);
         } finally {
           promiseState.value.dispose();
         }
@@ -750,11 +809,7 @@ export async function createQuickJsVmSession(
       if (promiseState.type === 'rejected') {
         let errMsg = 'Plugin promise rejected';
         try {
-          const dumped = dumpVm(promiseState.error);
-          errMsg =
-            dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-              ? ((dumped as Record<string, unknown>)['message'] as string)
-              : String(dumped);
+          errMsg = textOfError(promiseState.error);
         } finally {
           promiseState.error.dispose();
         }
@@ -766,7 +821,7 @@ export async function createQuickJsVmSession(
         }
         pendingResolution = attachIntrinsicPromiseResolution(valHandle, () => settledOrRejected || disposed);
       } else {
-        return takeResult(valHandle);
+        return take(valHandle);
       }
     } catch (err) {
       if (isInterrupted()) syncTimedOut = true;
@@ -779,23 +834,21 @@ export async function createQuickJsVmSession(
       }
       activeDeadline = prevDeadline;
       if (prevDeadline === 0) {
-        const syncEnd = performance.now();
-        recordCpuBurn(syncEnd, Math.max(0, syncEnd - syncStart), false);
+        recordCpuBurn(computingTime() - syncStart, false);
         if (hostOom) {
           quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
-        } else if (syncTimedOut && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(syncEnd) <= 0)) {
-          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        } else if (syncTimedOut && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs() <= 0)) {
+          quarantineOnCpuExhaustion(timedOut());
         }
       }
     }
 
-    const waitStartNow = performance.now();
     let remainingCpuMs = Math.max(
       0,
-      Math.min(timeoutMs, deadline - waitStartNow, getRemainingWindowCpuMs(waitStartNow)),
+      Math.min(timeoutMs, deadline - computingTime(), getRemainingWindowCpuMs()),
     );
     if (remainingCpuMs <= 0) {
-      const err = new Error(`Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`);
+      const err = new Error(timedOut(undefined, 'callback timed out'));
       quarantineOnCpuExhaustion(err.message);
       throw err;
     }
@@ -831,11 +884,11 @@ export async function createQuickJsVmSession(
           if (prevAsyncDeadline === 0) {
             deadlineTripped = false;
           }
-          const resumeStart = performance.now();
-          const resumeBudget = Math.min(remainingCpuMs, getRemainingWindowCpuMs(resumeStart));
+          const resumeStart = computingTime();
+          const resumeBudget = Math.min(remainingCpuMs, getRemainingWindowCpuMs());
           if (resumeBudget <= 0) {
             disposeSettledHandle();
-            const err = new Error(`Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`);
+            const err = new Error(timedOut(undefined, 'callback timed out'));
             if (prevAsyncDeadline === 0) quarantineOnCpuExhaustion(err.message);
             throw err;
           }
@@ -847,25 +900,19 @@ export async function createQuickJsVmSession(
             if (isInterrupted()) {
               resumeTimedOut = true;
               disposeSettledHandle();
-              throw new Error(`Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`);
+              throw new Error(timedOut(resumeStart, 'callback timed out'));
             }
             if (settled.error) {
               let errMsg = 'Plugin promise rejected';
               try {
-                const dumped = dumpVm(settled.error);
-                errMsg =
-                  dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-                    ? ((dumped as Record<string, unknown>)['message'] as string)
-                    : typeof dumped === 'string'
-                      ? dumped
-                      : (JSON.stringify(dumped) ?? String(dumped));
+                errMsg = textOfError(settled.error);
               } finally {
                 disposeSettledHandle();
               }
               throw rethrowIfStamped(new Error(errMsg));
             }
             try {
-              return settled.value ? takeResult(settled.value) : undefined;
+              return settled.value ? take(settled.value) : undefined;
             } finally {
               disposeSettledHandle();
             }
@@ -876,10 +923,9 @@ export async function createQuickJsVmSession(
             if (isInterrupted()) resumeTimedOut = true;
             activeDeadline = prevAsyncDeadline;
             if (prevAsyncDeadline === 0) {
-              const resumeEnd = performance.now();
-              recordCpuBurn(resumeEnd, Math.max(0, resumeEnd - resumeStart), false);
-              if (resumeTimedOut || getRemainingWindowCpuMs(resumeEnd) <= 0) {
-                quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`);
+              recordCpuBurn(computingTime() - resumeStart, false);
+              if (resumeTimedOut || getRemainingWindowCpuMs() <= 0) {
+                quarantineOnCpuExhaustion(timedOut(undefined, 'callback timed out'));
               }
             }
           }
@@ -914,7 +960,8 @@ export async function createQuickJsVmSession(
               waitsOverBefore = waitsOver;
               promptWaitElapsedMs = 0;
               cpuIdleElapsedMs = 0;
-              remainingCpuMs = timeoutMs;
+              // While the plugin ends, its script has one time for all it does, or one that saves again and again would never go
+              if (!leaving.signal.aborted) remainingCpuMs = timeoutMs;
             } else if (activeBucket === 'prompt') promptWaitElapsedMs += delta;
             else if (activeBucket === 'cpu') cpuIdleElapsedMs += delta;
           };
@@ -935,7 +982,7 @@ export async function createQuickJsVmSession(
             if (waitMs <= 0) {
               const timeoutError = isPrompt
                 ? `Plugin "${options.pluginId}" UI prompt wait timed out after ${maxUiPromptWaitMs}ms`
-                : `Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`;
+                : timedOut(undefined, 'callback timed out');
               const err = new Error(timeoutError);
               failWait(err);
               if (!isPrompt) {
@@ -960,7 +1007,7 @@ export async function createQuickJsVmSession(
               if (settledOrRejected) return;
               remainingCpuMs = Math.max(0, remainingCpuMs - burnedMs);
               if (tripped || remainingCpuMs <= 0) {
-                const err = new Error(`Plugin "${options.pluginId}" callback timed out after ${timeoutMs}ms`);
+                const err = new Error(timedOut(undefined, 'callback timed out'));
                 failWait(err);
                 quarantineOnCpuExhaustion(err.message);
                 return;
@@ -991,19 +1038,28 @@ export async function createQuickJsVmSession(
     return typeof v === 'string' ? v.trim() : '';
   };
 
-  const callVmFunction = async (fnHandle: QuickJSHandle, args: readonly unknown[]): Promise<unknown> => {
+  /** What a call that failed at once says about it. `isOver` tells that its time, which began `since`, was up. */
+  const textOfFailure = (errorH: QuickJSHandle, isOver: boolean, since?: number): string => {
+    try {
+      if (hostOom) return `Plugin "${options.pluginId}" exceeded memory limit`;
+      return isOver ? timedOut(since) : textOfError(errorH);
+    } finally {
+      errorH.dispose();
+    }
+  };
+
+  const callVmFunction = async (fnHandle: QuickJSHandle, args: readonly unknown[], isForPanel = false): Promise<unknown> => {
     if (disposed || cpuQuarantined || hostOom) {
       throw new Error(cpuQuarantineReason ?? (hostOom ? `Plugin "${options.pluginId}" exceeded memory limit` : `Plugin "${options.pluginId}" is disposed`));
     }
     const prevDeadline = activeDeadline;
-    const callStart = performance.now();
+    const callStart = computingTime();
     let budgetMs = timeoutMs;
     if (prevDeadline === 0) {
-      const windowRemaining = getRemainingWindowCpuMs(callStart);
+      const windowRemaining = getRemainingWindowCpuMs();
       if (windowRemaining <= 0) {
-        const msg = `Plugin "${options.pluginId}" exceeded cumulative CPU execution budget (${pluginWindowCpuBudgetMs}ms)`;
-        quarantineOnCpuExhaustion(msg);
-        throw new Error(msg);
+        quarantineOnCpuExhaustion(cumulativeBudgetExceeded);
+        throw new Error(cumulativeBudgetExceeded);
       }
       budgetMs = Math.min(timeoutMs, windowRemaining);
       deadlineTripped = false;
@@ -1019,23 +1075,8 @@ export async function createQuickJsVmSession(
       }
       const res = ctx.callFunction(fnHandle, ctx.undefined, ...argHandles);
       if (res.error) {
-        const trippedBeforeDump = isInterrupted();
-        if (trippedBeforeDump) timedOutSync = true;
-        let dumped: unknown;
-        try {
-          dumped = hostOom
-            ? `Plugin "${options.pluginId}" exceeded memory limit`
-            : trippedBeforeDump
-              ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
-              : dumpVm(res.error);
-        } finally {
-          res.error.dispose();
-        }
-        const errMsg =
-          dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-            ? ((dumped as Record<string, unknown>)['message'] as string)
-            : String(dumped);
-        throw rethrowIfStamped(new Error(errMsg));
+        timedOutSync = isInterrupted();
+        throw rethrowIfStamped(new Error(textOfFailure(res.error, timedOutSync, callStart)));
       }
       valHandle = res.value;
     } finally {
@@ -1045,16 +1086,15 @@ export async function createQuickJsVmSession(
       }
       activeDeadline = prevDeadline;
       if (prevDeadline === 0) {
-        const callEnd = performance.now();
-        recordCpuBurn(callEnd, Math.max(0, callEnd - callStart), false);
+        recordCpuBurn(computingTime() - callStart, false);
         if (hostOom) {
           quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
-        } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(callEnd) <= 0)) {
-          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs() <= 0)) {
+          quarantineOnCpuExhaustion(timedOut());
         }
       }
     }
-    return unwrapVmHandle(valHandle, deadline);
+    return unwrapVmHandle(valHandle, deadline, isForPanel ? takeForPanel : takeResult);
   };
 
   const callVmCommand = async (
@@ -1067,14 +1107,13 @@ export async function createQuickJsVmSession(
       throw new Error(cpuQuarantineReason ?? (hostOom ? `Plugin "${options.pluginId}" exceeded memory limit` : `Plugin "${options.pluginId}" is disposed`));
     }
     const prevDeadline = activeDeadline;
-    const callStart = performance.now();
+    const callStart = computingTime();
     let budgetMs = timeoutMs;
     if (prevDeadline === 0) {
-      const windowRemaining = getRemainingWindowCpuMs(callStart);
+      const windowRemaining = getRemainingWindowCpuMs();
       if (windowRemaining <= 0) {
-        const msg = `Plugin "${options.pluginId}" exceeded cumulative CPU execution budget (${pluginWindowCpuBudgetMs}ms)`;
-        quarantineOnCpuExhaustion(msg);
-        throw new Error(msg);
+        quarantineOnCpuExhaustion(cumulativeBudgetExceeded);
+        throw new Error(cumulativeBudgetExceeded);
       }
       budgetMs = Math.min(timeoutMs, windowRemaining);
       deadlineTripped = false;
@@ -1084,6 +1123,12 @@ export async function createQuickJsVmSession(
     const argHandles: QuickJSHandle[] = [];
     let valHandle: QuickJSHandle;
     let timedOutSync = false;
+    let isOver = false;
+    let printedBytes = 0;
+    const endPrinting = (): void => {
+      isOver = true;
+      underWay.giveBack(printedBytes);
+    };
     try {
       const argsHandle = assertQuickJsAllocated(ctx, ctx.newString(args));
       argHandles.push(argsHandle);
@@ -1101,12 +1146,14 @@ export async function createQuickJsVmSession(
         }
       }
       // Expose a safe print callback inside a lightweight object via VM wrapper
-      const printFn = assertQuickJsAllocated(
-        ctx,
-        ctx.newFunction('print', (lineH) => {
-          print(lineH ? String(dumpVm(lineH)) : '');
-        }),
-      );
+      const printFn = assertQuickJsAllocated(ctx, newSafeFunction('print', (lineH) => {
+        if (isOver) return;
+        const line = !lineH ? '' : ctx.typeof(lineH) === 'string' ? takeText(lineH, PRINTED) : String(dumpVm(lineH));
+        const bytes = Buffer.byteLength(line) + LINE_BYTES;
+        if (!underWay.take(bytes)) throw tooLargeForPlugin(PRINTED);
+        printedBytes += bytes;
+        print(line);
+      }));
       try {
         ctx.defineProp(ctxArg, 'print', { value: printFn, enumerable: true, configurable: true });
       } finally {
@@ -1114,49 +1161,38 @@ export async function createQuickJsVmSession(
       }
       const res = ctx.callFunction(fnHandle, ctx.undefined, argsHandle, ctxArg);
       if (res.error) {
-        const trippedBeforeDump = isInterrupted();
-        if (trippedBeforeDump) timedOutSync = true;
-        let dumped: unknown;
-        try {
-          dumped = hostOom
-            ? `Plugin "${options.pluginId}" exceeded memory limit`
-            : trippedBeforeDump
-              ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
-              : dumpVm(res.error);
-        } finally {
-          res.error.dispose();
-        }
-        const msg =
-          dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-            ? ((dumped as Record<string, unknown>)['message'] as string)
-            : String(dumped);
-        throw rethrowIfStamped(new Error(msg));
+        timedOutSync = isInterrupted();
+        throw rethrowIfStamped(new Error(textOfFailure(res.error, timedOutSync, callStart)));
       }
       valHandle = res.value;
+    } catch (err) {
+      endPrinting();
+      throw err;
     } finally {
       for (const h of argHandles) {
         try { h.dispose(); } catch { /* ignore */ }
       }
       activeDeadline = prevDeadline;
       if (prevDeadline === 0) {
-        const callEnd = performance.now();
-        recordCpuBurn(callEnd, Math.max(0, callEnd - callStart), false);
+        recordCpuBurn(computingTime() - callStart, false);
         if (hostOom) {
           quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" exceeded memory limit`);
-        } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs(callEnd) <= 0)) {
-          quarantineOnCpuExhaustion(`Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`);
+        } else if (timedOutSync && (pendingDeferreds.size > 0 || runtime.hasPendingJob() || getRemainingWindowCpuMs() <= 0)) {
+          quarantineOnCpuExhaustion(timedOut());
         }
       }
     }
-    return unwrapVmHandle(valHandle, nextDeadline);
+    try {
+      return await unwrapVmHandle(valHandle, nextDeadline);
+    } finally {
+      endPrinting();
+    }
   };
 
-  const attachFn = (
-    target: QuickJSHandle,
-    name: string,
-    impl: (...fnArgs: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | void,
-  ): void => {
-    const fn = ctx.newFunction(name, (...fnArgs) => {
+  type SafeFunction = (...fnArgs: QuickJSHandle[]) => QuickJSHandle | { error: QuickJSHandle } | void;
+  /** For the plugin to call. What goes wrong in it is an error for the plugin. */
+  const newSafeFunction = (name: string, impl: SafeFunction): QuickJSHandle =>
+    ctx.newFunction(name, (...fnArgs) => {
       try {
         const res = impl(...fnArgs);
         if (res && typeof res === 'object' && 'error' in res) {
@@ -1171,6 +1207,9 @@ export async function createQuickJsVmSession(
         return returnSafeError(err instanceof Error ? err.message : String(err));
       }
     });
+
+  const attachFn = (target: QuickJSHandle, name: string, impl: SafeFunction): void => {
+    const fn = newSafeFunction(name, impl);
     try {
       ctx.setProp(target, name, fn);
     } finally {
@@ -1202,48 +1241,32 @@ export async function createQuickJsVmSession(
   };
 
   const runActivation = async (
-    wrappedCode: string,
+    script: string,
     filename: string,
     apiObj: QuickJSHandle,
   ): Promise<QuickJSHandle | undefined> => {
     let deactivateHandle: QuickJSHandle | undefined;
     try {
-      let activationStart = 0;
-      let activationDeadline = 0;
+      const compiled = ctx.evalCode(script, filename);
+      if (compiled.error) throw rethrowIfStamped(new Error(textOfFailure(compiled.error, isInterrupted())));
+      const run = compiled.value;
+      retainedHandles.add(run);
+      await options.beforeStart?.();
+      if (disposed) throw new Error(`Plugin "${options.pluginId}" is disposed`);
+      // The time counts from here, as nothing of the plugin has run until now.
+      options.onStart?.();
       deadlineTripped = false;
-      // The time counts from the plugin's own first step. QuickJS asks for the first time then, after it has compiled the script.
-      onFirstStep = () => {
-        onFirstStep = undefined;
-        activationStart = performance.now();
-        activationDeadline = activationStart + timeoutMs;
-        activeDeadline = activationDeadline;
-        options.onStart?.();
-      };
-      let evalRes: ReturnType<typeof ctx.evalCode>;
+      const activationStart = computingTime();
+      const activationDeadline = activationStart + timeoutMs;
+      activeDeadline = activationDeadline;
+      let evalRes: ReturnType<typeof ctx.callFunction>;
       try {
-        evalRes = ctx.evalCode(wrappedCode, filename);
+        evalRes = ctx.callFunction(run, ctx.undefined);
       } finally {
-        if (activationStart === 0) onFirstStep();
-        recordCpuBurn(performance.now(), Math.max(0, performance.now() - activationStart), false);
+        release(run);
+        recordCpuBurn(computingTime() - activationStart, false);
       }
-      if (evalRes.error) {
-        const trippedBeforeDump = isInterrupted();
-        let dumped: unknown;
-        try {
-          dumped = hostOom
-            ? `Plugin "${options.pluginId}" exceeded memory limit`
-            : trippedBeforeDump
-              ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
-              : dumpVm(evalRes.error);
-        } finally {
-          evalRes.error.dispose();
-        }
-        const errMsg =
-          dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-            ? ((dumped as Record<string, unknown>)['message'] as string)
-            : String(dumped);
-        throw rethrowIfStamped(new Error(errMsg));
-      }
+      if (evalRes.error) throw rethrowIfStamped(new Error(textOfFailure(evalRes.error, isInterrupted())));
       const exportsHandle = evalRes.value;
       let activateH: QuickJSHandle | undefined;
       let defaultH: QuickJSHandle | undefined;
@@ -1282,27 +1305,10 @@ export async function createQuickJsVmSession(
         }
 
         if (resolvedActivate && ctx.typeof(resolvedActivate) === 'function') {
-          const actCallStart = performance.now();
+          const actCallStart = computingTime();
           const callRes = ctx.callFunction(resolvedActivate, ctx.undefined, apiObj);
-          recordCpuBurn(performance.now(), Math.max(0, performance.now() - actCallStart), false);
-          if (callRes.error) {
-            const trippedBeforeDump = isInterrupted();
-            let dumped: unknown;
-            try {
-              dumped = hostOom
-                ? `Plugin "${options.pluginId}" exceeded memory limit`
-                : trippedBeforeDump
-                  ? `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`
-                  : dumpVm(callRes.error);
-            } finally {
-              callRes.error.dispose();
-            }
-            const errMsg =
-              dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string'
-                ? ((dumped as Record<string, unknown>)['message'] as string)
-                : String(dumped);
-            throw rethrowIfStamped(new Error(errMsg));
-          }
+          recordCpuBurn(computingTime() - actCallStart, false);
+          if (callRes.error) throw rethrowIfStamped(new Error(textOfFailure(callRes.error, isInterrupted())));
           activationResultHandle = callRes.value;
         }
       } finally {
@@ -1342,6 +1348,7 @@ export async function createQuickJsVmSession(
     isCpuQuarantined: () => cpuQuarantined,
     isHostOom: () => hostOom,
     getCpuQuarantineReason: () => cpuQuarantineReason,
+    leaving,
     ended,
     underWay,
     getActiveWaits: (kind) => waits[kind],
@@ -1367,6 +1374,7 @@ export async function createQuickJsVmSession(
     },
     dumpVm,
     takeVm,
+    takeWhole,
     takeSent,
     takeText,
     toQuickJsValue: toVmValue,

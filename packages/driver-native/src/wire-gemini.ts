@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
+import { stoppedByRules, type ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import {
@@ -7,15 +7,17 @@ import {
   jsonSchemaToGeminiSchema,
   type CoreToolDefinition,
 } from '@goodvibes/tools-core';
-import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { encodeSafePathSegment } from './cloud-auth.ts';
+import { budgetFor, isLevelRefused, nearestLevel, type ListedThinking, type ThinkingLevel } from './listed-thinking.ts';
 import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
+import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
@@ -56,25 +58,22 @@ export function classifyGeminiErrorStatus(err?: { readonly code?: unknown; reado
   }
 }
 
+/** What a request says of thinking, by how the model thinks. One that is not in the list is asked for the chosen level. */
 export function resolveGeminiThinkingConfig(
-  modelId: string,
+  thinking: ListedThinking | undefined,
   reasoningEffort: ReasoningEffort | undefined,
-): { readonly thinkingBudget: number } | { readonly thinkingLevel: Exclude<ReasoningEffort, 'none' | 'max'> } | undefined {
-  if (!reasoningEffort || reasoningEffort === 'none') return undefined;
-  const bare = stripProviderPrefix(modelId).replace(/^models\//i, '').trim();
-  if (/^gemini-(?:1\.|2\.0)/i.test(bare)) return undefined;
-  if (/^gemini-3(?:$|[.-])/i.test(bare)) {
-    return { thinkingLevel: reasoningEffort === 'max' ? 'high' : reasoningEffort };
+): { readonly thinkingBudget: number } | { readonly thinkingLevel: ThinkingLevel } | undefined {
+  if (!reasoningEffort) return undefined;
+  if (!thinking) return reasoningEffort === 'none' ? undefined : { thinkingLevel: reasoningEffort === 'max' ? 'high' : reasoningEffort };
+  if (thinking.budget) {
+    return { thinkingBudget: reasoningEffort === 'none' && thinking.canBeOff ? 0 : budgetFor(thinking.budget, reasoningEffort) };
   }
-  if (/^gemini-2\.5/i.test(bare)) {
-    const budget = Object.hasOwn(REASONING_BUDGET_TOKENS, reasoningEffort)
-      ? REASONING_BUDGET_TOKENS[reasoningEffort]
-      : 0;
-    if (budget <= 0) return undefined;
-    return { thinkingBudget: Math.min(budget, /flash/i.test(bare) ? 24_576 : 32_768) };
-  }
-  return undefined;
+  const thinkingLevel = nearestLevel(thinking.levels, reasoningEffort);
+  return thinkingLevel ? { thinkingLevel } : undefined;
 }
+
+/** The models that take no thinking level, by address and name, as they said in a refusal. */
+const WITHOUT_LEVEL = new Set<string>();
 
 const geminiPart = (part: WirePart): Record<string, unknown> => (part.type === 'text'
   ? { text: part.text }
@@ -93,6 +92,8 @@ export async function callGemini(
   geminiCache?: GeminiExplicitCacheManager,
   secretValues?: readonly string[] | undefined,
   customProviderIds?: ReadonlySet<string> | undefined,
+  /** How the model thinks, as the model list has it. */
+  thinking?: ListedThinking | undefined,
 ): Promise<ParsedLlmResponse> {
   const modelId = stripProviderPrefix(model, customProviderIds).replace(/^models\//i, '').trim();
   const url = `${endpoint.baseUrl.replace(/\/$/, '')}/models/${encodeSafePathSegment(modelId, 'Gemini model ID')}:streamGenerateContent?alt=sse`;
@@ -161,7 +162,8 @@ export async function callGemini(
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey) setHeaderCaseInsensitive(headers, 'x-goog-api-key', endpoint.apiKey);
-  const thinkingConfig = resolveGeminiThinkingConfig(modelId, reasoningEffort);
+  const levelKey = `${endpoint.baseUrl} ${modelId}`;
+  let thinkingConfig = WITHOUT_LEVEL.has(levelKey) ? undefined : resolveGeminiThinkingConfig(thinking, reasoningEffort);
 
   const geminiToolsPayload = tools.length > 0
     ? [{
@@ -211,19 +213,20 @@ export async function callGemini(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
-      let resp: Response;
-      try {
-        resp = await fetchProviderOnce(
-          fetchImpl,
-          url,
-          { method: 'POST', redirect: 'error', headers, signal, body: JSON.stringify(buildGeminiBody(activeCachedContentName)) },
-          {
-            label: who,
-            secretValues: allSecrets,
-            ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-          },
-        );
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
+      const send = (): Promise<Response> => fetchProviderOnce(
+        fetchImpl,
+        url,
+        { method: 'POST', redirect: 'error', headers, signal, body: JSON.stringify(buildGeminiBody(activeCachedContentName)) },
+        {
+          label: who,
+          secretValues: allSecrets,
+          ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
+        },
+      );
+      let resp: Response | undefined;
+      while (!resp) try {
+        resp = await send();
       } catch (err) {
         if (
           activeCachedContentName
@@ -239,16 +242,9 @@ export async function callGemini(
             endpoint.apiKey ? { baseUrl: endpoint.baseUrl, apiKey: endpoint.apiKey } : undefined,
           );
           activeCachedContentName = undefined;
-          resp = await fetchProviderOnce(
-            fetchImpl,
-            url,
-            { method: 'POST', redirect: 'error', headers, signal, body: JSON.stringify(buildGeminiBody(undefined)) },
-            {
-              label: who,
-              secretValues: allSecrets,
-              ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-            },
-          );
+        } else if (thinkingConfig && isLevelRefused(err)) {
+          WITHOUT_LEVEL.add(levelKey);
+          thinkingConfig = undefined;
         } else {
           throw err;
         }
@@ -263,7 +259,16 @@ export async function callGemini(
       let lastThoughtsTokens = 0;
       let cacheReadTokens = 0;
       let finishReason: string | undefined;
+      let whyStopped: string | undefined;
       let sawTerminalResponse = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
+      });
+      // Every piece says what was used up to it.
+      usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
       const consumeChunk = (chunk: Record<string, unknown>, strictNonSse: boolean): void => {
         const rawErr = chunk['error'];
         if (rawErr) {
@@ -274,6 +279,24 @@ export async function callGemini(
             errorCode: nonEmptyString(errRec?.['status']),
             secrets: allSecrets,
           });
+        }
+        const usageMetadata = asRecord(chunk['usageMetadata']);
+        if (usageMetadata) {
+          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
+          if (promptTokens !== undefined) {
+            inputTokens = promptTokens;
+          }
+          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
+          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
+          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
+          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
+          if (candTokens !== undefined || thoughtTokens !== undefined) {
+            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
+          }
+          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
+          if (cachedTokens !== undefined) {
+            cacheReadTokens = cachedTokens;
+          }
         }
         const rawCandidates = chunk['candidates'];
         if (rawCandidates !== undefined && rawCandidates !== null && !Array.isArray(rawCandidates)) {
@@ -288,12 +311,13 @@ export async function callGemini(
           && (!Array.isArray(rawCandidates) || rawCandidates.length === 0)
         ) {
           sawTerminalResponse = true;
-          const why = nonEmptyString(promptFeedback?.['blockReasonMessage']);
-          throw new ProviderHttpError(
-            redactKnownValues(`${who} blocked the request by its own rules (${blockReason})${why ? `: ${why}` : '.'}`, allSecrets),
-            { statusCode: 400, errorCode: blockReason, body: redactKnownValues(JSON.stringify(promptFeedback), allSecrets) },
+          const why = nonEmptyString(promptFeedback?.['blockReasonMessage']) ?? reasonInWords(blockReason);
+          throw new StoppedByRules(
+            redactKnownValues(stoppedByRules(who, 'blocked the request', why), allSecrets),
+            { isOfMessage: true, errorCode: blockReason, body: redactKnownValues(JSON.stringify(promptFeedback), allSecrets) },
           );
         }
+        whyStopped = nonEmptyString(asRecord(Array.isArray(rawCandidates) ? rawCandidates[0] : undefined)?.['finishMessage']) ?? whyStopped;
         const firstCandidate = Array.isArray(rawCandidates) ? asRecord(rawCandidates[0]) : null;
         const chunkFinishReason = typeof firstCandidate?.['finishReason'] === 'string' ? firstCandidate['finishReason'] : undefined;
         if (chunkFinishReason && chunkFinishReason !== 'FINISH_REASON_UNSPECIFIED') {
@@ -339,24 +363,6 @@ export async function callGemini(
             }
           }
         }
-        const usageMetadata = asRecord(chunk['usageMetadata']);
-        if (usageMetadata) {
-          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
-          if (promptTokens !== undefined) {
-            inputTokens = promptTokens;
-          }
-          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
-          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
-          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
-          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
-          if (candTokens !== undefined || thoughtTokens !== undefined) {
-            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
-          }
-          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
-          if (cachedTokens !== undefined) {
-            cacheReadTokens = cachedTokens;
-          }
-        }
       };
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
@@ -387,18 +393,13 @@ export async function callGemini(
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
         }
       }
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         toolCalls,
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyStopped, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

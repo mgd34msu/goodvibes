@@ -43,6 +43,33 @@ fi
 /** Puts a folder first on `PATH`. Git puts its own one there, with a `git` that knows nothing about this. */
 export const putFirst = (folder: string): string => `case $PATH in ${inShell(folder)}:*) ;; *) PATH=${inShell(folder)}:$PATH ;; esac\n`;
 
+/**
+ * For the hooks of a Git that works with a copy of the index (`git-closed-files.ts`). Git tells the hooks of a commit itself which index
+ * they are for, and they know that it is not the one of other repositories. For any other hook, the `git` that is put first here
+ * gives the copy to the Gits of that repository alone.
+ */
+export const FORGET_COPY = `if [ -n "\${GV_INDEX-}" ] && [ "\${GIT_INDEX_FILE-}" = "$GV_INDEX" ]; then
+  unset GIT_INDEX_FILE
+  PATH=$GV_FIRST:$PATH
+fi
+`;
+
+/**
+ * Stands before Git LFS in the folder `own`, beside such a `git`, and puts that one first again: Git LFS calls Git without its
+ * variables now and then. Nothing where there is no Git LFS.
+ */
+export const lfsThatFindsGit = (own: string): readonly OwnFile[] => (Bun.which('git-lfs') === null ? [] : [['git-lfs', `#!/bin/sh
+# Git LFS, for a command of GoodVibes.
+${putFirst(own)}gv_rest=$PATH:
+while [ -n "$gv_rest" ]; do
+  gv_lfs=\${gv_rest%%:*}/git-lfs
+  gv_rest=\${gv_rest#*:}
+  [ "$gv_lfs" = ${inShell(join(own, 'git-lfs'))} ] || [ ! -f "$gv_lfs" ] || [ ! -x "$gv_lfs" ] || exec "$gv_lfs" "$@"
+done
+echo 'git-lfs: not found' >&2
+exit 127
+`, 0o700]]);
+
 /** Lines that find out what a Git was called for: its command in `gv_name`, and in `gv_left` how many words follow that. */
 export const FIND_COMMAND = `gv_at=.
 gv_dir=\${GIT_DIR-}
@@ -191,7 +218,7 @@ export function hooksFindGit(own: string, settings: string, repositories: readon
           const hook = inShell(folder.startsWith('/') ? join(folder, name) : `./${join(folder, name)}`);
           return [`${scripts}/${name}`, `#!/bin/sh
 export GIT_CONFIG_GLOBAL=${inShell(settings)}
-${TAKE_BACK}${putFirst(own)}[ -x ${hook} ] || exit 0
+${TAKE_BACK}${putFirst(own)}${FORGET_COPY}[ -x ${hook} ] || exit 0
 exec ${hook} "$@"
 `, 0o700] as const;
         }),
@@ -248,7 +275,7 @@ esac
 export function gitThatFindsSettings(home: string, settings: string, repository: Repository, open: ReadonlySet<string>): string | null {
   const [find, all] = [findSettings(settings, open, home), keptIn(home)];
   if (find === '' || all === null) return null;
-  const filesIn = (own: string, hooks: HooksThatFindGit): readonly OwnFile[] => [...hooks.files, ['git', `#!/bin/sh
+  const filesIn = (own: string, hooks: HooksThatFindGit): readonly OwnFile[] => [...hooks.files, ...lfsThatFindsGit(own), ['git', `#!/bin/sh
 # Git, for a command of GoodVibes.
 ${hooks.first}${find}gv_rest=$PATH:
 gv_git=

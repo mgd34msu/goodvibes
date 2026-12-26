@@ -148,6 +148,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         exposure: workerExposure,
         registry: daemon.registry,
         fleet: daemon.fleet,
+        tools: daemon.tools,
         secrets: daemon.secrets,
         managedPolicy: null,
         clockNow: () => Date.now(),
@@ -340,6 +341,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       exposure: new ExposureTracker(),
       registry: daemon.registry,
       fleet: daemon.fleet,
+      tools: daemon.tools,
       secrets: daemon.secrets,
       managedPolicy: null,
       clockNow: () => clock.now(),
@@ -601,6 +603,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       exposure: new ExposureTracker(),
       registry: d.registry,
       fleet: d.fleet,
+      tools: d.tools,
       secrets: d.secrets,
       managedPolicy: null,
       clockNow: () => Date.now(),
@@ -785,7 +788,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
     }
   });
 
-  test('spawnDelegatedSession enforces depth (3) and concurrency (8) caps BEFORE attempting remote cluster placement', async () => {
+  test('spawnDelegatedSession enforces the depth limit (3) before any remote placement; a ninth agent waits until one of the 8 is done, and a person does not', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-delegate-caps-before-remote-'));
     const projDir = join(dir, 'repo');
     mkdirSync(projDir, { recursive: true });
@@ -901,16 +904,21 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         expect(spawned.ok).toBe(true);
       }
 
-      // 9th concurrent subagent with remote targetNodeId MUST fail with concurrency cap (8), NOT remote cluster error!
-      const ninthRemote = await callRpc('delegate.spawn', {
+      const ninth = await callRpc<{ sessionId: string }>('delegate.spawn', {
         projectId: proj.id,
         parentSessionId: rootSess.id,
-        title: '9th Remote Bypass Attempt',
-        prompt: 'should-fail-concurrency',
-        targetNodeId: 'remote-gpu-worker',
+        title: 'Ninth',
+        prompt: 'quick-9',
+        worktree: false,
       });
-      expect(ninthRemote.ok).toBe(false);
-      expect(ninthRemote.message ?? ninthRemote.error ?? '').toMatch(/Maximum concurrent subagents \(8\) reached/i);
+      const ninthReply = () => daemon.sink.listMessages(ninth.result!.sessionId).find((m) => m.role === 'assistant');
+      daemon.engine.sendMessage(rootSess.id, 'from the person');
+      await waitForCondition(() => daemon.sink.listMessages(rootSess.id).at(-1)?.deliveryState === 'sent');
+      expect(ninthReply()?.deliveryState).toBe('streaming');
+      expect(ninthReply()?.tools?.map(({ label, status }) => [label.split(':')[0], status])).toEqual([['Waits for a free place', 'running']]);
+      releaseBlockers.shift()?.();
+      await waitForCondition(() => ninthReply()?.deliveryState === 'sent');
+      expect(ninthReply()?.tools?.map(({ status }) => status)).toEqual(['done']);
     } finally {
       for (const release of releaseBlockers) release();
       await daemon.stop();

@@ -29,6 +29,7 @@ import {
   resolveShellCommandArgv,
   runContained,
   spawnContainedProcess,
+  stopChildGracefully,
   stripDynamicLinkerEnv,
   wrapContainedCommand,
   wrapWithLinuxCgroup,
@@ -1507,6 +1508,34 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
       const code = await child.exited;
       expect(code).toBe(37);
       expect(out.trim()).toBe('proc-waited');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a stopped command leaves nothing running that has no parent, no open file and no session in common with it', async () => {
+    if (detectContainmentCapabilities().preferredBackend === 'none') return;
+    const dir = mkdtempSync(join(tmpdir(), 'gv-left-'));
+    try {
+      // macOS has no `setsid`
+      const ownSession = process.platform === 'linux' ? 'setsid' : `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV'`;
+      const child = spawnContainedProcess(['/bin/sh', '-c', `(${ownSession} sh -c 'echo left; exec sleep 300' 3<&- 4<&- &); echo started; sleep 300`], {
+        cwd: dir,
+        sandboxPolicy: 'contain',
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'ignore',
+      });
+      const reader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+      let said = '';
+      while (!/left\n/.test(said) || !/started\n/.test(said)) {
+        const { value, done } = await reader.read();
+        expect(done).toBe(false);
+        said += new TextDecoder().decode(value);
+      }
+      await stopChildGracefully(child);
+      // Its output ends only when the last one that writes to it has ended.
+      expect((await reader.read()).done).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

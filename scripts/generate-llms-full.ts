@@ -42,7 +42,7 @@ function buildLlmsFull(): string {
     '',
     `## Built-In Native Model Providers (${BUILTIN_PROVIDERS.length})`,
     '',
-    ...BUILTIN_PROVIDERS.map((p) => `- \`${p.id}\` (${p.displayName}) — default: \`${p.defaultModels[0] ?? 'custom'}\` (env: \`${p.apiKeyEnv ?? 'none'}\`)`),
+    ...BUILTIN_PROVIDERS.map((p) => `- \`${p.id}\` (${p.displayName}) (env:\`${p.apiKeyEnv ?? 'none'}\`)`),
     '',
   );
   return sections.join('\n');

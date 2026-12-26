@@ -26,21 +26,23 @@ interface Found extends FilePage {
 export type ListKeys = (key: string) => boolean;
 
 /** The files and folders of the project that fit what is typed behind an `@`. */
-export function FileMentionList({ client, folder, begun, keys, onPick }: {
+export function FileMentionList({ client, folder, begun, keys, onPick, onSend }: {
   readonly client: GoodVibesClient;
   readonly folder: string;
   /** What is typed, with its quote if it has one. */
   readonly begun: string;
   readonly keys: RefObject<ListKeys | null>;
   readonly onPick: (path: string) => void;
+  /** Enter turned out to be for the message. */
+  readonly onSend: () => void;
 }) {
   const query = begun.replace(/^"/, '');
   const [found, setFound] = useState<Found>();
   const [trouble, setTrouble] = useState<string>();
   /** The path that is chosen, once the person has moved to it. */
   const [chosen, setChosen] = useState<string>();
-  /** A key was pressed for a list that isn't here yet. */
-  const isPickDue = useRef(false);
+  /** Tab or Enter, pressed before the files were here for what stood there then. */
+  const pressed = useRef<{ readonly key: string; readonly begun: string }>(undefined);
   const isMoreAsked = useRef(false);
   /** How many files are in the list. */
   const shown = useRef(0);
@@ -73,8 +75,10 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
         }
         show(all);
       }).catch((err: unknown) => {
+        if (here.signal.aborted) return;
         // A device without the right to it just has no list.
-        if (!here.signal.aborted && (err as { code?: string }).code !== 'FORBIDDEN') setTrouble(whyNotDone("The files can't be listed", err));
+        if ((err as { code?: string }).code === 'FORBIDDEN') show({ files: [] });
+        else setTrouble(whyNotDone("The files can't be listed", err));
       });
     }, TYPING_MS);
     return () => {
@@ -102,10 +106,17 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
     }).catch(() => {}).finally(() => { isMoreAsked.current = false; });
   };
 
+  /** Enter sends once the whole name stands there. */
+  const isWhole = files.some((path) => mentionOf(path) === begun);
+  const isAnswered = isCurrent || trouble !== undefined;
   useEffect(() => {
-    if (!isCurrent || !isPickDue.current) return;
-    isPickDue.current = false;
-    if (files[0] !== undefined) onPick(files[0]);
+    const { current: kept } = pressed;
+    if (!kept || !isAnswered) return;
+    pressed.current = undefined;
+    // Something else was typed since.
+    if (kept.begun !== begun) return;
+    if (isCurrent && files[0] !== undefined && !(kept.key === 'Enter' && isWhole)) onPick(files[0]);
+    else if (kept.key === 'Enter') onSend();
   });
 
   const isOpen = trouble !== undefined || files.length > 0 || isListing;
@@ -125,10 +136,10 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
         return true;
       }
       if (key !== 'Tab' && key !== 'Enter') return false;
-      // Enter sends once the whole name stands there.
-      if (key === 'Enter' && chosen === undefined && files.some((path) => mentionOf(path) === begun)) return false;
+      if (key === 'Enter' && chosen === undefined && isWhole) return false;
       if (isCurrent) onPick(files[index]!);
-      else isPickDue.current = true;
+      else if (isAnswered) return false;
+      else pressed.current = { key, begun };
       return true;
     };
     return () => { keys.current = null; };

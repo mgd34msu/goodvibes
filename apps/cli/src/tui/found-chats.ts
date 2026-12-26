@@ -41,12 +41,27 @@ export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySessio
 /** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
 export function followSessions({ activeWorkspaceModal: wm }: Pick<TuiSessionState, 'activeWorkspaceModal'>, now: Known, before: Known): void {
   if (wm?.kind !== 'sessions' || now.sessions === before.sessions) return;
-  const selected = shownSessions(wm)[wm.selectedIndex]?.id;
+  const selected = rowId(listRows(wm)[wm.selectedIndex]);
   wm.sessions = sessionEntries(now);
-  const shown = shownSessions(wm);
-  const at = shown.findIndex(({ id }) => id === selected);
-  wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, shown.length - 1));
+  const rows = listRows(wm);
+  const at = rows.findIndex((row) => rowId(row) === selected);
+  wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, rows.length - 1));
 }
+
+/** Leads to moving, saving and taking in chats. It stands above them as long as nothing is searched for. */
+export const HANDOVER_ROW = 'handover';
+export type ListRow = SessionModalEntry | typeof HANDOVER_ROW;
+
+const rowId = (row: ListRow | undefined): string | undefined => (typeof row === 'string' ? row : row?.id);
+
+export const hasHandoverRow = ({ query }: Pick<Shown, 'query'>): boolean => query.trim() === '';
+
+/** What can be chosen in the list. */
+export const listRows = (wm: Shown): readonly ListRow[] => [...(hasHandoverRow(wm) ? [HANDOVER_ROW] as const : []), ...shownSessions(wm)];
+
+/** Which row is selected at first: the open chat, or with a search what fits best. */
+export const firstRow = (wm: Shown, openSessionId: string): number =>
+  (hasHandoverRow(wm) ? 1 + Math.max(0, wm.sessions.findIndex(({ id }) => id === openSessionId)) : 0);
 
 /** The sessions whose title, model or branch fits, and behind them the ones whose messages do. */
 export function shownSessions({ sessions, query, found }: Shown): SessionModalEntry[] {

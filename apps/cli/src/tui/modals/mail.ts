@@ -1,6 +1,6 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
 import { olderMailLines, whyNotDone, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
-import { fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles } from '@goodvibes/contracts';
+import { fileSizeText, mailRemarks, mailTextWithFiles, type MailState } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
 import {
@@ -40,7 +40,7 @@ export interface MailFile {
   readonly link?: string | undefined;
 }
 
-export interface Mail {
+export interface Mail extends MailState {
   readonly id: string;
   readonly folder: MailFolder;
   readonly fromAddr: string;
@@ -53,7 +53,6 @@ export interface Mail {
   /** Of a draft that is an answer. */
   readonly inReplyTo?: string | undefined;
   readonly attachments?: readonly MailFile[] | undefined;
-  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface OpenedMail {
@@ -147,13 +146,16 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const layout = computeModalFrameLayout(cols, rows, { hints: openedHints(screen, opened), height: fitModalPresetHeight(rows, 'tall'), center: true });
   const { mail, shownFile, isLoading } = opened;
   const body = layout.bottom - layout.top + 1;
+  const wrapped = (lines: readonly string[], most: number): string[] => lines.flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, most));
   const head = shownFile ? [] : [
-    `From: ${oneLine(mail.fromAddr)}`,
-    ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
-    ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
-    new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
-    ...(mail.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
-  ].flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, 4));
+    ...wrapped([
+      `From: ${oneLine(mail.fromAddr)}`,
+      ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
+      ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
+      new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
+    ], 4),
+    ...wrapped(mailRemarks(mail).map(oneLine), 8),
+  ];
   const choices = openedRows(screen, opened);
   // Many files leave room for the text; the list of them scrolls.
   const listRows = Math.min(choices.length, Math.max(2, Math.floor(body / 3)));
@@ -277,7 +279,13 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     return [...linesBefore(index), {
       label: oneLine(mail.subject) || '(no subject)',
       desc: oneLine(isOwn ? mail.toAddr ?? '' : mail.fromAddr),
-      right: [...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []), dayOrTime(mail.receivedAt)].join(' · '),
+      // The open mail says it in a whole sentence
+      right: [
+        ...(mail.mayBeOut ? ['may have gone out'] : []),
+        ...(mail.noCopyBecause !== undefined ? ['no copy in the account'] : []),
+        ...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []),
+        dayOrTime(mail.receivedAt),
+      ].join(' · '),
       selected: index === selectedIndex && selectedAbove === undefined,
       hitId: `mail:${index}`,
       of: mail.id,

@@ -25,6 +25,9 @@ const LEFT = NOT_TAKEN_OVER_TABLE;
 type Kind = 'new' | 'added' | 'changed' | 'gone';
 const WHOLE_ROWS: readonly Kind[] = ['new', 'added'];
 
+/** How long somebody else may take who is just writing. */
+const WAIT_FOR_OTHERS = 'PRAGMA busy_timeout = 5000;';
+
 const SIDECARS = ['-wal', '-shm', '-journal'] as const;
 /** The older database while it is filled. All that begins like this is only there meanwhile. */
 const UNFINISHED = '.going-back';
@@ -229,7 +232,7 @@ function keepCounting(db: Database, tables: ReadonlyMap<string, Table>): void {
 function takeOverChanges(olderPath: string, basePath: string, newerPath: string, giveBack: KnownDatabase['giveBack'], isOnlyListed = false): boolean {
   const db = new Database(olderPath);
   try {
-    runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN;
+    runStatements(db, `${WAIT_FOR_OTHERS} PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN;
       DROP TABLE IF EXISTS newer.${LEFT};
       CREATE TABLE newer.${LEFT} (table_name TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));`);
     const [main, base, newer] = [tablesOf(db, 'main'), tablesOf(db, 'base'), tablesOf(db, 'newer')];
@@ -311,16 +314,27 @@ export function removeDatabaseBackup(backupPath: string): void {
   remove(backupPath);
 }
 
-/** Everything that is still beside a database goes into its file. Fails while somebody else has it open. */
-function intoOneFile(path: string): void {
+/** Everything that is still beside a database goes into its file. While another program has it open, that is false. */
+function intoOneFile(path: string): boolean {
   const db = new Database(path);
   try {
-    db.exec('PRAGMA busy_timeout = 5000;');
-    const mode = rowsOf<{ journal_mode: string }>(db, 'PRAGMA journal_mode = DELETE')[0]?.journal_mode;
-    if (mode !== 'delete') throw new Error('the database is in use');
+    db.exec(WAIT_FOR_OTHERS);
+    if (rowsOf<{ journal_mode: string }>(db, 'PRAGMA journal_mode = DELETE')[0]?.journal_mode !== 'delete') return false;
+    // Where it has been like that before, nobody has looked yet whether it is in use.
+    runStatements(db, 'BEGIN EXCLUSIVE; COMMIT;');
+    return true;
+  } catch (err) {
+    if (/^SQLITE_(?:BUSY|LOCKED)/.test(String((err as { readonly code?: unknown }).code))) return false;
+    throw err;
   } finally {
     db.close();
   }
+}
+
+/** For a database that is to be exchanged: what another program still writes would be lost, and nobody would know of it. */
+export function assertNobodyHas(path: string): void {
+  if (!existsSync(path) || intoOneFile(path)) return;
+  throw new Error(`The data was not put back. GoodVibes or another program is still using ${path}. Close it, then try again. Nothing was changed.`);
 }
 
 /** With what SQLite may have left beside it, which it would take for a part of the next file of that name. */
@@ -346,7 +360,7 @@ function structureOf(path: string): string | undefined {
   try {
     const number = rowsOf<{ user_version: number }>(db, 'PRAGMA user_version')[0]!.user_version;
     const hasList = rowsOf(db, "SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations'").length > 0;
-    const updates = hasList ? rowsOf(db, 'SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace') : [];
+    const updates = hasList ? rowsOf(db, 'SELECT namespace, version FROM schema_migrations ORDER BY namespace, version') : [];
     return hasList || number > 0 ? JSON.stringify([number, updates]) : undefined;
   } catch {
     return undefined;
@@ -426,6 +440,7 @@ function exchange(database: KnownDatabase, basePath: string, version: string): P
   let isListed = false;
   let isSomethingLeft = true;
   try {
+    // A program that only looks into it, or has it open for nothing, keeps nobody from taking over what is in it.
     intoOneFile(dbPath);
     copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
     isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath, database.giveBack);

@@ -1,6 +1,7 @@
 /** What ties a reply to the mail it answers, so that both stay in one conversation everywhere. */
 import { createHash } from 'node:crypto';
 import { findGmailMail, findOutlookMail, gmailMailUrl, OUTLOOK_MAILBOX, type MailApi } from './api-attachments.ts';
+import { sameForAddress } from './mail-address.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 
 /** What a mail says about the conversation it belongs to, as its headers have it. */
@@ -40,7 +41,7 @@ export function referenceTo(mail: MailThread): { readonly inReplyTo: string; rea
 }
 
 /** The clock of this computer may be so far away from that of the mail service. */
-const CLOCKS_APART_MS = 60 * 60_000;
+export const CLOCKS_APART_MS = 60 * 60_000;
 
 function threadIn(headers: ReadonlyArray<{ readonly name?: string; readonly value?: string }> | null | undefined): MailThread {
   const value = (name: string): string | undefined => headers?.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined;
@@ -76,27 +77,45 @@ export async function askOutlookForThread(api: MailApi, messageId: string): Prom
   return found && threadIn(found.internetMessageHeaders);
 }
 
-/** The Message-ID a mail sent from here has got from Outlook, which does not tell it when it takes the mail. */
+/** The text of a mail as it is however its lines were broken on the way. */
+export const inOneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
+
+/** Who a mail goes to and what it says, by which it is known again where the mail service gave it a Message-ID of its own. */
+export const whatMailSays = (to: string, body: string): string =>
+  `${(to.match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).map(sameForAddress).sort().join(' ')}\n${inOneLine(body)}`;
+
+/**
+ * The Message-ID a mail sent from here has got from Outlook, which does not tell it when it takes the mail. With `body`
+ * only one that begins with the same text counts.
+ */
 export async function askOutlookForSentId(
   api: MailApi,
-  mail: { readonly sentAt: number; readonly to: string; readonly subject: string },
+  mail: { readonly sentAt: number; readonly to: string; readonly subject: string; readonly body?: string | undefined },
 ): Promise<string | undefined> {
   const time = (at: number): string => new Date(at).toISOString().replace(/\.\d+Z$/, 'Z');
   const filter = `sentDateTime ge ${time(mail.sentAt - CLOCKS_APART_MS)} and sentDateTime le ${time(mail.sentAt + CLOCKS_APART_MS)}`;
   const listed = (await api.json(
-    `${OUTLOOK_MAILBOX}/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$select=internetMessageId,subject,toRecipients,sentDateTime&$top=100`,
+    `${OUTLOOK_MAILBOX}/mailFolders/sentitems/messages?$filter=${encodeURIComponent(filter)}&$select=internetMessageId,subject,bodyPreview,toRecipients,sentDateTime&$top=100`,
   )) as {
     readonly value?: ReadonlyArray<{
       readonly internetMessageId?: string;
       readonly subject?: string | null;
+      /** At most the first 255 characters of the text. */
+      readonly bodyPreview?: string | null;
       readonly sentDateTime?: string;
       readonly toRecipients?: ReadonlyArray<{ readonly emailAddress?: { readonly address?: string } }>;
     }>;
   } | undefined;
   const away = (sent: { readonly sentDateTime?: string }): number => Math.abs(Date.parse(sent.sentDateTime ?? '') - mail.sentAt);
+  const saysTheSame = (preview: string): boolean => {
+    if (mail.body === undefined) return true;
+    const [start, whole] = [inOneLine(preview), inOneLine(mail.body)];
+    return preview.length < 255 ? start === whole : whole.startsWith(start);
+  };
   return (listed?.value ?? [])
     .filter((sent) => sent.internetMessageId
       && sent.subject?.trim() === mail.subject.trim()
-      && sent.toRecipients?.some((r) => r.emailAddress?.address?.toLowerCase() === mail.to.toLowerCase()))
+      && saysTheSame(sent.bodyPreview ?? '')
+      && sent.toRecipients?.some((r) => sameForAddress(r.emailAddress?.address ?? '') === sameForAddress(mail.to)))
     .sort((a, b) => away(a) - away(b))[0]?.internetMessageId;
 }

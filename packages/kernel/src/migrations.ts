@@ -414,9 +414,11 @@ export function runSchemaMigrations(
     }
   }
 
+  const applied = new Set(existingRows.map(({ version }) => version));
   const appliedVersions: number[] = [];
   for (const spec of migrations) {
-    if (spec.version <= previousVersion) continue;
+    // A later one may have run already before this one came into the list.
+    if (applied.has(spec.version)) continue;
     const checksum = computeMigrationChecksum(spec.checksumSource);
     if (db.inTransaction) {
       if (spec.disableForeignKeys === true) {
@@ -482,7 +484,7 @@ export function runSchemaMigrations(
   const result = {
     namespace,
     previousVersion,
-    currentVersion: appliedVersions.length > 0 ? appliedVersions[appliedVersions.length - 1]! : previousVersion,
+    currentVersion: Math.max(previousVersion, appliedVersions.at(-1) ?? 0),
     appliedVersions,
     adoptedBaseline,
   };
@@ -897,6 +899,37 @@ const CORE_V21_DELETED_SESSIONS_SQL = `
   INSERT OR IGNORE INTO deleted_sessions SELECT session_id FROM events WHERE type = 'session.deleted' AND session_id IS NOT NULL;
 `;
 
+/**
+ * The summaries of a chat, and what left the chat for each (zstd-compressed JSON). Both belong to a chat that is there: when
+ * something takes that away without them, it fails instead of taking the only copy of these messages along.
+ */
+const CORE_V22_CHAT_SUMMARIES_DDL = `
+  CREATE TABLE IF NOT EXISTS chat_summaries (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED,
+    created_at INTEGER NOT NULL,
+    about_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_summaries_session ON chat_summaries(session_id, created_at);
+  CREATE TABLE IF NOT EXISTS chat_summary_pieces (
+    summary_id TEXT NOT NULL REFERENCES chat_summaries(id) DEFERRABLE INITIALLY DEFERRED,
+    seq INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (summary_id, seq)
+  );
+`;
+
+/** Plugins can keep large values. Such a one is stored in pieces, and its row only says which. */
+const CORE_V23_LARGE_PLUGIN_VALUES_DDL = `
+  CREATE TABLE IF NOT EXISTS plugin_kv_pieces (
+    value_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (value_id, seq)
+  );
+  CREATE INDEX IF NOT EXISTS idx_plugin_kv_storage_value ON plugin_kv_storage(value_id) WHERE value_id IS NOT NULL;
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1090,6 +1123,21 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_deleted_sessions',
     checksumSource: CORE_V21_DELETED_SESSIONS_SQL,
     up: (db) => runStatements(db, CORE_V21_DELETED_SESSIONS_SQL),
+  },
+  {
+    version: 22,
+    name: 'core_v4_chat_summaries',
+    checksumSource: CORE_V22_CHAT_SUMMARIES_DDL,
+    up: (db) => runStatements(db, CORE_V22_CHAT_SUMMARIES_DDL),
+  },
+  {
+    version: 23,
+    name: 'core_v4_large_plugin_values',
+    checksumSource: `-- additive:plugin_kv_storage(value_id)\n${CORE_V23_LARGE_PLUGIN_VALUES_DDL}`,
+    up(db) {
+      ensureColumn(db, 'plugin_kv_storage', 'value_id', 'INTEGER');
+      runStatements(db, CORE_V23_LARGE_PLUGIN_VALUES_DDL);
+    },
   },
 ];
 

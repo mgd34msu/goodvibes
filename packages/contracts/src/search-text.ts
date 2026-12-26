@@ -1,7 +1,6 @@
 /**
  * How search compares text. Apart from the schemas, so the web app does not load those when it starts.
  */
-import { withoutFileTexts } from './message-files.ts';
 
 /** Letters that are written with a mark but don't come apart into letter and mark. */
 const WHOLE_LETTERS: Readonly<Record<string, string>> = {
@@ -26,33 +25,6 @@ export function foldedSearchTerms(query: string, maxTerms = 24): readonly string
 
 export function holdsEveryTerm(foldedText: string, terms: readonly string[]): boolean {
   return terms.every((term) => foldedText.includes(term));
-}
-
-/** Where the first of the terms that the text holds stands in it, or 0. */
-function firstTermAt(text: string, terms: readonly string[]): number {
-  const folded = foldSearchText(text);
-  const term = terms.find((one) => folded.includes(one));
-  if (term === undefined) return 0;
-  // Folding can change the length, and a term has no space in it
-  if (folded.length === text.length) return folded.indexOf(term);
-  for (const word of text.matchAll(/\S+/g)) if (foldSearchText(word[0]).includes(term)) return word.index;
-  return 0;
-}
-
-/** The piece of a message around the first word that was searched for, on one line. Only words that nobody wrote in it are shown in its files. */
-export function textAroundTerm(content: string, terms: readonly string[], chars = 160): string {
-  const { text: written } = withoutFileTexts(content);
-  const text = written === content || holdsEveryTerm(foldSearchText(written), terms) ? written : content;
-  // The words between signs too, which a search for words finds one by one
-  const at = firstTermAt(text, [...terms, ...terms.flatMap((term) => term.split(/[^\p{L}\p{N}]+/u)).filter(Boolean)]);
-  const before = text.slice(Math.max(0, at - Math.floor(chars / 4)), at);
-  const isFromStart = before.length === at;
-  // Begins with a whole word where there is one, and never with half a character
-  const begin = isFromStart ? 0 : at - before.replace(/^\S*\s|^[\udc00-\udfff]/u, '').length;
-  const near = text.slice(begin, begin + chars * 2);
-  const piece = [...near.replace(/\s+/g, ' ').trim()];
-  const isToEnd = piece.length <= chars && begin + near.length >= text.length;
-  return `${isFromStart ? '' : '…'}${piece.slice(0, chars).join('')}${isToEnd ? '' : '…'}`;
 }
 
 /** A chat that a search found. */

@@ -6,7 +6,6 @@ import {
   PERMISSION_MODES,
   type AutonomyLevel,
   type PermissionMode,
-  type SessionRecord,
 } from '@goodvibes/contracts';
 import type { InspectorTab } from '../components/InspectorPanels.tsx';
 import type { PaletteAction } from '../components/Overlays.tsx';
@@ -21,8 +20,8 @@ export interface AppSlashCommandContext {
   readonly activeSessionId?: string | undefined;
   readonly activeCwd?: string | undefined;
   readonly ensureSession: () => Promise<string | undefined>;
-  readonly setActiveSessionId: (id: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
   readonly handleNewChat: () => Promise<void>;
+  readonly forkSession: (sessionId: string) => Promise<void>;
   readonly navigate: (dest: Destination) => void;
   readonly openInspector: (tab: InspectorTab) => void;
   readonly openSettingsTab: (tab?: SettingsSection) => void;
@@ -90,12 +89,7 @@ export async function executeAppSlashCommand(raw: string, ctx: AppSlashCommandCo
     }
     return true;
   }
-  if (cmd === '/fork' && invokeRpc && ctx.activeSessionId) {
-    const forked = await invokeRpc<SessionRecord>('session.fork', { sessionId: ctx.activeSessionId });
-    ctx.setActiveSessionId(forked.id, { freshlyCreated: true });
-    ctx.notify('Forked. You are in the new chat.', 'success');
-    return true;
-  }
+  if (cmd === '/fork' && ctx.activeSessionId) { await ctx.forkSession(ctx.activeSessionId); return true; }
   // Dispatch unknown `/<name>` slash commands to registered daemon plugins (parity with CLI/TUI)
   if (cmd?.startsWith('/') && client && invokeRpc && mayDoEverything(ctx.rights)) {
     const normalizedTarget = cmd.slice(1).trim().toLowerCase();

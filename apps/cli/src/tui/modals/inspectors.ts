@@ -80,6 +80,8 @@ export function measureContextInspectorScroll(
 
 export function buildContextInspectorModal(input: {
   readonly messages: readonly ContextMessageSummary[];
+  /** The outside program of the chat: only the messages are counted then. */
+  readonly program?: string | undefined;
   /** Missing until it is known. */
   readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
@@ -115,18 +117,22 @@ export function buildContextInspectorModal(input: {
   const innerW = frame.r - frame.l + 1;
   let y = frame.top;
   const meterW = Math.min(36, Math.max(10, Math.floor(innerW * 0.4)));
-  drawMeter(frame.canvas, frame.l, y, meterW, frac, {
-    fillColor: warnCompact ? tokens.warning : tokens.brand,
-    gradient: !warnCompact,
-  });
+  if (!input.program) {
+    drawMeter(frame.canvas, frame.l, y, meterW, frac, {
+      fillColor: warnCompact ? tokens.warning : tokens.brand,
+      gradient: !warnCompact,
+    });
+  }
   frame.canvas.put(
-    frame.l + meterW + 2,
+    input.program ? frame.l : frame.l + meterW + 2,
     y,
     clipText(
-      input.contextWindow === undefined
+      input.program
+        ? `The messages take about ${totalMsgTokens.toLocaleString()} tokens`
+        : input.contextWindow === undefined
         ? 'Counting the tokens…'
         : `Total: ${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last request ${input.lastRequestTokens.toLocaleString()}` : ''}`,
-      Math.max(1, innerW - meterW - 2),
+      Math.max(1, input.program ? innerW : innerW - meterW - 2),
     ),
     { fg: tokens.text, bold: true },
   );
@@ -135,7 +141,9 @@ export function buildContextInspectorModal(input: {
     frame.l,
     y,
     clipText(
-      input.usedTokens !== undefined
+      input.program
+        ? `Not counted: the instructions and tools of ${input.program}`
+        : input.usedTokens !== undefined
         ? `Of these: tools ${input.toolSchemaTokens.toLocaleString()} · instructions, messages and tool output ${Math.max(0, input.usedTokens - input.toolSchemaTokens).toLocaleString()}`
         : input.contextWindow === undefined
           ? ''
@@ -170,7 +178,7 @@ export function buildContextInspectorModal(input: {
       mark: heavy ? '●' : undefined,
       markFg: tokens.error,
       label: `#${i + 1} [${m.role}] ${m.label}`,
-      right: `${m.tokens.toLocaleString()} tokens (${share.toFixed(1)}%)`,
+      right: `${m.tokens.toLocaleString()} tokens${contextWindow > 0 ? ` (${share.toFixed(1)}%)` : ''}`,
       labelFg: heavy ? tokens.error : tokens.text,
     });
   }
@@ -426,6 +434,13 @@ export interface FillableTemplate {
   readonly variables: readonly string[];
 }
 
+export interface ListedWorkflow {
+  readonly id: string;
+  readonly name: string;
+  readonly projectId?: string | undefined;
+  readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string; readonly kind?: string | undefined; readonly prompt: string }>;
+}
+
 export interface ResourceInspectorItem {
   readonly id: string;
   /** The folder of the project a skill is for; empty for all. */
@@ -444,6 +459,7 @@ export interface ResourceInspectorItem {
   readonly isNew?: boolean | undefined;
   readonly schedule?: ScheduleList['schedules'][number] | undefined;
   readonly hook?: ListedHook | undefined;
+  readonly workflow?: ListedWorkflow | undefined;
   readonly template?: FillableTemplate | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;

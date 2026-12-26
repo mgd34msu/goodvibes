@@ -736,7 +736,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
       // In a session that is paused the message waits in the queue.
       const explicitOwnerTurn = daemon.engine.getSessionOverrides(sess.id)?.turnInputParty?.party !== 'other';
       const sent = daemon.externalProtocols?.sendAfterWait(suspension, resumePrompt, explicitOwnerTurn)
-        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn });
+        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn, beganByItself: daemon.worksByItself(sess.id) });
       return { resumed: true, turnTriggered: sent.turnId !== undefined };
     } finally {
       resumingSuspensions.delete(suspension.id);

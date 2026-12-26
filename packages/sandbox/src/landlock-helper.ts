@@ -47,15 +47,9 @@ my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
 my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $cover, %covered, $scope, $has_right, $start) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
-  my ($kind, $value) = split / /, $_, 2;
-  $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
-  if ($kind eq 'never') { $held[-1]{never}{$value} = 1 }
-  elsif ($kind eq 'later') { $held[-1]{never}{$value} = 2 }
-  elsif ($kind eq 'unread' || $kind eq 'project') { $held[-1]{$kind} = 1 }
-  elsif ($kind eq 'settings') { $held[-1]{copy} = { path => $value, never => {}, is_copy => 1 } }
-  elsif ($kind eq 'trees') { @{$held[-1]}{'in_trees', 'trees'} = (1, $value) }
-  elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
-  elsif ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
+  my ($kind, $value) = read_line($_);
+  next if note_held($kind, $value);
+  if ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
   elsif ($kind eq 'above') { push @above, [$value, ''] }
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
@@ -154,10 +148,7 @@ $SIG{IO} = 'IGNORE';
     syscall($n{prlimit64}, 0, 7, 0, $most);
     substr($most, 0, 8) = substr $most, 8;
     syscall($n{prlimit64}, 0, 7, $most, 0);
-    for (@held) {
-      look_after(open_exactly($_->{path}), $_);
-      if ($_->{copy}) { $_->{copy}{open} = open_exactly($_->{copy}{path}); delete $_->{copy} if $_->{copy}{open} < 0 }
-    }
+    begin_held($_) for @held;
     $has_worktrees = grep { defined $_->{trees} } @held;
     for (@above) { my @s = stat $_->[0]; $above{"$s[0] $s[1]"} = $_->[1] if @s }
     # Where nothing is looked after, a path needs no second look.
@@ -209,6 +200,25 @@ while (1) {
 
 sub failed { print STDERR "goodvibes: the sandbox could not be set up: $_[0]: $!\n"; exit 126 }
 
+sub read_line {
+  my ($kind, $value) = split / /, $_[0], 2;
+  $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
+  return ($kind, $value);
+}
+# What the list or GoodVibes says about a folder to look after: a new one, or something about the last one.
+sub note_held {
+  my ($kind, $value) = @_;
+  if ($kind eq 'never') { $held[-1]{never}{$value} = 1 }
+  elsif ($kind eq 'later') { $held[-1]{never}{$value} = 2 }
+  elsif ($kind eq 'unread' || $kind eq 'project') { $held[-1]{$kind} = 1 }
+  elsif ($kind eq 'settings') { $held[-1]{copy} = { path => $value, never => {}, is_copy => 1 } }
+  elsif ($kind eq 'trees') { @{$held[-1]}{'in_trees', 'trees'} = (1, $value) }
+  elsif ($kind eq 'asks') { $held[-1]{asks} = $value }
+  elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
+  else { return 0 }
+  return 1;
+}
+
 # Whether there is something now that the command has no rights to, and that isn't closed.
 sub something_new {
   my $all = "\0" x 4096;
@@ -233,19 +243,23 @@ sub wait_for_command {
   close $tell_done;
   syscall($n{close}, $changes);
   my ($ended, $which, $number) = (syscall($n{signalfd4}, -1, $signals, 8, 0x80000), "\0" x 128);
-  my ($poll, $command) = (pack('l s s l s s', $ended, 1, 0, fileno $done, 1, 0), 0);
+  my ($poll, $command, $early) = (pack('l s s l s s', $ended, 1, 0, fileno $done, 1, 0), 0, 0);
   while (1) {
     next if syscall($n{ppoll}, $poll, 2, 0, 0, 0) <= 0;
     my (undef, undef, $signal, undef, undef, $has_said) = unpack 'l s s l s s', $poll;
+    # First, since it can have come before the command was there.
+    if ($signal && syscall($n{read}, $ended, $which, 128) == 128) {
+      # What the terminal or GoodVibes sends to the whole group, the command gets by itself, once it is there.
+      my ($kind, undef, $from, $sender) = unpack 'L l l L', $which;
+      if ($kind == 17) {}
+      elsif (!$command) { $early = $kind }
+      elsif ($from <= 0 && $sender != getppid) { kill $kind, $command }
+    }
     if ($has_said) {
       (sysread($done, $number, 4) || 0) == 4 or syscall($n{exit_group}, 126);
       syscall($n{exit_group}, unpack 'l', $number) if $command;
       $command = unpack 'l', $number;
-    }
-    if ($signal && syscall($n{read}, $ended, $which, 128) == 128) {
-      # What the terminal or GoodVibes sends to the whole group, the command gets by itself.
-      my ($kind, undef, $from, $sender) = unpack 'L l l L', $which;
-      kill $kind, $command if $command && $kind != 17 && $from <= 0 && $sender != getppid;
+      kill $early, $command if $early;
     }
   }
 }
@@ -486,6 +500,13 @@ sub look_after {
   $known{"$s[0] $s[1]"} = $f;
   $folder_at{readlink "/proc/self/fd/$open"} = $f;
 }
+sub begin_held {
+  my ($f) = @_;
+  look_after(open_exactly($f->{path}), $f);
+  return unless $f->{copy};
+  $f->{copy}{open} = open_exactly($f->{copy}{path});
+  delete $f->{copy} if $f->{copy}{open} < 0;
+}
 # A folder that is looked after may have got another path.
 sub look_where { %folder_at = map { (readlink "/proc/self/fd/$_->{open}" => $_) } values %known }
 # Whether something came after the command had begun. Not every disk says when.
@@ -502,19 +523,45 @@ sub adopt {
     my $top = $above;
     substr($above, $cut) = '';
     my $f = $folder_at{$above} or next;
+    if ($f->{module} && !$f->{new} && !is_in_place($f)) { forget_module($f->{module}); return adopt($path, $changed) }
     if (!$f->{new}) {
       my $name = substr $top, $cut + 1;
-      return if $f->{never}{$name};
+      if ($f->{never}{$name}) { return $changed && $f->{asks} && $name eq 'modules' ? adopt_module($f, $path, $changed) : undef }
       my $id = id_of($top) // return;
       return if $given{$id};
       if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name, $changed) if $changed; return }
       return adopt_in_trees($f, $path) if $f->{in_trees};
-      return if !is_new($id);
+      return unless $f->{module} || is_new($id);
     }
-    look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
+    look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1, module => $f->{module} });
     return $folder_at{$path};
   }
   return;
+}
+# The submodules of a repository. There can be thousands of them, so GoodVibes says what is closed in one when the command first
+# changes something there. The command has no rights to anything in it, so all of it is looked after from then on.
+sub adopt_module {
+  my ($f, $path, $changed) = @_;
+  my $count = @held;
+  note_held(read_line($_)) for split /\n/, ask($f->{asks}, $path);
+  my @its = @held[$count .. $#held] or return;
+  my $m = $its[0];
+  for (@its) { @$_{'module', 'unread'} = ($m, $f->{unread}); begin_held($_) }
+  $m->{asks} = $f->{asks};
+  if (!defined $m->{open}) { forget_module($m); return }
+  return $folder_at{$path} || adopt($path, $changed);
+}
+sub is_in_place {
+  my ($f) = @_;
+  my ($is, $was) = map { my @s = lstat $_; "@s[0, 1]" } $f->{path}, "/proc/self/fd/$f->{open}/.";
+  return $is eq $was;
+}
+# Another program has replaced it. What is known about its worktrees still needs the old ones, so they stay open.
+sub forget_module {
+  my ($m) = @_;
+  for (keys %known) { delete $known{$_} if ($known{$_}{module} // 0) == $m }
+  @held = grep { ($_->{module} // 0) != $m } @held;
+  look_where();
 }
 
 ${PERL_TREES_WHEN_NEEDED}
@@ -624,7 +671,7 @@ sub settings_at {
   my ($open, $changes) = @_;
   my $real = readlink("/proc/self/fd/$open") // return;
   return $cover if !$changes && $covered{$real};
-  my $f = $real =~ s{/config\z}{} && $folder_at{$real};
+  my $f = $real =~ s{/config\z}{} && ($folder_at{$real} || $changes && adopt($real, "$real/config"));
   return unless $f && $f->{copy} && ($changes || $f->{copy}{is_used});
   return (copy_of($f))[1] . '/config';
 }
@@ -892,7 +939,7 @@ sub is_of_worktree {
   return 0 if $open < 0;
   push @opened, $open;
   my ($above, $id) = readlink("/proc/self/fd/$open") =~ m{\A(.*)/([^/]+)\z}s or return 0;
-  my $f = $folder_at{$above};
+  my $f = $folder_at{$above} || $above =~ m{/modules/.*/worktrees\z}s && adopt($above, $above);
   return $f && defined $f->{trees} && (whole_path($f, $id, small_text("$above/$id/gitdir") // '') // '') eq $path;
 }
 # The command can make terminals, as tmux does. It gets no rights to all that there are, so its own ones are opened here.
@@ -1064,11 +1111,6 @@ sub make_folder {
   claim($f, $name, id_of($open)) if $f->{own};
   look_after($open, $next || { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
   return 0;
-}
-sub open_exactly_in {
-  my ($dir, $name) = @_;
-  my $how = pack 'Q3', 0x280000 | $n{nofollow}, 0, 4;
-  return $dir =~ /(\d+)\z/ ? syscall($n{openat2}, $1 + 0, $name, $how, 24) : -1;
 }
 
 sub remove {
@@ -1336,6 +1378,7 @@ sub has_name {
 sub may_use {
   my ($path, $changes) = @_;
   my ($folder, $last) = $path =~ m{\A(.*)/([^/]+)\z}s or return 0;
+  adopt($folder, $path) if $changes && grep { $_->{asks} && index($path, "$_->{path}/modules/") == 0 } @held;
   while ($path =~ m{\A(.*)/([^/]+)\z}s) {
     my ($above, $name) = ($1, $2);
     my @s = stat $path;
@@ -1343,7 +1386,7 @@ sub may_use {
     return !$changes || $kind eq 'rw' if $kind;
     if (my $f = $folder_at{$above}) {
       return 0 if $f->{never}{$name};
-      if (defined $f->{trees}) { $f = $folder_at{$folder} || adopt($folder, 0) or return 0; return !$f->{never}{$last} && !no_more_there($f) }
+      if ($f->{in_trees}) { $f = $folder_at{$folder} || adopt($folder, 0) or return 0; return !$f->{never}{$last} && !no_more_there($f) }
       return 1 if !$f->{own} || is_own($f, $name, $above);
       tell_taken($f, $name) if ($changes || 0) != 2;
       return 0;
@@ -1407,14 +1450,15 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
  * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
  * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
- * name of the command's own, or nothing. `project`: the one that is `held` lies in the project, so that the command can change
+ * name of the command's own, or nothing. `asks`: the Git folder that is `held` has submodules, and this is where to ask about
+ * them (see `helper-questions.ts`). `project`: the one that is `held` lies in the project, so that the command can change
  * its permissions. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
  * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
  * that can be connected to all the same, also when they come later. `covered`: a closed file with the person's settings for
  * Git. A program that reads it gets `cover` instead.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'cwd' | 'cover' | 'covered' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'project' | 'settings' | 'trees' | 'asks' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 
@@ -1446,13 +1490,18 @@ export function onlySearches(argv: readonly string[]): boolean {
 /** Linux takes no single argument of 128 KiB or more. */
 const PART_BYTES = 100 * 1024;
 
+const lineOf = ([kind, value]: LandlockEntry): string =>
+  `${kind} ${/[\\\n]/.test(value) ? value.replace(/[\\\n]/g, (char) => (char === '\n' ? '\\n' : '\\\\')) : value}\n`;
+/** Entries as the helper reads them, for what it asks while the command runs. */
+export const landlockText = (list: readonly LandlockEntry[]): string => list.map(lineOf).join('');
+
 /** The whole command. */
 export function landlockArgs({ before, reading, alone, quick }: LandlockHelper, list: readonly LandlockEntry[], argv: readonly string[]): string[] {
   const parts: string[] = [];
   let part = '';
   let size = 0;
-  for (const [kind, value] of list) {
-    const line = `${kind} ${/[\\\n]/.test(value) ? value.replace(/[\\\n]/g, (char) => (char === '\n' ? '\\n' : '\\\\')) : value}\n`;
+  for (const entry of list) {
+    const line = lineOf(entry);
     const length = Buffer.byteLength(line);
     if (size + length > PART_BYTES) {
       parts.push(part);

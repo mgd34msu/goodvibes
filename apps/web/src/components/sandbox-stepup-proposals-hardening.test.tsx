@@ -16,7 +16,6 @@ import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection 
 import {
   MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
   buildSandboxedSrcDocCsp,
   hardenSandboxedSrcDocHtml,
   inspectSandboxedHtmlDocument,
@@ -615,7 +614,7 @@ afterEach(() => {
 });
 
 describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & WASM URL Hardening', () => {
-  test('hardenSandboxedSrcDocHtml enforces 2 MiB byte cap, strips untrusted CSP/base tags, and injects strict CSP first in <head>', () => {
+  test('hardenSandboxedSrcDocHtml strips untrusted CSP/base tags, and injects strict CSP first in <head>', () => {
     const csp = buildSandboxedSrcDocCsp();
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("style-src 'unsafe-inline'");
@@ -656,13 +655,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     const noHead = hardenSandboxedSrcDocHtml('<base href="https://x.test/"><p>Fragment</p>');
     expect(noHead.startsWith('<html><head><meta http-equiv="Content-Security-Policy"')).toBe(true);
     expect(noHead).not.toContain('<base');
-
-    // Enforce UTF-8 byte cap (3-byte char * 700_000 = 2.1 MB > 2 MiB even though length < 2M)
-    const oversizedUtf8 = '€'.repeat(700_000);
-    expect(() => hardenSandboxedSrcDocHtml(oversizedUtf8)).toThrow(SandboxedHtmlTooLargeError);
-    expect(() => hardenSandboxedSrcDocHtml('a'.repeat(MAX_SANDBOXED_HTML_BYTES + 1))).toThrow(
-      SandboxedHtmlTooLargeError,
-    );
   });
 
   test('PluginPanelRenderer hardens the CSP of the fetched page and rejects oversized HTML on Bearer/Relay fetch', async () => {
@@ -701,7 +693,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         await flushMicrotasks();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('The page is too large: more than 2 MB.');
+      expect(rootEl.textContent).toContain('The page is too large: more than 64 MB.');
       await act(async () => { root.unmount(); });
     } finally {
       globalThis.fetch = prevFetch;
@@ -1516,7 +1508,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('ChatView handles 428 STEP_UP_REQUIRED on queue.edit, queue.delete, and retryFailedTurn with a raw unproxied client', async () => {
+  test('ChatView handles 428 STEP_UP_REQUIRED on queue.edit, queue.delete, and turn.resend with a raw unproxied client', async () => {
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
 
@@ -1578,12 +1570,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         if (!opts?.stepUpAssertion) throw makeStepUpError('queue.delete');
         return { ok: true };
       },
-      'session.rewind': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('session.rewind');
-        return { ok: true };
-      },
-      'turn.send': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('turn.send');
+      'turn.resend': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('turn.resend');
         return { ok: true };
       },
       'usage.conversation': () => ({ figures: {}, uncounted: [] }),
@@ -1661,7 +1649,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     expect(queueDeleteCalls[1]?.options?.stepUpAssertion).toBeTruthy();
 
-    // 3. retryFailedTurn (session.rewind + turn.send) -> 428 -> StepUpVerificationModal -> both retried with assertion
+    // 3. turn.resend of a failed turn -> 428 -> StepUpVerificationModal -> retried with assertion
     await act(async () => {
       clickBtnByText(rootEl, 'Retry');
       await flushMicrotasks();
@@ -1671,18 +1659,10 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       clickBtnByText(win.document.body, 'Use Passkey');
       await flushMicrotasks();
     });
-    // Now turn.send also triggers 428 step-up
-    expect(win.document.body.textContent).toContain('Your Passkey Is Needed');
-    await act(async () => {
-      clickBtnByText(win.document.body, 'Use Passkey');
-      await flushMicrotasks();
-    });
-    const rewindCalls = rawClient.calls.filter((c) => c.method === 'session.rewind');
-    const sendCalls = rawClient.calls.filter((c) => c.method === 'turn.send');
-    expect(rewindCalls).toHaveLength(2);
-    expect(rewindCalls[1]?.options?.stepUpAssertion).toBeTruthy();
-    expect(sendCalls).toHaveLength(2);
-    expect(sendCalls[1]?.options?.stepUpAssertion).toBeTruthy();
+    const resendCalls = rawClient.calls.filter((c) => c.method === 'turn.resend');
+    expect(resendCalls).toHaveLength(2);
+    expect(resendCalls[1]?.params).toEqual({ sessionId: session.id, messageId: 'msg_u1', content: 'Run deployment check', inCopy: false });
+    expect(resendCalls[1]?.options?.stepUpAssertion).toBeTruthy();
     expect(notices.some((n) => n.tone === 'error')).toBe(false);
 
     await act(async () => { root.unmount(); });

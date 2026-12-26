@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBeRead,
   defineModule,
+  joinSpoken,
   notEntered,
   speechLanguage,
   speechRequests,
   spokenText,
+  whyNotSent,
+  type EnteredKey,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
@@ -49,6 +51,7 @@ import {
   whisperLanguage,
 } from './providers/cloud-providers.ts';
 import { OPENAI_SPEECH_MODEL, synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
+import { oggOpusParts } from './providers/opus.ts';
 import { piperVoiceFor, readPiperVoices, type PiperVoices } from './providers/piper-voices.ts';
 import { NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import {
@@ -241,6 +244,8 @@ export class VoiceService {
       readonly device?: (() => string) | undefined;
       readonly hasOnlyItsOwn?: (() => boolean) | undefined;
     } = {},
+    /** The server that a saved key was saved for. */
+    private readonly savedFor?: (key: string) => string | undefined,
   ) {
     this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device, kept.hasOnlyItsOwn);
     this.extraSecrets = extraSecrets;
@@ -277,7 +282,7 @@ export class VoiceService {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw new Error('VoiceService has been disposed');
+      throw new Error('The voice module is turned off');
     }
   }
 
@@ -368,39 +373,20 @@ export class VoiceService {
     return new Error(notEntered(keys[0]));
   }
 
+  private async enteredAsync(key: string): Promise<EnteredKey> {
+    const { present, value } = await this.lookupVaultDetailedAsync(key);
+    if (present && !value) throw new Error(cantBeRead(key));
+    return present ? { value, isSaved: true } : { value: await this.lookupEnvAsync(key), isSaved: false };
+  }
+
   private async resolveOpenAiConfigAsync(): Promise<{ readonly apiKey: string; readonly baseUrl: string }> {
-    const vaultKey = await this.lookupVaultDetailedAsync('OPENAI_API_KEY', false);
-    if (vaultKey.present) {
-      if (!vaultKey.value) throw new Error(cantBeRead('OPENAI_API_KEY'));
-      const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
-      if (vaultBaseUrl.present) {
-        if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-        return { apiKey: vaultKey.value, baseUrl: vaultBaseUrl.value };
-      }
-      if (this.env['OPENAI_BASE_URL']?.trim()) throw new Error(addressNotSaved('OPENAI_API_KEY', 'OPENAI_BASE_URL'));
-      return { apiKey: vaultKey.value, baseUrl: 'https://api.openai.com/v1' };
-    }
-
-    const envKey = await this.lookupEnvAsync('OPENAI_API_KEY');
-    if (!envKey) throw await this.nothingFor('OPENAI_API_KEY');
-
-    const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
-    if (vaultBaseUrl.present) {
-      if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-      return { apiKey: envKey, baseUrl: vaultBaseUrl.value };
-    }
-
-    const rawEnvBaseUrl = this.env['OPENAI_BASE_URL']?.trim();
-    if (rawEnvBaseUrl) {
-      const resolvedEnvBaseUrl = await this.lookupEnvAsync('OPENAI_BASE_URL');
-      if (!resolvedEnvBaseUrl) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-      return { apiKey: envKey, baseUrl: resolvedEnvBaseUrl };
-    }
-
-    return {
-      apiKey: envKey,
-      baseUrl: 'https://api.openai.com/v1',
-    };
+    const key = await this.enteredAsync('OPENAI_API_KEY');
+    if (!key.value) throw await this.nothingFor('OPENAI_API_KEY');
+    const address = await this.enteredAsync('OPENAI_BASE_URL');
+    if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw new Error(cantBeRead('OPENAI_BASE_URL'));
+    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: this.savedFor });
+    if (problem !== undefined) throw new Error(problem);
+    return { apiKey: key.value, baseUrl: address.value ?? 'https://api.openai.com/v1' };
   }
 
   private async postServiceEndpoint(dest: ResolvedDestination, pathSuffix: string, init: ServiceRequestInit): Promise<Response> {
@@ -767,7 +753,11 @@ export class VoiceService {
       }
     }
     if (audioBase64 === undefined) throw new Error('Give the sound, or the recording it is in');
-    return this.soundToText({ ...input, audioBase64 });
+    const parts = oggOpusParts(Buffer.from(audioBase64, 'base64'));
+    if (!parts) return this.soundToText({ ...input, audioBase64 });
+    const texts: string[] = [];
+    for (const part of parts) texts.push((await this.soundToText({ ...input, audioBase64: part.toString('base64') })).text);
+    return { text: joinSpoken(texts) };
   }
 
   /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */

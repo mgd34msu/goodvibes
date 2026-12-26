@@ -24,11 +24,15 @@ function linesOf(rows: readonly (readonly string[])[], width: number): string[] 
   return rows.map((row) => (row.length < width && width - row.length <= MOST_EMPTY ? lineOf([...row, ...Array<string>(width - row.length).fill('')]) : lineOf(row)));
 }
 
-function wholeTable(rows: readonly (readonly string[])[]): string {
-  const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
+const widthOf = (rows: readonly (readonly string[])[]): number => rows.reduce((most, row) => Math.max(most, row.length), 0);
+
+function wholeTable(rows: readonly (readonly string[])[], width: number): string {
   const [head, ...rest] = linesOf(rows, width);
   return head === undefined ? '' : [head, `|${' --- |'.repeat(width)}`, ...rest].join('\n');
 }
+
+/** More rows of a table that has begun. */
+const moreRows = (rows: readonly (readonly string[])[], width: number): string => linesOf(rows, width).map((line) => `\n${line}`).join('');
 
 function cellsOf({ columns, texts }: SheetRow): readonly string[] {
   const cells: string[] = [];
@@ -51,7 +55,7 @@ class SheetText {
   /** What there is to write now: nothing as long as the first rows are gathered. */
   add(rows: readonly SheetRow[]): string {
     const cells = rows.map(cellsOf);
-    if (this.width !== undefined) return linesOf(cells, this.width).map((line) => `\n${line}`).join('');
+    if (this.width !== undefined) return moreRows(cells, this.width);
     this.first.push(...cells);
     return this.first.length < FIRST_ROWS ? '' : this.begin();
   }
@@ -63,14 +67,13 @@ class SheetText {
   private begin(): string {
     const { first } = this;
     this.first = [];
-    this.width = first.reduce((most, row) => Math.max(most, row.length), 0);
-    return wholeTable(first);
+    this.width = widthOf(first);
+    return wholeTable(first, this.width);
   }
 }
 
-function docxText(block: DocxBlock): string {
+function docxText(block: Exclude<DocxBlock, { readonly kind: 'table' }>): string {
   if (block.kind === 'heading') return `${'#'.repeat(block.level)} ${block.text}`;
-  if (block.kind === 'table') return wholeTable(block.rows.map((row) => row.map(inTable)));
   return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
 }
 
@@ -101,7 +104,17 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
     const archive = await Archive.open(file, options);
     if (kind === 'docx') {
       const word = await WordFile.open(archive, options.keeps);
-      for await (const block of word.blocks()) yield section(docxText(block));
+      /** The first rows of a table say how wide it is. */
+      let width = 0;
+      for await (const block of word.blocks()) {
+        if (block.kind !== 'table') {
+          yield section(docxText(block));
+          continue;
+        }
+        const rows = block.rows.map((row) => row.map(inTable));
+        if (!block.goesOn) width = widthOf(rows);
+        yield block.goesOn ? moreRows(rows, width) : section(wholeTable(rows, width));
+      }
       for await (const note of word.notes()) yield section(noteText(note));
     } else if (kind === 'xlsx') {
       const workbook = await Workbook.open(archive, options.keeps);

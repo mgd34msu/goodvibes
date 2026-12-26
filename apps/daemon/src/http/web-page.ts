@@ -6,14 +6,36 @@ import { createHash } from 'node:crypto';
 import { securityHeaders } from '../auth-principals.ts';
 
 /**
+ * What the page does before any of its files is there.
+ *
  * Some proxies, such as Tailscale's, answer https://example.com/garden without sending the browser to the address with
  * the slash. Nothing that arrives here tells the two apart, so the page goes there itself before it asks for a file. It
  * has to be loaded from there: the service worker, and with it notifications, only counts for a page that was.
+ *
+ * When the service goes away while the page opens, as during a restart, a file of it is missing and nothing of the app
+ * starts, or it starts without its styles. The page then says so and loads itself again once all its files can be had, or
+ * once it names other ones after an update. Files that the app asks for later have an `onerror` of their own.
  */
-const SLASH_SCRIPT = String.raw`/(\/|\/index\.html)$/.test(location.pathname)||(stop(),location.replace(location.pathname+"/"+location.search+location.hash))`;
-const SCRIPT_HASH = `sha256-${createHash('sha256').update(SLASH_SCRIPT).digest('base64')}`;
+const FIRST_SCRIPT = String.raw`if(/(\/|\/index\.html)$/.test(location.pathname)){
+let isWaiting=false;
+addEventListener("error",({target})=>{
+if(isWaiting||target.onerror||!target.matches?.("script[src],link[rel=stylesheet]"))return;
+isWaiting=true;
+const root=document.getElementById("root");
+if(root&&!root.hasChildNodes())root.innerHTML='<p role="status" style="font-family:system-ui,sans-serif;margin:2rem">GoodVibes is not answering right now. This page opens by itself as soon as it does.</p>';
+const get=(address,cache)=>fetch(address,{cache}).then((answer)=>answer.ok?answer:Promise.reject());
+const files=[...document.querySelectorAll("script[src],link[rel=stylesheet],link[rel=modulepreload]")].map((file)=>file.src||file.href);
+const look=()=>get(location.pathname,"no-store").then((answer)=>answer.text())
+.then((page)=>files.every((file)=>page.includes(file.split("/").pop()))
+&&Promise.all(files.map((file)=>get(file).then(({headers})=>/script|css/.test(headers.get("content-type"))||Promise.reject()))))
+.then(()=>location.reload(),wait);
+const wait=()=>{setTimeout(look,1000)};
+wait();
+},true);
+}else{stop();location.replace(location.pathname+"/"+location.search+location.hash)}`;
+const SCRIPT_HASH = `sha256-${createHash('sha256').update(FIRST_SCRIPT).digest('base64')}`;
 
-export const withSlashScript = (html: string): string => html.replace(/<head[^>]*>/i, (head) => `${head}<script>${SLASH_SCRIPT}</script>`);
+export const withFirstScript = (html: string): string => html.replace(/<head[^>]*>/i, (head) => `${head}<script>${FIRST_SCRIPT}</script>`);
 
 export function pageHeaders(): Record<string, string> {
   const { 'content-security-policy': policy = '', ...headers } = securityHeaders();

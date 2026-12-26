@@ -49,7 +49,7 @@ import {
   createInlineLineCompleter,
   type ParsedCliArgs,
 } from '../cli-args.ts';
-import type { CliMultiHostController } from '../cli-hosts.ts';
+import type { CliMultiHostController, RemovalByHost } from '../cli-hosts.ts';
 import {
   PARAMETERIZED_SLASH_COMMANDS,
   redactCommandLineForHistory,
@@ -95,7 +95,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { findFilesHere, withMentionedFiles, type FilePage } from '../mentioned-files.ts';
+import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -190,6 +190,7 @@ export interface InlineReplSessionInput {
   readonly isDumbTerm: boolean;
   readonly state: InteractiveMutableState;
   readonly hostController: CliMultiHostController;
+  readonly onRemovedByHost: (listener: (removal: RemovalByHost) => void) => void;
   readonly switchInteractiveHost: (
     target: string,
     onHostSwitched: (nextSid: string | undefined) => Promise<void> | void,
@@ -543,8 +544,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
       if (!started) writeInline(`\n${renderToolCard(env.event.tool, theme)}`);
     } else if (env.event.type === 'turn.tool_result') {
-      const prev = activeTools.get(env.event.callId);
-      activeTools.delete(env.event.callId);
+      const { callId, turnId } = env.event;
+      // A command that went on after its reply ends later, and then only the reply knows it.
+      const prev = activeTools.get(callId) ?? activeClient.getState().messagesBySession[state.activeSessionId]
+        ?.findLast((m) => m.role === 'assistant' && m.turnId === turnId)?.tools?.find((tool) => tool.callId === callId);
+      activeTools.delete(callId);
+      if (!inlineTurnActive) writeInline('\n');
       writeInline(renderToolCard({
         callId: env.event.callId,
         toolName: env.event.callId,
@@ -569,6 +574,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           emitToolResultImages(imgs, out, { accessible: false });
         }
       }
+      if (!inlineTurnActive) repaintPromptFn?.();
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
       writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));
@@ -643,8 +649,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (parsed.prompt?.trim()) {
     const sessionId = state.activeSessionId;
     const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
-    const content = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`), false);
-    await sendMessage(activeClient, 'turn.send', { sessionId, content }, messageHooksFor(parsed.prompt));
+    const message = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`));
+    await sendMessage(activeClient, 'turn.send', { sessionId, ...message }, {
+      ...messageHooksFor(parsed.prompt),
+      onSent: (messageId) => writeFilesOf(activeClient, sessionId, messageId, writeInline, Boolean(parsed.quiet)),
+    });
   }
 
   await new Promise<void>((resolveLoop) => {
@@ -661,7 +670,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       readonly take: (line: string | undefined) => void;
     } | undefined;
     /** What was typed at a question for yes or no and doesn't answer it. It goes to the chat after what is asked about. */
-    const typedForChat: string[] = [];
+    const typedForChat: Array<{ readonly line: string; readonly enteredIn: number }> = [];
     /** Stops the command that is running, instead of the turn. */
     let runningCommand: AbortController | undefined;
     /** What was typed with `!` and runs now. */
@@ -676,7 +685,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     let isEnded = (): void => {};
     const untilClosed = new Promise<void>((resolve) => { isEnded = resolve; });
-    const queuedAccessibleLines: Array<{ readonly line: string; readonly askedThen?: string | null | undefined }> = [];
+    const queuedAccessibleLines: Array<{ readonly line: string; readonly askedThen?: string | null | undefined; readonly enteredIn: number }> = [];
     let processingAccessibleLine = false;
 
     // The whole list, not a first part of it: what is printed here isn't added to later.
@@ -851,7 +860,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     /** Whether a line answers a question for yes or no. Any other one is kept for the chat. */
     const answersYesNo = (line: string): boolean => {
       if (isYesNo(line)) return true;
-      typedForChat.push(line);
+      typedForChat.push({ line, enteredIn: stay });
       writeInline(`${GOES_TO_CHAT}\n`);
       return false;
     };
@@ -2127,6 +2136,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     let lineChain: Promise<void> = Promise.resolve();
+    /** Counts up when the window has to leave its host. What was entered there before doesn't go to the chat it is in then. */
+    let stay = 0;
+    const takeLine = (line: string, askedThen: string | null | undefined, enteredIn: number): Promise<void> => {
+      if (enteredIn === stay) return processTuiLine(line, askedThen);
+      writeInline(`[Not sent: ${sanitizeDisplayText(line.length > 80 ? `${firstChars(line, 80)}…` : line)}]\n`);
+      return Promise.resolve();
+    };
     const finishLoop = (): void => {
       if (loopResolved) return;
       loopResolved = true;
@@ -2156,7 +2172,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       processingAccessibleLine = true;
       lineChain = lineChain
-        .then(() => processTuiLine(next.line, next.askedThen))
+        .then(() => takeLine(next.line, next.askedThen, next.enteredIn))
         .catch((err) => {
           writeInlineErr(`${failureText(err)}\n`);
         })
@@ -2171,9 +2187,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
     };
     /** Takes a line after those that were entered before it. */
-    const takeInTurn = (line: string, askedThen: string | null | undefined): void => {
+    const takeInTurn = (line: string, askedThen: string | null | undefined, enteredIn = stay): void => {
       lineChain = lineChain
-        .then(() => processTuiLine(line, askedThen))
+        .then(() => takeLine(line, askedThen, enteredIn))
         .catch((err) => {
           writeInlineErr(`${failureText(err)}\n`);
           safePrompt();
@@ -2183,10 +2199,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const sendTypedForChat = (): void => {
       const lines = typedForChat.splice(0);
       if (inlineAccessible) {
-        if (isLineShown) for (const line of lines) typedHistory.add(line);
-        queuedAccessibleLines.unshift(...lines.map((line) => ({ line, askedThen: null })));
+        if (isLineShown) for (const { line } of lines) typedHistory.add(line);
+        queuedAccessibleLines.unshift(...lines.map((typed) => ({ ...typed, askedThen: null })));
       } else {
-        for (const line of lines) takeInTurn(line, null);
+        for (const { line, enteredIn } of lines) takeInTurn(line, null, enteredIn);
       }
     };
     /** An answer the agent waits for. */
@@ -2206,7 +2222,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       // Readline tells nothing of its history where the terminal edits the lines itself.
       if (isLineShown && !secretAsked()) typedHistory.add(line);
-      queuedAccessibleLines.push({ line, askedThen });
+      queuedAccessibleLines.push({ line, askedThen, enteredIn: stay });
       drainAccessibleLines();
     };
     let answers: Promise<void> = Promise.resolve();
@@ -2274,10 +2290,34 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         void lineChain.finally(finishLoop);
       }
     });
+    /** What was typed for the host that is left is gone, also what is still in the line. */
+    const leaveHost = async (): Promise<void> => {
+      stay += 1;
+      lineAsked?.take(undefined);
+      if (!inlineAccessible && !rlClosed) rl.write(null, { ctrl: true, name: 'u' });
+      await lineChain;
+      const { host } = await switchInteractiveHost('local', enterHost);
+      stay += 1;
+      if (rlClosed) return;
+      writeInline(`You are on ${sanitizeDisplayText(host.label)} (${formatRouteTierBadge(host.routeTier)}) now.\n`);
+      printStatus();
+    };
+    input.onRemovedByHost(({ said, wasOpen, canGoBack, isForgotten }) => {
+      const say = (err: unknown): void => {
+        if (rlClosed) return;
+        writeInlineErr(`${failureText(err)}\n`);
+        safePrompt();
+      };
+      isForgotten.catch(say);
+      if (!wasOpen || rlClosed) return;
+      writeInline(`\n${said}\n`);
+      if (canGoBack) lineChain = leaveHost().catch(say).then(safePrompt);
+      else safePrompt();
+    });
     safePrompt();
     if (input.typedLines) {
       const { messages, pasted } = input.typedLines;
-      typedForChat.push(...messages);
+      typedForChat.push(...messages.map((line) => ({ line, enteredIn: stay })));
       sendTypedForChat();
       drainAccessibleLines();
       if (pasted && linesTogether) linesTogether.keep(pasted);

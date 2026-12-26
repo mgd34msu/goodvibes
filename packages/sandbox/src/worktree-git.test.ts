@@ -5,21 +5,31 @@ import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, wrapContainedCommand } from './index.ts';
 import { shownArgs } from './mounts.testing.ts';
 import { detectMountHelper } from './mounts.ts';
+import { expectSubmodulesToStay } from './submodules.testing.ts';
 import { expectWorktreesToStay } from './worktrees.testing.ts';
 
-test('a command uses git worktree, and no worktree of another session or of the person is changed or lost', async () => {
-  const bwrap = detectBubblewrapPath();
-  if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+async function inNewHome(work: (home: string) => Promise<void>): Promise<void> {
   const before = process.env['HOME'];
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-worktrees-')));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-home-')));
   try {
     process.env['HOME'] = home;
-    await expectWorktreesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString());
+    await work(home);
   } finally {
     if (before === undefined) delete process.env['HOME'];
     else process.env['HOME'] = before;
     rmSync(home, { recursive: true, force: true });
   }
+}
+
+test('a command uses git worktree, and no worktree of another session or of the person is changed or lost', async () => {
+  const bwrap = detectBubblewrapPath();
+  if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
+  await inNewHome((home) => expectWorktreesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString()));
+});
+
+test('a command commits in a submodule, and what Git would run from its folder stays as it is', async () => {
+  if (detectBubblewrapPath() === null) return;
+  await inNewHome((home) => expectSubmodulesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString()));
 });
 
 test('Git works in a subfolder of a repository, whose other files can not be changed, and never opens the home folder', async () => {
@@ -61,6 +71,33 @@ test('Git works in a subfolder of a repository, whose other files can not be cha
     if (before === undefined) delete process.env['HOME'];
     else process.env['HOME'] = before;
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a command commits and stashes around a closed file that Git tracks, and the Git of the person still sees what they changed in it', async () => {
+  if (detectBubblewrapPath() === null) return;
+  const before = process.env['KUBECONFIG'];
+  const project = realpathSync(mkdtempSync(join(tmpdir(), 'gv-closed-')));
+  const git = (...args: string[]): string => Bun.spawnSync(['git', ...args], { cwd: project }).stdout.toString();
+  try {
+    process.env['KUBECONFIG'] = join(project, 'kube.yaml');
+    git('init', '-q');
+    git('config', 'user.name', 'x');
+    git('config', 'user.email', 'x@example.invalid');
+    for (const name of ['kube.yaml', 'a']) writeFileSync(join(project, name), 'one\n');
+    git('add', '.');
+    git('commit', '-qm', 'one');
+    for (const name of ['kube.yaml', 'a']) writeFileSync(join(project, name), 'changed by the person\n');
+
+    const ran = await runContained(['sh', '-c', 'git commit -qam two && echo 3 > a && git stash -q && git status --short && cat a'], { cwd: project, useBubblewrap: true });
+    expect(ran.stdout).toBe('changed by the person\n');
+    expect(git('log', '--format=%s', '--name-only', 'HEAD^..HEAD')).toBe('two\n\na\n');
+    expect(git('status', '--short')).toBe(' M kube.yaml\n');
+    expect(readFileSync(join(project, 'kube.yaml'), 'utf8')).toBe('changed by the person\n');
+  } finally {
+    if (before === undefined) delete process.env['KUBECONFIG'];
+    else process.env['KUBECONFIG'] = before;
+    rmSync(project, { recursive: true, force: true });
   }
 });
 

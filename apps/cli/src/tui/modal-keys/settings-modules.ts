@@ -23,7 +23,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
-import { isSearching, readMoreFound, searchMessages, shownSessions } from '../found-chats.ts';
+import { firstRow, HANDOVER_ROW, isSearching, listRows, readMoreFound, searchMessages, type ListRow } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
@@ -463,7 +463,7 @@ export function handleThemeModalKey(
 }
 
 /** Opens a chat of the list. With `--ssh` only those GoodVibes answers itself can be opened. */
-export function goToListedChat(
+function goToListedChat(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   chat: { readonly id: string; readonly title: string; readonly driverId: string },
@@ -476,6 +476,12 @@ export function goToListedChat(
   void openChat(tui, actions, chat);
 }
 
+/** Does what a row of the list of chats is for. */
+export function chooseListRow(tui: TuiSessionState, actions: TuiSessionActions, row: ListRow): void {
+  if (row === HANDOVER_ROW) void actions.openWorkspaceModal('chat-handover');
+  else goToListedChat(tui, actions, row);
+}
+
 export function handleSessionsModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -483,10 +489,10 @@ export function handleSessionsModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
-  const filtered = shownSessions(wm);
+  const listed = listRows(wm);
   const search = (query: string): void => {
     wm.query = query;
-    wm.selectedIndex = 0;
+    wm.selectedIndex = firstRow(wm, tui.activeSessionId);
     searchMessages(tui, actions, wm);
     actions.renderNow();
   };
@@ -500,7 +506,7 @@ export function handleSessionsModalKey(
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
+    wm.selectedIndex = Math.min(Math.max(0, listed.length - 1), wm.selectedIndex + listStep(ev));
     readMoreFound(tui, actions, wm);
     actions.renderNow();
     return;
@@ -521,8 +527,8 @@ export function handleSessionsModalKey(
     return;
   }
   if (nav === 'choose') {
-    const picked = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
-    if (picked) goToListedChat(tui, actions, picked);
+    const picked = listed[Math.max(0, Math.min(listed.length - 1, wm.selectedIndex))];
+    if (picked) chooseListRow(tui, actions, picked);
     else if (!isSearching(wm)) actions.closeModal(null);
     return;
   }

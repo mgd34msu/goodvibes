@@ -621,6 +621,9 @@ export function paintToolBody(body: ToolBody, width: number, whole: boolean, loo
   return painted;
 }
 
+/** Give up the rows it was painted as. */
+export const forgetPaintedBody = (body: ToolBody): boolean => paintedBodies.delete(body);
+
 /** What copying an opened call gives: its code without numbers or marks, and for an edit the code as it now is. */
 export function toolBodyText(body: ToolBody): string {
   if (body.kind !== 'diff') return [body.error, stripAllAnsi(body.text)].filter(Boolean).join('\n');

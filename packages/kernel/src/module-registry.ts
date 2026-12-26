@@ -1491,7 +1491,7 @@ export class KernelWsHub {
         }
         if (!this.clients.has(client)) break;
         if (res.ok) {
-          if (frame.method === 'session.detail' || frame.method === 'turn.send') {
+          if (frame.method === 'session.detail' || frame.method === 'turn.send' || frame.method === 'turn.resend') {
             const opened = rpcParams && typeof rpcParams === 'object' ? (rpcParams as Record<string, unknown>)['sessionId'] : undefined;
             if (typeof opened === 'string') client.openSessionId = opened;
           }

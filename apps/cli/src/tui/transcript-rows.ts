@@ -1,6 +1,6 @@
 import type { Line } from './cell-grid.ts';
 import { isRowGroup, type GroupLink, type RowGroup } from './row-group.ts';
-import { TranscriptWrapCache, type TranscriptRow, type WrappedTranscriptRow } from './wrap-cache.ts';
+import { computeWrappedTranscriptRows, isLine, TranscriptWrapCache, type TranscriptRow, type WrappedTranscriptRow } from './wrap-cache.ts';
 
 /** A row that a search found, by the item it is in: that keeps its place while others are drawn. */
 export interface FoundRow {
@@ -17,7 +17,7 @@ export interface BlockStart {
 const NO_BLOCKS = (): readonly BlockStart[] => [];
 
 /** Where something stands in what the transcript says, which another width or look doesn't change. */
-interface Place {
+export interface Place {
   readonly block: unknown;
   /** The last group that begins at or before it in the block. It is counted from there, or else from the beginning of the block. */
   readonly group: string | undefined;
@@ -54,14 +54,17 @@ function nearest(all: string, text: string, at: number): number {
 }
 
 /**
- * All rows of the transcript as the screen shows them. An ordinary line is wrapped when it comes in.
- * How many rows a group takes is only known once it was drawn, so numbers of rows can still change
- * when somebody scrolls to one; what is on the screen stays where it is then.
+ * All rows of the transcript as the screen shows them. How many rows an ordinary line takes is counted
+ * when it comes in, and it is wrapped when it is looked at. How many a group takes is only known once it
+ * was drawn, so numbers of rows can still change when somebody scrolls to one; what is on the screen stays
+ * where it is then.
  */
 export class TranscriptRows {
   private readonly items: TranscriptRow[] = [];
-  /** The rows of each item that isn't a group. */
-  private readonly wrapped: Array<readonly WrappedTranscriptRow[] | undefined> = [];
+  /** How many rows each item takes that isn't a group. */
+  private readonly sizes: Array<number | undefined> = [];
+  /** What the rows of such an item say in lower case, once something is searched. */
+  private lowered: Array<readonly string[] | undefined> = [];
   /** The first row of each item, and after the last the number of all rows. */
   private readonly starts: number[] = [0];
   private groups = 0;
@@ -95,7 +98,8 @@ export class TranscriptRows {
       this.isAnew = this.place !== undefined;
     }
     this.items.length = 0;
-    this.wrapped.length = 0;
+    this.sizes.length = 0;
+    this.lowered.length = 0;
     this.starts.length = 1;
     this.groups = 0;
     this.top = undefined;
@@ -103,9 +107,9 @@ export class TranscriptRows {
     this.grown = 0;
   }
 
-  /** Takes over the transcript as it is now. Only what is new in it is wrapped. */
+  /** Takes over the transcript as it is now. Only what is new in it is counted. */
   update(next: readonly TranscriptRow[], cols: number, blocks: () => readonly BlockStart[] = NO_BLOCKS): void {
-    const { items, wrapped } = this;
+    const { items, sizes } = this;
     if (cols !== this.cols) {
       this.clear();
       this.cols = cols;
@@ -120,23 +124,28 @@ export class TranscriptRows {
     if (top && same <= top.item) {
       const row = items[top.item]!;
       const item = typeof row === 'string' ? -1 : next.indexOf(row, same);
-      if (item >= 0) this.kept = { item, nth: top.nth };
-      else this.place ??= this.placeOf(top);
+      if (item < 0) {
+        this.place ??= this.placeOf(top);
+      } else {
+        this.kept = { item, nth: top.nth };
+        if (this.place) this.place = { ...this.place, at: this.kept };
+      }
     }
     const isLost = this.isAnew || (top !== undefined && same <= top.item && !this.kept);
     const isOtherWidth = this.isAnew;
     this.isAnew = false;
     for (let i = same; i < items.length; i += 1) if (isRowGroup(items[i])) this.groups -= 1;
     items.length = same;
-    wrapped.length = same;
+    sizes.length = same;
+    this.lowered.length = Math.min(this.lowered.length, same);
     for (let i = same; i < next.length; i += 1) {
       const row = next[i]!;
       items.push(row);
       if (isRowGroup(row)) {
         this.groups += 1;
-        wrapped.push(undefined);
+        sizes.push(undefined);
       } else {
-        wrapped.push(this.cache.wrap(row, cols));
+        sizes.push(this.cache.rowsOf(row, cols));
       }
     }
     this.cache.noteKept(same);
@@ -168,7 +177,7 @@ export class TranscriptRows {
       const rows = this.rowsOf(i);
       for (let row = i === item ? nth : 0; row < rows.length && text.length < PLACE_TEXT_CHARS; row += 1) text += saidIn(rows[row]!.line);
     }
-    const group = isRowGroup(first) ? first.key : undefined;
+    const group = isRowGroup(first) && !first.isWholeReply ? first.key : undefined;
     const groupsBefore = group === undefined ? 0 : this.items.slice(block.item, from).filter((row) => isRowGroup(row) && row.key === group).length;
     return { block: block.id, group, groupsBefore, chars, text: text.slice(0, PLACE_TEXT_CHARS), isBlank: top !== undefined && saidIn(top.line) === '' };
   }
@@ -204,12 +213,11 @@ export class TranscriptRows {
   }
 
   private count(from: number): void {
-    const { items, starts, wrapped } = this;
+    const { items, starts, sizes } = this;
     starts.length = from + 1;
     let at = starts[from]!;
     for (let i = from; i < items.length; i += 1) {
-      const rows = wrapped[i];
-      at += rows ? rows.length : (items[i] as RowGroup).count(this.cols);
+      at += sizes[i] ?? (items[i] as RowGroup).count(this.cols);
       starts.push(at);
     }
   }
@@ -226,7 +234,19 @@ export class TranscriptRows {
   }
 
   private rowsOf(item: number): readonly WrappedTranscriptRow[] {
-    return this.wrapped[item] ?? (this.items[item] as RowGroup).rows(this.cols);
+    const row = this.items[item]!;
+    return isRowGroup(row) ? row.rows(this.cols) : this.cache.wrap(row, this.cols);
+  }
+
+  /** The line or group that a row is part of. */
+  itemOf(row: number): TranscriptRow | undefined {
+    return row < 0 || row >= this.length ? undefined : this.items[this.itemAt(row)];
+  }
+
+  /** The numbers of the first of the items that these rows are part of, and of the one after the last. */
+  itemsBetween(from: number, to: number): { readonly from: number; readonly to: number } {
+    if (this.length === 0 || to < 0) return { from: 0, to: 0 };
+    return { from: this.itemAt(Math.max(0, from)), to: this.itemAt(Math.min(to, this.length - 1)) + 1 };
   }
 
   entry(row: number): WrappedTranscriptRow | undefined {
@@ -259,7 +279,7 @@ export class TranscriptRows {
   indexOf(line: Line): number {
     for (let i = 0; i < this.items.length; i += 1) {
       const item = this.items[i]!;
-      if (isRowGroup(item) && !item.has(line)) continue;
+      if (isRowGroup(item) ? !item.has(line) : item !== line) continue;
       const at = item === line ? 0 : this.rowsOf(i).findIndex((row) => row.line === line);
       if (at >= 0) return this.starts[i]! + at;
     }
@@ -302,9 +322,21 @@ export class TranscriptRows {
     if (this.place?.at?.item !== item || this.place.at.nth !== nth) this.place = undefined;
   }
 
-  /** The screen shows the same, with another number of rows below it. */
-  noteOffset(offset: number): void {
+  /** What stands at the top of the screen, for `goTo` when the same chat is shown again. Undefined while it shows the end. */
+  topPlace(): Place | undefined {
+    return this.top && (this.place ?? this.placeOf(this.top));
+  }
+
+  /** The next update brings what stands there to the top of the screen, which is about `offset` rows above the end then. */
+  goTo(place: Place, offset: number): void {
+    this.place = place;
+    this.isAnew = true;
     this.offset = offset;
+  }
+
+  /** So many more rows are below the screen now, which shows the same. */
+  moveEnd(by: number): void {
+    this.offset += by;
   }
 
   /** The screen shows the end, or something else next, so there is no place to keep. */
@@ -326,11 +358,11 @@ export class TranscriptRows {
     const skipped = Math.max(0, from) - this.starts[first]!;
     const wanted = Math.min(to, this.length - 1) - this.starts[last]! + 1;
     const items = this.items.slice(first, last + 1);
-    const wrapped = this.wrapped.slice(first, last + 1);
     const { cols } = this;
     return (function* read() {
       for (let i = 0; i < items.length; i += 1) {
-        const rows = wrapped[i] ?? (items[i] as RowGroup).readRows(cols);
+        const item = items[i]!;
+        const rows = isRowGroup(item) ? item.readRows(cols) : computeWrappedTranscriptRows(item, cols);
         yield rows.slice(i === 0 ? skipped : 0, i === items.length - 1 ? wanted : rows.length).map(({ line }) => line);
       }
     })();
@@ -391,23 +423,29 @@ export class TranscriptRows {
   private matchesIn(item: number, query: string, isFound: (line: Line) => boolean): number {
     const row = this.items[item]!;
     if (isRowGroup(row)) return row.countLinesWith(query);
+    const said = this.lowered[item] ??= this.rowsOf(item).map(({ plainLower }) => plainLower);
     let count = 0;
-    for (const entry of this.wrapped[item]!) if (entry.plainLower.includes(query) || isFound(entry.line)) count += 1;
+    for (const text of said) if (text.includes(query) || (isLine(row) && isFound(row))) count += 1;
     return count;
   }
 
-  /** How many rows have the query, which is in lower case, and the one with this number among them. In a group its lines are counted. */
-  search(query: string, isFound: (line: Line) => boolean, number: number): { readonly count: number; readonly at?: FoundRow | undefined } {
+  /**
+   * How many rows have the query, which is in lower case, and the one with this number among them. In a group its lines are
+   * counted. With `goesOn` some groups weren't searched yet, and `at` is only there when none of them can come before it.
+   */
+  search(query: string, isFound: (line: Line) => boolean, number: number): { readonly count: number; readonly at?: FoundRow | undefined; readonly goesOn: boolean } {
     const counts = this.items.map((_item, i) => this.matchesIn(i, query, isFound));
     const count = counts.reduce((sum, n) => sum + n, 0);
-    if (count === 0) return { count };
+    const open = this.groups === 0 ? -1 : this.items.findIndex((item) => isRowGroup(item) && !item.isSearched());
+    const goesOn = open >= 0;
+    if (count === 0 || (goesOn && (number < 0 || number >= count))) return { count, goesOn };
     let nth = ((number % count) + count) % count;
     const item = counts.findIndex((n) => {
       if (nth < n) return true;
       nth -= n;
       return false;
     });
-    return { count, at: { item, nth } };
+    return goesOn && open < item ? { count, goesOn } : { count, goesOn, at: { item, nth } };
   }
 
   /** The number of a row that was found. A group is drawn for that. */
@@ -418,8 +456,8 @@ export class TranscriptRows {
       return this.starts[item]! + row.rowWith(query, nth, this.cols);
     }
     let left = nth;
-    const at = this.wrapped[item]!.findIndex((entry) => {
-      if (!entry.plainLower.includes(query) && !isFound(entry.line)) return false;
+    const at = this.rowsOf(item).findIndex((entry) => {
+      if (!entry.plainLower.includes(query) && !(isLine(row) && isFound(row))) return false;
       left -= 1;
       return left < 0;
     });
@@ -428,6 +466,7 @@ export class TranscriptRows {
 
   /** The search is over. */
   forgetSearch(): void {
+    if (this.lowered.length > 0) this.lowered = [];
     if (this.groups === 0) return;
     for (const item of this.items) if (isRowGroup(item)) item.forgetSearch();
   }

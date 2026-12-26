@@ -34,13 +34,14 @@ import {
 } from './cloud-auth.ts';
 import { ConnectionListError, readConnectionModels } from './connection-check.ts';
 import { loadCustomProviders } from './connection-file.ts';
-import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
+import { aboutEntry, type ListedAbout } from './model-inputs.ts';
 import { sentElsewhere } from './provider-error.ts';
 import {
   asRecord,
   canReach,
   defaultResolveEndpointAsync,
   isUnresolvedSecretRef,
+  kindOf,
   lookupCredential,
   lookupCredentialAsync,
   parseLocalEnvEndpoints,
@@ -112,8 +113,16 @@ export interface ProviderDiscoveryContext {
   readonly copilotAuth: GitHubCopilotSessionManager;
   /** Gets how much each model can read, when the list of the provider says it. */
   readonly onContextWindows?: ((windows: ReadonlyArray<readonly [model: string, tokens: number]>) => void) | undefined;
-  /** Gets what each model reads beside text, as far as the list of the provider says it. */
-  readonly onInputs?: ((models: ReadonlyArray<readonly [model: string, inputs: ModelInputs]>) => void) | undefined;
+  /** Gets what else the list of the provider says of each model. */
+  readonly onAbout?: ((models: ReadonlyArray<readonly [model: string, about: ListedAbout]>) => void) | undefined;
+  /** At which addresses of its server a model answers, as that list said. */
+  readonly endpointsOf?: ((model: string) => readonly string[] | undefined) | undefined;
+}
+
+/** GitHub Copilot has models of several makers, each in the format of its maker. Its list names where they answer. */
+function isInAnthropicFormat(bareModel: string, endpoints: readonly string[] | undefined): boolean {
+  if (!endpoints?.length) return /^claude-/i.test(bareModel);
+  return endpoints.includes('/v1/messages') && !endpoints.includes('/responses');
 }
 
 /** How much a model of a subscription can read: often less than the same model reads with an API key. */
@@ -144,8 +153,9 @@ async function discoverConnectionModels(
       { address: spec.defaultBaseUrl, format: spec.protocol, key: await connectionKey(spec, env, ctx) },
       { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
     );
-    const models = listed.map(({ id, window }) => ({ id: `${spec.id}/${id}`, window }));
+    const models = listed.map((model) => ({ ...model, id: `${spec.id}/${model.id}` }));
     ctx.onContextWindows?.(models.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
+    ctx.onAbout?.(models.flatMap(({ id, about }) => (about ? [[id, about] as const] : [])));
     return [...new Set([...models.map(({ id }) => id), ...spec.defaultModels])];
   } catch (error) {
     if (error instanceof ConnectionListError && error.hasNoList && spec.defaultModels.length > 0) return [...spec.defaultModels];
@@ -261,8 +271,8 @@ async function listModelsAt(ctx: ProviderDiscoveryContext, spec: BuiltinProvider
     );
     const models = listed
       .filter(({ id }) => spec.protocol !== 'gemini' || !id.startsWith('embedding'))
-      .map(({ id, inputs }) => ({ id: qualifyDiscoveredModelId(spec.id, id), inputs }));
-    ctx.onInputs?.(models.flatMap(({ id, inputs }) => (inputs ? [[id, inputs] as const] : [])));
+      .map(({ id, about }) => ({ id: qualifyDiscoveredModelId(spec.id, id), about }));
+    ctx.onAbout?.(models.flatMap(({ id, about }) => (about ? [[id, about] as const] : [])));
     return someOf(models.map(({ id }) => id));
   } catch (error) {
     throw error instanceof ConnectionListError && error.hasNoList ? new NoModelListError(error.message) : error;
@@ -320,10 +330,10 @@ async function discoverSubscriptionModels(
 
   const listed = entries.flatMap((m) => {
     const id = [m['slug'], m['id']].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m), inputs: inputsOfEntry(m) }] : [];
+    return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m), about: aboutEntry(m) }] : [];
   });
   if (listed.length === 0) throw new Error('The service listed no models for this account.');
-  ctx.onInputs?.(listed.map(({ id, inputs }) => [id, inputs]));
+  ctx.onAbout?.(listed.flatMap(({ id, about }) => (about ? [[id, about] as const] : [])));
   ctx.onContextWindows?.(listed.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
   return listed.map((m) => m.id);
 }
@@ -342,12 +352,17 @@ async function fetchSubscriptionModels(
   }, new URL(`${base}${path}`))));
 }
 
-/** Tells the accounts of a subscription apart without keeping the sign-in itself. */
-function subscriptionAccount(providerId: string, key: string | undefined): { readonly account?: string } {
-  if (!key || !SUBSCRIPTION_PROVIDERS.has(providerId)) return {};
+/** Tells apart whose list a provider gave, by the sign-in or the key and the address, without keeping any of them. */
+function accountOf(
+  { id, baseUrlEnv }: BuiltinProviderSpec,
+  key: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+): { readonly account?: string } {
+  if (!key) return {};
   // A ChatGPT token is renewed every few days; the account inside it stays the same.
-  const who = (providerId === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
-  return { account: createHash('sha256').update(`${providerId}\n${who}`).digest('hex').slice(0, 24) };
+  const who = (id === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
+  const address = baseUrlEnv && Object.hasOwn(env, baseUrlEnv) ? env[baseUrlEnv]?.trim() : undefined;
+  return { account: createHash('sha256').update([id, who, ...(address ? [address] : [])].join('\n')).digest('hex').slice(0, 24) };
 }
 
 /** Resolve a live endpoint for `model`, transparently exchanging cloud/OAuth tokens when needed. */
@@ -377,7 +392,7 @@ export async function resolveLiveProviderEndpoint(
       // over third-party plugin providers (`ctx.resolveEndpoint`).
       const apiKey = (await connectionKey(custom, env, ctx)) ?? (custom.localOnly ? 'local' : undefined);
       ep = {
-        kind: custom.protocol === 'anthropic' ? 'anthropic' : custom.protocol === 'gemini' ? 'google' : 'custom',
+        kind: kindOf(custom, custom.defaultBaseUrl),
         baseUrl: custom.defaultBaseUrl,
         apiKey,
         isConnection: true,
@@ -569,11 +584,11 @@ export async function resolveLiveProviderEndpoint(
         signal,
       });
       const dynamicBase = `${dynamicDest.url.origin}${dynamicDest.url.pathname.replace(/\/$/, '')}`;
-      const isCopilotClaude = /^claude-/i.test(parsed.bareModel);
+      const isAnthropic = isInAnthropicFormat(parsed.bareModel, ctx.endpointsOf?.(`${provider}/${parsed.bareModel}`));
       return {
         ep: {
           ...ep,
-          kind: isCopilotClaude ? 'anthropic' : ep.kind,
+          kind: isAnthropic ? 'anthropic' : ep.kind,
           baseUrl: dynamicBase,
           apiKey: session.token,
           ...(dynamicDest.addresses.length > 0 ? { resolvedAddresses: dynamicDest.addresses } : {}),
@@ -583,7 +598,7 @@ export async function resolveLiveProviderEndpoint(
             'Editor-Plugin-Version': 'copilot-chat/0.26.0',
             'Openai-Intent': 'conversation-edits',
             'X-Initiator': 'user',
-            ...(isCopilotClaude ? { authorization: `Bearer ${session.token}` } : {}),
+            ...(isAnthropic ? { authorization: `Bearer ${session.token}` } : {}),
           },
         },
         fromCustomResolver: false,
@@ -614,7 +629,7 @@ export function listProvidersWithStatus(
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
-      return { ...p, configured: hasKey, ...subscriptionAccount(p.id, key) };
+      return { ...p, configured: hasKey, ...accountOf(p, key, env) };
     };
     return [
       ...BUILTIN_PROVIDERS.map(formatProvider),
@@ -658,7 +673,7 @@ export async function listProvidersWithStatusAsync(
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
-    return { ...p, configured: hasKey, ...subscriptionAccount(p.id, altKey) };
+    return { ...p, configured: hasKey, ...accountOf(p, altKey, env) };
   };
   return Promise.all([
     ...BUILTIN_PROVIDERS.map(formatProvider),

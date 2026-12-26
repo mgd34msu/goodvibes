@@ -17,18 +17,15 @@ import {
   classifyProviderFailure,
   CompactionManager,
   CompactionQualityError,
-  CompactionSnapshotStore,
   compactConversationHistory,
   compactSmallWindow,
   compactStructured,
   computeStablePromptCacheKey,
-  computeUsageCostUsd,
-  ContextWindowRegistry,
+  computeUsageCostUsd as costBy,
+  ContextWindowRegistry as Registry,
   DEFAULT_PROMPT_CACHE_WARMING_SETTINGS,
   defaultResolveEndpoint,
   distillConversation,
-  documentedAnthropicOutputCap,
-  documentedMaxOutput,
   encodeSafePathSegment,
   extractChatGptAccountId,
   extractCopilotProxyEndpoint,
@@ -41,7 +38,7 @@ import {
   isContextSizeExceededError,
   listBedrockModels,
   listVertexAnthropicModels,
-  NativeAgentDriver,
+  NativeAgentDriver as Driver,
   normalizeGitHubDomain,
   normalizeHealthProviderKey,
   normalizePromptCacheWarmingSettings,
@@ -61,7 +58,7 @@ import {
   resolveCacheStrategy,
   resolveCopilotDomainEndpoints,
   resolveGeminiThinkingConfig,
-  resolveModelPricing,
+  resolveModelPricing as pricingBy,
   resolveVertexBaseUrl,
   routeCompactionStrategy,
   runBounded,
@@ -78,9 +75,12 @@ import {
   type AnthropicSystemBlock,
   type AnthropicToolWire,
   type CompactableMessage,
+  type NativeDriverTurnCallbacks,
 } from './index.ts';
+import { listedModels } from './catalog.ts';
 import { estimateConversationTokens, extractCumulativeTrackedFiles } from './compaction.ts';
 import { resolveWellKnownAdcPath } from './cloud-auth.ts';
+import { keptOfModelsDev } from './model-catalog-service.ts';
 
 /** A PNG of one pixel. */
 const ONE_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -88,6 +88,72 @@ const ONE_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+
+const listed = (context: number, output: number, cost: Record<string, number>, ...thinking: ReadonlyArray<Record<string, unknown>>) => ({
+  limit: { context, output }, cost, tool_call: true, ...(thinking.length > 0 ? { reasoning: true, reasoning_options: thinking } : {}),
+});
+const OFF = { type: 'toggle' };
+const LEVELS = { type: 'effort', values: ['low', 'medium', 'high', 'max'] };
+const BUDGET = { type: 'budget_tokens', min: 1_024 };
+const SONNET = { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 };
+const OPUS = { input: 15, output: 75, cache_read: 1.5, cache_write: 18.75 };
+
+/** The list of models these tests go by, as models.dev has it. The one that comes with GoodVibes names others with every release. */
+const LIST = keptOfModelsDev({
+  anthropic: {
+    models: {
+      'claude-3-haiku-20240307': listed(200_000, 4_096, SONNET),
+      'claude-3-opus-20240229': listed(200_000, 4_096, OPUS),
+      'claude-3-5-haiku': listed(200_000, 8_192, SONNET),
+      'claude-3-5-sonnet-20241022': listed(200_000, 8_192, SONNET),
+      'claude-sonnet-4': listed(200_000, 64_000, SONNET, OFF, BUDGET),
+      'claude-opus-4': listed(200_000, 32_000, OPUS, OFF, BUDGET),
+      'claude-sonnet-4-6': listed(200_000, 64_000, SONNET, OFF, LEVELS),
+      'claude-opus-4-6': listed(200_000, 128_000, OPUS, OFF, LEVELS),
+      'claude-opus-4-7': listed(200_000, 128_000, OPUS, OFF, LEVELS),
+      'claude-opus-4-8': listed(200_000, 128_000, OPUS, OFF, LEVELS),
+      'claude-opus-5': listed(200_000, 128_000, OPUS, OFF, LEVELS),
+      'claude-sonnet-5': listed(200_000, 128_000, SONNET, OFF, LEVELS),
+      'claude-fable-5': listed(200_000, 128_000, OPUS, LEVELS),
+      'claude-mythos-5': listed(200_000, 128_000, OPUS, LEVELS),
+    },
+  },
+  openai: {
+    models: {
+      'gpt-4.1': listed(1_047_576, 32_768, { input: 2, output: 8, cache_read: 0.5 }),
+      'gpt-4.1-mini': listed(1_047_576, 32_768, { input: 0.4, output: 1.6, cache_read: 0.1 }),
+      'gpt-5.1': listed(400_000, 128_000, { input: 1.25, output: 10, cache_read: 0.125 }, { type: 'effort', values: ['none', 'low', 'medium', 'high'] }),
+    },
+  },
+  google: {
+    models: {
+      'gemini-2.0-flash': listed(1_048_576, 8_192, { input: 0.1, output: 0.4 }),
+      'gemini-2.5-flash': listed(1_048_576, 65_536, { input: 0.3, output: 2.5 }, OFF, { type: 'budget_tokens', min: 0, max: 24_576 }),
+      'gemini-2.5-pro': listed(1_048_576, 65_536, { input: 1.25, output: 10 }, { type: 'budget_tokens', min: 128, max: 32_768 }),
+      'gemini-3-pro': listed(1_048_576, 65_536, { input: 2, output: 12 }, { type: 'effort', values: ['low', 'medium', 'high'] }),
+    },
+  },
+  alibaba: { models: { 'qwen3-coder': listed(262_144, 65_536, { input: 0.22, output: 0.95 }) } },
+}, new Set(), Date.now());
+
+class NativeAgentDriver extends Driver {
+  constructor(options: ConstructorParameters<typeof Driver>[0]) {
+    const modelCatalogCacheDir = makeTempDir('goodvibes-list-');
+    writeFileSync(join(modelCatalogCacheDir, 'model-catalog.json'), JSON.stringify(LIST));
+    super({ modelCatalogCacheDir, ...options });
+  }
+}
+
+const inList = listedModels(LIST.models);
+
+class ContextWindowRegistry extends Registry {
+  constructor(options: { readonly persistPath?: string } = {}) {
+    super({ ...options, listed: (model) => inList(model)?.entry });
+  }
+}
+
+const resolveModelPricing: typeof pricingBy = (model, options) => pricingBy(model, { list: LIST.prices, ...options });
+const computeUsageCostUsd: typeof costBy = (model, usage, options) => costBy(model, usage, { list: LIST.prices, ...options });
 
 function makeFakeJwt(payload: Record<string, unknown>): string {
   const h = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
@@ -107,9 +173,8 @@ function makeStubJudgmentPort(responder: (questions: Record<string, { type: stri
 }
 
 describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel Tools', () => {
-  test('CompactionManager runs multi-strategy compaction, tracks boundary lineage, persists snapshots & invokes System One batteries', async () => {
-    const dir = makeTempDir('gv-compact-');
-    try {
+  test('CompactionManager runs multi-strategy compaction, tracks boundary lineage & invokes System One batteries', async () => {
+    {
       // Auto-compact thresholds & routing
       expect(shouldAutoCompact({ currentTokens: 80_000, contextWindow: 100_000 }).reason).toBe('threshold');
       expect(shouldAutoCompact({ currentTokens: 110_000, contextWindow: 120_000, thresholdPercent: 0 }).reason).toBe('safety-buffer');
@@ -144,13 +209,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const trimmed = trimKeptTailToBudget([{ role: 'user', content: 'summary' }], tail, 400);
       expect(hasOrphanToolResult(trimmed)).toBe(false);
 
-      // Snapshot store persistence + hydration + ref lookups
-      const store = new CompactionSnapshotStore({ snapshotDir: dir });
       const events: string[] = [];
       const mgr = new CompactionManager({
         sessionId: 'sess_1',
         contextWindow: 128_000,
-        snapshotStore: store,
         onEvent: (ev) => events.push(ev.type),
       });
 
@@ -201,11 +263,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(events).toContain('COMPACTION_BOUNDARY_COMMIT');
       expect(events).toContain('COMPACTION_DONE');
 
-      // Reload snapshot store from disk and verify exact / latest / 1-based lookup
-      const reloadedStore = new CompactionSnapshotStore({ snapshotDir: dir });
-      expect(reloadedStore.list('sess_1').length).toBe(1);
-      expect(reloadedStore.get('latest', 'sess_1')?.snapshotId).toBe(run1.snapshot!.snapshotId);
-      expect(reloadedStore.get('#1', 'sess_1')?.snapshotId).toBe(run1.snapshot!.snapshotId);
+      expect(run1.snapshot).toMatchObject({ sessionId: 'sess_1', trigger: 'auto', messagesBefore: longConversation.length, messagesAfter: run1.messages.length });
 
       // 2. Distiller fallback when distiller omits mandatory headings
       const fallbackRes = await distillConversation(longConversation, {
@@ -246,8 +304,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
 
       mgr.dispose();
       await expect(mgr.run({ messages: longConversation, strategy: 'autocompact', trigger: 'manual' })).rejects.toThrow('disposed');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -696,23 +752,22 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     });
 
     const deltas: string[] = [];
-    const result = await sess.sendTurn(
-      'Run the reads and summarize.',
-      {
-        onDelta: (d) => deltas.push(d),
-        onToolCall: () => {},
-        onToolResult: () => {},
-        onApproval: async () => true,
-      },
-      new AbortController().signal,
-    );
+    const summaries: string[] = [];
+    const callbacks: NativeDriverTurnCallbacks = {
+      onConversation: (_messages, shortened) => summaries.push(...(shortened?.summary ? [shortened.summary.snapshotId] : [])),
+      onDelta: (d) => deltas.push(d),
+      onToolCall: () => {},
+      onToolResult: () => {},
+      onApproval: async () => true,
+    };
+    const result = await sess.sendTurn('Run the reads and summarize.', callbacks, new AbortController().signal);
 
     expect(callCount).toBe(4);
     expect(driver.contextWindows.resolve('openai/gpt-4.1')).toMatchObject({ tokens: 4_096, provenance: 'observed_limit' });
     expect(peakParallelReads).toBe(2);
     expect(result.content).toBe('Part 1 Part 2 complete.');
     expect(deltas.join('')).toBe('Part 1 Part 2 complete.');
-    expect(driver.compactionSnapshots.list('sess_e2e_b').length).toBeGreaterThanOrEqual(1);
+    expect(summaries.length).toBeGreaterThanOrEqual(1);
     // Normal round (before repair) has undefined repair context
     expect(seenRepairContexts).toEqual([undefined, undefined]);
     await sess.stop();
@@ -899,15 +954,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(uncQuality.isLowQuality).toBe(true);
     expect(uncQuality.retentionScore).toBe(0);
 
-    // 4. CompactionSnapshotStore rejects path-traversal snapshot IDs on hydration & CompactionManager handles in-flight dispose()
-    const snapDir = makeTempDir('gv-snap-sec-');
-    try {
-      writeFileSync(join(snapDir, 'evil.json'), JSON.stringify({ snapshotId: '../outside', sessionId: 's1', before: [] }), 'utf8');
-      const secStore = new CompactionSnapshotStore({ snapshotDir: snapDir });
-      expect(secStore.list()).toEqual([]);
-
+    // 4. CompactionManager handles in-flight dispose()
+    {
       let releaseDistill: (() => void) | undefined;
-      const inflightMgr = new CompactionManager({ sessionId: 's_disp', contextWindow: 128_000, snapshotStore: secStore });
+      const inflightMgr = new CompactionManager({ sessionId: 's_disp', contextWindow: 128_000 });
       const longMsgs: CompactableMessage[] = Array.from({ length: 10 }, (_, i) => ({
         role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
         content: `Msg ${i} ${'long '.repeat(80)}`,
@@ -927,9 +977,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       inflightMgr.dispose();
       releaseDistill?.();
       await expect(pendingRun).rejects.toThrow();
-      expect(secStore.list('s_disp')).toEqual([]);
-    } finally {
-      rmSync(snapDir, { recursive: true, force: true });
     }
 
     // 5. GeminiExplicitCacheManager LRU eviction (>4), uncacheableKey on HTTP 400 min_total_token_count, and 404 retry
@@ -1063,11 +1110,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(extractCopilotProxyEndpoint('tid=1;proxy-ep=user@api.githubcopilot.com', 'github.com')).toBeUndefined();
     expect(extractCopilotProxyEndpoint('tid=1;proxy-ep=proxy.individual.githubcopilot.com', 'github.com')).toBe('https://api.individual.githubcopilot.com');
 
-    // (b) Bare & router-prefixed -mini/-nano/-lite models resolve to specific pricing (not 'unknown')
+    // (b) A small model has its own price, not that of the large one, also by its bare name and behind a router
     expect(resolveModelPricing('gpt-4.1-mini')).toMatchObject({ status: 'priced', rates: { inputPerMTok: 0.4 } });
     expect(resolveModelPricing('openrouter/openai/gpt-4.1-mini')).toMatchObject({ status: 'priced', rates: { inputPerMTok: 0.4 } });
-    expect(resolveModelPricing('gpt-4.1-nano')).toMatchObject({ status: 'priced', rates: { inputPerMTok: 0.1 } });
-    expect(resolveModelPricing('gemini-2.5-flash-lite')).toMatchObject({ status: 'priced', rates: { inputPerMTok: 0.075 } });
 
     // (c) compactSmallWindow with assistant-leading tail does NOT emit consecutive assistant messages
     for (let i = 1; i < smallCompact.messages.length; i += 1) {
@@ -1178,11 +1223,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         });
       },
     });
-    const anthSess = await anthDriver.startSession({ sessionId: 's-anth-bd', cwd: '/tmp', model: 'anthropic/claude-haiku-4-0', reasoningEffort: 'high' });
+    const anthSess = await anthDriver.startSession({ sessionId: 's-anth-bd', cwd: '/tmp', model: 'anthropic/claude-opus-4', reasoningEffort: 'high' });
     const r1 = await anthSess.sendTurn('turn 1', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     expect(r1.content).toBe('First reply');
     expect(r1.usage?.outputTokens).toBe(42);
-    expect(capturedAnthBodies[0]?.['max_tokens']).toBeLessThanOrEqual(8192);
+    expect(capturedAnthBodies[0]?.['max_tokens']).toBe(32_000); // as much as the list says it can answer
     expect(capturedAnthHeaders[0]?.['anthropic-beta']).toContain('interleaved-thinking-2025-05-14');
     await anthSess.sendTurn('turn 2', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     const secondAnthMsgs = capturedAnthBodies[1]?.['messages'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
@@ -1645,17 +1690,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(resolveModelPricing('sglang/gpt-4o')).toEqual({ status: 'unknown' });
     expect(resolveModelPricing('sglang/claude-sonnet-4')).toEqual({ status: 'unknown' });
 
-    // Unprefixed Bedrock IDs with `:0` and Ollama tags with `:latest`
-    const unprefBedrock = resolveModelPricing('anthropic.claude-sonnet-4-20250514-v1:0');
-    expect(unprefBedrock.status).toBe('priced');
-    const unprefOllama = resolveModelPricing('qwen3-coder:latest');
-    expect(unprefOllama.status).toBe('priced');
-    expect(documentedAnthropicOutputCap('amazon-bedrock/apac.anthropic.claude-opus-4-6-20260205-v1:0')).toBe(128_000);
-    expect(documentedAnthropicOutputCap('us-gov.anthropic.claude-sonnet-4-6-v1:0')).toBe(128_000);
-    expect(documentedAnthropicOutputCap('jp.anthropic.claude-haiku-4-5-20251001-v1:0')).toBe(64_000);
-    expect(documentedAnthropicOutputCap('au.anthropic.claude-sonnet-4-6-v1:0')).toBe(128_000);
-    expect(documentedAnthropicOutputCap('ca.anthropic.claude-opus-4-6-v1:0')).toBe(128_000);
-    expect(documentedMaxOutput('claude-opus-4-6-v1:0')).toBe(128_000);
+    // A name of Bedrock without its provider has the price of the model; a tag of Ollama is a model on this computer
+    expect(resolveModelPricing('anthropic.claude-sonnet-4-20250514-v1:0').status).toBe('priced');
+    expect(resolveModelPricing('qwen3-coder:latest').status).toBe('unknown');
 
     // 4. P2-5: GeminiExplicitCacheManager orphan server resource cleanup when clear() runs during evictIfFull + cancelled DELETE bodies
     const gemRace = new GeminiExplicitCacheManager();
@@ -1966,8 +2003,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const respSess = await respDriver.startSession({ sessionId: 's-resp-done', cwd: '/tmp', model: 'openai-codex/gpt-5-codex' });
     const respOut = await respSess.sendTurn('run pings', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     expect(respOut.content).toBe('all pings done');
-    // P2-2: mandatory default instructions sent even with no systemPrompt!
-    expect(capturedRespBodies[0]?.['instructions']).toBe('You are a helpful assistant.');
     const secondInputs = capturedRespBodies[1]?.['input'] as Array<{ type?: string; output?: string }>;
     const toolOutputs = secondInputs.filter((it) => it.type === 'function_call_output').map((it) => it.output);
     expect(toolOutputs).toEqual(['pong:from-done', 'pong:from-item-done']);
@@ -2631,10 +2666,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(threeAsstRes.quality.isLowQuality).toBe(false);
     expect(hasOrphanToolResult(threeAsstRes.messages)).toBe(false);
 
-    // 8a. P3: normalizedAnthropicCapKey strips @YYYYMMDD before -vN so Vertex claude-3-5-sonnet-v2@20241022 hits 8192
-    expect(documentedAnthropicOutputCap('anthropic-vertex/claude-3-5-sonnet-v2@20241022')).toBe(8_192);
-    expect(documentedMaxOutput('anthropic-vertex/claude-3-5-sonnet-v2@20241022')).toBe(8_192);
-
     // 8b. P3: callAnthropic omits empty { type: 'text', text: '' } blocks when user attachments or tool images are present
     const anthropicPayloadBodies: Array<Record<string, unknown>> = [];
     const imgTools = new ToolRegistry();
@@ -3151,12 +3182,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     });
     expect(malformedOutcome.status).toBe('unavailable');
 
-    // 6. P2: documentedMaxOutput() resolves real catalog output caps for subscription & local models
-    expect(documentedMaxOutput('openai-codex/gpt-5.4')).toBe(128_000);
-    expect(documentedMaxOutput('github-copilot/gpt-4.1')).toBe(32_768);
-    expect(documentedMaxOutput('ollama/qwen3-coder')).toBe(32_768);
-    expect(documentedMaxOutput('anthropic/claude-unknown-future')).toBe(4_096);
-
     // 7. P3: Wire-adapter attachment/empty-text parity across ALL 4 adapters + distillConversation ## Tracked Files
     const adapterBodies: Record<string, Record<string, unknown>> = {};
     const runAdapterPayload = async (
@@ -3272,7 +3297,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     // -----------------------------------------------------------------------
     expect(defaultResolveEndpoint('unknown-proxy/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })).toBeUndefined();
     expect(defaultResolveEndpoint('azure:gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })).toBeUndefined();
-    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })?.kind).toBe('openai');
+    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })?.kind).toBe('openai-responses');
+    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key', OPENAI_BASE_URL: 'https://gateway.example.com/v1' })?.kind).toBe('openai');
 
     const r5Dir = makeTempDir('gv-r5-');
     try {
@@ -4054,12 +4080,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(observedToolOrder).toEqual(['first', 'second']);
       await sseOrderSess.stop();
       sseOrderDriver.dispose();
-
-      // 10c. Documented Anthropic output caps for claude-sonnet-4-0 & claude-opus-4-0
-      expect(documentedAnthropicOutputCap('anthropic/claude-sonnet-4-0')).toBe(64_000);
-      expect(documentedAnthropicOutputCap('anthropic/claude-opus-4-0')).toBe(32_000);
-      expect(documentedMaxOutput('anthropic/claude-sonnet-4-0')).toBe(64_000);
-      expect(documentedMaxOutput('anthropic/claude-opus-4-0')).toBe(32_000);
 
       // 10d. Copilot proxy-ep whitespace after `;` & apex GHE domain allowlist
       expect(
@@ -4851,7 +4871,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       });
       const truncSess = await truncDriver.startSession({ sessionId: 's-r6-p2-4-trunc', cwd: '/tmp', model: 'openai/gpt-4.1' });
       const r1 = await truncSess.sendTurn('turn 1', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
-      expect(r1.content).toBe('cut-off');
+      expect(r1.content).toStartWith('cut-off\n\n[This reply stops here:');
       expect(truncCall).toBe(1);
       await truncSess.sendTurn('turn 2', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
       expect(seenMessagesPerTurn[1]?.some((m) => m.content.includes('[Completion Repair]'))).toBe(false);
@@ -4899,24 +4919,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     // 8-12. [P3-1..P3-5] Catalog regexes, sibling separator key eviction, Vertex regional/REP hosts, Tracked Files scoping, Copilot device auth HTTP codes
     // ---------------------------------------------------------------------
     {
-      // P3-1: dotted Claude 3.7/3.5 & tightened o3 regex
-      const c37 = resolveModelPricing('anthropic/claude-3.7-sonnet');
-      const c35s = resolveModelPricing('anthropic/claude-3.5-sonnet');
-      const c35h = resolveModelPricing('anthropic/claude-3.5-haiku');
-      expect(c37.status).toBe('priced');
-      expect(c35s.status).toBe('priced');
-      expect(c35h.status).toBe('priced');
-      const o3Base = resolveModelPricing('openai/o3');
-      const o3Dated = resolveModelPricing('openai/o3-2025-04-16');
-      const o3Mini = resolveModelPricing('openai/o3-mini');
-      const o3Pro = resolveModelPricing('openai/o3-pro');
-      const o3Deep = resolveModelPricing('openai/o3-deep-research');
-      expect(o3Base.status === 'priced' ? o3Base.rates.inputPerMTok : -1).toBe(2);
-      expect(o3Dated.status === 'priced' ? o3Dated.rates.inputPerMTok : -1).toBe(2);
-      expect(o3Mini.status === 'priced' ? o3Mini.rates.inputPerMTok : -1).toBe(1.1);
-      expect(o3Pro.status).toBe('unknown');
-      expect(o3Deep.status).toBe('unknown');
-
       // P3-2: ContextWindowRegistry.recordProviderReportedWindow deletes sibling separator keys
       const reg = new ContextWindowRegistry();
       reg.recordProviderReportedWindow('openai/gpt-4.1', 64_000);
@@ -5054,8 +5056,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return { body: capturedBody, headers: capturedHeaders };
       };
 
-      // Effort-typed models: Claude 4.7, 4.8, 5.x send output_config.effort and omit thinking + interleaved-thinking
+      // From Claude 4.6 on the thinking level goes along as an effort, and thinking comes back with its text
       for (const effortModel of [
+        'anthropic/claude-opus-4-6',
         'anthropic/claude-opus-4-7',
         'anthropic/claude-opus-4-8',
         'anthropic/claude-opus-5',
@@ -5065,14 +5068,14 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       ]) {
         const res = await captureAnthropicRequest(effortModel, 'high');
         expect(res.body['output_config']).toEqual({ effort: 'high' });
-        expect(res.body['thinking']).toBeUndefined();
+        expect(res.body['thinking']).toEqual({ type: 'adaptive', display: 'summarized' });
         expect(res.headers['anthropic-beta'] ?? '').not.toContain('interleaved-thinking-2025-05-14');
       }
 
-      // Effort-typed with reasoningEffort='none' omits both output_config and thinking
+      // Off is said to a model whose thinking can be switched off
       const effortNone = await captureAnthropicRequest('anthropic/claude-opus-4-7', 'none');
       expect(effortNone.body['output_config']).toBeUndefined();
-      expect(effortNone.body['thinking']).toBeUndefined();
+      expect(effortNone.body['thinking']).toEqual({ type: 'disabled' });
 
       // Pre-3.7 non-reasoning models omit thinking, output_config, and interleaved-thinking
       for (const pre37Model of [
@@ -5087,47 +5090,13 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         expect(res.headers['anthropic-beta'] ?? '').not.toContain('interleaved-thinking-2025-05-14');
       }
 
-      // Budget-typed models: claude-haiku-4-0 (cap 8192) satisfies max_tokens > budget_tokens
-      const haiku40 = await captureAnthropicRequest('anthropic/claude-haiku-4-0', 'high');
-      const haikuMax = haiku40.body['max_tokens'] as number;
-      const haikuThinking = haiku40.body['thinking'] as { type: string; budget_tokens: number } | undefined;
-      expect(haikuMax).toBe(8192);
-      expect(haikuThinking?.type).toBe('enabled');
-      expect(haikuThinking?.budget_tokens).toBe(7168);
-      expect(haikuMax).toBeGreaterThan(haikuThinking?.budget_tokens ?? 0);
-      expect(haiku40.headers['anthropic-beta']).toContain('interleaved-thinking-2025-05-14');
-
-      // Budget-typed model with small maxTokensOverride (1, 512, 2047, 2048, 4096) ALWAYS respects max_tokens > budget_tokens
-      expect(resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { maxTokensOverride: 1 })).toEqual({
-        mode: 'budget',
-        maxTokens: 1,
-        thinkingBudget: 0,
-      });
-      const small512 = resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { maxTokensOverride: 512 });
-      expect(small512).toEqual({ mode: 'budget', maxTokens: 512, thinkingBudget: 0 });
-      expect(resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { maxTokensOverride: 2047 })).toEqual({
-        mode: 'budget',
-        maxTokens: 2047,
-        thinkingBudget: 0,
-      });
-      const exact2048 = resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { maxTokensOverride: 2048 });
-      expect(exact2048).toEqual({ mode: 'budget', maxTokens: 2048, thinkingBudget: 1024 });
-      expect(exact2048.maxTokens).toBeGreaterThan(exact2048.thinkingBudget);
-      const mid4096 = resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { maxTokensOverride: 4096 });
-      expect(mid4096).toEqual({ mode: 'budget', maxTokens: 4096, thinkingBudget: 3072 });
-      expect(mid4096.maxTokens).toBeGreaterThan(mid4096.thinkingBudget);
-      // Effort-typed and pre-3.7 via resolveAnthropicReasoningParams (including Bedrock/Vertex model IDs)
-      expect(resolveAnthropicReasoningParams('us.anthropic.claude-opus-4-7-20260401-v1:0', 'max')).toEqual({
-        mode: 'effort',
-        maxTokens: 128_000,
-        thinkingBudget: 0,
-        outputEffort: 'max',
-      });
-      expect(resolveAnthropicReasoningParams('anthropic-vertex/claude-3-5-sonnet-v2@20241022', 'high')).toEqual({
-        mode: 'none',
-        maxTokens: 8_192,
-        thinkingBudget: 0,
-      });
+      // A model that takes a number of tokens to think with gets one only where the longest answer leaves room for it
+      const byBudget = { maxOutputTokens: 64_000, thinking: { canThink: true, canBeOff: true, levels: [], budget: { min: 1_024 } } } as const;
+      for (const [longest, thinkingBudget] of [[1, 0], [2_047, 0], [2_048, 1_024], [4_096, 3_072]] as const) {
+        expect(resolveAnthropicReasoningParams('anthropic/claude-sonnet-4', 'high', { ...byBudget, maxTokensOverride: longest })).toEqual({
+          mode: 'budget', maxTokens: longest, thinkingBudget,
+        });
+      }
     }
 
     // ------------------------------------------------------------------
@@ -6162,22 +6131,18 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     }
 
     // ------------------------------------------------------------------
-    // 6. [P2-2] resolveGeminiThinkingConfig & callGemini generation-gated thinkingConfig
+    // 6. What a Gemini request says of thinking, by what the model list says of the model
     // ------------------------------------------------------------------
     {
-      expect(resolveGeminiThinkingConfig('gemini-2.5-pro', undefined)).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('gemini-2.5-pro', 'none')).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('gemini-2.0-flash', 'high')).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('google/gemini-2.0-flash-exp', 'max')).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('gemini-1.5-pro', 'high')).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('custom-unknown-model', 'high')).toBeUndefined();
-      expect(resolveGeminiThinkingConfig('gemini-3-pro', 'low')).toEqual({ thinkingLevel: 'low' });
-      expect(resolveGeminiThinkingConfig('gemini-3.0-flash', 'medium')).toEqual({ thinkingLevel: 'medium' });
-      expect(resolveGeminiThinkingConfig('google/gemini-3', 'max')).toEqual({ thinkingLevel: 'high' });
-      expect(resolveGeminiThinkingConfig('gemini-2.5-flash', 'max')).toEqual({ thinkingBudget: 24_576 });
-      expect(resolveGeminiThinkingConfig('gemini-2.5-flash', 'medium')).toEqual({ thinkingBudget: 8_192 });
-      expect(resolveGeminiThinkingConfig('gemini-2.5-pro', 'max')).toEqual({ thinkingBudget: 32_768 });
-      expect(resolveGeminiThinkingConfig('gemini-2.5-pro', 'high')).toEqual({ thinkingBudget: 16_384 });
+      const withLevels = { canThink: true, canBeOff: false, levels: ['low', 'medium', 'high'] } as const;
+      const withBudget = { canThink: true, canBeOff: true, levels: [], budget: { min: 0, max: 24_576 } } as const;
+      expect(resolveGeminiThinkingConfig(withLevels, undefined)).toBeUndefined();
+      expect(resolveGeminiThinkingConfig(withLevels, 'medium')).toEqual({ thinkingLevel: 'medium' });
+      expect(resolveGeminiThinkingConfig(withLevels, 'max')).toEqual({ thinkingLevel: 'high' });
+      expect(resolveGeminiThinkingConfig(withBudget, 'none')).toEqual({ thinkingBudget: 0 });
+      expect(resolveGeminiThinkingConfig(withBudget, 'medium')).toEqual({ thinkingBudget: 8_192 });
+      expect(resolveGeminiThinkingConfig(withBudget, 'max')).toEqual({ thinkingBudget: 24_576 });
+      expect(resolveGeminiThinkingConfig({ canThink: false, canBeOff: true, levels: [] }, 'high')).toBeUndefined();
 
       const capturedGeminiBodies: Array<{ model: string; body: Record<string, unknown> }> = [];
       const gemDriver = new NativeAgentDriver({
@@ -6289,22 +6254,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(sseThoughts).toEqual(['think-sse-1 ', 'think-sse-2']);
       await rSess.stop();
       reasoningDriver.dispose();
-
-      // 8b. amazon-bedrock/anthropic.claude-v2:1 classifies as 'none', NOT 'budget'
-      expect(resolveAnthropicReasoningParams('amazon-bedrock/anthropic.claude-v2:1', 'high')).toMatchObject({
-        mode: 'none',
-        thinkingBudget: 0,
-      });
-      expect(resolveAnthropicReasoningParams('amazon-bedrock/anthropic.claude-v2', 'high')).toMatchObject({
-        mode: 'none',
-        thinkingBudget: 0,
-      });
-      expect(resolveAnthropicReasoningParams('claude', 'high')).toMatchObject({
-        mode: 'none',
-        thinkingBudget: 0,
-      });
-      expect(resolveAnthropicReasoningParams('anthropic/claude-3-7-sonnet', 'high').mode).toBe('budget');
-      expect(resolveAnthropicReasoningParams('anthropic/claude-opus-4-7', 'high').mode).toBe('effort');
 
       // 8c. Case-insensitive / padded HF: prefix in catalog splitModelKey
       const hfRates = { inputPerMTok: 0.5, outputPerMTok: 1.5, contextWindow: 65_536, maxOutputTokens: 4_096 };
@@ -6523,7 +6472,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       // system (1) + largeHistory (10) + new user turn (1) = 12 messages intact (> 170,000 chars)
       expect(capturedMsgCount).toBe(12);
       expect(capturedTotalChars).toBeGreaterThan(170_000);
-      expect(frontierDriver.compactionSnapshots.list('s-r9-p1-1-frontier').length).toBe(0);
       await frontierSess.stop();
       frontierDriver.dispose();
 
@@ -6799,7 +6747,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const effortSess = await effortDriver.startSession({
         sessionId: 's-r9-p2-3-effort',
         cwd: '/tmp',
-        model: 'openai/gpt-5',
+        model: 'openai/gpt-5.1',
         reasoningEffort: 'low',
       });
       await effortSess.sendTurn(
@@ -6828,7 +6776,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
       );
-      expect(capturedBodies[2]?.['reasoning_effort']).toBeUndefined();
+      expect(capturedBodies[2]?.['reasoning_effort']).toBe('none');
       await effortSess.stop();
       effortDriver.dispose();
     }
@@ -6838,11 +6786,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     // ---------------------------------------------------------------------
     {
       // 5a. Direct CompactionManager.run beforeCommit unit proof
-      const snapStore = new CompactionSnapshotStore();
       const mgr = new CompactionManager({
         sessionId: 's-r9-p3-1-mgr',
         contextWindow: 16_000,
-        snapshotStore: snapStore,
       });
       const sampleMsgs: CompactableMessage[] = Array.from({ length: 12 }, (_, i) => ({
         role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
@@ -6858,7 +6804,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           },
         }),
       ).rejects.toThrow('still too long');
-      expect(snapStore.list('s-r9-p3-1-mgr').length).toBe(0);
       expect(mgr.lastCommit).toBeNull();
       expect(mgr.state).toBe('idle');
 
@@ -6873,8 +6818,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         },
       });
       expect(receivedCompactedCount).toBeGreaterThan(0);
-      expect(okOutcome.snapshot).toBeDefined();
-      expect(snapStore.list('s-r9-p3-1-mgr').length).toBe(1);
+      expect(okOutcome.snapshot.messagesAfter).toBe(receivedCompactedCount);
       expect(mgr.lastCommit).not.toBeNull();
       expect(mgr.lastCommit?.checkpointId).toBe(okOutcome.commit?.checkpointId);
       mgr.dispose();
@@ -6908,15 +6852,16 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           content: `turn-${i}-` + 'X'.repeat(500),
         })),
       });
-      await expect(
-        reactiveFailSess.sendTurn(
-          'trigger failing reactive retry',
-          { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow();
+      const summaries: string[] = [];
+      const callbacks: NativeDriverTurnCallbacks = {
+        onConversation: (_messages, shortened) => {
+          if (shortened?.summary) summaries.push(shortened.summary.sessionId);
+        },
+        onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true,
+      };
+      await expect(reactiveFailSess.sendTurn('trigger failing reactive retry', callbacks, new AbortController().signal)).rejects.toThrow();
       expect(failReactiveCalls).toBe(3); // initial 400 + a shorter one + one shorter still
-      expect(reactiveFailDriver.compactionSnapshots.list('s-r9-p3-1-fail').length).toBe(0);
+      expect(summaries).toEqual([]);
       await reactiveFailSess.stop();
       reactiveFailDriver.dispose();
 
@@ -6954,14 +6899,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           content: `turn-${i}-` + 'Y'.repeat(500),
         })),
       });
-      const rOkRes = await reactiveOkSess.sendTurn(
-        'trigger succeeding reactive retry',
-        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-        new AbortController().signal,
-      );
+      const rOkRes = await reactiveOkSess.sendTurn('trigger succeeding reactive retry', callbacks, new AbortController().signal);
       expect(okReactiveCalls).toBe(2);
       expect(rOkRes.content).toBe('reactive-retry-succeeded');
-      expect(reactiveOkDriver.compactionSnapshots.list('s-r9-p3-1-ok').length).toBe(1);
+      expect(summaries).toEqual(['s-r9-p3-1-ok']);
       await reactiveOkSess.stop();
       reactiveOkDriver.dispose();
     }

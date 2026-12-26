@@ -157,11 +157,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       return { kind: 'exit', exitCode: emitUsageError(`A run can't start here: ${bindingRes.error}`, parsed.output, out, errOut) };
     }
     const binding = bindingRes.binding;
-    let existing: NativeIntakeJournalRecord | undefined;
+    let cutOff: readonly NativeIntakeJournalRecord[];
     try {
-      existing = intakeJournal.get(binding);
+      cutOff = intakeJournal.cutOff(binding);
     } catch (err) {
-      if (err instanceof NativeIntakeJournalError && (err.code === 'oversize' || err.code === 'mismatch')) {
+      if (err instanceof NativeIntakeJournalError && err.code === 'mismatch') {
         let didReset = false;
         try {
           didReset = intakeJournal.resetCorruptJournal();
@@ -195,9 +195,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
         ),
       };
     }
+    const [existing] = cutOff;
     if (!existing) {
       return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
+    const left = cutOff.length - 1;
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
     } catch (err) {
@@ -209,9 +211,9 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       };
     }
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId })}\n`);
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-cancelled', cancelled: true, requestId: existing.command.requestId, runsLeft: left })}\n`);
     } else {
-      out('The run that was cut off is forgotten.\n');
+      out(`The run that was cut off is forgotten.${left > 0 ? ` ${left} more of this folder ${left === 1 ? 'is' : 'are'} kept: goodvibes run --intake-status` : ''}\n`);
     }
     return { kind: 'exit', exitCode: exitCodeForStopReason('native-cancelled') };
   }
@@ -231,7 +233,8 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       resolvedIntakeBinding = bindingRes.binding;
       let existing: NativeIntakeJournalRecord | undefined;
       try {
-        existing = intakeJournal.get(resolvedIntakeBinding);
+        const cutOff = intakeJournal.cutOff(resolvedIntakeBinding);
+        existing = (parsed.intakeRetry ? cutOff.find((record) => record.state === 'captured') : undefined) ?? cutOff[0];
       } catch (err) {
         return {
           kind: 'exit',
@@ -476,52 +479,11 @@ export async function reconcileHeadlessIntakeResume(input: {
   return null;
 }
 
-const MAX_STREAM_JSON_FREE_TEXT_CHARS = 1000;
-const STREAM_JSON_FREE_TEXT_KEYS = new Set(['error', 'reason', 'question', 'summary', 'detail', 'label']);
-const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 'input', 'params']);
-
-function boundStreamJsonFreeText(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
-  return value.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
-    ? `${firstChars(value, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
-    : value;
-}
-
-function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeStreamJsonValue(item, insideFreeText));
-  }
-  if (value && typeof value === 'object') {
-    return sanitizeStreamJsonObject(value as Record<string, unknown>, false, false);
-  }
-  return insideFreeText ? boundStreamJsonFreeText(value) : value;
-}
-
-function sanitizeStreamJsonObject(raw: object, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
-    if (isDeltaEvent && omitAccumulated && (k === 'accumulated' || k === 'content')) continue;
-    if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
-      out[k] = typeof v === 'string' ? boundStreamJsonFreeText(v) : sanitizeStreamJsonValue(v, true);
-    } else if (Array.isArray(v)) {
-      out[k] = sanitizeStreamJsonValue(v, false);
-    } else if (v && typeof v === 'object') {
-      out[k] = sanitizeStreamJsonObject(v, false, false);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-export function sanitizeStreamJsonEnvelope(env: EventEnvelope, omitAccumulated: boolean): Record<string, unknown> {
+/** One line of `stream-json`: the event as it came, without the text so far when that wasn't wanted. */
+export function streamJsonLine(env: EventEnvelope, omitAccumulated: boolean): string {
   const isDelta = env.event.type === 'turn.delta' || env.event.type === 'turn.thinking_delta';
-  return {
-    schemaVersion: HEADLESS_SCHEMA_VERSION,
-    ...env,
-    event: sanitizeStreamJsonObject(env.event, isDelta, omitAccumulated),
-  };
+  const event = isDelta && omitAccumulated ? { ...env.event, accumulated: undefined, content: undefined } : env.event;
+  return `${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...env, event })}\n`;
 }
 
 export function classifyTurnFailureStopReason(errorMessage: string): HeadlessStopReason {
@@ -686,8 +648,7 @@ export async function executeHeadlessRun(
   isolatedDaemon?: boolean | undefined,
 ): Promise<number> {
   // Capture durable intake record BEFORE dispatching `turn.send` so crashes/disconnects are recoverable.
-  // Fail closed on EVERY `NativeIntakeJournalError` and any non-ROFS persistence error (`exitCodeForStopReason('native-unknown')`);
-  // allow best-effort fallback strictly for read-only filesystem errno codes (`EROFS`, `EACCES`, `EPERM`).
+  // A run whose message can't be kept doesn't start, unless the folder can only be read.
   let intakeRecord: NativeIntakeJournalRecord | undefined;
   if (intakeMeta) {
     try {
@@ -713,7 +674,10 @@ export async function executeHeadlessRun(
       );
     } catch (err) {
       if (!isReadOnlyFilesystemError(err)) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const why = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof NativeIntakeJournalError && err.code === 'mismatch'
+          ? `The run has not begun, since what was kept of the runs that were cut off can't be read: ${why}\nTo remove it: goodvibes run --intake-cancel`
+          : why;
         if (parsed.output === 'json' || parsed.output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', sessionId, error: msg })}\n`);
         } else {
@@ -1118,19 +1082,19 @@ export async function executeHeadlessRun(
 
     const emitFinalFrame = (payload: Record<string, unknown>): void => {
       const aggregateUsage = getAggregateUsage();
-      const sanitizedPayload = sanitizeStreamJsonObject(payload, false, false);
       if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...sanitizedPayload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ...payload, ...(aggregateUsage ? { usage: aggregateUsage } : {}) })}\n`);
       }
     };
 
-    const onSignal = (): void => {
-      cancelAndFinish('cancelled', () => {
-        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
-      }, true);
+    const emitCancelled = (content = ''): void => {
+      emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content });
+      if (parsed.output === 'text') errOut(`${emittedTextDelta ? '\n' : ''}Stopped before the end.\n`);
     };
+
+    const onSignal = (): void => cancelAndFinish('cancelled', emitCancelled, true);
 
     for (const signal of endSignals()) process.on(signal, onSignal);
 
@@ -1175,7 +1139,7 @@ export async function executeHeadlessRun(
           targetTurnId = env.event.turnId;
           promoteIntakeRecord({ queued: false, messageId: queuedMessageId, turnId: env.event.turnId });
         } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
+          emitCancelled();
           finish(exitCodeForStopReason('cancelled'));
         }
         return;
@@ -1185,7 +1149,7 @@ export async function executeHeadlessRun(
       if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
       if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+        out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
         emittedTextDelta = true;
         out(ttyAnsiStripper ? ttyAnsiStripper.feed(env.event.delta) : env.event.delta);
@@ -1365,9 +1329,7 @@ export async function executeHeadlessRun(
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
         const partialContent = env.event.partialContent;
-        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => {
-          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
-        });
+        finishAfterCancellingChildren(exitCodeForStopReason('cancelled'), () => emitCancelled(partialContent));
       } else if (env.event.type === 'turn.failed') {
         const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);
@@ -1388,7 +1350,7 @@ export async function executeHeadlessRun(
       }
       if (env.event.type !== 'approval.requested') return;
       if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify(sanitizeStreamJsonEnvelope(env, Boolean(parsed.omitAccumulated)))}\n`);
+        out(streamJsonLine(env, Boolean(parsed.omitAccumulated)));
       }
       if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
         const approvalId = env.event.approval.id;

@@ -1,8 +1,13 @@
-/** The files that somebody names with an `@` in a message: their texts go to the agent behind it. */
+/**
+ * The files that somebody names with an `@` in a message: their texts go to the agent behind it. Pictures, PDFs and Office
+ * files go as if they had been attached.
+ */
 import { mentionsIn } from '@goodvibes/client-runtime';
-import { fileInMessage, fileLeftOut, withoutFileTexts } from '@goodvibes/contracts';
+import { fileAttached, fileInMessage, fileLeftOut, NAMED_FILE, sentParts, type AttachmentRecord } from '@goodvibes/contracts';
 import { Pace } from '@goodvibes/sandbox';
 import {
+  asAttachment,
+  attachedAs,
   findNamedFile,
   isSensitiveWorkspaceFilePath,
   readTextPart,
@@ -11,11 +16,17 @@ import {
   whyUnreadable,
   type NamedFile,
 } from '@goodvibes/tools-core';
+import { isPictureOrPdf } from './attachment-files.ts';
 import { asFileText, CHARS_PER_TOKEN, partShown, sharesOf, withinRoom, type FileText } from './texts-in-window.ts';
 
 /** A beginning that is shorter says nothing. */
 const LEAST_TOKENS = 50;
 const NO_ROOM = 'no room left for it in this message';
+
+export interface MessageToSend {
+  readonly content: string;
+  readonly attachments: readonly AttachmentRecord[];
+}
 
 export interface MentionedFilesOptions {
   /** The folder the agent works in, where the names begin. */
@@ -24,8 +35,12 @@ export interface MentionedFilesOptions {
   readonly mayRead: (name: string) => Promise<boolean>;
   /** How many tokens the texts can take, given how many bytes there are. */
   readonly roomFor: (bytes: number) => Promise<number>;
+  /** Puts the file at this real path into its attachment. `others` are in the message already. */
+  readonly attach: (file: AttachmentRecord, path: string, others: readonly AttachmentRecord[]) => Promise<AttachmentRecord>;
   /** GoodVibes' own agent has `read` for the rest of a long file. */
   readonly isOwnAgent: boolean;
+  /** The files are on the computer of the user, and the agent works on another one. */
+  readonly isElsewhere?: boolean | undefined;
 }
 
 function find(folder: string, name: string): NamedFile | string | undefined {
@@ -46,12 +61,22 @@ async function readFrom({ path, size }: NamedFile, maxChars: number): Promise<Fi
 }
 
 /**
- * The message with the files behind it that it names and that it does not have yet. When they are longer together than the
- * model takes, the short ones go along whole and the long ones share what is left. Which files go without their text, and
- * why, stands in the message too.
+ * The message with the files behind it that it names and that it does not have yet. When their texts are longer together
+ * than the model takes, the short ones go along whole and the long ones share what is left. Which files only stand there by
+ * name, and why, is in the message too.
  */
-export async function withMentionedFiles(content: string, { folder, mayRead, roomFor, isOwnAgent }: MentionedFilesOptions): Promise<string> {
-  const { text, files: given } = withoutFileTexts(content);
+export async function withMentionedFiles(
+  message: MessageToSend,
+  { folder, mayRead, roomFor, attach, isOwnAgent, isElsewhere = false }: MentionedFilesOptions,
+): Promise<MessageToSend> {
+  const { text, files: along, outputs } = sentParts(message.content);
+  // It can be sent once more, and name other files now.
+  const isThere = (name: string): boolean =>
+    message.attachments.some((file) => file.id.startsWith(NAMED_FILE) && file.name === attachedAs(name));
+  const given = along.filter(({ name, isAttached }) => !isAttached || isThere(name));
+  const attachedNames = new Set(given.flatMap(({ name, isAttached }) => (isAttached ? [attachedAs(name)] : [])));
+  const attachments = message.attachments.filter(({ id, name }) => !id.startsWith(NAMED_FILE) || attachedNames.has(name));
+
   const isGiven = new Set(given.map(({ name }) => name));
   const looked = new Map<string, ReturnType<typeof find>>();
   const files = new Map<string, NamedFile & { readonly name: string }>();
@@ -77,28 +102,45 @@ export async function withMentionedFiles(content: string, { folder, mayRead, roo
     if (why) missing.set(...why);
   }
 
-  const readable: (NamedFile & { readonly name: string })[] = [];
+  const texts: (NamedFile & { readonly name: string })[] = [];
+  const attached: string[] = [];
   for (const file of files.values()) {
-    if (await mayRead(file.name)) readable.push(file);
-    else missing.set(file.name, "the permission level doesn't let the agent read it by itself");
+    if (!(await mayRead(file.name))) {
+      missing.set(file.name, "the permission level doesn't let the agent read it by itself");
+      continue;
+    }
+    try {
+      const kind = file.size > 0 ? asAttachment(file.name, file.path) : undefined;
+      if (kind) {
+        attachments.push(await attach(kind, file.path, attachments));
+        attached.push(fileAttached(file.name));
+      } else texts.push(file);
+    } catch (err) {
+      missing.set(file.name, whyUnreadable(err));
+    }
   }
-  if (readable.length === 0 && missing.size === 0) return content;
 
-  const all = await roomFor(readable.reduce((bytes, { size }) => bytes + size, 0));
-  const room = Math.max(all / 2, all - tokensOfText(content));
-  const shares = sharesOf(readable.map(({ size }) => size), room * CHARS_PER_TOKEN);
-  const texts: (FileText | string)[] = [];
-  for (const [i, file] of readable.entries()) texts.push(await readFrom(file, shares[i]!));
-  const blocks = withinRoom(texts, room).flatMap((shown, i) => {
-    const { name } = readable[i]!;
+  const all = texts.length === 0 ? 0 : await roomFor(texts.reduce((bytes, { size }) => bytes + size, 0));
+  // Attached files that are not to be looked at take the other half with their texts.
+  const forTexts = isOwnAgent && attachments.some((file) => !isPictureOrPdf(file)) ? all / 2 : all;
+  const room = Math.max(forTexts / 2, forTexts - tokensOfText(message.content));
+  const shares = sharesOf(texts.map(({ size }) => size), room * CHARS_PER_TOKEN);
+  const read: (FileText | string)[] = [];
+  for (const [i, file] of texts.entries()) read.push(await readFrom(file, shares[i]!));
+  const blocks = withinRoom(read, room).flatMap((shown, i) => {
+    const { name } = texts[i]!;
     if (typeof shown === 'string' || (!shown.isWhole && tokensOfText(shown.text) < LEAST_TOKENS)) {
       missing.set(name, typeof shown === 'string' ? shown : NO_ROOM);
       return [];
     }
     if (shown.isWhole) return fileInMessage(name, shown.text);
     const part = partShown(shown);
-    const rest = isOwnAgent ? `\`read\` gives more of it from ${part.next} on.` : 'The rest is in the file.';
+    const rest = isElsewhere ? "The rest is on the user's computer, out of reach of your tools."
+      : isOwnAgent ? `\`read\` gives more of it from ${part.next} on.` : 'The rest is in the file.';
     return fileInMessage(name, `${shown.text}\n[These are only ${part.shown}. ${rest}]`, true);
   });
-  return [content, ...[...missing].map(([name, why]) => fileLeftOut(name, why)), ...blocks].join('\n\n');
+  const behind = [...[...missing].map(([name, why]) => fileLeftOut(name, why)), ...attached, ...blocks];
+  if (behind.length === 0 && given.length === along.length) return { content: message.content, attachments };
+  const before = given.length === along.length ? [message.content] : [...outputs, { block: text }, ...given].map(({ block }) => block);
+  return { content: [...before, ...behind].join('\n\n'), attachments };
 }

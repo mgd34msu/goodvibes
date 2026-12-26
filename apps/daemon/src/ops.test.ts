@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoodVibesClient, applyEnvelope, createInitialClientState } from '@goodvibes/client-runtime';
 import { WEBSOCKET_CHUNK_CHARS, type EventEnvelope } from '@goodvibes/contracts';
-import { NativeAgentDriver } from '@goodvibes/driver-native';
+import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, decideCrashLoopRollback, writePreviousVersionSidecar } from './boot-rollback.ts';
+import { addSummary, packLeft } from './conversation-summary.ts';
 import { compareVersions, DaemonAutoUpdater } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
 
@@ -646,26 +647,25 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       expect(receivedHuge.length).toBe(hugePayload.length);
 
       // Regression and security verification tests
-      const native = daemon.drivers.get('native');
-      expect(native instanceof NativeAgentDriver).toBe(true);
-      if (native instanceof NativeAgentDriver) {
-        const snap = native.compactionSnapshots.save({
+      {
+        // As version 4.3.0 kept it: only what the model had.
+        const before: CompactableMessage[] = [
+          { role: 'system', content: 'sys prompt' },
+          { role: 'user', content: 'check file a.ts' },
+          { role: 'assistant', content: 'Reading a.ts', toolCalls: [{ id: 'tc_r1', name: 'read', arguments: '{"path":"a.ts"}' }] },
+          { role: 'tool', toolCallId: 'tc_r1', toolName: 'read', content: 'file body here' },
+          { role: 'assistant', content: 'Done reading a.ts' },
+        ];
+        const snap = describeSummary({
           sessionId: sess.id,
-          timestamp: Date.now(),
+          timestamp: Date.now() - 60_000,
           trigger: 'manual',
           strategy: 'autocompact',
-          messagesBefore: 5,
           messagesAfter: 2,
           tokensBeforeEstimate: 500,
           tokensAfterEstimate: 100,
-          before: [
-            { role: 'system', content: 'sys prompt' },
-            { role: 'user', content: 'check file a.ts' },
-            { role: 'assistant', content: 'Reading a.ts', toolCalls: [{ id: 'tc_r1', name: 'read', arguments: '{"path":"a.ts"}' }] },
-            { role: 'tool', toolCallId: 'tc_r1', toolName: 'read', content: 'file body here' },
-            { role: 'assistant', content: 'Done reading a.ts' },
-          ],
-        });
+        }, before);
+        addSummary(daemon.sink, snap, packLeft({ model: before }));
         let sawSessionUpdated = false;
         wsClient.subscribeEvents((env) => {
           if (env.event.type === 'session.updated' && env.event.session.id === sess.id) {
@@ -677,10 +677,11 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           snapshotRef: snap.snapshotId,
         });
         expect(restoreRes.ok).toBe(true);
-        // 5 input messages minus 1 system minus 1 tool = 3 restored transcript messages (tool folded into assistant tools_json)
-        expect(restoreRes.restoredMessages).toBe(3);
+        // 5 input messages minus 1 system minus 1 tool = 3 restored transcript messages (tool folded into assistant tools_json),
+        // and the one written since
+        expect(restoreRes.restoredMessages).toBe(4);
         const restoredMsgs = daemon.sink.listMessages(sess.id);
-        expect(restoredMsgs.map((m) => m.role)).toEqual(['user', 'assistant', 'assistant']);
+        expect(restoredMsgs.slice(0, 3).map((m) => m.role)).toEqual(['user', 'assistant', 'assistant']);
         expect(restoredMsgs[1]?.tools?.[0]).toMatchObject({ callId: 'tc_r1', toolName: 'read', detail: 'file body here' });
         expect(sawSessionUpdated).toBe(true);
 

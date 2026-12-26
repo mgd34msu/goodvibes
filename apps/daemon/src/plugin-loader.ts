@@ -9,7 +9,7 @@ import {
   type NativeProviderEndpoint,
   type NativeProviderKind,
 } from '@goodvibes/driver-native';
-import type { PluginKvStore } from '@goodvibes/kernel';
+import type { PluginValueStore } from '@goodvibes/kernel';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { PolicyGate, PolicyPackRule } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -331,8 +331,8 @@ export interface DaemonPluginHostOptions {
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
   readonly onPluginEvent?: ((eventName: string, payload: unknown, sourcePluginId: string) => void) | undefined;
-  /** Persistent SQLite-backed KV store for plugin `api.storage.*`. */
-  readonly storage?: PluginKvStore | undefined;
+  /** Where plugins keep their values (`api.storage`). */
+  readonly storage?: PluginValueStore | undefined;
   /** Opt-in live file-watch hot reload for local dev plugins (default `false`). */
   readonly devHotReload?: boolean | undefined;
   /** Debounce interval for opt-in dev plugin hot reload (default `250` ms). */
@@ -361,23 +361,11 @@ const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...BUILTIN_PROVIDERS.map((p) => p.id.toLowerCase()),
 ]);
 
-const BUILTIN_DEFAULT_MODEL_IDS: ReadonlySet<string> = new Set(
-  BUILTIN_PROVIDERS.flatMap((p) => {
-    const pid = p.id.toLowerCase();
-    const pidPrefix = `${pid}/`;
-    return p.defaultModels.flatMap((m) => {
-      const mLower = m.toLowerCase();
-      const bare = mLower.startsWith(pidPrefix) ? mLower.slice(pidPrefix.length) : mLower;
-      const qualified = mLower.startsWith(pidPrefix) ? mLower : `${pid}/${mLower}`;
-      return [bare, qualified, mLower];
-    });
-  }),
-);
-
 const MODEL_TAG_SUFFIX_RE = /^(?:latest|free|beta|alpha|preview|thinking|reasoning|instruct|chat|base|\d+(?:\.\d+)?[bm](?:[-_].*)?|\d+)$/i;
 
 function matchesBuiltinBareModelPrefix(bareLower: string): boolean {
-  if (BARE_BEDROCK_MODEL_ID_RE.test(bareLower)) return true;
+  // `auto` leaves the choice of the model to GoodVibes.
+  if (bareLower === 'auto' || BARE_BEDROCK_MODEL_ID_RE.test(bareLower)) return true;
   for (const prefix of RESERVED_BUILTIN_MODEL_PREFIXES) {
     if (prefix === 'o1' || prefix === 'o3' || prefix === 'o4') {
       if (
@@ -990,12 +978,10 @@ export class DaemonPluginHost {
         },
         ...(options.storage
           ? {
-              hostStorageGet: (pluginId, key) => options.storage!.get(pluginId, key),
-              hostStorageSet: (pluginId, key, value) => {
-                options.storage!.set(pluginId, key, value);
-              },
+              hostStorageGet: (pluginId, key, takeRoom) => options.storage!.get(pluginId, key, takeRoom),
+              hostStorageSet: (pluginId, key, value) => options.storage!.set(pluginId, key, value),
               hostStorageDelete: (pluginId, key) => options.storage!.delete(pluginId, key),
-              hostStorageList: (pluginId, prefix) => options.storage!.list(pluginId, prefix),
+              hostStorageList: (pluginId, prefix, takeRoom) => options.storage!.list(pluginId, prefix, takeRoom),
             }
           : {}),
         onHotReloaded: (changedPluginIds, statuses) => {
@@ -1022,9 +1008,9 @@ export class DaemonPluginHost {
     return !this.disposed && this.host.devHotReloadEnabled;
   }
 
-  /** Clear all persistent KV storage entries belonging to `pluginId`. */
-  clearPluginStorage(pluginId: string): number {
-    return this.hostOptions.storage ? this.hostOptions.storage.clear(pluginId) : 0;
+  /** Deletes all that a plugin has stored with `api.storage`. */
+  async clearPluginStorage(pluginId: string): Promise<void> {
+    await this.hostOptions.storage?.clear(pluginId);
   }
 
   private handleUiPrompt(request: PluginRuntimeUiPromptRequest): Promise<string | boolean | undefined> {
@@ -1609,15 +1595,17 @@ export class DaemonPluginHost {
     resolve();
   }
 
-  /** Whether `loadAll` is still at a plugin that can have one of these capabilities, or at any. */
+  /** Whether a plugin that can have one of these capabilities, or any, is still being loaded by `loadAll` or replaced by its new version. */
   isLoading(capabilities?: readonly PluginCapability[]): boolean {
-    return this.loading !== undefined && (!capabilities || this.host.isLoadingAnyWith(capabilities));
+    if (this.disposed) return false;
+    return (this.loading !== undefined && (!capabilities || this.host.isLoadingAnyWith(capabilities)))
+      || this.host.isReplacingAnyWith(capabilities);
   }
 
   /** Settles once the plugins that can have one of these capabilities, or all, have come up or failed, or at the limit. */
   async whenLoaded(capabilities?: readonly PluginCapability[], limit?: AbortSignal): Promise<void> {
     while (this.isLoading(capabilities) && !limit?.aborted) {
-      const next = Promise.race([this.loading, this.oneSettled.promise]);
+      const next = this.loading ? Promise.race([this.loading, this.oneSettled.promise]) : this.oneSettled.promise;
       await (limit ? doneOrAborted(next, limit) : next);
     }
   }
@@ -1634,7 +1622,7 @@ export class DaemonPluginHost {
         throw new Error('DaemonPluginHost has been disposed.');
       }
       this.cancelPendingPromptsForPlugin(only);
-      const statuses = await this.host.reload([], only);
+      const statuses = await this.host.reload([], only, wanted);
       this.reconcileStaleSkillBundles();
       this.logWhatDoesNotRun(statuses);
       return statuses;
@@ -1734,7 +1722,6 @@ export class DaemonPluginHost {
       if (
         !PLUGIN_PROVIDER_NAME_RE.test(candidate)
         || RESERVED_PROVIDER_IDS.has(candidate)
-        || BUILTIN_DEFAULT_MODEL_IDS.has(candidate)
         || inferProviderFamily(candidate) !== undefined
         || matchesBuiltinBareModelPrefix(candidate)
         || MODEL_TAG_SUFFIX_RE.test(suffix)
@@ -1775,7 +1762,6 @@ export class DaemonPluginHost {
       // and uniquely matches a single plugin provider (reject ambiguous cross-plugin bare model claims).
       if (
         !matched
-        && !BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         && inferProviderFamily(raw) === undefined
         && !matchesBuiltinBareModelPrefix(lower)
       ) {
@@ -1939,7 +1925,6 @@ export class DaemonPluginHost {
       && (
         RESERVED_PROVIDER_IDS.has(lower)
         || operatorCustomProviderIds.has(lower)
-        || BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         || inferProviderFamily(trimmed) !== undefined
         || matchesBuiltinBareModelPrefix(lower)
       );
@@ -2605,18 +2590,25 @@ export class DaemonPluginHost {
     };
   }
 
-  dispose(): void {
-    if (this.disposed) return;
+  /** The names of the plugins that end and still save what they want to keep. */
+  get stillSaving(): readonly string[] {
+    return this.host.stillSaving;
+  }
+
+  /** Ends all of it at once. Settles when each plugin has saved what it wants to keep. */
+  async dispose(): Promise<void> {
+    if (!this.disposed) this.end();
+    await this.host.dispose();
+  }
+
+  private end(): void {
     this.disposed = true;
+    this.noteSettled();
     this.cancelPendingPromptsForPlugin();
     for (const bundleId of [...this.activatedPolicyPackBundles.keys()]) {
       this.handleDeactivatePolicyPackBundle(bundleId);
     }
-    try {
-      this.host.dispose();
-    } catch {
-      // best-effort teardown
-    }
+    this.host.dispose().catch(() => { /* the rest is ended all the same */ });
     for (const [toolName, owner] of [...this.toolOwners.entries()]) {
       this.handleUnregisterTool(toolName, owner.pluginId);
     }

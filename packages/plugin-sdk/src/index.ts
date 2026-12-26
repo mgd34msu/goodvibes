@@ -96,7 +96,8 @@ export interface BundleManifestV1 {
 
 /**
  * Plugin-scoped persistent key-value storage backed by the daemon's SQLite database.
- * Each plugin is strictly isolated to its own namespace with per-plugin key & byte quotas.
+ * Each plugin is strictly isolated to its own namespace. It can keep as much as the disk has room for. A single value can be as
+ * long as the plugin's memory allows, and one that doesn't fit is refused with an error. A key has up to 256 characters.
  */
 export interface PluginStorageAPI {
   get<T = unknown>(key: string): Promise<T | undefined>;
@@ -522,6 +523,10 @@ export interface PluginDefinition {
   readonly version?: string | undefined;
   readonly description?: string | undefined;
   activate(api: PluginAPI): void | Promise<void>;
+  /**
+   * Called when the plugin ends, for it to save what it wants to keep. `api.storage` and `api.fs` work until it is done, and
+   * only the time it computes is limited. Programs, requests, questions and events are refused by then.
+   */
   deactivate?(): void | Promise<void>;
 }
 

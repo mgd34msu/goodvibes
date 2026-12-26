@@ -1,0 +1,68 @@
+/**
+ * Which processes belong to a program on macOS, also when they have left its session, closed its open file and lost their
+ * parent. The system tells for each process the number of the one that has started it, as long as it runs. And a command never
+ * leaves its sandbox, whose rules hold a name that only this one has.
+ */
+import { mayLookFor, numbersOnMac } from './mac-processes.ts';
+
+/** In the rules for a command with this id, as a service it may look for. There is none. */
+export const sandboxNameOf = (id: string): string => `goodvibes.sandbox.${id}`;
+
+/** By the id of a program, the numbers of all that has been seen of it. They stay known when a process has ended. */
+const families = new Map<string, Set<bigint>>();
+/** Those whose sandbox was recognised. Whatever they start is in it. */
+const inSandbox = new Set<string>();
+
+/** For when a program is started, and before it is ended. */
+export function noteFamily(id: string, pids: readonly number[]): void {
+  if (process.platform !== 'darwin') return;
+  const family = families.get(id) ?? new Set();
+  families.set(id, family);
+  for (const pid of pids) {
+    const numbers = numbersOnMac(pid);
+    if (numbers) family.add(numbers.own);
+  }
+}
+
+export function forgetFamily(id: string): void {
+  families.delete(id);
+  inSandbox.delete(id);
+}
+
+/** Whether everything this program has started can be told from what others have started. */
+export const isFamilyKnown = (id: string): boolean => inSandbox.has(id);
+
+interface OnMac {
+  readonly pid: number;
+  readonly parentPid: number;
+}
+
+/** For each of these programs, all of these processes that are its own. `known` are those that are found in another way. */
+export function familiesOf(
+  ids: readonly string[],
+  seen: readonly OnMac[],
+  known: (id: string) => Iterable<number>,
+): ReadonlyMap<string, ReadonlySet<number>> {
+  const numbers = new Map(seen.map(({ pid }) => [pid, numbersOnMac(pid)]));
+  const underRules = seen.filter(({ pid }) => !mayLookFor(pid));
+  return new Map(ids.map((id) => {
+    const family = families.get(id) ?? new Set<bigint>();
+    const own = new Set<number>();
+    const add = (pid: number): void => {
+      own.add(pid);
+      const number = numbers.get(pid)?.own;
+      if (number !== undefined) family.add(number);
+    };
+    for (const { pid } of underRules) {
+      if (!mayLookFor(pid, sandboxNameOf(id))) continue;
+      add(pid);
+      inSandbox.add(id);
+    }
+    for (const pid of known(id)) add(pid);
+    for (let count = -1; count !== own.size;) {
+      count = own.size;
+      for (const { pid, parentPid } of seen) if (!own.has(pid) && (own.has(parentPid) || family.has(numbers.get(pid)?.parent ?? 0n))) add(pid);
+    }
+    return [id, own];
+  }));
+}

@@ -111,7 +111,20 @@ export function providerRefusal(who: string, status: number, said?: string): str
 
 export const answeredWithError = (who: string, said?: string): string => `${who} answered with an error${said ? `: ${said}` : '.'}`;
 
-export const endedTooSoon = (who: string): string => `${who} ended its answer before it was complete.`;
+export const endedTooSoon = (who: string, why?: string): string => `${who} ended its answer before it was complete${why ? `: ${why}` : '.'}`;
+
+export const wroteNothing = (who: string): string => `${who} says that its answer is finished, but there is nothing in it.`;
+
+/** The model used up the longest answer it may give with its thinking. */
+export const nothingFitted = (who: string): string => `${who} reached the longest length of an answer before it wrote anything. A lower thinking level can help.`;
+
+export const saysNothingFitted = (text: string): boolean => text.includes(' reached the longest length of an answer before ');
+
+/** `what` is the answer or already the request. No setting of GoodVibes changes the rules of a provider. */
+export const stoppedByRules = (who: string, what: 'stopped this answer' | 'blocked the request', why?: string): string =>
+  `${who} ${what} by its own rules${why ? `: ${why}` : '.'}`;
+
+export const saysStoppedByRules = (text: string): boolean => / (?:stopped this answer|blocked the request) by its own rules\b/.test(text);
 
 /** The key would go along to the other address. */
 export const leadsElsewhere = (who: string, status: number, to?: string): string =>

@@ -1,9 +1,5 @@
-import {
-  PLUGIN_PANEL_HTML_SANDBOX_CSP,
-  SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
-  stripDangerousSandboxedHtml,
-} from '@goodvibes/client-runtime/sandbox-html';
+import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { requestHeld } from '@goodvibes/sandbox';
 import {
@@ -467,27 +463,18 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let hardenedHtml: string;
     try {
-      hardenedHtml = stripDangerousSandboxedHtml(page.html, part === 'page' ? {} : { styleSheet: page.styleSheet });
+      hardenedHtml = await pageMadeSafe(
+        { from: 'plugin', html: page.html, styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal,
+      );
     } catch (err) {
-      if (err instanceof SandboxedHtmlTooLargeError) {
-        return withPanelHtmlSandbox(
-          Response.json(
-            {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              message: `${err.message} The plugin's style sheet does not count towards that.`,
-            },
-            { status: 413 },
-          ),
-        );
-      }
-      const message = err instanceof SandboxedHtmlHardeningError
-        ? 'Plugin panel HTML could not be safely sanitized.'
-        : 'Failed to harden plugin panel HTML.';
+      const message = err instanceof Error ? err.message : String(err);
+      const isTooLarge = err instanceof SandboxedHtmlTooLargeError;
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'HTML_HARDENING_FAILED', message },
-          { status: 422 },
+          isTooLarge
+            ? { ok: false, code: 'PAYLOAD_TOO_LARGE', message: `${message} The plugin's style sheet does not count towards that.` }
+            : { ok: false, code: 'HTML_HARDENING_FAILED', message },
+          { status: isTooLarge ? 413 : 422 },
         ),
       );
     }

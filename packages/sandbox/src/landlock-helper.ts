@@ -458,9 +458,9 @@ sub is_new {
   return !$second || $second > $began[0] || $second == $began[0] && $part >= $began[1];
 }
 # A folder somewhere in one that is looked after. If it came there after the command had begun, it has no rights of its own,
-# and is looked after as well.
+# and is looked after as well. $changed is what the command wants to change in it.
 sub adopt {
-  my ($path, $changes) = @_;
+  my ($path, $changed) = @_;
   my $above = $path;
   while ((my $cut = rindex $above, '/') > 0) {
     my $top = $above;
@@ -471,7 +471,7 @@ sub adopt {
       return if $f->{never}{$name};
       my $id = id_of($top) // return;
       return if $given{$id};
-      if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name) if $changes; return }
+      if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name, $changed) if $changed; return }
       return if !is_new($id);
     }
     look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
@@ -516,7 +516,11 @@ sub place_in {
   push @opened, $dir;
   $dir = "/proc/self/fd/$dir";
   my @s = stat $dir or return;
-  my $f = $known{"$s[0] $s[1]"} || adopt(readlink($dir) // '', 1) && $known{"$s[0] $s[1]"} or return;
+  my $f = $known{"$s[0] $s[1]"};
+  if (!$f) {
+    my $path = readlink($dir) // return;
+    $f = adopt($path, "$path/$name") && $known{"$s[0] $s[1]"} or return;
+  }
   return ($f, $name, $dir, $f->{never}{$name});
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
@@ -572,10 +576,18 @@ sub is_there {
 # says it with what the command has said.
 my %told_taken;
 sub tell_taken {
-  my ($f, $name) = @_;
-  return if !$f->{own} || !defined $taken || $told_taken{$name}++ || keys %told_taken > 20;
-  # Everybody shares these, and the project can lie in there too.
-  return if $name =~ /\A\.[\w-]+-unix\z/ || may_write("$f->{path}/$name");
+  my ($f, $name, $path) = @_;
+  # Everybody shares the last ones.
+  return if !$f->{own} || !defined $taken || $told_taken{$name} || keys %told_taken >= 20 || $name =~ /\A\.[\w-]+-unix\z/;
+  $path //= "$f->{path}/$name";
+  # The project or another folder of the command can lie in there too.
+  my @its = ((map { $_->[0] =~ /\Ar[ow]\z/ ? $_->[1] : () } @rules), (map { $_->{own} ? () : $_->{path} } @held));
+  return if grep { index("$path/", "$_/") == 0 || index("$_/", "$path/") == 0 } @its;
+  # Whoever it belongs to: no folder is made where one is, and nothing deleted where nothing is.
+  my ($number, $is_there) = (unpack('x16 l', $request), scalar lstat $path);
+  my @normal = !$is_there ? ('unlink', 'unlinkat', 'rmdir') : -d _ ? ('mkdir', 'mkdirat') : ();
+  return if grep { $number == ($n{$_} // -1) } @normal;
+  $told_taken{$name} = 1;
   $name =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
   open my $out, '>>', $taken or return;
   print $out "$name\n";
@@ -719,7 +731,7 @@ sub place_of_open {
   my $real = readlink("/proc/self/fd/$open") // return;
   my $cut = rindex $real, '/';
   my $above = substr $real, 0, $cut;
-  my $f = $folder_at{$above} || adopt($above, $changes) or return;
+  my $f = $folder_at{$above} || adopt($above, $changes && $real) or return;
   my $name = substr $real, $cut + 1;
   # Everything in some of them can be read anyway.
   return if $f->{never}{$name} || !$changes && !$f->{unread} && !$f->{own};

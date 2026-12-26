@@ -693,7 +693,7 @@ describe('Git plugin bundle shallow-fetch fallback & security invariants', () =>
           { kind: 'git', location: repoUrl, ref: 'main', sha256: '0'.repeat(64) },
           { allowLocalhostUrl: true },
         ),
-      ).rejects.toThrow(/SHA-256 pin mismatch/i);
+      ).rejects.toThrow(BundlePinRefusal);
 
       // 4. Local file:// protocol is strictly refused
       await expect(

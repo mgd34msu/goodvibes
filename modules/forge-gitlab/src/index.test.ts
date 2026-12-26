@@ -18,8 +18,7 @@ describe('forge-gitlab', () => {
 
     const mrs = await svc.listMergeRequests('group/proj');
     expect(mrs[0]?.iid).toBe(7);
-    const pipes = await svc.listPipelineChecks('group/proj', 'main');
-    expect(pipes[0]?.status).toBe('success');
+    expect((await svc.pageOfPipelines('group/proj', 'main')).items[0]?.status).toBe('success');
     await expect(svc.listMergeRequests('group/../escape')).rejects.toThrow();
   });
 
@@ -214,7 +213,7 @@ describe('forge-gitlab', () => {
     expect(fetchCalls).toBe(0);
   });
 
-  test('listPipelineChecks latestOnly selects highest pipeline id, hasVaultKey fails closed on unresolved GITLAB_API_BASE, and gitlab_mrs enforces caller/known session checks without polluting exposure', async () => {
+  test('newestPipeline selects the highest pipeline id, hasVaultKey fails closed on unresolved GITLAB_API_BASE, and gitlab_mrs enforces caller/known session checks without polluting exposure', async () => {
     const seenUrls: string[] = [];
     const mockFetch = (async (url: string | URL | Request): Promise<Response> => {
       seenUrls.push(String(url));
@@ -229,8 +228,7 @@ describe('forge-gitlab', () => {
 
     const tok = ['gl', 'latest', 'tok', '1234'].join('_');
     const svc = new GitLabForgeService(mockFetch, { GITLAB_TOKEN: tok });
-    const latest = await svc.listPipelineChecks('acme/app', 'main', { latestOnly: true });
-    expect(latest.map((p) => p.id)).toEqual([101]);
+    expect((await svc.newestPipeline('acme/app', { ref: 'main' }))?.id).toBe(101);
     expect(seenUrls[0]).toContain('per_page=1');
 
     // M-18: Vault GITLAB_API_BASE present but flattened to undefined MUST fail closed (never hit public gitlab.com)

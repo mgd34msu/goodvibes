@@ -239,11 +239,12 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
       if (clean === 'chat') {
         const sid = params.get('sessionId');
         if (sid) setActiveSessionId(sid);
+        setDestination('chat');
+        if (isMobileViewport(960)) setSidebarOpen(false);
+        // After the page, which closes the panel of a phone
         if (params.get('fleetNode') || params.get('inspector') === 'fleet') {
           openInspector('fleet');
         }
-        setDestination('chat');
-        if (isMobileViewport(960)) setSidebarOpen(false);
         return;
       }
       if (clean === 'plugins' || clean.startsWith('plugins/')) {

@@ -384,10 +384,15 @@ function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageL
   };
 }
 
+/** What is looked for when no agent is chosen. */
+const ANY_AGENT = 'acp';
+
 function findProgram(name: string, env: Record<string, string>, cwd?: string): string {
   const found = resolveHarnessBinary(name, { env, ...(cwd ? { cwd } : {}) });
-  if (!found) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
-  return found;
+  if (found) return found;
+  throw new Error(name === ANY_AGENT
+    ? 'No ACP agent is chosen. Choose one, or add one in the settings of the programs.'
+    : `There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
 }
 
 function isAcpMethodUnsupportedError(err: unknown): boolean {
@@ -455,7 +460,7 @@ export class AcpAgentDriver implements AgentDriver {
     const fromEnv =
       parseAcpAgentCommandEnv(process.env['ACP_AGENT_CMD'])
       ?? parseAcpAgentCommandEnv(process.env['GOODVIBES_ACP_COMMAND']);
-    return fromEnv && fromEnv.length > 0 ? fromEnv : ['acp'];
+    return fromEnv && fromEnv.length > 0 ? fromEnv : [ANY_AGENT];
   }
 
   /** What the agent alone is given besides the user's own environment. */
@@ -470,7 +475,7 @@ export class AcpAgentDriver implements AgentDriver {
 
   /** Where the agent's program is. */
   program(): string {
-    const name = this.command()[0] ?? 'acp';
+    const name = this.command()[0] ?? ANY_AGENT;
     return this.options.spawnImpl ? name : findProgram(name, this.environment());
   }
 
@@ -501,7 +506,7 @@ export class AcpAgentDriver implements AgentDriver {
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const cmd = this.command();
-    const bin = cmd[0] ?? 'acp';
+    const bin = cmd[0] ?? ANY_AGENT;
     const found = this.options.spawnImpl
       ? bin
       : resolveHarnessBinary(bin, { env: this.options.env });

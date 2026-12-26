@@ -304,6 +304,7 @@ export function App() {
   } = usePluginUiPersistence();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
+  const [settingsRow, setSettingsRow] = useState<string>();
   const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [importStart, setImportStart] = useState<ImportStart | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -718,8 +719,9 @@ export function App() {
     setInspectorOpen(true);
   }, []);
 
-  const openSettingsTab = useCallback((tab?: SettingsSection) => {
+  const openSettingsTab = useCallback((tab?: SettingsSection, row?: string) => {
     if (tab) setSettingsSection(tab);
+    setSettingsRow(row);
     if (isMobileViewport(960)) setSidebarOpen(false);
     setSettingsOpen(true);
   }, []);
@@ -762,9 +764,10 @@ export function App() {
     if (panelKey) setActivePluginPageKey(panelKey);
   }, []);
 
-  /** What a link leads to is not to come up behind the settings or the search. */
+  /** What a link, a notification or Back leads to is not to come up behind the settings, the search, or the side panel of a phone. */
   const showLinked = useCallback((next: Destination): void => {
     setDestination(next);
+    if (isMobileViewport(900)) setInspectorOpen(false);
     setSettingsOpen(false);
     setPaletteOpen(false);
     setShortcutsOpen(false);
@@ -1259,11 +1262,8 @@ export function App() {
       }
       if (action === 'settings') {
         e.preventDefault();
-        setSettingsOpen((v) => {
-          const next = !v;
-          if (next && isMobileViewport(960)) setSidebarOpen(false);
-          return next;
-        });
+        if (settingsOpen) setSettingsOpen(false);
+        else openSettingsTab();
         return;
       }
       if (action === 'shortcuts') {
@@ -1303,7 +1303,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
+  }, [accountMenuOpen, activeSession?.status, activeSessionId, activeStepUpPrompt, artifactsOpen, callWithStepUp, confirmDeleteId, confirmDenyApproval, confirmYoloPending, destination, handleNewChat, notify, openSettingsTab, paletteOpen, pluginPromptQueue.length, preservedWorktreeConfirm, renamingSessionId, settingsOpen, sharePasscodePrompt, shortcutsOpen, signedOut, toggleInspector, toggleSidebar]);
 
   const paletteContext: AppPaletteContext = useMemo(() => ({
     activeSessionId,
@@ -1757,7 +1757,7 @@ export function App() {
                 onNotify={notify}
                 onSelectSession={(id, opts) => { selectSession(id, opts); navigate('chat'); }}
                 onEnsureSession={ensureSession}
-                onOpenSettings={(section) => openSettingsTab(section ?? 'harnesses')}
+                onOpenSettings={(section, row) => openSettingsTab(section ?? 'harnesses', row)}
                 onOpenInspectorTab={(tab) => openInspector(tab)}
               />
             </Suspense>
@@ -1902,6 +1902,7 @@ export function App() {
                 key={hostMountKey}
                 open={settingsOpen}
                 initialSection={settingsSection}
+                initialRow={settingsRow}
                 onClose={() => setSettingsOpen(false)}
                 client={clientRef.current}
                 state={state}

@@ -845,7 +845,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
 
   test('an Office file of a few kilobytes that unpacks to one endless paragraph is refused, whatever it says of its size', async () => {
     const payload = new Uint8Array(80 * 1024 * 1024).fill(65);
-    payload.set(new TextEncoder().encode('<w:p>'));
+    payload.set(new TextEncoder().encode('<w:p><w:r><w:t>'));
     const deflated = new Uint8Array(deflateRawSync(payload));
     const nameBytes = new TextEncoder().encode('word/document.xml');
 

@@ -79,21 +79,29 @@ export interface ParseShellResult {
 export interface ParseShellFailure {
   readonly ok: false;
   readonly reason: 'too-deep' | 'node-limit' | 'truncated';
+  /** With `readsWhatRuns`: the commands a shell carries out before it comes to what can't be read. */
+  readonly runs?: ShellNode | undefined;
 }
 
 export const MAX_SHELL_AST_DEPTH = 24;
 export const MAX_SHELL_AST_NODES = 2_048;
 
+type ListItem = ListNode['items'][number];
+
 export function parseCommandASTBounded(
   input: string,
-  options?: { readonly maxDepth?: number | undefined; readonly maxNodes?: number | undefined },
+  options?: { readonly maxDepth?: number | undefined; readonly maxNodes?: number | undefined; readonly readsWhatRuns?: boolean | undefined },
 ): ParseShellResult | ParseShellFailure {
   const maxDepth = Math.max(4, options?.maxDepth ?? MAX_SHELL_AST_DEPTH);
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
-  const { tokens, truncated, text } = tokenizeShell(input, maxNodes * 4);
-  if (truncated) {
+  const { tokens: allTokens, truncated, readable, text } = tokenizeShell(input, maxNodes * 4);
+  if (truncated && options?.readsWhatRuns !== true) {
     return { ok: false, reason: 'truncated' };
   }
+  const tokens = truncated ? allTokens.slice(0, readable) : allTokens;
+  /** The list that isn't part of anything, and how many of its commands end with their line. A shell carries those out before it reads on. */
+  let topItems: readonly ListItem[] = [];
+  let enteredItems = 0;
 
   let pos = 0;
   let nodes = 0;
@@ -164,9 +172,25 @@ export function parseCommandASTBounded(
       failReason = 'too-deep';
       return null;
     }
-    const items: Array<{ readonly node: ShellNode; readonly operator?: '&&' | '||' | ';' | '&' | '\n' | undefined }> = [];
+    const items: ListItem[] = [];
+    const noteEntered = (): void => {
+      if (depth > 0) return;
+      let last = pos - 1;
+      let ends = pos >= tokens.length;
+      for (; last >= 0; last -= 1) {
+        const before = tokens[last]!;
+        if (before.kind !== 'op' || before.op !== '\n') break;
+        ends = true;
+      }
+      const operator = last >= 0 ? tokens[last]! : undefined;
+      // After one of these the command goes on in the next line.
+      if (!ends || (operator?.kind === 'op' && ['&&', '||', '|', '|&'].includes(operator.op))) return;
+      topItems = items;
+      enteredItems = items.length;
+    };
     while (pos < tokens.length && !failReason) {
       skipNewlines();
+      noteEntered();
       if (pos >= tokens.length || isStopToken(peek(), stops)) break;
       const startPos = pos;
       const pipe = parsePipeline(depth + 1, stops, inArith);
@@ -192,6 +216,7 @@ export function parseCommandASTBounded(
       }
       items.push({ node: pipe, ...(operator ? { operator } : {}) });
     }
+    noteEntered();
     if (items.length === 0) return null;
     if (items.length === 1) return items[0]!.node;
     if (!bumpNode()) return null;
@@ -722,8 +747,14 @@ export function parseCommandASTBounded(
   };
 
   const ast = parseList(0, new Set());
-  if (failReason) {
-    return { ok: false, reason: failReason };
+  if (truncated || failReason) {
+    const [first, ...others] = topItems.slice(0, enteredItems);
+    const runs: ShellNode | undefined = first && others.length > 0 ? { kind: 'list', items: [first, ...others] } : first?.node;
+    return {
+      ok: false,
+      reason: truncated ? 'truncated' : failReason ?? 'truncated',
+      ...(options?.readsWhatRuns === true && runs ? { runs } : {}),
+    };
   }
   return { ok: true, ast, truncated: false, text };
 }

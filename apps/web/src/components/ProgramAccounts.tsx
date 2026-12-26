@@ -79,7 +79,7 @@ export function ProgramAccounts(props: {
     );
     if (!account.isOn) {
       return (
-        <div key={key} className="gv-card">
+        <div key={key} className="gv-card" data-row={key}>
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <strong className="gv-muted">{account.name}</strong>
             <div className="gv-row-wrap"><span className="gv-pill">off</span>{controls}</div>
@@ -117,7 +117,7 @@ export function ProgramAccounts(props: {
           <span className="gv-muted" style={{ fontSize: 12 }}>Not found on this computer. Open one to install it or to say where it is.</span>
           <div className="gv-row-wrap">
             {notFound.map((account) => (
-              <button key={keyOf(account)} type="button" className="gv-btn" onClick={() => setOpened(account)}>{account.name}</button>
+              <button key={keyOf(account)} type="button" className="gv-btn" data-row={keyOf(account)} onClick={() => setOpened(account)}>{account.name}</button>
             ))}
           </div>
         </div>

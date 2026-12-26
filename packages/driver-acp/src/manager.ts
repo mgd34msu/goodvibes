@@ -36,7 +36,7 @@ export class AcpHostError extends Error {
     message: string,
     readonly causeError?: unknown,
   ) {
-    super(`[acp:${stage}] ${message}`);
+    super(message);
     this.name = 'AcpHostError';
   }
 }

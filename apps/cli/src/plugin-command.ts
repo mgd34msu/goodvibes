@@ -1,34 +1,29 @@
 import { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { whyNotDone } from '@goodvibes/client-runtime';
+import { StoppedCallError, whyNotDone } from '@goodvibes/client-runtime';
 import { panelWithRows, pluginStateLabel, pluginStateSentence, type PanelRowsAnswer, type PanelTablePart } from '@goodvibes/contracts';
 import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
-import {
-  assertSafePublicHttpUrl,
-  pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
-  resolveSafePublicDestination,
-  sizeText,
-  type DnsLookupFn,
-} from '@goodvibes/sandbox';
+import type { DnsLookupFn, pinnedHttpRequestAnyAddress } from '@goodvibes/sandbox';
 import {
   type BundleKind,
   type BundleManifestV1,
   BundlePinRefusal,
   fetchAndVerifyBundle,
+  fetchCatalog,
   installVerifiedBundle,
   leftOutLines,
   listInstalledBundles,
-  MAX_MARKETPLACE_INDEX_BYTES,
+  MAX_MANIFEST_BYTES,
   type PinnedBundleSource,
   planBundleActivation,
   pluginLogFile,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
+  readCatalogFile,
   removePluginFolders,
   signPluginManifest,
   uninstallBundle,
@@ -47,11 +42,12 @@ import {
   validatePluginDirectoryBundleAndLimits,
 } from './plugin-build.ts';
 import { readRegularFileBounded, verifyCliMarketplaceCatalog } from './plugin-catalog-policy.ts';
+import { posixSingleQuote } from './ssh-remote.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { PLUGINS_OVER_SSH } from './tui/setting-switches.ts';
+import { doStoppably } from './waiting-note.ts';
 import type { SlashCommandContext } from './commands.ts';
 
-const MARKETPLACE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_KEY_FILE_BYTES = 64 * 1024;
 const KNOWN_BUNDLE_TRUST_KINDS = new Set(['plugin', 'skill', 'hook-pack', 'policy-pack']);
 
@@ -99,6 +95,14 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     homeLock.release();
   }
 }
+
+/** An argument in a command that is shown for copying. */
+function shownArgument(value: string): string {
+  const shown = sanitizeDisplayText(value);
+  return /^[\w./:@%+=,-]+$/.test(shown) ? shown : posixSingleQuote(shown);
+}
+
+const readCatalogAt = (path: string): unknown => readCatalogFile(existsSync(path) ? realpathSync(path) : path);
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
   for (let i = 0; i < args.length; i += 1) {
@@ -469,7 +473,6 @@ export async function handlePluginSubcommand(input: {
   readonly yes?: boolean | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
-  readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly pinnedRequestImpl?: typeof pinnedHttpRequestAnyAddress | undefined;
   readonly managedPolicy?: ManagedPolicy | null | undefined;
@@ -502,6 +505,9 @@ export async function handlePluginSubcommand(input: {
     }
     return exitCode;
   };
+
+  const stoppable = <T>(what: string, work: (stop: AbortSignal) => Promise<T>): Promise<T> =>
+    doStoppably(work, () => errOut(`Loading ${what}. Ctrl+C stops it.\n`));
 
   if (jsonFlag.error) {
     return emitError(jsonFlag.error, 2, 'usage_error');
@@ -831,7 +837,7 @@ export async function handlePluginSubcommand(input: {
       if (policyRefusal !== null) return policyRefusal;
       if (hasAnyFlagForm(subRest, '--allow-localhost')) {
         return emitError(
-          '--allow-localhost does not work here: a list comes from a public address, or from a file.',
+          '--allow-localhost does not work here: a catalog comes from a public address, or from a file.',
           2,
           'security_refusal',
         );
@@ -839,48 +845,12 @@ export async function handlePluginSubcommand(input: {
       const pos = positionalArgs(subRest, VALUE_FLAGS);
       const target = pos[0]?.trim();
       if (!target) {
-        return emitError('Usage: goodvibes plugin bundles browse <address or file of a list>', 2, 'usage_error');
+        return emitError('Usage: goodvibes plugin bundles browse <address or file of a catalog>', 2, 'usage_error');
       }
-      let rawText: string;
       try {
-        if (/^https?:\/\//i.test(target)) {
-          const fetchFn = input.fetchImpl ?? fetch;
-          const usePinnedSocket = fetchFn === fetch || input.pinnedRequestImpl !== undefined;
-          const pinnedReq = input.pinnedRequestImpl ?? pinnedHttpRequestAnyAddress;
-          const signal = AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS);
-          let resp: Response;
-          if (usePinnedSocket) {
-            const dest = await resolveSafePublicDestination(target, input.dnsLookupFn, { signal });
-            resp = await pinnedReq(dest.url, dest.addresses, {
-              method: 'GET',
-              signal,
-            });
-          } else {
-            const safeUrl = input.dnsLookupFn
-              ? (await resolveSafePublicDestination(target, input.dnsLookupFn, { signal })).url
-              : assertSafePublicHttpUrl(target);
-            resp = await fetchFn(safeUrl.toString(), {
-              method: 'GET',
-              redirect: 'error',
-              signal,
-            });
-          }
-          if (resp.status >= 300 && resp.status < 400) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`The address sends on to another one, which is not followed (HTTP ${resp.status})`);
-          }
-          if (!resp.ok) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`HTTP ${resp.status}`);
-          }
-          const bounded = await readBoundedTextStream(resp, MAX_MARKETPLACE_INDEX_BYTES);
-          if (bounded.truncated) throw new Error(`The list is larger than ${sizeText(MAX_MARKETPLACE_INDEX_BYTES)}`);
-          rawText = bounded.text;
-        } else {
-          const abs = resolve(cwd, target);
-          rawText = readRegularFileBounded(abs, MAX_MARKETPLACE_INDEX_BYTES);
-        }
-        const rawParsed = JSON.parse(rawText) as unknown;
+        const rawParsed = /^https?:\/\//i.test(target)
+          ? await stoppable('the catalog', (stop) => fetchCatalog(target, { stop, dnsLookupFn: input.dnsLookupFn, request: input.pinnedRequestImpl }))
+          : readCatalogAt(resolve(cwd, target));
         const verifiedCatalog = resolveCatalogVerifyOptions(subRest, rawParsed, true);
         if (!verifiedCatalog.ok) {
           return emitError(verifiedCatalog.error, verifiedCatalog.exitCode, verifiedCatalog.code);
@@ -888,17 +858,18 @@ export async function handlePluginSubcommand(input: {
         const index = verifiedCatalog.index;
         const lines =
           index.bundles.length === 0
-            ? 'The list is empty.\n'
+            ? 'The catalog is empty.\n'
             : `${index.bundles
-                .map(
-                  (b) =>
-                    `${sanitizeDisplayText(b.id)}@${sanitizeDisplayText(b.version)} (${sanitizeDisplayText(b.kind)})${b.capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(b.description)}\n    goodvibes plugin bundles install ${sanitizeDisplayText(b.source.location)}${b.source.ref ? ` --ref ${sanitizeDisplayText(b.source.ref)}` : ''} --sha256 ${sanitizeDisplayText(b.source.sha256)}`,
-                )
+                .map(({ id, version, kind, capabilities, description, source }) => [
+                  `${sanitizeDisplayText(id)}@${sanitizeDisplayText(version)} (${kind})${capabilities.highRisk ? ' [high risk]' : ''}: ${sanitizeDisplayText(description)}`,
+                  `    goodvibes plugin bundles install ${shownArgument(source.location)}${source.ref ? ` --ref ${shownArgument(source.ref)}` : ''} --sha256 ${source.sha256}`,
+                ].join('\n'))
                 .join('\n')}\n`;
         emit({ ok: true, index }, lines);
         return 0;
       } catch (err) {
-        return emitError(whyNotDone('The list could not be read', err), 1, 'browse_failed');
+        if (err instanceof StoppedCallError) return emitError(err.message, 130, 'stopped');
+        return emitError(whyNotDone('The catalog could not be read', err), 1, 'browse_failed');
       }
     }
 
@@ -940,7 +911,7 @@ export async function handlePluginSubcommand(input: {
           : { kind: 'file', location: resolve(cwd, refLoc), sha256 };
 
       try {
-        const verified = await fetchAndVerifyBundle(source, { allowLocalhostUrl: false, cwd });
+        const verified = await stoppable('the plugin', (stop) => fetchAndVerifyBundle(source, { stop, dnsLookupFn: input.dnsLookupFn }));
         const unpacked = unpackBundleArchive(verified.bytes);
         const qualifiedBundleId = `${unpacked.manifest.kind}:${unpacked.manifest.id}`;
         const allowlistRefusal = enforceThirdPartyPluginsAllowed(qualifiedBundleId);
@@ -973,9 +944,9 @@ export async function handlePluginSubcommand(input: {
         await emitPluginChange(`${receipt.kind}:${receipt.id}`, { ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof StoppedCallError) return emitError(err.message, 130, 'stopped');
         const isPin = err instanceof BundlePinRefusal;
-        return emitError(`Nothing was installed: ${msg}`, isPin ? 2 : 1, isPin ? 'pin_refusal' : 'install_failed');
+        return emitError(whyNotDone('Nothing was installed', err), isPin ? 2 : 1, isPin ? 'pin_refusal' : 'install_failed');
       }
     }
 
@@ -1303,8 +1274,7 @@ export async function handlePluginSubcommand(input: {
     }
     try {
       if (indexPath) {
-        const raw = JSON.parse(readRegularFileBounded(resolve(cwd, indexPath), MAX_MARKETPLACE_INDEX_BYTES)) as unknown;
-        const verifiedCatalog = resolveCatalogVerifyOptions(rest, raw, false);
+        const verifiedCatalog = resolveCatalogVerifyOptions(rest, readCatalogAt(resolve(cwd, indexPath)), false);
         if (!verifiedCatalog.ok) {
           return emitError(verifiedCatalog.error, verifiedCatalog.exitCode, verifiedCatalog.code);
         }
@@ -1328,7 +1298,7 @@ export async function handlePluginSubcommand(input: {
 
           if (existsSync(bundleFile)) {
             foundAny = true;
-            const rawBundle = JSON.parse(readRegularFileBounded(bundleFile, MAX_MARKETPLACE_INDEX_BYTES)) as Record<string, unknown>;
+            const rawBundle = JSON.parse(readRegularFileBounded(bundleFile, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
             const bRes = validateBundleManifest(rawBundle);
             if (!bRes.ok) {
               errors.push(...bRes.errors.map((e) => `goodvibes-bundle.json: ${e}`));
@@ -1338,7 +1308,7 @@ export async function handlePluginSubcommand(input: {
           }
           if (existsSync(pluginFile)) {
             foundAny = true;
-            const rawPlugin = JSON.parse(readRegularFileBounded(pluginFile, MAX_MARKETPLACE_INDEX_BYTES)) as Record<string, unknown>;
+            const rawPlugin = JSON.parse(readRegularFileBounded(pluginFile, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
             const pRes = validatePluginManifest(rawPlugin);
             if (!pRes.ok) {
               errors.push(...pRes.errors.map((e) => `manifest.json: ${e}`));
@@ -1376,7 +1346,7 @@ export async function handlePluginSubcommand(input: {
           return 0;
         }
         // Positional file path falls through to manifest validation
-        const raw = JSON.parse(readRegularFileBounded(absTarget, MAX_MARKETPLACE_INDEX_BYTES)) as Record<string, unknown>;
+        const raw = JSON.parse(readRegularFileBounded(absTarget, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
         if (raw && typeof raw === 'object' && 'schemaVersion' in raw) {
           const res = validateBundleManifest(raw);
           if (!res.ok) {
@@ -1394,7 +1364,7 @@ export async function handlePluginSubcommand(input: {
       }
 
       const abs = resolve(cwd, manifestPath!);
-      const raw = JSON.parse(readRegularFileBounded(abs, MAX_MARKETPLACE_INDEX_BYTES)) as Record<string, unknown>;
+      const raw = JSON.parse(readRegularFileBounded(abs, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
       if (raw && typeof raw === 'object' && 'schemaVersion' in raw) {
         const res = validateBundleManifest(raw);
         if (!res.ok) {
@@ -1424,7 +1394,7 @@ export async function handlePluginSubcommand(input: {
       const absDir = resolve(cwd, dir);
       const manifestPath = join(absDir, 'manifest.json');
       if (existsSync(manifestPath)) {
-        const rawPlugin = JSON.parse(readRegularFileBounded(manifestPath, MAX_MARKETPLACE_INDEX_BYTES)) as Record<string, unknown>;
+        const rawPlugin = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES)) as Record<string, unknown>;
         const pRes = validatePluginManifest(rawPlugin);
         if (!pRes.ok) {
           return emitError(`Signing refused: invalid manifest.json (${pRes.errors.join('; ')})`, 1, 'sign_failed');
@@ -1552,7 +1522,7 @@ export async function handlePluginSubcommand(input: {
       if (existsSync(manifestPath)) {
         let parsedJson: unknown;
         try {
-          parsedJson = JSON.parse(readRegularFileBounded(manifestPath, MAX_MARKETPLACE_INDEX_BYTES));
+          parsedJson = JSON.parse(readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES));
         } catch (err) {
           return emitError(
             `${notSet} The manifest.json in ${pluginDir} can't be read: ${err instanceof Error ? err.message : String(err)}`,
@@ -1577,7 +1547,7 @@ export async function handlePluginSubcommand(input: {
       if (existsSync(bundleManifestPath)) {
         let parsedJson: unknown;
         try {
-          parsedJson = JSON.parse(readRegularFileBounded(bundleManifestPath, MAX_MARKETPLACE_INDEX_BYTES));
+          parsedJson = JSON.parse(readRegularFileBounded(bundleManifestPath, MAX_MANIFEST_BYTES));
         } catch (err) {
           return emitError(
             `${notSet} The goodvibes-bundle.json in ${pluginDir} can't be read: ${err instanceof Error ? err.message : String(err)}`,

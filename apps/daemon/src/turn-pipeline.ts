@@ -112,6 +112,7 @@ import {
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
+import { onlyWaits } from './workflow-calls.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -228,6 +229,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
   const pendingApprovalIds = new Set<string>();
   let sessionWaitingApproval = false;
   let waitsForPlace = false;
+  /** The workflows it called, with whether each only waits. */
+  const calledRuns = new Map<string, boolean>();
   let disposed = false;
 
   const isClosedOrStopped = (): boolean =>
@@ -249,7 +252,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     const liveStatus = !isClosedOrStopped()
       ? options.sink.getSession(options.sessionId)?.status
       : undefined;
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || waitsForPlace || liveStatus === 'waiting_approval' || options.isPaused?.()) {
+    const waitsForWorkflows = calledRuns.size > 0 && [...calledRuns.values()].every(Boolean);
+    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || waitsForPlace || waitsForWorkflows || liveStatus === 'waiting_approval' || options.isPaused?.()) {
       stepTimeout.pause();
     } else {
       stepTimeout.resume();
@@ -279,7 +283,13 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     } else if (ev.type === 'turn.tool_call' && ev.sessionId === options.sessionId && ev.tool.callId === waitRowId(ev.turnId, PLACE_WAIT)) {
       waitsForPlace = ev.tool.status === 'running';
       syncApprovalPause();
+    } else if (ev.type === 'workflow.updated' && ev.sessionId === options.sessionId) {
+      if (ev.run.finishedAt === undefined) calledRuns.set(ev.run.runId, onlyWaits(ev.run));
+      else calledRuns.delete(ev.run.runId);
+      syncApprovalPause();
     } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
+      // The new turn waits for a workflow again when it calls it again.
+      calledRuns.clear();
       syncApprovalPause();
     }
   };
@@ -882,6 +892,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       onPostTurn: async (hctx) => {
         daemon.deviceRequests.endOf(hctx.sessionId);
+        if (hctx.status === 'completed') daemon.workflowCalls.replied(hctx.sessionId);
         const postCwd = resolveSessionCwd(hctx.sessionId);
         const { signal } = daemonShutdownAbort;
         await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {
@@ -1156,7 +1167,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
         // The reply of an agent on another machine is no turn of this one.
         const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
-        return new Promise((resolveWait) => {
+        return engine.whileOthersWork(req.parentSessionId, () => new Promise((resolveWait) => {
           let settled = false;
           const finish = (res: { sessionId: string; status: string; content: string }): void => {
             if (settled) return;
@@ -1232,7 +1243,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               content: last.content,
             });
           }
-        });
+        }));
       },
     });
     tools.registerAll(
@@ -3073,7 +3084,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       }
       if (stillToCome) return;
       try {
-        engine.sendMessage(sess.id, lastReply ? GO_ON_AFTER_RESTART : fullPrompt, { explicitOwnerTurn: false });
+        const cutOffCall = lastReply && daemon.workflowCalls.tellCutOff(sess.id);
+        engine.sendMessage(sess.id, lastReply ? [GO_ON_AFTER_RESTART, cutOffCall].filter(Boolean).join('\n\n') : fullPrompt, { explicitOwnerTurn: false });
       } catch (err) {
         if (!settled) {
           settled = true;

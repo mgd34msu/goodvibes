@@ -877,39 +877,6 @@ export interface RelayServerHostHandle {
   stop(): void | Promise<void>;
 }
 
-type RelayHostStarter = (opts?: {
-  readonly hostname?: string | undefined;
-  readonly port?: number | undefined;
-}) => Promise<RelayServerHostHandle> | RelayServerHostHandle;
-
-async function loadRelayServerHostStarter(): Promise<
-  (opts?: { readonly hostname?: string | undefined; readonly port?: number | undefined }) => Promise<RelayServerHostHandle>
-> {
-  const candidates = [
-    '@goodvibes/mod-remote-access',
-    resolve(import.meta.dir, '../../../modules/mod-remote-access/src/index.ts'),
-  ];
-  for (const spec of candidates) {
-    try {
-      const mod: unknown = await import(spec);
-      if (!mod || typeof mod !== 'object') continue;
-      const startFn: unknown = Reflect.get(mod, 'startRelayServerHost');
-      if (typeof startFn === 'function') {
-        const starter = startFn as RelayHostStarter;
-        return async (opts) => starter(opts);
-      }
-      const createFn: unknown = Reflect.get(mod, 'createBunRelayServer');
-      if (typeof createFn === 'function') {
-        const creator = createFn as RelayHostStarter;
-        return async (opts) => creator(opts);
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-  throw new Error('Zero-knowledge relay server host is unavailable in this installation.');
-}
-
 export async function handleRelayCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly out: (s: string) => void;
@@ -960,7 +927,7 @@ export async function handleRelayCommand(input: {
   const port = parsed.port ?? 4880;
   let handle: RelayServerHostHandle;
   try {
-    const starter = startRelayHostImpl ?? await loadRelayServerHostStarter();
+    const starter = startRelayHostImpl ?? (await import('@goodvibes/mod-remote-access')).startRelayServerHost;
     handle = await starter({ hostname, port });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

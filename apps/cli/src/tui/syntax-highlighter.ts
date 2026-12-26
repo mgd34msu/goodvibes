@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import cssGrammar from 'tree-sitter-css/tree-sitter-css.wasm' with { type: 'file' };
+import javascriptGrammar from 'tree-sitter-javascript/tree-sitter-javascript.wasm' with { type: 'file' };
+import jsonGrammar from 'tree-sitter-json/tree-sitter-json.wasm' with { type: 'file' };
+import pythonGrammar from 'tree-sitter-python/tree-sitter-python.wasm' with { type: 'file' };
+import tsxGrammar from 'tree-sitter-typescript/tree-sitter-tsx.wasm' with { type: 'file' };
+import typescriptGrammar from 'tree-sitter-typescript/tree-sitter-typescript.wasm' with { type: 'file' };
+import parserWasm from 'web-tree-sitter/web-tree-sitter.wasm' with { type: 'file' };
 import { appendZeroWidthCluster, createEmptyCell, sanitizeCellChar, type Line } from './cell-grid.ts';
 import type { TuiThemeTokens } from './themes.ts';
 import { graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -271,34 +275,15 @@ function spansToRoleLines(code: string, spans: readonly HighlightSpan[]): RoleLi
   return lines;
 }
 
-function resolveWasmFile(langId: string): string | undefined {
-  const req = createRequire(import.meta.url);
-  const lookup = (pkg: string, wasmRel: string): string | undefined => {
-    try {
-      const pkgJson = req.resolve(`${pkg}/package.json`);
-      const full = join(dirname(pkgJson), wasmRel);
-      return existsSync(full) ? full : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  switch (langId) {
-    case 'typescript':
-      return lookup('tree-sitter-typescript', 'tree-sitter-typescript.wasm');
-    case 'tsx':
-      return lookup('tree-sitter-typescript', 'tree-sitter-tsx.wasm');
-    case 'javascript':
-      return lookup('tree-sitter-javascript', 'tree-sitter-javascript.wasm');
-    case 'python':
-      return lookup('tree-sitter-python', 'tree-sitter-python.wasm');
-    case 'json':
-      return lookup('tree-sitter-json', 'tree-sitter-json.wasm');
-    case 'css':
-      return lookup('tree-sitter-css', 'tree-sitter-css.wasm');
-    default:
-      return undefined;
-  }
-}
+/** Imported as files, so that a compiled program has them inside. */
+const GRAMMARS: ReadonlyMap<string, string> = new Map([
+  ['typescript', typescriptGrammar],
+  ['tsx', tsxGrammar],
+  ['javascript', javascriptGrammar],
+  ['python', pythonGrammar],
+  ['json', jsonGrammar],
+  ['css', cssGrammar],
+]);
 
 /**
  * Lazy `web-tree-sitter` WASM loader that never throws and caches unavailable grammars.
@@ -312,13 +297,9 @@ export class TreeSitterService {
     if (!this.initPromise) {
       this.initPromise = (async () => {
         try {
-          const req = createRequire(import.meta.url);
-          const coreWasmDir = dirname(req.resolve('web-tree-sitter/package.json'));
           const rawMod: unknown = await import('web-tree-sitter');
           if (!isWebTreeSitterModuleLike(rawMod)) return null;
-          await rawMod.Parser.init({
-            locateFile: (file: string) => join(coreWasmDir, file),
-          });
+          await rawMod.Parser.init({ locateFile: () => parserWasm });
           return rawMod;
         } catch {
           return null;
@@ -338,13 +319,13 @@ export class TreeSitterService {
     if (this.languages.has(langId)) {
       return { mod, lang: this.languages.get(langId)! };
     }
-    const wasmPath = resolveWasmFile(langId);
-    if (!wasmPath) {
+    const grammar = GRAMMARS.get(langId);
+    if (!grammar) {
       this.unavailable.add(langId);
       return null;
     }
     try {
-      const lang = await mod.Language.load(wasmPath);
+      const lang = await mod.Language.load(grammar);
       this.languages.set(langId, lang);
       return { mod, lang };
     } catch {

@@ -7,7 +7,7 @@ import { isEnding, letFinish, noteTold, type KnownProcesses } from './let-finish
 import { numbersBelow, signalProcesses, type SeenProcess } from './processes.ts';
 import { hasEnded, lookForThose, nameOf, processesOf, signalCommand, type StartedProgram } from './started-program.ts';
 
-/** In a sandbox of bubblewrap all ends with the command by itself. */
+/** In a sandbox of bubblewrap, `signalCommand` reaches everything. */
 const canLeaveGroup = ({ sandboxedWithBwrap, mark }: StartedProgram): boolean => !sandboxedWithBwrap && Object.keys(mark).length > 0;
 
 async function endOutside(command: StartedProgram, { known, above }: KnownProcesses, graceIsOver: Promise<unknown>): Promise<void> {
@@ -59,9 +59,9 @@ export function endCommand(command: StartedProgram, onForced: () => void): void 
   const { forget, ...processes } = noteTold(program);
   const graceIsOver = new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, COMMAND_GRACE_MS)); }).then(() => {
     if (isEnding()) return;
-    signalCommand(command.proc, 'SIGKILL', command.sandboxedWithBwrap);
+    signalCommand(command, 'SIGKILL');
     onForced();
   });
   void (canLeaveGroup(command) ? endOutside(command, processes, graceIsOver) : graceIsOver).catch(() => {}).then(() => { if (!isEnding()) forget(); });
-  signalCommand(command.proc, 'SIGTERM', command.sandboxedWithBwrap);
+  signalCommand(command, 'SIGTERM');
 }

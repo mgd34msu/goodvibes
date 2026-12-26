@@ -4,9 +4,9 @@
  * the sandbox: bubblewrap would end all that is in it at once, and a helper of GoodVibes has to go on for the others.
  */
 import { basename } from 'node:path';
-import { argumentsOf, canReadProcesses, saysItHelps, type SeenProcess, type SeenWithHolders } from './processes.ts';
+import { argumentsOf, canReadProcesses, type SeenProcess, type SeenWithHolders } from './processes.ts';
 import {
-  byStart, forgetMark, hasEnded, keepMark, lookForThose, nameOf, processesOf, sandboxAbove, signalCommand, type StartedProgram,
+  byStart, forgetMark, hasEnded, keepMark, letSandboxWait, lookForThose, nameOf, processesOf, sandboxAbove, signalCommand, signalEach, type StartedProgram,
 } from './started-program.ts';
 import { endToldPrograms, SHELLS, type RunningPrograms, type SayWaiting } from './told-to-end.ts';
 
@@ -50,21 +50,6 @@ function remove(one: Finishing): void {
   forgetMark(one.program.mark);
 }
 
-/** `SIGPWR` on Linux, whose name Bun doesn't know. It tells a helper to wait for everything in the sandbox. */
-const WAIT_FOR_ALL = 30;
-
-const signal = (processes: readonly SeenProcess[], ...signals: readonly (NodeJS.Signals | number)[]): void => {
-  for (const { pid } of processes) {
-    for (const one of signals) {
-      try {
-        process.kill(pid, one);
-      } catch {
-        // It has ended.
-      }
-    }
-  }
-};
-
 /** A shell that waits for what is typed, or for what was typed last. One that runs a script has its name as an argument. */
 const waitsForPerson = ([shell = '', ...args]: readonly string[]): boolean =>
   SHELLS.has(basename(shell).replace(/^-/, '')) && args.every((one) => one.startsWith('-') && !/^-\w*c/.test(one));
@@ -106,25 +91,22 @@ async function tell(one: Finishing): Promise<void> {
   const { work, waiting, ofSandbox } = await partsOf(one, look);
   if (work.length + waiting.length === 0) {
     // Nothing of it runs yet. Or the system doesn't tell about it, and then it is told as at any other time.
-    signalCommand(proc, ofSandbox.length > 0 ? 'SIGKILL' : 'SIGTERM', sandboxedWithBwrap);
+    signalCommand(one.program, ofSandbox.length > 0 ? 'SIGKILL' : 'SIGTERM');
     return;
   }
-  if (sandboxedWithBwrap) {
-    // What is left in the sandbox would end with the command itself, but these wait for it now.
-    for (const each of ofSandbox) if (each.pid !== proc.pid) signal([each], saysItHelps(await argumentsOf(each)) ? WAIT_FOR_ALL : 'SIGSTOP');
-  }
+  if (sandboxedWithBwrap) await letSandboxWait(proc, ofSandbox);
   if (work.length > 0) {
-    signal(waiting, 'SIGSTOP');
+    signalEach(waiting, 'SIGSTOP');
     one.held = new Set(waiting.map(nameOf));
     // One that was stopped hears it only when it goes on.
-    signal(work, 'SIGTERM', 'SIGCONT');
+    signalEach(work, 'SIGTERM', 'SIGCONT');
   } else {
     letShellsEnd(waiting);
   }
 }
 
 /** A shell that waits for the person pays no attention to the first of these. */
-const letShellsEnd = (shells: readonly SeenProcess[]): void => signal(shells, 'SIGTERM', 'SIGHUP', 'SIGCONT');
+const letShellsEnd = (shells: readonly SeenProcess[]): void => signalEach(shells, 'SIGTERM', 'SIGHUP', 'SIGCONT');
 
 /** Those that have not finished yet. What has nothing more to do ends on the way. */
 async function lookAtAll(): Promise<RunningPrograms> {
@@ -137,10 +119,10 @@ async function lookAtAll(): Promise<RunningPrograms> {
     const { work, waiting, ofSandbox } = await partsOf(one, look);
     if (one.held.size > 0 && work.every((each) => one.held.has(nameOf(each)))) {
       one.held = new Set();
-      signal(work, 'SIGTERM', 'SIGCONT');
+      signalEach(work, 'SIGTERM', 'SIGCONT');
       letShellsEnd(waiting);
     }
-    if (work.length + waiting.length === 0) signal(ofSandbox.filter(({ pid }) => pid !== proc.pid), 'SIGCONT');
+    if (work.length + waiting.length === 0) signalEach(ofSandbox.filter(({ pid }) => pid !== proc.pid), 'SIGCONT');
     const those = [work, waiting, ofSandbox].find((some) => some.length > 0);
     if (those) {
       left.set(proc.pid, those.map(({ pid }) => pid));
@@ -201,8 +183,8 @@ export function letCommandsFinish(say: SayWaiting): () => Promise<void> {
   const ended = endToldPrograms({
     left: lookAtAll,
     kill: (programs) => {
-      for (const { program: { proc, sandboxedWithBwrap } } of finishing) {
-        const pids = programs.get(proc.pid);
+      for (const { program } of finishing) {
+        const pids = programs.get(program.proc.pid);
         if (!pids) continue;
         // These first: at the end of a terminal's first process, the system tells the others in it once more to end.
         for (const pid of pids) {
@@ -212,7 +194,7 @@ export function letCommandsFinish(say: SayWaiting): () => Promise<void> {
             // It has ended.
           }
         }
-        signalCommand(proc, 'SIGKILL', sandboxedWithBwrap);
+        signalCommand(program, 'SIGKILL');
       }
     },
     say,

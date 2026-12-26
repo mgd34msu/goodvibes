@@ -1151,7 +1151,10 @@ export class McpStdioPluginClient extends McpClientBase {
         if (told) return told.then(closeInput);
         closeInput();
         const left = await endWholeProgram(
-          { id, pid, processesAbove, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          {
+            id, pid, processesAbove, startedAt, exited, isAllSignalled: sandboxedWithBwrap,
+            signal: (signal) => signalCommand({ proc, sandboxedWithBwrap, processesAbove }, signal),
+          },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);

@@ -113,7 +113,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add`, `change` and `oauth`) |
 | `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `secrets reset`, `auth delete`, `plugin bundles install`) |
 | `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
-| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
+| `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | For the newest `goodvibes run` of this folder that was cut off before it had its answer: say how far it came, send its message if it was not sent yet, go on with it, or forget it. Give one of them at a time, without another message. Runs that still work are left out |
 
 ---
 

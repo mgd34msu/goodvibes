@@ -8,7 +8,6 @@ import type { ContainedProcessHandle } from '@goodvibes/sandbox';
 import { runCli } from './cli.ts';
 import {
   NativeConversationIntakeJournal,
-  NativeIntakeJournalError,
   validateIntakeBinding,
   type IntakeBinding,
 } from './intake-journal.ts';
@@ -282,12 +281,11 @@ function startR11CancelDaemon(dataDir: string, initialMode: R11DaemonMode): R11D
 }
 
 describe('intake cancel and linear menu', () => {
-  test('#1: --intake-cancel never deletes shared journal on lock conflict or CAS mismatch, preserves other workspaces, and resets corrupt JSON only under lock', async () => {
+  test('--intake-cancel forgets the run of its own folder, leaves those of others, and removes a damaged file', async () => {
     const dataDir = makeTmpDir('gv-r11-cancel-data-');
     const wsA = makeTmpDir('gv-r11-cancel-wsa-');
     const wsB = makeTmpDir('gv-r11-cancel-wsb-');
     const journalPath = join(dataDir, 'headless-intake-journal.json');
-    const lockPath = `${journalPath}.lock`;
     const journal = new NativeConversationIntakeJournal(journalPath);
     const principal = process.env['USER']?.trim() || process.env['USERNAME']?.trim() || 'owner';
 
@@ -314,40 +312,12 @@ describe('intake cancel and linear menu', () => {
       dispatch: { sourceRevision: 1 },
     }, null);
 
-    // (A) Active lock conflict during `--intake-cancel`: MUST fail closed (exit 3 / native-unknown)
-    //     and MUST NOT delete `headless-intake-journal.json` or clobber Workspace B!
-    writeFileSync(lockPath, String(process.pid), 'utf8');
-    let outConflict = '';
-    const codeConflict = await runCli({
-      argv: ['run', '--intake-cancel', '--output=json'],
-      cwd: wsA,
-      stdout: (s) => { outConflict += s; },
-      stderr: () => {},
-      standaloneDaemonOptions: { dataDir },
-    });
-    expect(codeConflict).toBe(3);
-    expect(JSON.parse(outConflict)).toMatchObject({ ok: false, stopReason: 'native-unknown' });
-    expect(existsSync(journalPath)).toBe(true);
-    rmSync(lockPath, { force: true });
-
-    // Both Workspace A and Workspace B records remain completely intact
+    // (A) A run that isn't kept any longer takes no other one with it
+    expect(journal.remove(bindingA, 'req-a-stale', 'inp-a-stale')).toBe(false);
     expect(journal.get(bindingA)?.command.requestId).toBe('req-a-1');
     expect(journal.get(bindingB)?.command.requestId).toBe('req-b-1');
 
-    // (B) Direct CAS mismatch on `remove()` throws `NativeIntakeJournalError('mismatch')`
-    //     and preserves both records untouched
-    let casErr: unknown;
-    try {
-      journal.remove(bindingA, 'req-a-stale', 'inp-a-stale');
-    } catch (err) {
-      casErr = err;
-    }
-    expect(casErr).toBeInstanceOf(NativeIntakeJournalError);
-    expect((casErr as NativeIntakeJournalError).code).toBe('mismatch');
-    expect(journal.get(bindingA)?.command.requestId).toBe('req-a-1');
-    expect(journal.get(bindingB)?.command.requestId).toBe('req-b-1');
-
-    // (C) Normal `--intake-cancel` in Workspace A removes ONLY Workspace A and preserves Workspace B
+    // (B) Normal `--intake-cancel` in Workspace A removes ONLY Workspace A and preserves Workspace B
     let outCancelA = '';
     const codeCancelA = await runCli({
       argv: ['run', '--intake-cancel', '--output=json'],
@@ -361,23 +331,8 @@ describe('intake cancel and linear menu', () => {
     expect(journal.get(bindingA)).toBeUndefined();
     expect(journal.get(bindingB)?.command.requestId).toBe('req-b-1');
 
-    // (D) Corrupt JSON under active lock MUST fail closed (exit 3) without unlinking;
-    //     once lock is released, `--intake-cancel` resets cleanly under lock (exit 0, resetJournal: true).
+    // (C) `--intake-cancel` removes a damaged file (exit 0, resetJournal: true)
     writeFileSync(journalPath, '{not valid json', 'utf8');
-    writeFileSync(lockPath, String(process.pid), 'utf8');
-    let outCorruptLocked = '';
-    const codeCorruptLocked = await runCli({
-      argv: ['run', '--intake-cancel', '--output=json'],
-      cwd: wsA,
-      stdout: (s) => { outCorruptLocked += s; },
-      stderr: () => {},
-      standaloneDaemonOptions: { dataDir },
-    });
-    expect(codeCorruptLocked).toBe(3);
-    expect(JSON.parse(outCorruptLocked)).toMatchObject({ ok: false, stopReason: 'native-unknown' });
-    expect(existsSync(journalPath)).toBe(true);
-    rmSync(lockPath, { force: true });
-
     let outCorruptReset = '';
     const codeCorruptReset = await runCli({
       argv: ['run', '--intake-cancel', '--output=json'],

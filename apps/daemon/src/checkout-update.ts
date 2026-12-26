@@ -265,12 +265,12 @@ export class CheckoutUpdate {
   }
 
   /** Goes back from the version in place. The caller has the data folder, and nothing in it is open. */
-  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, { message: failed, reason }: UndoReason, failedStarts: number): Promise<Undone | undefined> {
+  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, { message: failed, reason, needsRoom }: UndoReason, failedStarts: number): Promise<Undone | undefined> {
     const plan = await this.undoablePlan(dataDir);
     const unlock = plan && this.lock();
     if (!unlock) return undefined;
     try {
-      const why = { kind: 'rollback', message: failed, reason } as const;
+      const why = { kind: 'rollback', message: failed, reason, needsRoom } as const;
       const message = await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false);
       return {
         rolledBack: true,
@@ -381,7 +381,7 @@ export class CheckoutUpdate {
     } catch (err) {
       return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`, failed);
     }
-    if (isRollback) bootRollback.rejectCheckout(newest.label);
+    if (isRollback) bootRollback.noteCheckoutBack(why.needsRoom ? undefined : newest.label);
     const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.${kept}`, failed);
     await this.cleanUp();
     return told;

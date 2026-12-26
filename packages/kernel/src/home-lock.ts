@@ -134,7 +134,8 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
   return bestFsType;
 }
 
-const SERVICE_STATES = ['starting', 'running', 'ending'] as const;
+/** `copying`: it is starting, and keeps a copy of the data from before an update first. */
+const SERVICE_STATES = ['starting', 'copying', 'running', 'ending'] as const;
 export type ServiceState = (typeof SERVICE_STATES)[number];
 
 /**
@@ -242,7 +243,9 @@ export function homeHolder(dataDir: string): HomeOwnerClaim | null {
   let db: Database | undefined;
   try {
     db = new Database(lockPath, { readwrite: true });
-    db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE; ROLLBACK;');
+    db.exec('PRAGMA busy_timeout = 0;');
+    // By itself: of several statements in one string, Bun only reports the error of the last.
+    db.exec('BEGIN IMMEDIATE;');
     return null;
   } catch (err) {
     // For anything else, whoever claims it says what is wrong.

@@ -39,6 +39,7 @@ export {
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
 export { endProgram, endWithout } from './program-end.ts';
+export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
   commitHomeReplacement,

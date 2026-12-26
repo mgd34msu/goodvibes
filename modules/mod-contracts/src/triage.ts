@@ -1,4 +1,4 @@
-import { BOARD_SOURCES, heldBackLine, type BoardSource } from '@goodvibes/contracts/board';
+import { BOARD_SOURCES, type BoardSource } from '@goodvibes/contracts/board';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
   createProtectedSourceOwner,
@@ -119,6 +119,11 @@ const PROMPT_INJECTION_PATTERNS: ReadonlyArray<{ readonly reason: string; readon
     re: /[\u202A-\u202E\u2066-\u2069]/,
   },
 ];
+
+/** How the parts of an item are called on its card. */
+const PART_NAMES: Readonly<Record<string, string>> = {
+  repo: 'the repository', number: 'the number', url: 'the address', title: 'the title', author: 'the author', body: 'the text', label: 'a label', comment: 'a comment',
+};
 
 let triageScreenSeq = 0;
 
@@ -271,16 +276,16 @@ export async function triageInboundForgeItem(
   }
 
   const reasons = quarantineReasons.join('; ');
+  const itemName = repoValid && numberValid ? `${kindName} ${rawRepo}#${rawNumber}` : `${kindName} without a valid repository and number`;
   const cardTitle = quarantined
-    ? `Held back: ${kindName} ${safeRepoForRef}#${safeNumberForRef}`
+    ? `Held back: ${itemName}`
     : `[${safeKindLabel}] ${screenedTitle}`;
 
   const cardDescription = quarantined
     ? [
-        `${BOARD_SOURCES[input.forge]}, ${kindName} ${safeRepoForRef}#${safeNumberForRef}.`,
-        heldBackLine(reasons),
+        `${BOARD_SOURCES[input.forge]}, ${itemName}.`,
         'Its text is not kept here, so that no agent reads it. Look at it where it comes from.',
-        `The check found it in: ${[...new Set(quarantineReasons.map((reason) => reason.split(/[:[]/, 1)[0]))].join(', ')}.`,
+        `The check stopped at: ${[...new Set(quarantineReasons.map((reason) => PART_NAMES[reason.split(/[:[]/, 1)[0] ?? ''] ?? 'the item'))].join(', ')}.`,
       ].join('\n')
     : [
         `From: ${BOARD_SOURCES[input.forge]}, ${kindName} ${screenedRepo}#${screenedNumber}`,

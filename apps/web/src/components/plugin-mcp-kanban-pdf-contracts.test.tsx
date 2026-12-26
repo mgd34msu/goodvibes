@@ -807,7 +807,6 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         <EcosystemOpsPanel
           client={client}
           state={{ ...createInitialClientState(), connection: 'connected' }}
-          initialSection="kanban"
           onNotify={(msg, tone) => notices.push({ msg, tone })}
         />,
       );
@@ -827,10 +826,10 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
 
     await press('Take');
     expect(inColumn('In progress')).toBe(true);
-    expect(rootEl.textContent).toContain('Taken by You');
+    expect(rootEl.textContent).toContain('Taken by you');
     await press('Give back');
     expect(inColumn('Ready')).toBe(true);
-    expect(rootEl.textContent).not.toContain('Taken by You');
+    expect(rootEl.textContent).not.toContain('Taken by you');
 
     await act(async () => { root.unmount(); });
   });

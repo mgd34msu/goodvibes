@@ -483,6 +483,8 @@ export interface SpawnDelegatedSessionResult {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly hostNodeId?: string | undefined;
+  /** What the machine it works on is called. */
+  readonly hostName?: string | undefined;
   readonly remoteSessionId?: string | undefined;
   readonly fencingToken?: number | undefined;
 }

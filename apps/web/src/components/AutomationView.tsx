@@ -20,6 +20,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { CI_WATCH_NODE_PREFIX } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -34,6 +35,7 @@ import { JiraIssues } from './JiraIssues.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
+import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -166,7 +168,7 @@ function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCh
 /** Whether a step may run here instead of on another machine: not when it always runs here, or never does. */
 function canFallBack(step: WorkflowDraftStep): boolean {
   if (step.placementAffinity) return step.placementAffinity === 'prefer-remote';
-  return Boolean(step.placementNodeId.trim() || step.placementCapabilitiesText.trim());
+  return Boolean(step.placementNodeId || step.placementCapabilitiesText.trim());
 }
 
 function createDraftStep(index: number): WorkflowDraftStep {
@@ -210,6 +212,7 @@ export function AutomationView(props: {
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
   const wfRows = useRowKeys(wfSteps.length);
+  const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -576,14 +579,12 @@ export function AutomationView(props: {
                           })}
                         </div>
                       )}
-                      <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
-                        <input
-                          className="gv-input"
-                          style={{ flex: '1 1 210px', minWidth: 0 }}
-                          aria-label={`Machine of step ${idx + 1}`}
-                          placeholder="ID of its machine (optional)"
+                      {otherMachines.machines.length > 0 && <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
+                        <MachineChoice
+                          label={`Machine of step ${idx + 1}`}
+                          machines={otherMachines.machines}
                           value={step.placementNodeId}
-                          onChange={(e) => updateStep({ placementNodeId: e.target.value })}
+                          onChange={(placementNodeId) => updateStep({ placementNodeId })}
                         />
                         <input
                           className="gv-input"
@@ -615,10 +616,11 @@ export function AutomationView(props: {
                             <span>Runs here if no such machine is free</span>
                           </label>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
+                <MachinesLine {...otherMachines} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -649,17 +651,14 @@ export function AutomationView(props: {
                         ? s.choicesText.split(',').map((c) => c.trim()).filter((c) => c.length > 0)
                         : [];
                       const validDeps = s.dependsOn.filter((d) => d.trim().length > 0 && d !== s.id.trim());
-                      const placementNodeId = s.placementNodeId.trim();
+                      const { placementNodeId } = s;
                       const placementCaps = s.placementCapabilitiesText
                         .split(',')
                         .map((cap) => cap.trim())
                         .filter((cap) => cap.length > 0);
                       const staysAway = canFallBack(s) && !s.placementFallbackLocal;
-                      const hasPlacement =
-                        placementNodeId.length > 0
-                        || placementCaps.length > 0
-                        || s.placementAffinity !== ''
-                        || staysAway;
+                      const hasPlacement = otherMachines.machines.length > 0
+                        && (placementNodeId !== '' || placementCaps.length > 0 || s.placementAffinity !== '' || staysAway);
                       const placement = hasPlacement
                         ? {
                             ...(placementNodeId ? { nodeId: placementNodeId } : {}),

@@ -707,6 +707,9 @@ export function spawnContainedProcess(
           detached: true,
         })))));
 
+    const { sandboxedWithBwrap, processesAbove } = wrapped;
+    // `launcher` stands above it too, but only without a sandbox.
+    const command = { proc, sandboxedWithBwrap, processesAbove, mark };
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
@@ -747,14 +750,12 @@ export function spawnContainedProcess(
           }
         : {}),
       kill: (sig?: number | NodeJS.Signals) => {
-        if (!isProcExited()) signalCommand(proc, sig ?? 'SIGTERM', wrapped.sandboxedWithBwrap);
+        if (!isProcExited()) signalCommand(command, sig ?? 'SIGTERM');
       },
     };
     liveContainedProcessCheck.set(handle, isProcExited);
-    const { sandboxedWithBwrap, processesAbove } = wrapped;
     endersOfLeftGroups.set(handle, (graceIsOver, withGroup) => {
-      const command = { proc, sandboxedWithBwrap, processesAbove, mark };
-      if (withGroup) void graceIsOver.then(() => signalCommand(proc, 'SIGKILL', sandboxedWithBwrap));
+      if (withGroup) void graceIsOver.then(() => signalCommand(command, 'SIGKILL'));
       return endLeftGroup(command, graceIsOver);
     });
     return handle;

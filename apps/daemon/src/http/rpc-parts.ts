@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/contracts';
 
 /** What the parts of all unfinished calls and answers may take together. */
-const MAX_HELD_BYTES = 3 * MAX_RPC_CALL_BYTES;
+export const MAX_HELD_BYTES = 3 * MAX_RPC_CALL_BYTES;
 
 interface Held {
   readonly parts: (Uint8Array | undefined)[];

@@ -25,6 +25,7 @@ import {
   MIN_TUNNEL_FRAGMENT_CHARGE_BYTES,
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
+  RELAY_IN_PIECES_HEADER,
   RELAY_PROTOCOL_VERSION,
   TunnelFragmentJoiner,
   decodeTunnelMessage,
@@ -187,6 +188,16 @@ function createFetchResponse(
     return new Response(null, { status, headers });
   }
   return new Response(body, { status, headers });
+}
+
+/** GoodVibes 4.4.0 and older send an answer in one message of the relay, and say in numbers when it doesn't fit. */
+function tooLargeInPlainWords(body: Uint8Array): Uint8Array {
+  if (body.byteLength > 1_000 || !/"code":"(?:RELAY_)?RESPONSE_TOO_LARGE"/.test(new TextDecoder().decode(body))) return body;
+  return textEncoder.encode(JSON.stringify({
+    ok: false,
+    code: 'RESPONSE_TOO_LARGE',
+    message: 'This is too large to come over a relay from GoodVibes 4.4.0 or older. Update GoodVibes on that computer.',
+  }));
 }
 
 async function extractBodyBytes(body?: BodyInit | null, signal?: AbortSignal | null): Promise<Uint8Array | undefined> {
@@ -544,6 +555,7 @@ export class RelayTunnelSession {
       headers[RELAY_CODE_HEADER] = this.options.relayCode;
       validateTunnelHeaders(headers);
     }
+    headers[RELAY_IN_PIECES_HEADER] = '1';
     const msg: RelayTunnelMessage = {
       kind: 'request',
       id,
@@ -1099,7 +1111,7 @@ export class RelayTunnelSession {
         pending.reject(new Error('Malformed base64url response body in tunnel frame'));
         return;
       }
-      pending.resolve({ status: inner.status, headers: inner.headers, body });
+      pending.resolve({ status: inner.status, headers: inner.headers, body: inner.status === 502 ? tooLargeInPlainWords(body) : body });
       return;
     }
     if (inner.kind === 'stream-open') {

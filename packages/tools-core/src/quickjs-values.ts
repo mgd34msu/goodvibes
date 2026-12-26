@@ -177,7 +177,7 @@ export interface QuickJsReadOptions {
 }
 
 /** Length of a text or list, or -1. */
-export function readQuickJsLength(ctx: QuickJSContext, handle: QuickJSHandle): number {
+function readQuickJsLength(ctx: QuickJSContext, handle: QuickJSHandle): number {
   const length = ctx.getProp(handle, 'length');
   try {
     return ctx.typeof(length) === 'number' ? ctx.getNumber(length) : -1;

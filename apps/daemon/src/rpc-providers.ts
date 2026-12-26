@@ -1184,11 +1184,11 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Invoke a registered sandboxed plugin slash command directly through PluginRuntimeHost',
     inputSchema: z.object({ name: z.string().trim().min(1), args: z.string().optional(), sessionId: z.string().min(1).optional(), workspaceRoot: z.string().min(1).optional() }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const invoked = await pluginHost.invokeCommand(p.name, p.args ?? '', {
         ...(p.sessionId ? { sessionId: p.sessionId } : {}),
         ...(p.workspaceRoot ? { workspaceRoot: validateWorkspacePath(p.workspaceRoot) } : {}),
-      });
+      }, call?.signal);
       return { ok: true, ...invoked };
     },
   });
@@ -1198,7 +1198,7 @@ export function registerProviderRpcs(
     riskClass: 'write',
     description: 'Execute a sandboxed plugin-registered gateway method handler',
     inputSchema: z.object({ method: z.string().trim().min(1), args: z.unknown().optional() }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const rpcTransport = requestRpcTransportStorage.getStore() ?? 'internal';
       const caller = assertPluginSurfaceCaller('invoke plugin gateway methods');
       if (caller?.kind === 'device' && !caller.scopes.includes('admin') && !caller.scopes.includes('session:write') && !caller.scopes.includes('*')) {
@@ -1212,7 +1212,7 @@ export function registerProviderRpcs(
             : caller
               ? 'authenticated'
               : 'public';
-      const invoked = await pluginHost.invokeGatewayMethod(p.method, p.args, { transport: rpcTransport, accessLevel });
+      const invoked = await pluginHost.invokeGatewayMethod(p.method, p.args, { transport: rpcTransport, accessLevel }, call?.signal);
       return { ok: true, ...invoked };
     },
   });
@@ -1222,9 +1222,9 @@ export function registerProviderRpcs(
     riskClass: 'read',
     description: 'Render a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24, undefined, call?.signal);
       return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
     },
   });
@@ -1249,9 +1249,9 @@ export function registerProviderRpcs(
     riskClass: 'write',
     description: 'Invoke an interactive action on a sandboxed plugin-registered UI panel',
     inputSchema: z.object({ panelId: z.string().trim().min(1), actionId: z.string().trim().min(1), payload: z.unknown().optional() }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertPluginSurfaceCaller('invoke plugin panel actions');
-      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload);
+      const invoked = await pluginHost.invokePanelAction(p.panelId, p.actionId, p.payload, undefined, call?.signal);
       const raw = invoked.result;
       const msg = typeof raw === 'string'
         ? raw
@@ -1267,9 +1267,9 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Send a message through a sandboxed plugin-registered channel',
     inputSchema: z.object({ channelId: z.string().trim().min(1), payload: z.record(z.string(), z.unknown()).optional(), content: z.string().optional(), target: z.string().optional() }),
-    handler: async (p) => ({
+    handler: async (p, call) => ({
       ok: true,
-      ...(await pluginHost.sendChannelMessage(p.channelId, { ...(p.payload ?? {}), ...(p.content !== undefined ? { content: p.content } : {}), ...(p.target !== undefined ? { target: p.target } : {}) })),
+      ...(await pluginHost.sendChannelMessage(p.channelId, { ...(p.payload ?? {}), ...(p.content !== undefined ? { content: p.content } : {}), ...(p.target !== undefined ? { target: p.target } : {}) }, call?.signal)),
     }),
   });
 

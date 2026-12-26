@@ -180,7 +180,7 @@ export type AsyncHostCallPayload =
       readonly op: 'onEventEmitted';
       readonly eventName: string;
       readonly payload: unknown;
-      readonly meta?: { readonly inheritedDepth?: number | undefined; readonly preReservedPending?: boolean | undefined } | undefined;
+      readonly meta?: { readonly inheritedDepth?: number | undefined } | undefined;
     };
 
 export type VmCallPayload =
@@ -211,6 +211,7 @@ export type MainToWorkerMessage =
   | {
       readonly type: 'init';
       readonly options: SerializedWorkerInitOptions;
+      /** See `LoadLimitedPluginOptions.interruptBuf`. */
       readonly interruptBuf: SharedArrayBuffer;
       readonly syncBuf: SharedArrayBuffer;
     }
@@ -240,7 +241,6 @@ export type WorkerToMainMessage =
     }
   | { readonly type: 'sync-req'; readonly reqId: number; readonly req: SyncBridgeOp; readonly parentCallId?: number | undefined; readonly workspaceRoot?: string | undefined }
   | { readonly type: 'host-async-req'; readonly callId: number; readonly req: AsyncHostCallPayload; readonly parentCallId?: number | undefined; readonly workspaceRoot?: string | undefined }
-  | { readonly type: 'release-event-reservation'; readonly reservationId: number }
   | { readonly type: 'host-log'; readonly level: string; readonly msg: string }
   | { readonly type: 'host-ui-notify'; readonly message: string; readonly level?: string | undefined }
   | { readonly type: 'host-ui-status'; readonly key: string; readonly text: string }

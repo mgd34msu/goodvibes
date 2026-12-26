@@ -109,8 +109,10 @@ export interface PluginStorageAPI {
  * Workspace-confined, capability-enforced filesystem bridge.
  * - `readText`, `listDir`, and `exists` require the `filesystem.read` capability.
  * - `writeText` requires `trusted` tier and the `filesystem.write` capability.
- * All paths are confined to the workspace root, symlinks are checked, `~/.goodvibes`
- * product homes and sensitive dotfiles are denied, and sizes are bounded.
+ * All paths are confined to the workspace root, symlinks are checked, and `~/.goodvibes`
+ * product homes and sensitive dotfiles are denied. A text can be as long as the plugin's memory
+ * allows: 64 MB for the script and everything it works with. One that doesn't fit is refused
+ * with an error, never shortened.
  */
 export interface PluginFsAPI {
   readText(relPath: string): Promise<string>;
@@ -123,6 +125,7 @@ export interface PluginFetchInit {
   readonly method?: string | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly body?: string | undefined;
+  /** When the request is ended, its answer included. Without it, that happens when nothing at all has come or gone for a minute. */
   readonly timeoutMs?: number | undefined;
 }
 
@@ -135,6 +138,7 @@ export interface PluginFetchResponse {
 
 export interface PluginExecOptions {
   readonly cwd?: string | undefined;
+  /** When the program is ended (`timedOut` says so). Without it, the program runs to its end. */
   readonly timeoutMs?: number | undefined;
 }
 
@@ -438,6 +442,12 @@ export type UnregisterFn = () => void;
 
 /**
  * Full runtime API injected into a plugin's `activate(api)` entrypoint.
+ *
+ * The plugin's own code may compute for 10 seconds at a stretch and 20 seconds in a minute, else it is stopped. Waiting for
+ * a file, a request, a program, an answer of the user or those who listen to an event doesn't count.
+ *
+ * Files, requests and programs end with the plugin. What a tool, a hook, a command, a panel or a model router has begun also
+ * ends when the user stops the call that waits for it. What still runs when the call has its answer goes on.
  */
 export interface PluginAPI {
   log(level: PluginUiLogLevel | string, message: string): void;
@@ -499,7 +509,7 @@ export interface PluginAPI {
   /** Subscribe to `plugin:*` events (or any event with `trusted` tier / `events:read`). */
   onEvent(eventName: string, handler: PluginEventHandler): UnregisterFn;
 
-  /** Emit a bounded event on the plugin runtime event bus. */
+  /** Emit an event on the plugin runtime event bus. All who listen hear it at the same time; it is over when all are done with it. */
   emitEvent(eventName: string, payload?: unknown): Promise<void>;
 }
 

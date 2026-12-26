@@ -1617,7 +1617,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               sessionDriverId: ctx.session.driverId,
               model: ctx.session.model,
               ...virtualRouteCtx,
-            });
+            }, ctx.signal);
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
         if (!ctx.ownTurn) {
@@ -1643,7 +1643,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const resolvedList: string[] = [];
             for (const entry of rawFallbacks) {
               if (typeof entry !== 'string' || !entry.trim()) continue;
-              const routedFb = await pluginHost.routeVirtualModel(entry.trim(), virtualRouteCtx).catch(() => null);
+              const routedFb = await pluginHost.routeVirtualModel(entry.trim(), virtualRouteCtx, ctx.signal).catch(() => null);
               resolvedList.push(routedFb ? routedFb.targetModel : entry.trim());
             }
             turnVirtualFallbackModels = resolvedList;
@@ -1654,7 +1654,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const nextTiers: Partial<Record<DecisionRouterTier, string>> = {};
             for (const tier of ['fast', 'standard', 'deep'] as const) {
               if (typeof rec[tier] === 'string' && rec[tier].trim()) {
-                const routedTier = await pluginHost.routeVirtualModel(rec[tier].trim(), virtualRouteCtx).catch(() => null);
+                const routedTier = await pluginHost.routeVirtualModel(rec[tier].trim(), virtualRouteCtx, ctx.signal).catch(() => null);
                 nextTiers[tier] = routedTier ? routedTier.targetModel : rec[tier].trim();
               }
             }

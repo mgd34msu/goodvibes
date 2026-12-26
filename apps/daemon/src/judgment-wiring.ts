@@ -152,10 +152,6 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
       commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
       return { cannotAnswer: reason, evaluate: () => Promise.reject(new JudgmentError('invalid-request', message, { reason })) };
     };
-    if (sink.getSetting<string>('decision.policy', 'hybrid') === 'no-decision-model') {
-      commitJudgmentState(undefined, undefined, activeCalibrationRecords, undefined);
-      return undefined;
-    }
 
     try {
       const mainAddress = assertSafeServiceBaseUrl(main.address || usual.address, 'decision.baseUrl');

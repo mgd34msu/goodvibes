@@ -14,6 +14,9 @@ export interface Chat {
   readonly sender: string;
 }
 
+/** What is written in a chat, as its session gets it. */
+export const chatLine = ({ channelId, sender }: Chat, text: string): string => `[Channel ${channelId} from ${sender}]: ${text}`;
+
 /** A reply that ended before it was finished, and the message it was to. */
 export interface CutOffReply {
   readonly to: MessageRecord;
@@ -59,6 +62,7 @@ export class ChannelReplies {
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
   private hasStarted = false;
+  private awaitedChanged: (() => void) | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -225,6 +229,7 @@ export class ChannelReplies {
         return;
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
+        this.awaitedChanged?.();
     }
   }
 
@@ -298,13 +303,26 @@ export class ChannelReplies {
     ).get(sessionId, messageId) ?? undefined;
   }
 
+  /** The messages that chats wait for a reply to. */
+  awaited(): readonly (Chat & { readonly messageId: string })[] {
+    return this.sink.db.query<Chat & { readonly messageId: string }, []>(
+      "SELECT message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
+    ).all();
+  }
+
+  onAwaitedChanged(listener: () => void): void {
+    this.awaitedChanged = listener;
+  }
+
   private expect(sessionId: string, messageId: string, { channelId, sender }: Chat): void {
     this.sink.db.query('INSERT OR REPLACE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)')
       .run(sessionId, messageId, channelId, sender);
+    if (messageId !== LATER) this.awaitedChanged?.();
   }
 
   private forget(sessionId: string, messageId: string): void {
     this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?').run(sessionId, messageId);
+    if (messageId !== LATER) this.awaitedChanged?.();
   }
 
   private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {
@@ -353,6 +371,10 @@ export class ChannelReplies {
     if (plugin === undefined) {
       const { channelManager } = this.live;
       if (!channelManager) return false;
+      if (channelManager.getProfile(channelId)?.enabled === false) {
+        channelManager.keepUndelivered(channelId, part, 'The channel was turned off.');
+        return true;
+      }
       // GoodVibes may end between the service taking it and the note of that here.
       const onceId = `gvt${createHash('sha256').update(JSON.stringify([id, sessionId, turnId, text])).digest('hex').slice(0, 20)}`;
       const sent = await channelManager.send(channelId, part, { onceId }).catch(() => undefined);

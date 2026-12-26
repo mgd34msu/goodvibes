@@ -6,7 +6,6 @@ import {
   isWakeEnabledInStorage,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type WakeBackendKind,
   type WakeRuntimeState,
 } from './wake-settings.ts';
 
@@ -18,7 +17,6 @@ export {
   isWakeEnabledInStorage,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type WakeBackendKind,
   type WakeRuntimeState,
 };
 
@@ -147,15 +145,6 @@ export interface SpeechRecognitionLike {
 
 export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
-/**
- * Optional local on-device wake detector adapter (e.g. ONNX/WASM keyword spotter).
- * When provided, ambient audio stays strictly local without streaming to cloud SpeechRecognition.
- */
-export interface LocalWakeDetectorAdapter {
-  start(onDetected: (remainder?: string) => void, onError: (message: string) => void): Promise<void>;
-  stop(): void;
-}
-
 export interface WebLocksLike {
   request(
     name: string,
@@ -172,12 +161,6 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 function getAudioContextCtor(): typeof AudioContext | null {
   const rawCtor: unknown = Reflect.get(globalThis, 'AudioContext');
   return typeof rawCtor === 'function' ? (rawCtor as typeof AudioContext) : null;
-}
-
-export function detectWakeBackend(localDetector?: LocalWakeDetectorAdapter | null): WakeBackendKind {
-  if (localDetector) return 'local-wasm';
-  if (getSpeechRecognitionCtor()) return 'speech-recognition';
-  return 'none';
 }
 
 function playWakeChime(): void {
@@ -209,7 +192,6 @@ export interface WakeControllerOptions {
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
   readonly onTranscript: (text: string) => void;
   readonly transcribeAudio?: (audioBase64: string, mimeType: string) => Promise<string>;
-  readonly localDetector?: LocalWakeDetectorAdapter | undefined;
   readonly speechRecognitionCtor?: SpeechRecognitionCtor | null | undefined;
   readonly locks?: WebLocksLike | null | undefined;
   readonly getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined;
@@ -243,8 +225,7 @@ function getProviderLockMap(locks: WebLocksLike): Map<string, PendingWakeLockEnt
 }
 
 /**
- * Coordinates single-tab wake-word detection using `navigator.locks`,
- * optional local WASM/ONNX detector or Web Speech API fallback,
+ * Coordinates single-tab wake-word detection using `navigator.locks` and the Web Speech API,
  * exponential restart backoff + tab-visibility gating, Web Audio chime + RMS VAD capture, and `voice.transcribe`.
  */
 export class WakeWordController {
@@ -252,7 +233,6 @@ export class WakeWordController {
   private runGen = 0;
   private capturing = false;
   private recognition: SpeechRecognitionLike | null = null;
-  private activeLocalDetector: LocalWakeDetectorAdapter | null = null;
   private lockRelease: (() => void) | null = null;
   private activeLockEntry: PendingWakeLockEntry | null = null;
   private activeStream: MediaStream | null = null;
@@ -265,14 +245,6 @@ export class WakeWordController {
 
   constructor(private readonly options: WakeControllerOptions) {}
 
-  getBackendKind(): WakeBackendKind {
-    if (this.options.localDetector) return 'local-wasm';
-    const ctor = this.options.speechRecognitionCtor !== undefined
-      ? this.options.speechRecognitionCtor
-      : getSpeechRecognitionCtor();
-    return ctor ? 'speech-recognition' : 'none';
-  }
-
   async start(): Promise<void> {
     if (this.running) return;
     const secure = this.options.isSecureContext !== undefined
@@ -283,16 +255,12 @@ export class WakeWordController {
       return;
     }
 
-    const localDetector = this.options.localDetector ?? null;
     const Ctor = this.options.speechRecognitionCtor !== undefined
       ? this.options.speechRecognitionCtor
       : getSpeechRecognitionCtor();
 
-    if (!localDetector && !Ctor) {
-      this.options.onStateChange(
-        'unsupported',
-        'No local wake classifier or browser SpeechRecognition API available in this runtime.',
-      );
+    if (!Ctor) {
+      this.options.onStateChange('unsupported', 'This browser can\'t listen for the wake word');
       return;
     }
 
@@ -307,15 +275,6 @@ export class WakeWordController {
         : (rawNavigatorLocks && typeof rawNavigatorLocks === 'object'
             ? (rawNavigatorLocks as WebLocksLike)
             : undefined);
-
-    const startDetector = async (): Promise<void> => {
-      if (!this.running || this.runGen !== gen) return;
-      if (localDetector) {
-        await this.beginLocalDetector(localDetector, gen);
-      } else if (Ctor) {
-        this.beginRecognition(Ctor, gen);
-      }
-    };
 
     if (locks?.request) {
       const lockMap = getProviderLockMap(locks);
@@ -338,16 +297,7 @@ export class WakeWordController {
             }
             return;
           }
-          await startDetector();
-          if (!this.running || this.runGen !== gen) {
-            // Torn down while detector was initializing; release lock cleanly without dangling detector
-            this.detachRecognition();
-            if (this.activeLocalDetector) {
-              try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-              this.activeLocalDetector = null;
-            }
-            return;
-          }
+          this.beginRecognition(Ctor, gen);
           await new Promise<void>((resolve) => {
             if (!this.running || this.runGen !== gen) {
               resolve();
@@ -376,38 +326,7 @@ export class WakeWordController {
         lockMap.set(WAKE_LOCK_NAME, entry);
       }
     } else {
-      await startDetector();
-    }
-  }
-
-  private async beginLocalDetector(detector: LocalWakeDetectorAdapter, gen: number): Promise<void> {
-    if (!this.running || this.capturing || this.runGen !== gen) return;
-    this.activeLocalDetector = detector;
-    this.options.onStateChange('armed', 'Local on-device wake detector active');
-    try {
-      await detector.start(
-        (remainder) => {
-          if (!this.running || this.capturing || this.runGen !== gen) return;
-          if (remainder && remainder.trim()) {
-            playWakeChime();
-            this.options.onTranscript(remainder.trim());
-          } else {
-            void this.captureVoiceCommand(null, detector, gen);
-          }
-        },
-        (msg) => {
-          if (!this.running || this.runGen !== gen) return;
-          this.failFatally(msg || 'Local wake detector error');
-        },
-      );
-      if (!this.running || this.runGen !== gen) {
-        try { detector.stop(); } catch { /* ignore */ }
-        if (this.activeLocalDetector === detector) this.activeLocalDetector = null;
-      }
-    } catch (err) {
-      if (this.running && this.runGen === gen) {
-        this.failFatally(err instanceof Error ? err.message : 'Local wake detector failed to start');
-      }
+      this.beginRecognition(Ctor, gen);
     }
   }
 
@@ -474,7 +393,7 @@ export class WakeWordController {
               return;
             }
             if (res?.isFinal && !match.remainder) {
-              void this.captureVoiceCommand(Ctor, null, gen);
+              void this.captureVoiceCommand(Ctor, gen);
               return;
             }
           }
@@ -540,11 +459,7 @@ export class WakeWordController {
     }
   }
 
-  private async captureVoiceCommand(
-    Ctor: SpeechRecognitionCtor | null,
-    localDetector: LocalWakeDetectorAdapter | null,
-    gen: number,
-  ): Promise<void> {
+  private async captureVoiceCommand(Ctor: SpeechRecognitionCtor, gen: number): Promise<void> {
     if (!this.running || this.capturing || this.runGen !== gen || !this.options.transcribeAudio) return;
     this.capturing = true;
     if (this.restartTimer) {
@@ -552,21 +467,13 @@ export class WakeWordController {
       this.restartTimer = null;
     }
     this.detachRecognition();
-    if (this.activeLocalDetector) {
-      try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-    }
     playWakeChime();
     this.options.onStateChange('capturing', 'Listening for command…');
 
     const resumeListening = (): void => {
       if (this.runGen !== gen) return;
       this.capturing = false;
-      if (!this.running) return;
-      if (localDetector) {
-        void this.beginLocalDetector(localDetector, gen);
-      } else if (Ctor) {
-        this.beginRecognition(Ctor, gen);
-      }
+      if (this.running) this.beginRecognition(Ctor, gen);
     };
 
     try {
@@ -735,10 +642,6 @@ export class WakeWordController {
     this.clearVisibilityListener();
     this.cleanupCapture();
     this.detachRecognition();
-    if (this.activeLocalDetector) {
-      try { this.activeLocalDetector.stop(); } catch { /* ignore */ }
-      this.activeLocalDetector = null;
-    }
     if (this.activeLockEntry) {
       this.activeLockEntry.releasing = true;
     }

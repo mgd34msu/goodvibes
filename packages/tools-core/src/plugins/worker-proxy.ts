@@ -2,13 +2,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
-import { bundleLimitedPluginSource } from './bundler.ts';
+import { endThread, startThread } from '@goodvibes/sandbox';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
-import {
-  PluginTierRefusalError,
-  resolveCapabilityManifest,
-  type PluginCapability,
-} from './trust.ts';
+import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
   LIMITED_PLUGIN_TIMEOUT_MS,
   MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
@@ -80,7 +76,7 @@ function resolvePluginWorkerSpecifier(): string | undefined {
 }
 
 /**
- * Load and execute a plugin's QuickJS-WASM VM inside a dedicated Bun `Worker` thread
+ * Check, bundle and execute a plugin's QuickJS-WASM VM inside a dedicated Bun `Worker` thread
  * backed by a `SharedArrayBuffer` Atomics interrupt channel.
  *
  * Keeps the main daemon event loop 100% responsive even if third-party plugin code
@@ -112,17 +108,6 @@ export async function loadLimitedPluginInWorker(
     );
   }
 
-  const code =
-    options.prebundledCode !== undefined
-      ? options.prebundledCode
-      : (
-          await bundleLimitedPluginSource(
-            options.pluginDir,
-            options.entry ?? 'index.js',
-            options.snapshot ? { snapshot: options.snapshot } : undefined,
-          )
-        ).code;
-
   options.signal?.throwIfAborted();
   const timeoutMs = Math.max(1, options.timeoutMs ?? LIMITED_PLUGIN_TIMEOUT_MS);
   const maxUiPromptWaitMs = Math.max(1, Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS));
@@ -136,7 +121,7 @@ export async function loadLimitedPluginInWorker(
   const syncHeader = new Int32Array(syncBuf, 0, PLUGIN_WORKER_SYNC_HEADER_BYTES / 4);
   const syncPayloadBytes = new Uint8Array(syncBuf, PLUGIN_WORKER_SYNC_HEADER_BYTES, PLUGIN_WORKER_SYNC_PAYLOAD_BYTES);
 
-  const worker = new Worker(workerSpecifier, { type: 'module' });
+  const worker = startThread(workerSpecifier);
 
   let disposed = false;
   let quarantinedNotified = false;
@@ -205,7 +190,7 @@ export async function loadLimitedPluginInWorker(
     activeCallWorkspaceRoots.clear();
     if (!alreadyDisposed) {
       try {
-        worker.terminate();
+        endThread(worker);
       } catch {
         /* ignore */
       }
@@ -855,14 +840,15 @@ export async function loadLimitedPluginInWorker(
     }
   };
 
-  let initResolve!: (caps: readonly PluginCapability[]) => void;
+  type Loaded = Pick<SandboxedPluginInstance, 'grantedCapabilities' | 'css' | 'leftOut'>;
+  let initResolve!: (loaded: Loaded) => void;
   let initReject!: (err: Error) => void;
   let initSettled = false;
-  const initPromise = new Promise<readonly PluginCapability[]>((resolve, reject) => {
-    initResolve = (caps) => {
+  const initPromise = new Promise<Loaded>((resolve, reject) => {
+    initResolve = (loaded) => {
       if (initSettled) return;
       initSettled = true;
-      resolve(caps);
+      resolve(loaded);
     };
     initReject = (err) => {
       if (initSettled) return;
@@ -934,13 +920,21 @@ export async function loadLimitedPluginInWorker(
   };
 
   worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
+    if (disposed) return;
     const msg = fromScriptValue(ev.data) as WorkerToMainMessage;
     switch (msg.type) {
+      case 'started':
+        scheduleInitWatchdog();
+        return;
       case 'init-res':
         clearInitTimers();
         if (msg.ok) {
-          const caps = msg.grantedCapabilities ?? capRes.granted;
-          settleAsync(() => initResolve(caps));
+          const loaded = {
+            grantedCapabilities: msg.grantedCapabilities ?? capRes.granted,
+            css: msg.css,
+            leftOut: msg.leftOut ?? [],
+          };
+          settleAsync(() => initResolve(loaded));
         } else {
           const err = reconstructError(msg.error, msg.refusal);
           terminateWorker(err.message, false);
@@ -1018,7 +1012,6 @@ export async function loadLimitedPluginInWorker(
     }
   };
 
-  scheduleInitWatchdog();
   postToWorker({
     type: 'init',
     interruptBuf,
@@ -1027,6 +1020,8 @@ export async function loadLimitedPluginInWorker(
       pluginId: options.pluginId,
       pluginDir: options.pluginDir,
       ...(options.entry !== undefined ? { entry: options.entry } : {}),
+      // A Buffer does not arrive as one. The worker reads the files it needs and compares them with the snapshot.
+      ...(options.snapshot !== undefined ? { snapshot: { ...options.snapshot, fileContents: {} } } : {}),
       trustTier: options.trustTier,
       ...(options.declaredCapabilities !== undefined ? { declaredCapabilities: options.declaredCapabilities } : {}),
       ...(options.allowedDomains !== undefined ? { allowedDomains: options.allowedDomains } : {}),
@@ -1035,7 +1030,6 @@ export async function loadLimitedPluginInWorker(
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: options.uiPromptWaitTimeoutMs } : {}),
       ...(options.memoryBytes !== undefined ? { memoryBytes: options.memoryBytes } : {}),
-      code,
       hasHostFsRead: Boolean(options.host?.hostFsRead),
       hasHostFsWrite: Boolean(options.host?.hostFsWrite),
       hasHostFsListDir: Boolean(options.host?.hostFsListDir),
@@ -1061,12 +1055,12 @@ export async function loadLimitedPluginInWorker(
     initReject(new Error(msg));
   };
   options.signal?.addEventListener('abort', giveUp, { once: true });
-  const grantedCapabilities = await initPromise.finally(() => options.signal?.removeEventListener('abort', giveUp));
+  const loaded = await initPromise.finally(() => options.signal?.removeEventListener('abort', giveUp));
 
   return {
     pluginId: options.pluginId,
     trustTier: options.trustTier,
-    grantedCapabilities,
+    ...loaded,
     commands,
     tools,
     providers,

@@ -546,7 +546,7 @@ describe('OneUseSecretRefStore bypass fixes & outbound tool wire guards', () => 
 });
 
 describe('Plugin confinement (sensitive files & network isolation) and signed catalog downgrade protection', () => {
-  test('blocks non-dotfile sensitive workspace files in plugin FS bridge and hides them in listDir', () => {
+  test('blocks non-dotfile sensitive workspace files in plugin FS bridge and hides them in listDir', async () => {
     const ws = makeTempDir('gv-plug-sens-');
     mkdirSync(join(ws, 'certs'), { recursive: true });
     mkdirSync(join(ws, 'keys'), { recursive: true });
@@ -580,14 +580,14 @@ describe('Plugin confinement (sensitive files & network isolation) and signed ca
       expect(() => defaultHostFsWrite(ctx, rel, 'overwrite')).toThrow(/sensitive/i);
     }
 
-    const topEntries = defaultHostFsListDir(ctx, '.');
+    const topEntries = await defaultHostFsListDir(ctx, '.');
     expect(topEntries).toContain('README.md');
     expect(topEntries).not.toContain('credentials.json');
     expect(topEntries).not.toContain('secrets.yaml');
     expect(topEntries).not.toContain('kubeconfig');
     expect(topEntries).not.toContain('service-account-prod.json');
 
-    const certEntries = defaultHostFsListDir(ctx, 'certs');
+    const certEntries = await defaultHostFsListDir(ctx, 'certs');
     expect(certEntries).not.toContain('server.key');
     expect(certEntries).not.toContain('private.pem');
   });

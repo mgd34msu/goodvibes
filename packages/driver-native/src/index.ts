@@ -181,7 +181,6 @@ export {
   parseLocalEnvEndpoints,
   parseProviderModel,
   qualifyDiscoveredModelId,
-  readableErrorBody,
   type ConversationMessage,
   type FetchLike,
   type LocalEnvEndpointSpec,
@@ -196,8 +195,6 @@ export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
   exchangeCopilotToken,
   listProvidersWithStatus,
-  pollDeviceCodeOAuth,
-  startDeviceCodeOAuth,
 } from './provider-discovery.ts';
 
 export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, 'history'> {
@@ -218,8 +215,6 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
-  /** What the user is to know of files the model did not get, or not whole. */
-  readonly onNote?: ((note: string) => void) | undefined;
 }
 
 export interface NativeDriverOptions {

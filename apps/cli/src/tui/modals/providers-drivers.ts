@@ -60,7 +60,7 @@ import { canRemoveMcpField, isMcpSecret, isRemovedMcpField, mcpFieldText, mcpFor
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
-import { noticeLine } from './notice.ts';
+import { failedNotice, NOT_LOADED, noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -112,6 +112,8 @@ export function filterMcpServers(
 export function buildMcpWorkspaceModal(input: {
   readonly mode: 'browse' | 'form' | 'sign-in';
   readonly servers: readonly McpWorkspaceServerEntry[];
+  /** Why they could not be read the last time. */
+  readonly problem?: string | undefined;
   readonly query: string;
   readonly selectedIndex: number;
   readonly confirmRemoveId?: string | undefined;
@@ -247,8 +249,12 @@ export function buildMcpWorkspaceModal(input: {
     if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
     return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
   };
+  const nothing = input.servers.length > 0
+    ? `Nothing matches "${sanitizeModalInput(input.query)}".`
+    : input.problem ? 'Press Ctrl+R to read them again.' : 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.';
+  const notices = [...(input.problem ? [failedNotice(input.problem)] : []), ...(input.statusNotice ? [input.statusNotice] : [])];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
+    ? [{ label: nothing, muted: true }]
     : filtered.map((s, idx) => {
         const isUsable = isMcpServerConnected(s) && mcpServerNeedLabel(s) === undefined;
         return {
@@ -271,7 +277,7 @@ export function buildMcpWorkspaceModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
-    const noticeLines: InsetLine[] = input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : [];
+    const noticeLines: InsetLine[] = notices.flatMap((notice) => [noticeLine(notice, tokens), { text: '' }]);
     const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
@@ -329,9 +335,9 @@ export function buildMcpWorkspaceModal(input: {
       frame.canvas.put(frame.l, curTop, clipText(confirmBanner, innerW), { fg: tokens.error, bold: true });
       curTop += 1;
     }
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
+    for (const { text, style } of notices.map((notice) => noticeLine(notice, tokens))) {
+      if (curTop > frame.bottom) break;
+      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
       curTop += 1;
     }
     const say = (text: string, fg: TuiThemeTokens['text']): void => {
@@ -601,6 +607,7 @@ export function buildProvidersModal(input: {
   readonly showsEmail?: boolean | undefined;
   readonly refreshing?: boolean | undefined;
   readonly statusNotice?: string | undefined;
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -643,7 +650,7 @@ export function buildProvidersModal(input: {
     };
   });
   if (rows.length === 0) {
-    rows.push({ label: 'No providers match the active filter.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No providers match the active filter.', muted: true });
   }
 
   const hints: KitHint[] = input.mode === 'set-key'
@@ -894,7 +901,6 @@ export interface DriverModalEntry {
   readonly installed: boolean;
   readonly authenticated?: boolean | undefined;
   readonly signInUnknown?: boolean | undefined;
-  readonly e2eTestingPaused?: boolean | undefined;
   readonly active?: boolean | undefined;
   readonly models?: readonly string[] | undefined;
   /** For a program GoodVibes can install and update. */
@@ -938,6 +944,7 @@ export function buildDriversModal(input: {
   readonly drivers: readonly DriverModalEntry[];
   readonly selectedIndex: number;
   readonly statusNotice?: string | undefined;
+  readonly isNotLoaded?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -952,9 +959,9 @@ export function buildDriversModal(input: {
     markFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
     label: d.displayName,
     desc: d.id,
-    right: d.e2eTestingPaused ? 'paused' : d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
-    rightFg: d.e2eTestingPaused ? tokens.warning : d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
-    muted: !d.installed || Boolean(d.e2eTestingPaused),
+    right: d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
+    rightFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
+    muted: !d.installed,
     selected: idx === clamped,
     hitId: `drv:${idx}`,
   }));
@@ -994,11 +1001,10 @@ export function buildDriversModal(input: {
             { text: `Authenticated: ${focused.authenticated ? 'yes' : focused.signInUnknown ? 'not known' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
             ...setupLines,
             ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
-            ...(focused.e2eTestingPaused
-              ? [{ text: '' }, { text: 'Paused: live Antigravity execution is disabled until Google clarifies Terms of Service.', style: { fg: tokens.warning } }]
-              : [{ text: '' }, { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } }]),
+            { text: '' },
+            { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } },
           ]
-        : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
+        : input.isNotLoaded ? [] : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
@@ -1055,6 +1061,8 @@ export function buildPermissionsModal(input: {
   readonly rules: readonly PermissionRuleEntry[];
   readonly neverRun: readonly NeverRunEntry[];
   readonly exposures: readonly ExposureEntry[];
+  /** Why one of the three could not be loaded. */
+  readonly problems?: Partial<Record<PermissionsTab, string | undefined>> | undefined;
   readonly selectedIndex: number;
   readonly addingNeverRun: boolean;
   readonly neverRunDraft: string;
@@ -1065,6 +1073,9 @@ export function buildPermissionsModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const problem = input.problems?.[input.tab];
+  const statusNotice = input.statusNotice ?? problem;
+  const countOf = (tab: PermissionsTab, list: readonly unknown[]): string => (input.problems?.[tab] ? '' : ` (${list.length})`);
   const currentListLen =
     input.tab === 'rules'
       ? input.rules.length
@@ -1109,11 +1120,13 @@ export function buildPermissionsModal(input: {
   if (rows.length === 0) {
     rows.push({
       label:
-        input.tab === 'rules'
-          ? 'No remembered permission rules.'
-          : input.tab === 'never-run'
-            ? 'No hard-deny never-run patterns configured.'
-            : 'Session has no untrusted external-content exposure.',
+        problem
+          ? NOT_LOADED
+          : input.tab === 'rules'
+            ? 'No remembered permission rules.'
+            : input.tab === 'never-run'
+              ? 'No hard-deny never-run patterns configured.'
+              : 'Session has no untrusted external-content exposure.',
       muted: true,
     });
   }
@@ -1141,9 +1154,9 @@ export function buildPermissionsModal(input: {
     frame.l,
     frame.top,
     [
-      { id: 'ptab:rules', label: `Rules (${input.rules.length})`, active: input.tab === 'rules' },
-      { id: 'ptab:never-run', label: `Never-Run (${input.neverRun.length})`, active: input.tab === 'never-run' },
-      { id: 'ptab:exposure', label: `Exposure (${input.exposures.length})`, active: input.tab === 'exposure' },
+      { id: 'ptab:rules', label: `Rules${countOf('rules', input.rules)}`, active: input.tab === 'rules' },
+      { id: 'ptab:never-run', label: `Never-Run${countOf('never-run', input.neverRun)}`, active: input.tab === 'never-run' },
+      { id: 'ptab:exposure', label: `Exposure${countOf('exposure', input.exposures)}`, active: input.tab === 'exposure' },
     ],
     frame.r,
   );
@@ -1156,7 +1169,7 @@ export function buildPermissionsModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
+      ...(statusNotice ? [noticeLine(statusNotice, tokens), { text: '' }] : []),
     ];
     if (input.addingNeverRun) {
       lines.push(
@@ -1206,7 +1219,7 @@ export function buildPermissionsModal(input: {
           { text: '' },
           { text: 'Press c to explicitly clear session exposure.', style: { fg: tokens.brand } },
         );
-      } else {
+      } else if (!problem) {
         lines.push({ text: 'Clean session — no untrusted external content has been ingested.', style: { fg: tokens.success } });
       }
     }
@@ -1214,8 +1227,8 @@ export function buildPermissionsModal(input: {
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
+    if (statusNotice && curTop <= frame.bottom) {
+      const notice = noticeLine(statusNotice, tokens);
       frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }

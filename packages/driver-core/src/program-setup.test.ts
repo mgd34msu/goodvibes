@@ -72,7 +72,7 @@ describe('installing and updating a program', () => {
     expect(plain.state.ran).toEqual(['install it']);
 
     const without = setups({ exitCode: 3 });
-    expect(await without.install()).toBe('failed: The installer ended with exit code 3. To see why, run it in a terminal: install it');
+    expect(await without.install()).toBe('failed: The installer ended with exit code 3: npm error EACCES: permission denied. To see why, run it in a terminal: install it');
     const fallback = setups({ exitCode: 3, newest: '2.1.0', hasOwnCopy: true });
     expect(await fallback.install()).toBe('done: Claude Code 2.1.0 is installed.');
     expect(await fallback.service.read(CLAUDE)).toMatchObject({ isOwnCopy: true, isBehind: false, installed: true });

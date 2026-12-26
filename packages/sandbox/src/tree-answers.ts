@@ -44,10 +44,30 @@ sub tree_in {
 
 sub small_text {
   my ($path) = @_;
-  -f $path && sysopen my $in, $path, 04000 or return;
+  my $in;
+  for my $is_open (0, 1) {
+    $! = 0;
+    last if -f $path && sysopen $in, $path, 04000;
+    return if $is_open || $! != 13 || !open_to_read($path);
+  }
   my $text = '';
   sysread $in, $text, 1 << 20;
   return $text;
+}
+# A command can take the rights on what it may read away from everybody. Then nobody could say whose worktree that is. Only
+# for what has been changed since this command began.
+sub open_to_read {
+  my ($path) = @_;
+  my $done = 0;
+  for ($path =~ s{/[^/]*\z}{}r, $path) {
+    my $open = syscall($n{openat}, -100, $_, 0x280000 | $n{nofollow}, 0);
+    return $done if $open < 0;
+    my @s = stat "/proc/self/fd/$open";
+    my $more = @s ? (-d _ ? 0500 : -f _ ? 0400 : 0) & ~$s[2] : 0;
+    $done += chmod(($s[2] | $more) & 07777, "/proc/self/fd/$open") if $more && $s[10] >= $^T - 1;
+    syscall($n{close}, $open);
+  }
+  return $done;
 }
 # Where the files of a worktree are, as its folder says: the path of their .git.
 sub place_in_text {
@@ -328,7 +348,27 @@ const treeIn = (f, id) => {
   return t;
 };
 
-const smallText = (path) => { const s = stat(path); return s?.isFile && s.size <= 1 << 20 ? readText(path) : null; };
+const smallText = (path, isOpen = false) => {
+  error = 0;
+  const s = stat(path);
+  const text = s?.isFile && s.size <= 1 << 20 ? readText(path) : null;
+  return text === null && error === 13 && !isOpen && openToRead(path) ? smallText(path, true) : text;
+};
+// A command can take the rights on what it may read away from everybody. Then nobody could say whose worktree that is. Only
+// for what has been changed since this command began.
+const helperBegan = Math.floor(Date.now() / 1000);
+const openToRead = (path) => {
+  let isDone = false;
+  for (const at of [path.slice(0, path.lastIndexOf("/")), path]) {
+    const open = call("openat", -100, at, 0x280000 | n.nofollow, 0);
+    if (open < 0) break;
+    const s = stat("/proc/self/fd/" + open);
+    const more = (s?.isFolder ? 0o500 : s?.isFile ? 0o400 : 0) & ~(s?.permissions ?? 0);
+    if (more && s.touched >= helperBegan - 1) isDone = does("chmod", "/proc/self/fd/" + open, s.permissions | more) || isDone;
+    call("close", open);
+  }
+  return isDone;
+};
 const placeInText = (t, text = smallText(treeAt(t) + "/gitdir")) => wholePath(t.above, t.tree, text);
 const wholePath = (f, id, text) => {
   let path = /^([^\n]*\/\.git)\n?$/.exec(text ?? "")?.[1];

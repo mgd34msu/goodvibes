@@ -1,4 +1,5 @@
 /** The ZIP archives that `.docx`, `.xlsx` and `.pptx` files are, read without trusting what they say of themselves. */
+import { inBackground } from '@goodvibes/sandbox/in-thread';
 
 export const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 500;
@@ -23,7 +24,11 @@ export interface ArchiveOptions {
   readonly maxTotalBytes?: number | undefined;
 }
 
-export async function inflateStreamBytes(
+export function inflateStreamBytes(...given: Parameters<typeof inflate>): Promise<Uint8Array> {
+  return inBackground(() => inflate(...given));
+}
+
+async function inflate(
   compressed: Uint8Array,
   format: 'deflate' | 'deflate-raw',
   maxOutputBytes: number,

@@ -5,7 +5,8 @@
  * - Zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` inside VM.
  * - Transitive source pre-validation with `Bun.Transpiler` permits ONLY relative `./`/`../`
  *   imports confined strictly inside `pluginDir` (no bare/node/bun specifiers, no symlink escape).
- * - Heap cap `64 MiB`, stack cap `256 KiB`, per-invocation interrupt deadline (`10s` default).
+ * - Heap cap `64 MiB`, stack cap `256 KiB`, per-invocation interrupt deadline (`10s` default), at the
+ *   start from the plugin's own first step.
  * - Prototype-safe value marshaling + stamped `PluginTierRefusalError` sentinel propagation.
  */
 
@@ -21,7 +22,6 @@ export {
   LIMITED_PLUGIN_STACK_BYTES,
   LIMITED_PLUGIN_TIMEOUT_MS,
   MAX_CHANNEL_WEBHOOK_BODY_BYTES,
-  MAX_LIMITED_PLUGIN_FILE_BYTES,
   MAX_PANEL_ACTIONS,
   MAX_PANEL_DESCRIPTION_CHARS,
   MAX_PANEL_FORM_FIELD_OPTIONS,
@@ -130,7 +130,7 @@ export {
   type LeftOutAddress,
 } from './style-sheets.ts';
 
-export { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
+export { assertPluginSandboxTakes, loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 export { loadLimitedPluginInWorker } from './worker-proxy.ts';
 export {
   DEFAULT_DEV_HOT_RELOAD_DEBOUNCE_MS,

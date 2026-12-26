@@ -21,15 +21,6 @@ export interface ImapSelectMetadata {
   readonly uidNext?: number | undefined;
 }
 
-export interface ImapUidFetchMetadata {
-  readonly uid: number;
-  readonly flags: readonly string[];
-  readonly bodyStructure?: string | undefined;
-  readonly messageId?: string | undefined;
-  readonly inReplyTo?: string | undefined;
-  readonly references?: string | undefined;
-}
-
 export function quoteImapString(value: string, label = 'argument'): string {
   if (/[\r\n\0]/.test(value)) {
     throw new Error(`Invalid control character in IMAP ${label}`);
@@ -379,28 +370,6 @@ export function parseImapFetchItems(fetchLine: string): ParsedTopLevelFetchItems
   };
 }
 
-export function parseImapFlags(fetchLine: string): string[] {
-  return [...parseImapFetchItems(fetchLine).flags];
-}
-
-export function parseImapBodyStructure(fetchLine: string): string | undefined {
-  return parseImapFetchItems(fetchLine).bodyStructure;
-}
-
-/**
- * Parse a `UID FETCH` response block extracting UID, FLAGS, and raw BODYSTRUCTURE slice
- * strictly from top-level FETCH item pairs (immune to quoted/literal/nested-BODYSTRUCTURE spoofing).
- */
-export function parseImapUidFetchLine(line: string): ImapUidFetchMetadata | null {
-  const parsed = parseImapFetchItems(line);
-  if (parsed.uid === undefined) return null;
-  return {
-    uid: parsed.uid,
-    flags: parsed.flags,
-    ...(parsed.bodyStructure ? { bodyStructure: parsed.bodyStructure } : {}),
-  };
-}
-
 /**
  * Build an RFC 3501 `APPEND` header line for saving an RFC 5322 draft to the server's `\Drafts` folder.
  */
@@ -424,27 +393,5 @@ export function buildImapAppendHeader(tag: string, mailbox: string, rawMessage: 
   return {
     commandLine: `${safeTag} APPEND ${quoteImapString(mailbox, 'mailbox')}${flagList} {${byteLength}}`,
     byteLength,
-  };
-}
-
-/**
- * Safe delete policy lifted from v3: NEVER permanently expunge mail when no `\Trash` mailbox exists.
- */
-export function resolveSafeTrashMailbox(specialUse: SpecialUseMailboxes): string {
-  if (!specialUse.trash) {
-    throw new Error('Refused permanent email deletion: server does not advertise a \\Trash special-use mailbox.');
-  }
-  return specialUse.trash;
-}
-
-/**
- * Detect RFC 2177 IDLE untagged mailbox change notifications (`* N EXISTS`, `* N RECENT`, `* N EXPUNGE`).
- */
-export function parseImapIdleNotice(line: string): { readonly kind: 'exists' | 'recent' | 'expunge'; readonly count: number } | null {
-  const m = /^\*\s+(\d+)\s+(EXISTS|RECENT|EXPUNGE)\b/i.exec(line.trim());
-  if (!m) return null;
-  return {
-    kind: m[2]!.toLowerCase() as 'exists' | 'recent' | 'expunge',
-    count: Number.parseInt(m[1]!, 10),
   };
 }

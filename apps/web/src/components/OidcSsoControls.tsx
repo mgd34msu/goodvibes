@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, KeyRound, RotateCcw, ShieldCheck, UserX } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
+import { useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptied } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 export interface OidcRevokedUserItem {
   readonly userId: string;
@@ -250,6 +252,8 @@ export function OidcAdminPanel(props: {
     }
   };
 
+  const { readings, read } = useReadings(client);
+  const readStatus = (): Promise<void> => read<OidcStatusSnapshot>('status', 'auth.oidc.status', {}, hydrateFromStatus);
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
     setStored(NO_OIDC);
@@ -263,12 +267,7 @@ export function OidcAdminPanel(props: {
   });
 
   useEffect(() => {
-    if (!client || !connected) return;
-    const req = hostGuard.capture();
-    void client.call<OidcStatusSnapshot>('auth.oidc.status', {}).then((res) => {
-      if (!hostGuard.isCurrent(req)) return;
-      hydrateFromStatus(res);
-    }).catch(() => {});
+    if (client && connected) void readStatus();
   }, [client, connected]);
 
   const disabled = !client || !connected || busy;
@@ -289,16 +288,7 @@ export function OidcAdminPanel(props: {
       if (!hostGuard.isCurrent(req)) return;
       if (opts?.hydrate) hydrateFromStatus(res);
       opts?.onDone?.();
-      if (opts?.refreshStatus) {
-        try {
-          const latestStatus = await client.call<OidcStatusSnapshot>('auth.oidc.status', {});
-          if (hostGuard.isCurrent(req)) {
-            hydrateFromStatus(latestStatus);
-          }
-        } catch {
-          // Non-fatal if status refresh fails after mutation succeeded
-        }
-      }
+      if (opts?.refreshStatus) await readStatus();
       if (!hostGuard.isCurrent(req)) return;
       setStatusJson(JSON.stringify(res, null, 2).slice(0, 3000));
       let warning: string | undefined;
@@ -337,6 +327,7 @@ export function OidcAdminPanel(props: {
           Check Status
         </button>
       </div>
+      {readings['status']?.problem !== undefined && <ReadingLine reading={readings['status']} what="What is stored for this" />}
       <div className="gv-row-wrap" style={{ gap: 6 }}>
         <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
           <input

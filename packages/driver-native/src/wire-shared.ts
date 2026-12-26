@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { errorTextIn, MAX_ERROR_TEXT_CHARS, readableErrorBody, type AttachmentRecord } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   type DriverSession,
@@ -8,9 +8,10 @@ import {
 } from '@goodvibes/driver-core';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
+  KeptInMemory,
   pinnedHttpRequestAnyAddress,
-  readBoundedTextStrict,
   readBoundedTextStream,
+  readFittingText,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -151,12 +152,10 @@ export interface ParsedLlmResponse {
   readonly finishReason?: string | undefined;
 }
 
-export const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
-export const MAX_SSE_TOTAL_STREAM_BYTES = 32 * 1024 * 1024;
-export const MAX_ACCUMULATED_RESPONSE_CHARS = 16 * 1024 * 1024;
-export const MAX_STREAM_TOOL_CALLS = 256;
-export const MAX_STREAM_THINKING_BLOCKS = 256;
-export const MAX_NON_SSE_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** Begins the sentence about one event of a reply that is too large. */
+export const ONE_EVENT = 'One piece of the reply';
+/** Begins the sentence about a reply that is too large with all its text and tool calls. */
+export const WHOLE_REPLY = 'The reply';
 export const MAX_HTTP_ERROR_BODY_BYTES = 64 * 1024;
 export const MAX_COMPLETION_REPAIR_ROUNDS = 2;
 
@@ -645,20 +644,21 @@ export async function readSseLines(
   stream: ReadableStream<Uint8Array>,
   onData: (data: string) => void,
   options?: {
-    readonly maxTotalBytes?: number | undefined;
     /** The last event has come. */
     readonly isFinished?: (() => boolean) | undefined;
   },
 ): Promise<{ readonly sawDone: boolean }> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  const maxTotalBytes = options?.maxTotalBytes ?? MAX_SSE_TOTAL_STREAM_BYTES;
-  let totalBytes = 0;
-  let buf = '';
+  /** The line that has begun and not ended yet. */
+  let begun: string[] = [];
+  let isAfterCr = false;
   let finished = false;
   let sawDone = false;
   const dataLines: string[] = [];
-  let dataBytes = 0;
+  // A reply can be as long as it wants: only the line and the event that come in just now have to fit.
+  const keptOfLine = new KeptInMemory(ONE_EVENT);
+  const keptOfEvent = new KeptInMemory(ONE_EVENT);
   const isCompleteJsonPayload = (candidate: string): boolean => {
     const trimmed = candidate.trim();
     if (!trimmed) return false;
@@ -681,8 +681,11 @@ export async function readSseLines(
   let jsonInString = false;
   let jsonEscaped = false;
   let jsonBalancedAtRoot = false;
+  /** Most events are one line and end with a blank one: then nothing has to be scanned. */
+  let scannedLines = 0;
 
   const resetJsonScan = (): void => {
+    scannedLines = 0;
     jsonStarted = false;
     jsonInvalid = false;
     jsonDepth = 0;
@@ -745,6 +748,7 @@ export async function readSseLines(
   };
 
   const maybeFlushCompleteJson = (): void => {
+    for (; scannedLines < dataLines.length; scannedLines += 1) scanJsonLine(dataLines[scannedLines]!, scannedLines > 0);
     if (dataLines.length === 0 || !jsonBalancedAtRoot || jsonInvalid) return;
     if (isCompleteJsonPayload(dataLines.join('\n'))) {
       flushEvent();
@@ -759,7 +763,7 @@ export async function readSseLines(
     if (dataLines.length === 0) return;
     const snapshot = [...dataLines];
     dataLines.length = 0;
-    dataBytes = 0;
+    keptOfEvent.clear();
     resetJsonScan();
     const payload = snapshot.join('\n').trim();
     if (!payload) return;
@@ -791,8 +795,7 @@ export async function readSseLines(
     }
     onData(payload);
   };
-  const emitLine = (rawLine: string): void => {
-    const line = rawLine.replace(/\r$/, '');
+  const emitLine = (line: string): void => {
     if (line === '') {
       flushEvent();
       return;
@@ -809,50 +812,33 @@ export async function readSseLines(
         return;
       }
       maybeFlushCompleteJson();
-      dataBytes += val.length + 1;
-      if (dataBytes > MAX_SSE_BUFFER_BYTES) {
-        throw new Error(`Provider SSE event exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-      }
-      const isContinuation = dataLines.length > 0;
+      keptOfEvent.add(val.length + 1);
       dataLines.push(val);
-      scanJsonLine(val, isContinuation);
     }
   };
-  const drainBufferLines = (isEof: boolean): void => {
-    let start = 0;
-    while (start < buf.length) {
-      let eolIdx = -1;
-      for (let i = start; i < buf.length; i += 1) {
-        const ch = buf.charCodeAt(i);
-        if (ch === 10 /* \n */ || ch === 13 /* \r */) {
-          eolIdx = i;
-          break;
-        }
+  const takeText = (text: string): void => {
+    // The line feed of a CR LF that lies across two pieces ends no line of its own.
+    let start = isAfterCr && text.startsWith('\n') ? 1 : 0;
+    if (text) isAfterCr = false;
+    let feed = -2;
+    let carriage = -2;
+    while (start < text.length) {
+      if (feed !== -1 && feed < start) feed = text.indexOf('\n', start);
+      if (carriage !== -1 && carriage < start) carriage = text.indexOf('\r', start);
+      const end = feed === -1 || (carriage !== -1 && carriage < feed) ? carriage : feed;
+      const piece = text.slice(start, end === -1 ? undefined : end);
+      if (end === -1) {
+        keptOfLine.add(piece.length);
+        begun.push(piece);
+        return;
       }
-      if (eolIdx === -1) break;
-      // Hold a trailing CR at chunk boundary so `\r` + `\n` across chunks is parsed as a single CRLF.
-      if (!isEof && buf.charCodeAt(eolIdx) === 13 && eolIdx === buf.length - 1) {
-        break;
-      }
-      if (eolIdx - start > MAX_SSE_BUFFER_BYTES) {
-        throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-      }
-      const line = buf.slice(start, eolIdx);
-      start = (buf.charCodeAt(eolIdx) === 13 && buf.charCodeAt(eolIdx + 1) === 10)
-        ? eolIdx + 2
-        : eolIdx + 1;
+      const line = begun.length > 0 ? `${begun.join('')}${piece}` : piece;
+      keptOfLine.clear();
+      begun = [];
+      start = end + 1;
+      if (end === carriage && text[start] === '\n') start += 1;
+      else isAfterCr = end === carriage && start === text.length;
       emitLine(line);
-    }
-    if (isEof) {
-      if (start < buf.length) {
-        if (buf.length - start > MAX_SSE_BUFFER_BYTES) {
-          throw new Error(`Provider SSE line exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-        }
-        emitLine(buf.slice(start));
-      }
-      buf = '';
-    } else if (start > 0) {
-      buf = buf.slice(start);
     }
   };
   try {
@@ -860,25 +846,14 @@ export async function readSseLines(
       const { value, done } = await reader.read();
       if (done) {
         finished = true;
-        buf += decoder.decode();
-        if (buf.length > 0) {
-          drainBufferLines(true);
-        }
+        takeText(decoder.decode());
+        if (begun.length > 0) emitLine(begun.join(''));
         flushEvent();
         break;
       }
       if (!value) continue;
       notePieceOfAnswer();
-      totalBytes += value.byteLength;
-      if (totalBytes > maxTotalBytes) {
-        throw new Error(`Provider SSE stream exceeded ${maxTotalBytes} byte total cap`);
-      }
-      buf += decoder.decode(value, { stream: true });
-      drainBufferLines(false);
-      // Enforce buffer cap on the remaining incomplete line AFTER splitting completed lines
-      if (buf.length > MAX_SSE_BUFFER_BYTES) {
-        throw new Error(`Provider SSE stream exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
-      }
+      takeText(decoder.decode(value, { stream: true }));
       if (sawDone || options?.isFinished?.()) {
         finished = true;
         await reader.cancel().catch(() => {});
@@ -986,10 +961,9 @@ export async function classifyResponseStream(resp: Response): Promise<{
  */
 export async function readWireJsonResponse(
   resp: Response,
-  maxBytes: number,
   label: string,
 ): Promise<unknown> {
-  const text = await readBoundedTextStrict(resp, maxBytes, label);
+  const text = await readFittingText(resp, WHOLE_REPLY);
   if (!text.trim()) {
     throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
   }
@@ -1067,37 +1041,6 @@ export function classifyOpenAiErrorStatus(err?: { readonly status?: unknown; rea
     if (byType !== undefined) return byType;
   }
   return 500;
-}
-
-const MAX_ERROR_TEXT_CHARS = 400;
-const ERROR_TEXT_FIELDS = ['error', 'message', 'msg', 'detail', 'details', 'error_description', 'title'];
-
-function errorTextIn(value: unknown, depth = 0): string | undefined {
-  if (typeof value === 'string') return value.trim() || undefined;
-  if (Array.isArray(value)) return errorTextIn(value[0], depth + 1);
-  const record = depth > 4 ? null : asRecord(value);
-  if (!record) return undefined;
-  for (const field of ERROR_TEXT_FIELDS) {
-    const text = errorTextIn(record[field], depth + 1);
-    if (text) return text;
-  }
-  return undefined;
-}
-
-/** What an error answer says, wherever a proxy puts it: in one of several fields, in an HTML page or as plain text. */
-export function readableErrorBody(body: string): string | undefined {
-  const written = body.trim();
-  if (written.startsWith('<')) {
-    const page = /<title[^>]*>([^<]+)</i.exec(written) ?? /<h1[^>]*>([^<]+)</i.exec(written);
-    return page?.[1]?.replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
-  }
-  let text: string | undefined;
-  try {
-    text = errorTextIn(JSON.parse(written));
-  } catch {
-    // Plain text
-  }
-  return (text ?? written).slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
 }
 
 /** What a proxy says in an answer that is none, sent as a success and without the `error` the formats have. */

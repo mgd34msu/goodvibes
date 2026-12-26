@@ -72,19 +72,31 @@ interface RpcMcpServer extends McpServerStanding {
   readonly variables?: readonly McpServerVariable[] | undefined;
 }
 
-/** The servers for the MCP window. */
-export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspaceServerEntry[]> {
-  const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
-  const here = projectFolder(tui);
-  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
+/** The servers for the MCP window, or why they could not be read. */
+export interface McpServersRead {
+  readonly servers?: McpWorkspaceServerEntry[] | undefined;
+  readonly problem?: string | undefined;
 }
 
-/** The selected server stays selected. */
-export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, servers: McpWorkspaceServerEntry[]): void {
+export async function readMcpServers(tui: TuiSessionState): Promise<McpServersRead> {
+  try {
+    const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
+    const here = projectFolder(tui);
+    return { servers: (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here)) };
+  } catch (err) {
+    return { problem: `The MCP servers could not be read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** The selected server stays selected. When the servers could not be read, those it had stay, and it says so. */
+export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, { servers, problem }: McpServersRead): void {
+  wm.problem = problem;
+  if (!servers) return;
   const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
   wm.servers = servers;
-  const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
-  if (at !== -1) wm.selectedIndex = at;
+  const shown = filterMcpServers(servers, wm.query);
+  const at = shown.findIndex((srv) => srv.id === selected);
+  wm.selectedIndex = at === -1 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
 }
 
 const MCP_REFRESH_MS = 3_000;
@@ -110,12 +122,11 @@ export function keepMcpModalUpToDate(
     readAt = Date.now();
     const { hostGen, mcpLoadSeq } = tui;
     void readMcpServers(tui)
-      .then((servers) => {
+      .then((read) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
-        showMcpServers(wm, servers);
+        showMcpServers(wm, read);
         renderNow();
       })
-      .catch(() => {})
       .finally(() => {
         isReading = false;
       });
@@ -157,22 +168,27 @@ function mapRpcMcpServerEntry(
   };
 }
 
-export async function callAutoEnableRpc<T>(
+export function callAutoEnableRpc<T>(
   tui: TuiSessionState,
   moduleId: string,
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  return withModule(tui, moduleId, () => tui.client.call<T>(method, params));
+}
+
+/** Asks a module, and turns it on first when it is off. */
+export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
     throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
   }
   try {
-    return await tui.client.call<T>(method, params);
+    return await ask();
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
       await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return tui.client.call<T>(method, params);
+      return ask();
     }
     throw err;
   }

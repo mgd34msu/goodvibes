@@ -1,6 +1,7 @@
 import type { RiskClass } from '@goodvibes/contracts';
 import type { JsonSchemaObject } from '../json-schema.ts';
-import type { PluginCapability, PluginTrustTier } from './trust.ts';
+import type { LeftOutAddress } from './style-sheets.ts';
+import type { CapturedPluginDirectorySnapshot, PluginCapability, PluginTrustTier } from './trust.ts';
 import type {
   BridgedPluginHookAction,
   BridgedPluginHookType,
@@ -38,7 +39,7 @@ export interface SerializedWorkerInitOptions {
   readonly timeoutMs?: number | undefined;
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
-  readonly code: string;
+  readonly snapshot?: CapturedPluginDirectorySnapshot | undefined;
   readonly hasHostFsRead: boolean;
   readonly hasHostFsWrite: boolean;
   readonly hasHostFsListDir: boolean;
@@ -226,10 +227,14 @@ export type MainToWorkerMessage =
     };
 
 export type WorkerToMainMessage =
+  /** The plugin's own code begins to run. */
+  | { readonly type: 'started' }
   | {
       readonly type: 'init-res';
       readonly ok: boolean;
       readonly grantedCapabilities?: readonly PluginCapability[] | undefined;
+      readonly css?: string | undefined;
+      readonly leftOut?: readonly LeftOutAddress[] | undefined;
       readonly error?: string | undefined;
       readonly refusal?: SerializedTierRefusal | undefined;
     }

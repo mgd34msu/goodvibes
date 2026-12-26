@@ -2447,12 +2447,12 @@ export class SessionEngine {
     return id;
   }
 
-  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50): readonly OutboxRow[] {
     return this.sink.listDeadLetterOutbox(limit);
   }
 
   /** List `process_bound` outbox rows in `'unknown'` status after an unclean daemon restart. */
-  listUnknownOutboxRows(limit = 50): OutboxRow[] {
+  listUnknownOutboxRows(limit = 50): readonly OutboxRow[] {
     return this.sink.listUnknownOutboxRows(limit);
   }
 

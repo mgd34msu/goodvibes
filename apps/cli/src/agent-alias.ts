@@ -10,10 +10,11 @@ if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0]
 
 const { takeKeyboardAtOnce } = await import('./tui/typed-ahead.ts');
 const typedAhead = takeKeyboardAtOnce(argv);
+const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
-cleanLogOutput();
+cleanLogOutput(endProgram);
 const { runCli } = await import('./cli/runner.ts');
 const { outputWritten } = await import('./cli/output-written.ts');
 const code = await runCli({ argv, typedAhead, openAgentPaneByDefault: true });
 await outputWritten();
-process.exit(code && (process.exitCode ?? code));
+endProgram(code && Number(process.exitCode ?? code));

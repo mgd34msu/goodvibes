@@ -105,8 +105,10 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import { commandInLines, endsLine } from './command-in-lines.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
 /** After this the picker opens without the list of a program that is still starting. */
@@ -136,7 +138,9 @@ export interface ExecuteSharedInteractiveLineHooks {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
   readonly messageHooks: MessageHooks;
+  readonly commandView: CommandView;
   readonly getSessionId: () => string;
+  readonly getModeOverride: () => PermissionMode | undefined;
   readonly buildContext: () => SlashCommandContext;
   readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
   readonly markApprovalShown?: ((approvalId: string, at: number) => void) | undefined;
@@ -166,7 +170,6 @@ export interface InlineReplSessionInput {
   readonly getEffectiveTheme: (tid?: string, probedMode?: 'light' | 'dark') => TuiThemePalette;
   readonly executeSharedInteractiveLine: (line: string, hooks: ExecuteSharedInteractiveLineHooks) => Promise<void>;
   readonly undoStack: string[];
-  readonly pendingShellContext: string[];
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly persistedHistory: readonly string[];
@@ -197,13 +200,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     getEffectiveTheme,
     executeSharedInteractiveLine,
     undoStack,
-    pendingShellContext,
     commands,
     slashMap,
     persistedHistory,
-    out,
-    errOut,
   } = input;
+  /** Whether what was written last has ended its line. */
+  let isAtLineStart = true;
+  const out = (text: string): void => {
+    isAtLineStart = endsLine(text) ?? isAtLineStart;
+    input.out(text);
+  };
+  const errOut = (text: string): void => {
+    isAtLineStart = endsLine(text) ?? isAtLineStart;
+    input.errOut(text);
+  };
 
   const inlineAccessible = Boolean(parsed.accessible || isDumbTerm);
   const stripInlineColor = Boolean(parsed.noColor || process.env['NO_COLOR'] || isDumbTerm);
@@ -258,6 +268,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else {
       errOut(stripInlineColor ? stripAllAnsi(chunk) : stripDangerousAnsi(chunk));
     }
+  };
+  /** Writes what a command puts out, which is clean but for colors. After `\r` the terminal itself writes over the line. */
+  const writeOutput = (text: string, isError: boolean): void => {
+    onPrinted?.();
+    const shown = inlineAccessible || stripInlineColor ? text.split('\r').map(stripAllAnsi).join('\r') : text;
+    (isError ? errOut : out)(shown);
   };
 
   const getInlineAutonomyLevel = (): AutonomyLevel => {
@@ -598,6 +614,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let lineAsked: { readonly isHidden: boolean; readonly take: (line: string | undefined) => void } | undefined;
     /** Stops the command that is running, instead of the turn. */
     let runningCommand: AbortController | undefined;
+    /** What was typed with `!` and runs now. */
+    let shellCommand: RunningCommand | undefined;
+    /** Its name stands in front of the line that is being typed. */
+    let isShellPromptShown = false;
+    /** Nobody is here any more who could stop a command. */
+    let hasLeft = false;
+    const leave = (): void => {
+      hasLeft = true;
+      shellCommand?.stop();
+    };
     const queuedAccessibleLines: string[] = [];
     let processingAccessibleLine = false;
 
@@ -626,7 +652,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
     rl.on('error', () => {});
     const safePrompt = (): void => {
-      if (rlClosed || modalActive || (runningCommand && !lineAsked)) return;
+      if (rlClosed || modalActive || ((runningCommand || shellCommand) && !lineAsked)) return;
       if (inlineAccessible) {
         writeInline('gv> ');
       } else {
@@ -647,7 +673,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       };
       if (isTyped && !inlineAccessible) {
         pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); });
-        onPrinted = () => { rl.prevRows = 0; };
+        onPrinted = () => {
+          if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
+          isShellPromptShown = false;
+          rl.prevRows = 0;
+        };
         // Readline stops reading when the program goes on after Ctrl+Z.
         rl.on('SIGCONT', () => rl.resume());
       }
@@ -1039,13 +1069,43 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
+    const commandView = (): CommandView => {
+      const view = commandInLines({
+        write: writeOutput,
+        isAtLineStart: () => isAtLineStart,
+        canDraw: !inlineAccessible && !options.stdout && process.stdout.isTTY,
+        isTyped,
+        drawPrompt: (label) => {
+          if (rlClosed || modalActive || lineAsked) return;
+          rl.setPrompt(label);
+          rl.prompt(true);
+          isShellPromptShown = true;
+        },
+      });
+      return {
+        ...view,
+        onStart: (running) => {
+          shellCommand = running;
+          view.onStart(running);
+          if (hasLeft) running.stop();
+        },
+        onEnd: (running, note) => {
+          view.onEnd(running, note);
+          shellCommand = undefined;
+          if (!inlineAccessible && !lineAsked) rl.setPrompt('gv> ');
+        },
+      };
+    };
+
     const runLine = async (line: string): Promise<void> => {
       const messageHooks = messageHooksFor(line);
       await executeSharedInteractiveLine(line, {
         out: writeInline,
         errOut: writeInlineErr,
         messageHooks,
+        commandView: commandView(),
         getSessionId: () => state.activeSessionId,
+        getModeOverride: () => state.activeModeOverride,
         buildContext: () => ({ ...buildCmdContext(), messageHooks }),
         getApprovalShownAt: (id) => approvalShownAtById.get(id),
         markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
@@ -1068,7 +1128,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
         state.pendingLineScopeConfirm = null;
-        pendingShellContext.length = 0;
         streamedRawTurn = false;
         inlineTurnActive = false;
         pendingInlineUsage = null;
@@ -1131,7 +1190,6 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         approvalShownAtById.clear();
         state.activeModeOverride = undefined;
         state.activeAutonomyLevel = undefined;
-        pendingShellContext.length = 0;
         streamedRawTurn = false;
         inlineTurnActive = false;
         pendingInlineUsage = null;
@@ -1751,6 +1809,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         runningCommand.abort();
         return;
       }
+      if (shellCommand) {
+        shellCommand.stop();
+        return;
+      }
       const st = activeClient.getState();
       const cur = st.sessions.find((s) => s.id === state.activeSessionId);
       if (cur?.status === 'running' || cur?.status === 'waiting_approval' || Boolean(cur?.activeTurnId)) {
@@ -1763,8 +1825,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         rl.close();
       }
     };
-    const onSigterm = (): void => { rl.close(); };
-    const onSighup = (): void => { rl.close(); };
+    const onSigterm = (): void => { leave(); rl.close(); };
+    const onSighup = (): void => { leave(); rl.close(); };
 
     rl.on('SIGINT', onSigint);
     process.on('SIGINT', onSigint);
@@ -1880,8 +1942,30 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
         });
     };
+    /** An answer the agent waits for. */
+    const isAnswer = (line: string): boolean => {
+      const text = line.trim();
+      return pendingPluginPrompts.length > 0
+        || openQuestionCard() !== undefined
+        || (text === '' && wantedSecret() !== undefined)
+        || (/^[yawAn]$/.test(text) && activeClient.getState().approvals.some((a) => a.sessionId === state.activeSessionId));
+    };
+    /** Only what the agent waits for doesn't wait for a command that runs. */
+    const isTakenBesideCommand = (line: string): boolean => {
+      if (!shellCommand || !isTyped) return false;
+      if (isAnswer(line)) {
+        void processTuiLine(line).catch((err: unknown) => {
+          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        });
+        return true;
+      }
+      if (line.trim()) writeInline('[This waits until the command has ended.]\n');
+      return false;
+    };
     rl.on('line', (typed) => {
       if (hasTerminalEnded) return;
+      isAtLineStart = true;
+      isShellPromptShown = false;
       const line = linesTogether ? linesTogether.take(typed) : pastes?.unfold(typed) ?? typed;
       if (line === undefined) return;
       if (inlineAccessible) {
@@ -1891,6 +1975,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           resolve(line);
           return;
         }
+        if (isTakenBesideCommand(line)) return;
         queuedAccessibleLines.push(line);
         drainAccessibleLines();
         return;
@@ -1899,6 +1984,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         lineAsked.take(line);
         return;
       }
+      if (isTakenBesideCommand(line)) return;
       lineChain = lineChain
         .then(() => processTuiLine(line))
         .catch((err) => {
@@ -1912,6 +1998,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineAsked?.take(undefined);
       // The hidden field of `--accessible` reads by itself.
       if (typedSecret) runningCommand?.abort();
+      if (isTyped) leave();
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

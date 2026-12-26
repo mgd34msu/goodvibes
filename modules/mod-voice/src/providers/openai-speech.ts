@@ -1,6 +1,7 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { SILENCE_MS } from '@goodvibes/sandbox';
 import { wavHeader } from '../capture/noise-suppression.ts';
-import { MAX_WAV_BYTES } from './cloud-providers.ts';
+import { refusal, roomForSound, type SpokenSound } from './answers.ts';
 
 /*
  * Reading aloud with OpenAI itself. The models behind `/audio/speech` are switched off on January 6, 2027, and the one
@@ -8,10 +9,8 @@ import { MAX_WAV_BYTES } from './cloud-providers.ts';
  * only like OpenAI's keep `/audio/speech`.
  */
 
-const MODEL = 'gpt-realtime-2.1-mini';
+export const OPENAI_SPEECH_MODEL = 'gpt-realtime-2.1-mini';
 const SAMPLE_RATE = 24_000;
-/** Sound comes in small pieces. When none came for so long, the connection is dead. */
-const SILENCE_MS = 30_000;
 const VOICES = new Set(['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar']);
 /** The voices that went with the old models, and the ones most like them. */
 const FORMER_VOICES: Readonly<Record<string, string>> = { nova: 'coral', onyx: 'ash', fable: 'ballad' };
@@ -54,14 +53,20 @@ export function isReadingOf(text: string, said: string): boolean {
   return (2 * inBoth) / (wanted.size + given.size) >= 0.5;
 }
 
+interface SpeechFault {
+  readonly type?: unknown;
+  readonly code?: unknown;
+  readonly message?: unknown;
+}
+
 interface SpeechEvent {
   readonly type?: unknown;
   readonly delta?: unknown;
   readonly transcript?: unknown;
-  readonly error?: { readonly message?: unknown } | undefined;
+  readonly error?: SpeechFault | undefined;
   readonly response?: {
     readonly status?: unknown;
-    readonly status_details?: { readonly reason?: unknown; readonly error?: { readonly message?: unknown } | undefined } | undefined;
+    readonly status_details?: { readonly reason?: unknown; readonly error?: SpeechFault | null | undefined } | null | undefined;
   } | undefined;
 }
 
@@ -71,7 +76,26 @@ function eventOf(data: unknown): SpeechEvent {
   return parsed && typeof parsed === 'object' ? parsed : {};
 }
 
-/** `baseUrl` is the one of the API: "https://api.openai.com/v1". */
+/** An error that comes over the socket has no HTTP status, only names. */
+function faultError({ type, code, message }: SpeechFault): Error {
+  const names = `${String(type ?? '')} ${String(code ?? '')}`;
+  const status = /rate_limit|quota/.test(names) ? 429 : /server_error/.test(names) ? 500 : /api_key|authentication/.test(names) ? 401 : 400;
+  const said = [message, code, type].find((text) => typeof text === 'string' && text.trim() !== '');
+  return refusal('OpenAI', status, typeof said === 'string' ? said : undefined);
+}
+
+/** Why it did not speak to the end, when no error says so. */
+function stoppedError(reason: unknown): Error {
+  const why = reason === 'max_output_tokens' ? ': it was longer than the model reads aloud in one go'
+    : reason === 'content_filter' ? ': its content filter stopped it'
+      : '';
+  return new Error(`OpenAI did not read the text to its end${why}`);
+}
+
+/**
+ * `baseUrl` is the one of the API: "https://api.openai.com/v1". A socket that is refused doesn't say why; `whyRefused`
+ * finds it out.
+ */
 export function synthesizeOpenAiSpeech(params: {
   readonly apiKey: string;
   readonly baseUrl: URL;
@@ -79,16 +103,18 @@ export function synthesizeOpenAiSpeech(params: {
   readonly voiceName?: string | undefined;
   readonly signal: AbortSignal;
   readonly socketFactory?: SpeechSocketFactory | undefined;
-}): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
+  readonly whyRefused: () => Promise<Error>;
+}): Promise<SpokenSound> {
   const { baseUrl, signal, text } = params;
   return new Promise((resolve, reject) => {
     const socket = (params.socketFactory ?? openSocket)(
-      `wss://${baseUrl.host}${baseUrl.pathname.replace(/\/$/, '')}/realtime?model=${MODEL}`,
+      `wss://${baseUrl.host}${baseUrl.pathname.replace(/\/$/, '')}/realtime?model=${OPENAI_SPEECH_MODEL}`,
       { authorization: `Bearer ${params.apiKey}` },
     );
     const sound: Buffer[] = [];
     let soundBytes = 0;
     let said: string | undefined;
+    let isOpen = false;
     let silence: ReturnType<typeof setTimeout> | undefined;
     const end = (outcome: () => void): void => {
       clearTimeout(silence);
@@ -97,17 +123,21 @@ export function synthesizeOpenAiSpeech(params: {
       socket.close();
       outcome();
     };
-    const fail = (reason: unknown): void => {
-      end(() => reject(new Error(`OpenAI TTS failed: ${typeof reason === 'string' && reason ? reason : 'the connection ended'}`)));
+    const fail = (error: Error): void => end(() => reject(error));
+    const onAbort = (): void => fail(new Error('Voice synthesis aborted'));
+    const onLost = (reason = ''): void => {
+      if (isOpen) fail(new Error(`OpenAI broke the connection off before the text was read to its end${reason && `: ${reason}`}`));
+      else end(() => void params.whyRefused().then(reject, reject));
     };
-    const onAbort = (): void => end(() => reject(new Error('Voice synthesis aborted')));
     const waitOn = (): void => {
       clearTimeout(silence);
-      silence = setTimeout(() => fail('no answer'), SILENCE_MS);
+      silence = setTimeout(() => fail(new Error('OpenAI did not answer for a minute')), SILENCE_MS);
       unrefTimer(silence);
     };
 
     socket.onopen = () => {
+      isOpen = true;
+      waitOn();
       socket.send(JSON.stringify({
         type: 'response.create',
         response: {
@@ -125,28 +155,28 @@ export function synthesizeOpenAiSpeech(params: {
       try {
         event = eventOf(message.data);
       } catch {
-        fail('an answer that cannot be read');
+        fail(new Error('OpenAI sent an answer that can\'t be read'));
         return;
       }
       if (event.type === 'response.output_audio.delta' && typeof event.delta === 'string') {
         const piece = Buffer.from(event.delta, 'base64');
         soundBytes += piece.length;
-        if (soundBytes > MAX_WAV_BYTES) fail('the sound is too long');
+        if (soundBytes > roomForSound(text)) fail(new Error('OpenAI said much more than the text'));
         else sound.push(piece);
       } else if (event.type === 'response.output_audio_transcript.done') {
         said = `${said ?? ''} ${String(event.transcript ?? '')}`;
       } else if (event.type === 'error') {
-        fail(event.error?.message);
+        fail(faultError(event.error ?? {}));
       } else if (event.type === 'response.done') {
         const { status, status_details: details } = event.response ?? {};
-        if (status !== 'completed') fail(details?.error?.message ?? details?.reason ?? 'it stopped before the end of the text');
-        else if (soundBytes === 0) fail('no sound came');
-        else if (said !== undefined && !isReadingOf(text, said)) fail('it answered the text instead of reading it aloud');
+        if (status !== 'completed') fail(details?.error ? faultError(details.error) : stoppedError(details?.reason));
+        else if (soundBytes === 0) fail(new Error('OpenAI answered, but not with sound'));
+        else if (said !== undefined && !isReadingOf(text, said)) fail(new Error('OpenAI answered the text instead of reading it aloud'));
         else end(() => resolve({ mimeType: 'audio/wav', audioBase64: Buffer.concat([wavHeader(soundBytes, SAMPLE_RATE), ...sound]).toString('base64') }));
       }
     };
-    socket.onerror = (event: Event) => fail('message' in event ? event.message : undefined);
-    socket.onclose = (event: CloseEvent) => fail(event.reason);
+    socket.onerror = () => onLost();
+    socket.onclose = (event: CloseEvent) => onLost(event.reason);
     signal.addEventListener('abort', onAbort, { once: true });
     waitOn();
     if (signal.aborted) onAbort();

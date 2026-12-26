@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, type ProgramSwitch } from '@goodvibes/contracts/programs';
+import { useReadings, type Reading } from '../lib/readings.ts';
+import { ReadingLine } from './ReadingLine.tsx';
 
 interface StoredSettings {
   readonly client: GoodVibesClient | null;
@@ -13,22 +15,25 @@ const HISTORY_SIZE = [HISTORY_AS_TEXT];
 
 /** What the service has stored for these settings, and changing one of them. */
 function useStored(settings: readonly { readonly key: string }[], { client, isConnected, onSet, onError }: StoredSettings) {
+  const { readings, read: readPart } = useReadings(client);
   const [stored, setStored] = useState<Readonly<Record<string, unknown>>>({});
   /** By the name of the setting, the newest question or change: only what comes of that one is shown. */
   const newest = useRef(new Map<string, object>());
 
-  const read = useCallback(async (key: string): Promise<void> => {
+  const read = (key: string): void => {
     const question = {};
     newest.current.set(key, question);
-    const answer = await client?.call<{ value?: unknown }>('settings.get', { key }).catch(() => undefined);
-    if (answer && newest.current.get(key) === question) setStored((known) => ({ ...known, [key]: answer.value }));
-  }, [client]);
+    void readPart<{ value?: unknown }>(key, 'settings.get', { key }, ({ value }) => {
+      if (newest.current.get(key) === question) setStored((known) => ({ ...known, [key]: value }));
+    });
+  };
 
+  useEffect(() => () => setStored({}), [client]);
   useEffect(() => {
     const known = newest.current;
-    if (client && isConnected) for (const { key } of settings) void read(key);
+    if (client && isConnected) for (const { key } of settings) read(key);
     return () => known.clear();
-  }, [client, isConnected, settings, read]);
+  }, [client, isConnected, settings]);
 
   const change = (key: string, value: boolean | number): void => {
     const before = stored[key];
@@ -39,10 +44,11 @@ function useStored(settings: readonly { readonly key: string }[], { client, isCo
       onError(err);
       if (newest.current.get(key) !== mine) return;
       setStored((known) => ({ ...known, [key]: before }));
-      void read(key);
+      read(key);
     });
   };
-  return { stored, change };
+  const problem: Reading | undefined = settings.map(({ key }) => readings[key]).find((reading) => reading?.problem !== undefined);
+  return { stored, change, problem };
 }
 
 /** Switches the service keeps, such as those that hold for every outside program. */
@@ -52,10 +58,11 @@ export function ProgramSwitches(props: StoredSettings & {
   readonly children?: ReactNode;
 }) {
   const { title, switches, client, isConnected, children } = props;
-  const { stored, change } = useStored(switches, props);
+  const { stored, change, problem } = useStored(switches, props);
   return (
     <div className="gv-card">
       <strong>{title}</strong>
+      {problem && <ReadingLine reading={problem} what="What is switched on here" />}
       {switches.map((option) => (
         <div key={option.key}>
           <label className="gv-check-label">
@@ -80,7 +87,7 @@ export function ProgramSwitches(props: StoredSettings & {
 
 export function HistorySize(props: StoredSettings) {
   const { client, isConnected } = props;
-  const { stored, change } = useStored(HISTORY_SIZE, props);
+  const { stored, change, problem } = useStored(HISTORY_SIZE, props);
   const { key, label, description, initial, least, most } = HISTORY_AS_TEXT;
   const kept = stored[key];
   const tokens = isHistoryTokens(kept) ? kept : initial;
@@ -113,6 +120,7 @@ export function HistorySize(props: StoredSettings) {
         />
         tokens
       </label>
+      {problem && <ReadingLine reading={problem} what="The number that is stored" />}
       <div className="gv-muted" style={{ fontSize: 12 }}>
         {description} From {least.toLocaleString('en-US')} to {most.toLocaleString('en-US')}; a model with less room gets less.
       </div>

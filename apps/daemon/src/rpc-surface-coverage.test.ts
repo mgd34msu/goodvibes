@@ -281,8 +281,7 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true })).ok).toBe(true);
 
-      // 1. With decision.policy = 'no-decision-model', calibration.reload reports unconfigured cleanly
-      expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.policy', value: 'no-decision-model' })).ok).toBe(true);
+      // 1. Without a decision model, calibration.reload reports unconfigured cleanly
       const unconfigured = await callRpc<{
         readonly ok: boolean;
         readonly configured: boolean;
@@ -300,7 +299,6 @@ describe('Core Daemon RPC Surface Coverage (cache, calibration, phone, contextWi
       // 2. Configure a local System One decision target (still uncalibrated on disk)
       const endpoint = 'http://127.0.0.1:18080';
       const model = 'local-cal-reload-7b';
-      expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.policy', value: 'hybrid' })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.baseUrl', value: endpoint })).ok).toBe(true);
       expect((await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'decision.model', value: model })).ok).toBe(true);
 

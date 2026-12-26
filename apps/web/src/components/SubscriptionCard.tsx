@@ -43,7 +43,9 @@ export function SubscriptionCard(props: {
               Open the sign-in page of {provider}
             </a>
             {open.userCode ? <> and enter the code <strong className="gv-mono">{open.userCode}</strong>.</> : '.'}
-            {' '}It is noticed here when you are done.
+            {' '}{signIn.look
+              ? 'Over this connection, GoodVibes needs your passkey to see whether you are done.'
+              : 'It is noticed here when you are done.'}
           </div>
           <form
             style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
@@ -65,6 +67,7 @@ export function SubscriptionCard(props: {
             )}
             <div className="gv-row-wrap">
               {!open.userCode && <button type="submit" className="gv-btn gv-btn-accent" disabled={!typed.trim()}>Complete Sign-In</button>}
+              {signIn.look && <button type="button" className="gv-btn" onClick={() => void signIn.look?.()}>I have signed in</button>}
               <button type="button" className="gv-btn" onClick={() => void signIn.cancel()}>Cancel</button>
             </div>
           </form>

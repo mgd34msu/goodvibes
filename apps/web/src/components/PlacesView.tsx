@@ -50,7 +50,7 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -1612,8 +1612,8 @@ export function PlacesView(props: {
                 </div>
               </UnknownSenderMessages>
               <UndeliveredMessages {...waitingMessages} />
-              <Suspense fallback={<div className="gv-card gv-muted">Loading Extended Channel Vault Config…</div>}>
-                <EcosystemOpsPanel client={client} initialSection="channels" onNotify={onNotify} />
+              <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+                <EcosystemOpsPanel client={client} state={state} initialSection="channels" onNotify={onNotify} />
               </Suspense>
               </div>
             );

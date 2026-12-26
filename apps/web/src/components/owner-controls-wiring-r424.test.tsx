@@ -672,8 +672,8 @@ describe('R424-B4 Owner Controls Wiring', () => {
       expect(rangeFetches).toBe(1);
       expect(doc.body.textContent).toContain('Design Review');
 
-      // Click RSVP Accept using resolved linked account email
-      const acceptBtn = findByAriaLabel(doc.body, 'RSVP Accept for Design Review');
+      // Accept with the address of the linked account
+      const acceptBtn = findByAriaLabel(doc.body, 'Accept: Design Review');
       await act(async () => {
         acceptBtn.click();
         await flushMicrotasks();
@@ -686,13 +686,13 @@ describe('R424-B4 Owner Controls Wiring', () => {
       });
       expect(rangeFetches).toBe(2);
 
-      // Override RSVP attendee email and send Tentative
-      const rsvpEmailInput = findByAriaLabel(doc.body, 'RSVP attendee email');
+      // Answer "Maybe" with another address
+      const rsvpEmailInput = findByAriaLabel(doc.body, 'Answer invitations as');
       await act(async () => {
         fireChange(rsvpEmailInput, 'alt@example.test');
         await flushMicrotasks();
       });
-      const tentativeBtn = findByAriaLabel(doc.body, 'RSVP Tentative for Design Review');
+      const tentativeBtn = findByAriaLabel(doc.body, 'Maybe: Design Review');
       await act(async () => {
         tentativeBtn.click();
         await flushMicrotasks();
@@ -707,14 +707,14 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Import ICS payload
       const icsSample = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Imported Summit\r\nDTSTART:20260602T100000Z\r\nDTEND:20260602T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
-      const calIdInput = findByAriaLabel(doc.body, 'Import ICS calendar ID');
-      const icsTextarea = findByAriaLabel(doc.body, 'ICS content to import');
+      const calIdInput = findByAriaLabel(doc.body, 'Calendar the events go to');
+      const icsTextarea = findByAriaLabel(doc.body, 'Text of a calendar file');
       await act(async () => {
         fireChange(calIdInput, 'team-cal');
         fireChange(icsTextarea, icsSample);
         await flushMicrotasks();
       });
-      const importBtn = findButtonByText(doc.body, 'Import ICS');
+      const importBtn = findButtonByText(doc.body, 'Import Text');
       await act(async () => {
         importBtn.click();
         await flushMicrotasks();

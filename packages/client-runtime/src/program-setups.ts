@@ -34,3 +34,18 @@ export async function followProgramSetup(
   }
   return undefined;
 }
+
+/** What is installed of a program, once its newest version is known. */
+export async function withNewestVersion(
+  call: ProgramRpcCall,
+  read: ProgramSetup,
+  isGone: () => boolean = () => false,
+): Promise<ProgramSetup | undefined> {
+  let setup: ProgramSetup | undefined = read;
+  while (setup?.isLooking) {
+    // The service lets each question wait a moment for the answer.
+    [setup] = await loadProgramSetups(call, setup.driverId);
+    if (isGone()) return undefined;
+  }
+  return setup;
+}

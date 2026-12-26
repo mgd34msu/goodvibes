@@ -11,6 +11,7 @@ import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
 import { machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
 import { MeshPaths } from './mesh-paths.ts';
+import type { ChatMachines } from './shared-chats.ts';
 
 const ASK_KIND = 'message.ask';
 const TEXT_KIND = 'message.text';
@@ -60,6 +61,20 @@ type Answer = z.infer<typeof AnswerSchema>;
 type Ask = Readonly<Record<string, unknown>>;
 const TextSchema = z.object({ textId: z.string().min(1).max(64), text: z.string().max(PART_CHARS) });
 
+const TextIdSchema = z.object({ textId: z.string().min(1).max(64) });
+
+/** What the machines tell each other beside the messages about the chats they share. */
+export interface ChatSharer {
+  start(): void;
+  /** There is a way to that machine, and it has said which chats it has. */
+  met(nodeId: string): void;
+  /** The way to that machine is lost. */
+  gone(nodeId: string): Promise<void>;
+  /** Another machine has answered a message of this chat and can't be asked what it said. */
+  missed(place: string): void;
+  receive(nodeId: string, kind: string, about: unknown): void;
+}
+
 interface Claim {
   /** A machine that asked for the message meanwhile and comes first. */
   leftTo?: string | undefined;
@@ -73,6 +88,7 @@ export class SharedMessages implements MessageSharing {
   private svc: ClusterService | null = null;
   private paths: MeshPaths | null = null;
   private asker: MeshAsker | null = null;
+  private others: ChatMachines | undefined;
   private isStarted = false;
   private startup: Promise<void> | undefined;
   /** What the other machines have set up, also from before a restart. */
@@ -92,7 +108,16 @@ export class SharedMessages implements MessageSharing {
   /** The machine that led the group when its link was lost. */
   private lostLeader: string | undefined;
 
-  constructor(private readonly getDaemon: () => Pick<DaemonContext, 'sink' | 'whenToolsReady'>) {}
+  constructor(private readonly getDaemon: () => Pick<DaemonContext, 'sink' | 'whenToolsReady'> & { readonly sharedChats?: ChatSharer | undefined }) {}
+
+  private get chats(): ChatSharer | undefined {
+    return this.getDaemon().sharedChats;
+  }
+
+  /** The other machines, for what is said in the chats they share; undefined while there is no group. */
+  machines(): ChatMachines | undefined {
+    return this.others;
+  }
 
   addTaker(taker: () => MessageTaker | null | undefined): void {
     this.takers.push(taker);
@@ -102,11 +127,30 @@ export class SharedMessages implements MessageSharing {
     this.svc = svc;
     this.paths = new MeshPaths(svc, { found: (nodeId) => this.meet(nodeId), lost: (nodeId) => this.lostWay(nodeId) });
     this.asker = new MeshAsker(this.paths, ASK_KIND, 'message.answer');
-    void this.started().then(() => this.placesChanged()).catch(() => {});
+    this.others = {
+      nodeId: svc.group.nodeId,
+      nameOf: (nodeId) => machineName(svc, nodeId),
+      othersWith: (place) => this.othersWith(place, 'places'),
+      placesOf: (nodeId) => (this.isMember(nodeId) ? this.knownPlaces().get(nodeId)?.places : undefined) ?? [],
+      canReach: (nodeId) => this.canReach(nodeId),
+      isFirst: (place) => {
+        const order = this.order(svc, place, 'places');
+        return order[0] === svc.group.nodeId && this.firstUnclear(svc, order) === undefined;
+      },
+      lookFor: (nodeId) => this.lookFor(nodeId),
+      tellMachine: (nodeId, kind, about) => {
+        this.send(nodeId, kind, { textId: this.sendText(nodeId, JSON.stringify(about)) });
+      },
+    };
+    void this.started().then(() => {
+      this.placesChanged();
+      this.chats?.start();
+    }).catch(() => {});
   }
 
   disconnect(): void {
     this.svc = null;
+    this.others = undefined;
     this.paths?.dispose();
     this.paths = null;
     this.asker?.dispose();
@@ -125,6 +169,7 @@ export class SharedMessages implements MessageSharing {
     this.told.delete(nodeId);
     for (const key of this.texts.keys()) if (key.startsWith(`${nodeId}\0`)) this.texts.delete(key);
     this.asker?.lost(nodeId);
+    void this.chats?.gone(nodeId);
   }
 
   isShared(place: string): boolean {
@@ -148,7 +193,7 @@ export class SharedMessages implements MessageSharing {
 
   placesChanged(): void {
     if (!this.isStarted || !this.svc) return;
-    for (const { nodeId } of this.svc.group.listMembers()) if (this.canReach(nodeId)) this.tell(nodeId);
+    for (const { nodeId } of this.svc.group.listMembers()) if (this.canReach(nodeId) && this.tell(nodeId)) this.chats?.met(nodeId);
   }
 
   settle(message: ArrivedMessage): Promise<boolean> {
@@ -199,7 +244,9 @@ export class SharedMessages implements MessageSharing {
     this.asker?.receive(env);
     if (env.kind === PLACES_KIND) {
       const places = PlacesSchema.safeParse(env.payload).data;
-      if (places) this.keepPlaces(env.senderId, places);
+      if (!places) return;
+      this.keepPlaces(env.senderId, places);
+      void this.started().then(() => this.chats?.met(env.senderId));
     } else if (env.kind === TEXT_KIND) {
       const part = TextSchema.safeParse(env.payload).data;
       const key = `${env.senderId}\0${part?.textId}`;
@@ -217,6 +264,10 @@ export class SharedMessages implements MessageSharing {
       asker?.hear(env.senderId, askId);
       void (ask ? this.answerTo(env.senderId, ask) : Promise.resolve({ has: false })).catch((): Answer => ({ has: false }))
         .then((answer) => asker?.answer(env.senderId, askId, answer));
+    } else {
+      const textId = TextIdSchema.safeParse(env.payload).data?.textId;
+      const text = textId === undefined ? undefined : this.textOf(env.senderId, textId);
+      if (text !== undefined) this.chats?.receive(env.senderId, env.kind, JSON.parse(text));
     }
   }
 
@@ -290,6 +341,7 @@ export class SharedMessages implements MessageSharing {
       if (leftTo !== undefined && !this.canReach(leftTo)) {
         // It has the message, and what it has begun it brings to an end, also after a restart.
         taker.noteTaken(message);
+        this.chats?.missed(digest);
         return true;
       }
       claim.leftTo = undefined;
@@ -321,8 +373,12 @@ export class SharedMessages implements MessageSharing {
     const { nodeId } = svc.group;
     // When the service can't be asked, it is answered here: twice is better than not at all.
     const isMine = await taker.claimAtService(message, { nodeId, name: machineName(svc, nodeId) }).catch(() => true);
-    if (isMine) this.noteClaimed(digest, message.id);
-    else taker.noteTaken(message);
+    if (isMine) {
+      this.noteClaimed(digest, message.id);
+    } else {
+      taker.noteTaken(message);
+      this.chats?.missed(digest);
+    }
     return !isMine;
   }
 
@@ -495,12 +551,15 @@ export class SharedMessages implements MessageSharing {
     return !this.svc || this.svc.group.listMembers().some((m) => m.nodeId === nodeId && !m.revoked);
   }
 
-  private tell(nodeId: string): void {
+  /** False when that machine knows the places here already, or can't be told. */
+  private tell(nodeId: string): boolean {
     const about = { places: this.digestsHere('places'), accounts: this.digestsHere('accounts') };
     const text = JSON.stringify(about);
-    if (this.told.get(nodeId) === text) return;
+    if (this.told.get(nodeId) === text) return false;
     this.told.set(nodeId, text);
-    if (!this.send(nodeId, PLACES_KIND, about)) this.told.delete(nodeId);
+    if (this.send(nodeId, PLACES_KIND, about)) return true;
+    this.told.delete(nodeId);
+    return false;
   }
 
   private send(nodeId: string, kind: string, payload: Ask): boolean {

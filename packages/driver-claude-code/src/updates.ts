@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
 import {
   getKnownBinarySearchDirs,
   ProgramChecks,
@@ -13,15 +14,15 @@ import {
   type ProgramInstaller,
   type UpdateWay,
 } from '@goodvibes/driver-core';
+import { readBoundedTextStrict, requestUntilSilent } from '@goodvibes/sandbox';
 import { claudeConfigDir, managedClaudeSettings, readClaudeSettings } from './claude-settings.ts';
 
 const PACKAGE = '@anthropic-ai/claude-code';
 const RELEASES = 'https://downloads.claude.ai/claude-code-releases';
 const REGISTRY = `https://registry.npmjs.org/${PACKAGE}/latest`;
 const START_LIMIT_MS = 30_000;
-const QUESTION_LIMIT_MS = 10_000;
-const BREW_UPDATE_LIMIT_MS = 60_000;
-const DOWNLOAD_LIMIT_MS = 4_000;
+/** A place that names its newest release needs far less. */
+const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 /** From here on pnpm runs a package's own setup only when it is told to. */
 const PNPM_ASKS_FOR_BUILDS = '10.4.0';
 
@@ -60,46 +61,43 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-interface QuestionOptions {
-  readonly env?: Env | undefined;
-  readonly timeoutMs?: number | undefined;
-}
-
 /** What is asked of the package managers and of the places that publish Claude Code. */
 class Questions {
   constructor(private readonly installation: ClaudeInstallation) {}
 
-  /** What a command prints; undefined when it could not be run or was not done in time. */
+  /** What a command prints, however long it takes: some load their lists first. Undefined when it could not be run. */
   private async run(
     [name, ...args]: readonly string[],
-    { env, timeoutMs = QUESTION_LIMIT_MS }: QuestionOptions = {},
+    env?: Env,
   ): Promise<{ readonly printed: string; readonly hasFailed: boolean } | undefined> {
     const program = name && resolveHarnessBinary(name, { env: this.installation.env });
     if (!program) return undefined;
     try {
-      const answer = await this.installation.run([program, ...args], { env: { ...this.installation.env, ...env }, timeoutMs });
-      return answer.stopped ? undefined : { printed: answer.stdout, hasFailed: answer.exitCode !== 0 };
+      const answer = await this.installation.run([program, ...args], { env: { ...this.installation.env, ...env } });
+      return { printed: answer.stdout, hasFailed: answer.exitCode !== 0 };
     } catch {
       return undefined;
     }
   }
 
-  async ask(argv: readonly string[], options?: QuestionOptions): Promise<string | undefined> {
-    const answer = await this.run(argv, options);
+  async ask(argv: readonly string[]): Promise<string | undefined> {
+    const answer = await this.run(argv);
     return answer?.hasFailed === false ? answer.printed : undefined;
   }
 
   /** For commands that end with an error code also when they have found something. */
-  async askLoosely(argv: readonly string[], options?: QuestionOptions): Promise<string | undefined> {
-    return (await this.run(argv, options))?.printed;
+  async askLoosely(argv: readonly string[], env?: Env): Promise<string | undefined> {
+    return (await this.run(argv, env))?.printed;
   }
 
-  async download(url: string): Promise<string | undefined> {
+  async download(url: string): Promise<string> {
+    const { hostname } = new URL(url);
     try {
-      const answer = await this.installation.fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_LIMIT_MS) });
-      return answer.ok ? await answer.text() : undefined;
-    } catch {
-      return undefined;
+      const answer = await requestUntilSilent(hostname, (signal) => this.installation.fetch(url, { signal }));
+      if (!answer.ok) throw new Error(`${hostname} answered with HTTP ${answer.status}`);
+      return await readBoundedTextStrict(answer, MAX_ANSWER_BYTES, `The answer of ${hostname}`);
+    } catch (err) {
+      throw new Error(`The newest version of Claude Code could not be found out: ${whyFetchFailed(err, url)}`, { cause: err });
     }
   }
 
@@ -234,7 +232,7 @@ async function homebrewWay(path: string, questions: Questions): Promise<UpdateWa
       // `brew info` only knows what the last update of Homebrew's own lists brought.
       const config = await questions.ask([own, 'config']);
       const isHeldBack = config?.split('\n').some((line) => line.trim() === 'HOMEBREW_NO_AUTO_UPDATE: set') === true;
-      if (!isHeldBack) await questions.ask([own, 'update', '--auto-update'], { timeoutMs: BREW_UPDATE_LIMIT_MS });
+      if (!isHeldBack) await questions.ask([own, 'update', '--auto-update']);
       const info = parseJson(await questions.ask([own, 'info', '--json=v2', ...cask, name]));
       const version = cask.length > 0 ? field(info, 'casks', 0, 'version') : field(info, 'formulae', 0, 'versions', 'stable');
       return versionIn(text(version) ?? '');
@@ -259,7 +257,7 @@ async function packageManagerWay(path: string, env: Env, questions: Questions): 
   if (bun) {
     const inFolder = { BUN_INSTALL: bun };
     return way(['bun', 'i', '-g', latest], async () => {
-      const table = await questions.askLoosely(['bun', 'outdated', '-g', PACKAGE], { env: { ...inFolder, FORCE_COLOR: '0' } });
+      const table = await questions.askLoosely(['bun', 'outdated', '-g', PACKAGE], { ...inFolder, FORCE_COLOR: '0' });
       const cells = table?.split('\n').find((line) => line.includes(PACKAGE))?.split(/[|│]/) ?? [];
       return versionIn(cells.findLast((cell) => versionIn(cell)) ?? '') ?? questions.published();
     }, { env: inFolder });
@@ -344,7 +342,7 @@ export async function claudeUpdateWay(found: string, installation: ClaudeInstall
       argv: [path, 'update'],
       runsHere: true,
       updater: 'claude',
-      newest: async () => versionIn(await questions.download(`${RELEASES}/${releaseChannel(env)}`) ?? ''),
+      newest: async () => versionIn(await questions.download(`${RELEASES}/${releaseChannel(env)}`)),
     };
   }
   return (await homebrewWay(path, questions)) ?? packageManagerWay(path, env, questions);

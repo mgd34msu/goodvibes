@@ -2,6 +2,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PluginLog } from '@goodvibes/contracts';
 import { followPluginLog, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { READ, readingAfter, type Reading } from '../lib/readings.ts';
+import { quietly } from '../lib/step-up-rpc.ts';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const TONES: ReadonlyMap<string, string> = new Map([
   ['warn', 'var(--warn)'],
@@ -20,24 +23,40 @@ export function PluginLogView({ client, call, pluginId, name }: {
   readonly name: string;
 }) {
   const [log, setLog] = useState<PluginLog | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [reading, setReading] = useState<Reading>();
+  /** Counts how often the person asked for it. */
+  const [asked, setAsked] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const isAtEnd = useRef(true);
   const latestCall = useRef(call);
   latestCall.current = call;
 
   useEffect(() => {
-    setLog(null);
-    setProblem(null);
-    return followPluginLog(client, (method, params) => latestCall.current(method, params), {
+    let isByPerson = true;
+    let isOver = false;
+    const end = followPluginLog(client, async (method, params) => {
+      const isFollowing = !isByPerson;
+      isByPerson = false;
+      try {
+        return await (isFollowing ? quietly(client) : latestCall.current)(method, params);
+      } catch (err) {
+        if (!isOver) setReading((before) => readingAfter(before, err, isFollowing));
+        throw err;
+      }
+    }, {
       pluginId,
       onLog: (next) => {
         setLog(next);
-        setProblem(null);
+        setReading(READ);
       },
-      onProblem: setProblem,
+      // How it stands is known above, where it is seen whether it waits for the passkey.
+      onProblem: () => {},
     });
-  }, [client, pluginId]);
+    return () => {
+      isOver = true;
+      end();
+    };
+  }, [client, pluginId, asked]);
 
   // New lines are followed unless somebody has scrolled up to read older ones.
   useLayoutEffect(() => {
@@ -46,7 +65,7 @@ export function PluginLogView({ client, call, pluginId, name }: {
 
   return (
     <>
-      {problem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{problem}</div>}
+      <ReadingLine reading={reading} what="The lines of this log" onLoad={() => setAsked(asked + 1)} />
       {log && (
         <div
           ref={box}

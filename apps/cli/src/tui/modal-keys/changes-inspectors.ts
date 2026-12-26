@@ -289,11 +289,9 @@ export function handleContextModalKey(
     actions.renderNow();
   } else if (ev.char === 'c') {
     actions.closeModal(null);
-    void tui.lines
-      .add(() => actions.executeSlashLine('/compact'))
-      .catch((err) => {
-        if (!tui.closed) actions.setTransientStatus(`Compact error: ${err instanceof Error ? err.message : String(err)}`);
-      });
+    void actions.executeSlashLine('/compact').catch((err) => {
+      if (!tui.closed) actions.setTransientStatus(`Compact error: ${err instanceof Error ? err.message : String(err)}`);
+    });
   } else if (ev.char === 'q') {
     actions.closeModal(null);
   }

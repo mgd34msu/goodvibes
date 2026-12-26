@@ -15,6 +15,7 @@ const MAX_NAME_CHARS = 64;
 const TAG_START_RE = /(?:<|&lt;)(?:[\w.-]{1,40}:)?$/i;
 /** `\n` in JSON is written as two characters. */
 const SPACE_SRC = '(?:\\s|\\\\[nrt])*';
+const LEADING_SPACE_RE = new RegExp(SPACE_SRC, 'y');
 /** The rest of the tag. */
 const TAG_REST_RE = /(?:\s[^<>]{0,400}?)?(?<!\/)(?:>|&gt;)/y;
 const CDATA_RE = /<!\[CDATA\[/y;
@@ -60,9 +61,13 @@ function tagContent(text: string, from: number): Content | undefined {
   close.lastIndex = from;
   const end = close.exec(text)?.index ?? text.length;
   if (end < text.length && !/^(?:<|&lt;)\\?\//.test(text.slice(end, end + 6))) return undefined;
-  const raw = text.slice(from, end);
-  const start = from + /^(?:\s|\\[nrt])*/.exec(raw)![0].length;
-  const trimmed = start + text.slice(start, end).replace(/(?:\s|\\[nrt])+$/, '').length;
+  const start = Math.min(end, matchEnd(LEADING_SPACE_RE, text, from));
+  let trimmed = end;
+  for (;;) {
+    if (trimmed > start && /\s/.test(text[trimmed - 1]!)) trimmed -= 1;
+    else if (trimmed > start + 1 && /^\\[nrt]$/.test(text.slice(trimmed - 2, trimmed))) trimmed -= 2;
+    else break;
+  }
   // `Usage: login <user> <password> [options]`, `(<id>:<secret>)`
   return end === text.length && !/^[A-Za-z0-9]\S*$/.test(text.slice(from, trimmed)) ? undefined : { start, end: trimmed };
 }

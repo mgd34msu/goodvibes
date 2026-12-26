@@ -19,6 +19,7 @@ fn main() {
             "capture_desktop_screenshot",
             "transcribe_desktop_speech",
             "end_desktop_speech",
+            "save_file_piece",
             "reveal_in_file_manager",
             "open_workspace_file",
         ]),

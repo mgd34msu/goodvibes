@@ -100,17 +100,18 @@ describe('A session opened again', () => {
       expect(agents[0]?.task).toContain('check b.ts');
 
       // The home folder is shortened there, so what comes after it begins earlier.
-      const isWhole = (m: MessageRecord): void => {
+      const isWhole = (m: MessageRecord, thought = m.thinking): void => {
         const parts = m.parts!;
         expect(parts.map((p) => p.kind)).toEqual(reply.parts!.map((p) => p.kind));
-        const thinking = [...partThinking(parts, m.thinking!).values()];
+        const thinking = [...partThinking(parts, thought!).values()];
         const texts = [...partTexts(parts, m.content).values()];
         expect([...thinking, ...texts].join()).not.toContain(notes);
         expect(thinking).toEqual([expect.stringMatching(/^First .+\.$/), 'Now ask for help.']);
         expect(texts).toEqual([expect.stringMatching(/^I will look in .+\.$/), 'All fine.']);
       };
       const onPhone = phone.getState();
-      isWhole(onPhone.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!);
+      const watched = onPhone.messagesBySession[main]!.findLast((m) => m.role === 'assistant')!;
+      isWhole(watched, onPhone.thinkingByMessage[watched.id]);
       expect(onPhone.notesBySession?.[main]?.map((n) => n.id)).toEqual(['note-1']);
       const opened = await phone.loadSessionDetail(main);
       isWhole(opened.messages.at(-1)!);

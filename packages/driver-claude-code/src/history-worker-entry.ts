@@ -54,9 +54,15 @@ async function answerTo(request: HistoryRequest): Promise<HistoryQuestions[keyof
   return about;
 }
 
+/** The thread ends by itself once it listens no longer and nothing is being done for it. */
+function finish(answer: HistoryAnswer): void {
+  self.postMessage(answer);
+  self.onmessage = null;
+}
+
 self.onmessage = ({ data }) => {
   void answerTo(data).then(
-    (answer) => self.postMessage({ answer }),
-    (err: unknown) => self.postMessage({ error: err instanceof Error ? err.message : String(err) }),
+    (answer) => finish({ answer }),
+    (err: unknown) => finish({ error: err instanceof Error ? err.message : String(err) }),
   );
 };

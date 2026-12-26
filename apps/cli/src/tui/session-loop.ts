@@ -126,7 +126,7 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
-import { openProgramAccounts } from './program-accounts.ts';
+import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
@@ -187,9 +187,9 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
-import { tellPages } from './pages.ts';
+import { forgetAway, tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
-import { openUsageScreen } from './usage-screen.ts';
+import { openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -3041,7 +3041,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
+      refreshUsage(tui, actions);
+      refreshProgramAccounts(tui, actions);
       void fillOpenScreen();
+      forgetAway(tui.activeWorkspaceModal);
     }
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;

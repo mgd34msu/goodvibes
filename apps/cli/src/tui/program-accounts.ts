@@ -41,7 +41,7 @@ import {
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failedNotice } from './modals/notice.ts';
+import { doneNotice, failedNotice, listNotLoaded, saysAway } from './modals/notice.ts';
 import type { PageLine } from './modals/pages.ts';
 import {
   escapeOnPage,
@@ -77,6 +77,8 @@ export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit>
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   agents?: readonly PublicAgent[] | undefined;
+  /** The program that is selected as soon as the list is there. */
+  wanted?: string | undefined;
 }
 
 type Editor = PageEditor<AccountsVisit>;
@@ -138,18 +140,45 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   override open(page: AccountPage, selectedIndex = 0): void {
-    const { screen } = this;
     super.open(page, selectedIndex);
+    this.readPage(page);
+  }
+
+  /** Reads a list for the page; when it can't be read, the notice says why. */
+  private load(list: Promise<unknown>): void {
+    void list.catch((err: unknown) => this.say(listNotLoaded(err)));
+  }
+
+  /** What a page shows besides the settings of the programs. */
+  private readPage(page: AccountPage): void {
     if (page.at === 'account') {
       if (this.accounts.find((account) => sameProgram(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
         void this.readLimits(page.account).catch(() => {});
       }
     } else if (page.at === 'models') {
-      this.attempt(() => this.readModels(page.account));
+      this.load(this.readModels(page.account));
     } else if (page.at === 'agents') {
-      this.attempt(async () => { screen.agents = await loadPublicAgents(this.call).then((agents) => agents.filter(({ command }) => command)); });
+      this.load(loadPublicAgents(this.call).then((agents) => {
+        this.screen.agents = agents.filter(({ command }) => command);
+        if (!this.isOver()) this.renderNow();
+      }));
     }
+  }
+
+  /** Reads all that is shown. */
+  readAll(): void {
+    const { screen } = this;
+    this.load(this.read().then(() => {
+      if (this.isOver()) return;
+      const at = this.accounts.findIndex(({ driverId }) => driverId === screen.wanted);
+      if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) screen.selectedIndex = at;
+      screen.wanted = undefined;
+      this.readStatuses();
+      this.renderNow();
+    }));
+    const shown = screen.path.at(-1);
+    if (shown) this.readPage(shown.page);
   }
 
   /** The editor stays open until the service has taken the change. */
@@ -206,7 +235,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccountSettings[]): View {
   return {
     title: '',
-    lines: screen.answer || accounts.length > 0 ? [] : [{ text: 'Reading the programs…' }],
+    lines: screen.answer || accounts.length > 0 || screen.statusNotice ? [] : [{ text: 'Reading the programs…' }],
     rows: [
       ...accounts.map((account): Row => {
         const status = screen.statuses.get(keyOf(account));
@@ -505,7 +534,7 @@ function modelsView(screen: ProgramAccountsScreen, account: ProgramAccountSettin
   const { hidden, favourites, own } = account.models;
   return {
     title: `${account.name}: models`,
-    lines: list ? (list.problem ? [{ text: list.problem.message, isWarning: true }] : []) : [{ text: 'Reading the models…' }],
+    lines: list ? (list.problem ? [{ text: list.problem.message, isWarning: true }] : []) : screen.statusNotice ? [] : [{ text: 'Reading the models…' }],
     search: screen.search,
     rows: [
       ...(list?.models ?? []).filter(({ id, displayName }) => isFound(screen.search, id, displayName)).map(({ id, displayName }): Row => ({
@@ -678,18 +707,19 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
     limits: new Map(),
     models: new Map(),
     search: '',
+    wanted,
   };
   tui.activeWorkspaceModal = screen;
   actions.renderNow();
-  const visit = new AccountsVisit(tui, actions, screen);
-  visit.attempt(async () => {
-    await visit.read();
-    if (visit.isOver()) return;
-    const at = visit.accounts.findIndex(({ driverId }) => driverId === wanted);
-    if (at > 0 && screen.path.length === 1 && screen.selectedIndex === 0) screen.selectedIndex = at;
-    visit.readStatuses();
-    actions.renderNow();
-  });
+  new AccountsVisit(tui, actions, screen).readAll();
+}
+
+/** The connection is back: what is shown is read again. */
+export function refreshProgramAccounts(tui: TuiSessionState, actions: Actions): void {
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind !== 'program-accounts') return;
+  if (saysAway(screen.statusNotice)) screen.statusNotice = undefined;
+  new AccountsVisit(tui, actions, screen).readAll();
 }
 
 /** Esc: out of the line that is typed in, then a page back. */

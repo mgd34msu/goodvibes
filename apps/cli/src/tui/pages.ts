@@ -2,10 +2,10 @@
  * A screen of the terminal app that is made of pages: each has a few sentences and rows to choose from,
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
-import type { ClientRuntimeState, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failure } from './modals/notice.ts';
+import { doneNotice, failure, saysAway } from './modals/notice.ts';
 import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
 import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
@@ -352,6 +352,8 @@ export interface PagesModal {
   escape(): void;
   /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
   onChanges(kind?: 'mail' | 'calendar' | 'dates'): void;
+  /** Takes back that the service can't be reached. */
+  forgetAway(): void;
 }
 
 const CHANGES = [['mail', 'mailChanges'], ['calendar', 'calendarChanges'], ['dates', 'occasionChanges']] as const;
@@ -362,6 +364,15 @@ export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRun
   if (open?.kind !== 'pages') return;
   if (wasAway) open.onChanges();
   else for (const [kind, changes] of CHANGES) if (now[changes] !== before[changes]) open.onChanges(kind);
+}
+
+/** Whether nothing else takes the notice back once the connection is there again. What could not be loaded says so until it is. */
+const isLeftOver = (notice: string | undefined): boolean => saysAway(notice) && !loadsByItself(notice ?? '');
+
+/** The connection is back: no screen goes on saying that it isn't. */
+export function forgetAway(open: TuiSessionState['activeWorkspaceModal']): void {
+  if (open?.kind === 'pages') open.forgetAway();
+  else if (open && 'statusNotice' in open && isLeftOver(open.statusNotice)) open.statusNotice = undefined;
 }
 
 /** Something that is filled in on a page. */
@@ -395,6 +406,10 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   onChanges(_kind?: 'mail' | 'calendar' | 'dates'): void {}
+
+  forgetAway(): void {
+    if (isLeftOver(this.screen.statusNotice)) this.screen.statusNotice = undefined;
+  }
 
   /** The row for something that is filled in. */
   field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {

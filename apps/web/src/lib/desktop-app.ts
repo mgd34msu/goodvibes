@@ -14,7 +14,7 @@ export interface AppOnDisk {
 
 const STILL_KEEPING = 'Files you have attached are still being stored. The app starts again when that is done. To start it at once, press "Update" at the top. The files may be missing then.';
 
-export const appOnDisk =(): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
+export const appOnDisk = (): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
 
 /** Whoever waits for less than this needs no explanation. */
 const SAY_AFTER_MS = 1_000;

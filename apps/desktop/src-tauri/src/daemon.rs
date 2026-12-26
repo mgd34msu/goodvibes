@@ -372,8 +372,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
                 cmd.arg("--service");
                 (cmd, format!("{} --service", app.display()))
             }
-            // It is in the AppImage as this app is, so it gets the same environment, and sets it right itself.
-            _ if is_own => (Command::new(&bin), bin.display().to_string()),
+            _ if is_own => (outside::command_of_service(&bin), bin.display().to_string()),
             _ if needs_daemon_arg => {
                 let mut cmd = outside::command(&bin);
                 cmd.arg("daemon");

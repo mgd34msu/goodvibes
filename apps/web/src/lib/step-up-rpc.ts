@@ -173,8 +173,9 @@ export function resolveClientAuthToken(
 
 export class StepUpCancelledError extends Error {
   readonly code = 'STEP_UP_CANCELLED';
-  constructor(message = 'Passkey step-up verification was cancelled.') {
-    super(message);
+  /** `cause` is why the call failed, when nobody could be asked any more. */
+  constructor(message = 'Passkey step-up verification was cancelled.', options?: ErrorOptions) {
+    super(message, options);
     this.name = 'StepUpCancelledError';
   }
 }

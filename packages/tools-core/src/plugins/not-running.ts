@@ -1,7 +1,7 @@
 /** Why an installed plugin, skill, hook pack or policy pack does not run. Every screen shows these sentences as they are. */
 import type { ResolvedPluginTrust } from './trust.ts';
 
-export const UNLOADED ='It was stopped. It runs again when you load it, load all plugins again or start the service again.';
+export const UNLOADED = 'It was stopped. It runs again when you load it, load all plugins again or start the service again.';
 export const ALL_REFUSED_BY_POLICY = 'The managed policy of this computer allows no plugins.';
 export const REFUSED_BY_POLICY = 'The managed policy of this computer does not allow it.';
 export const FOLDER_ELSEWHERE = 'Its folder is not in the folder for installed plugins. Install it again.';
@@ -15,7 +15,7 @@ export function isSomethingElse({ kind, id }: { readonly kind: string; readonly 
   return `Its goodvibes-bundle.json now says that it is the ${kind} "${id}". Install it again.`;
 }
 
-export const oldOneRuns =(why: string): string => `The new version did not start, so the one before it goes on running: ${why}`;
+export const oldOneRuns = (why: string): string => `The new version did not start, so the one before it goes on running: ${why}`;
 
 /** For one that may not run at all with the trust it has. */
 export function notTrusted({ unappliedTier }: Pick<ResolvedPluginTrust, 'unappliedTier'>): string {

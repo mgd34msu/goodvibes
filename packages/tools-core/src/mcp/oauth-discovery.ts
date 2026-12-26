@@ -650,7 +650,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
   readonly resource: string;
 } {
   if (!params.asMetadata.pkceSupported) {
-    throw new Error(`The sign-in at ${params.asMetadata.issuer} isn't protected against someone else using it (it doesn't offer PKCE), so GoodVibes doesn't start it.`);
+    throw new Error(`The sign-in at ${params.asMetadata.issuer} isn't protected against being intercepted (it doesn't offer PKCE), so GoodVibes doesn't start it.`);
   }
   const safeRedirectUri = validateMcpOAuthRedirectUri(params.redirectUri, {
     allowedNativeSchemes: params.allowedNativeSchemes,
@@ -949,6 +949,7 @@ interface InFlightMcpRefreshWaiter {
 }
 
 interface InFlightMcpRefreshState {
+  readonly refreshToken: string;
   readonly waiters: InFlightMcpRefreshWaiter[];
   sealed: boolean;
   resolvedToken?: McpOAuthTokenRecord | undefined;
@@ -992,7 +993,12 @@ export async function refreshMcpOAuthTokens(
   // (issuer, clientId, resource) rather than refreshToken digest so callers holding older vs rotated
   // refresh tokens serialize before reading loadLatestToken() and never double-spend a rotating token.
   const key = `${token.issuer}::${token.clientId}::${token.resource}`;
-  const existing = inFlightMcpRefreshes.get(key);
+  let existing = inFlightMcpRefreshes.get(key);
+  while (existing && !existing.state.sealed && existing.state.refreshToken !== token.refreshToken) {
+    // This sign-in before it was renewed, or that of another account: `loadLatestToken` has the right one afterwards.
+    await existing.promise.catch(() => {});
+    existing = inFlightMcpRefreshes.get(key);
+  }
   if (existing && !existing.state.sealed) {
     let waiterPromise: Promise<void> | undefined;
     if (opts?.saveToken) {
@@ -1026,6 +1032,7 @@ export async function refreshMcpOAuthTokens(
   }
 
   const state: InFlightMcpRefreshState = {
+    refreshToken: token.refreshToken,
     waiters: [],
     sealed: false,
   };

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync, closeSync, copyFileSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
-  readFileSync, renameSync, rmSync, statSync,
+  readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { syncDirectoryBestEffort, writeFileAtomic } from './fs-safety.ts';
@@ -55,8 +55,11 @@ function refuseWhatIsInTheWay(target: string, isFolderWanted: boolean): void {
 function checkTree(from: string, to: string, whole: ReadonlySet<string>): void {
   for (const entry of readdirSync(from, { withFileTypes: true })) {
     const source = join(from, entry.name);
-    refuseWhatIsInTheWay(join(to, entry.name), entry.isDirectory());
-    if (entry.isDirectory() && !whole.has(source)) checkTree(source, join(to, entry.name), whole);
+    const target = join(to, entry.name);
+    // One link takes the place of another.
+    if (entry.isSymbolicLink() && lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+    refuseWhatIsInTheWay(target, entry.isDirectory());
+    if (entry.isDirectory() && !whole.has(source)) checkTree(source, target, whole);
   }
 }
 
@@ -75,7 +78,7 @@ function syncTree(dir: string): void {
 
 /**
  * Puts the prepared files in their places, and takes away the files named in `remove`. A folder in `whole`, named with the
- * one above it, takes the place of the old one with everything in it. Other folders keep what the new files don't have.
+ * ones above it, takes the place of the old one with everything in it. Other folders keep what the new files don't have.
  */
 export function commitHomeReplacement(homeDir: string, remove: readonly string[], whole: readonly string[] = []): void {
   const preparing = join(homeDir, PREPARING);
@@ -104,9 +107,13 @@ function moveTree(from: string, to: string): void {
       // A folder of the home folder may lie on another disk.
       if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
       const copy = `${target}.tmp.${randomUUID().slice(0, 8)}`;
-      copyFileSync(source, copy);
-      chmodSync(copy, statSync(source).mode & 0o777);
-      syncFile(copy);
+      if (entry.isSymbolicLink()) {
+        symlinkSync(readlinkSync(source), copy);
+      } else {
+        copyFileSync(source, copy);
+        chmodSync(copy, statSync(source).mode & 0o777);
+        syncFile(copy);
+      }
       renameSync(copy, target);
     }
   }
@@ -144,13 +151,19 @@ interface Plan {
   readonly whole: readonly string[];
 }
 
-const areNames = (names: unknown, form: RegExp): names is readonly string[] =>
-  Array.isArray(names) && names.every((name) => typeof name === 'string' && form.test(name));
+const areNames = (names: unknown, isOne: (name: string) => boolean): names is readonly string[] =>
+  Array.isArray(names) && names.every((name) => typeof name === 'string' && isOne(name));
+
+/** A folder within one of the folders of the home folder. */
+const isInnerFolder = (name: string): boolean => {
+  const parts = name.split('/');
+  return parts.length > 1 && !name.includes('\0') && parts.every((part) => part !== '' && part !== '.' && part !== '..');
+};
 
 function readPlan(ready: string): Plan {
   const plan: unknown = JSON.parse(readFileSync(join(ready, PLAN), 'utf8'));
   const { remove, whole = [] } = plan && typeof plan === 'object' ? plan as Partial<Record<keyof Plan, unknown>> : {};
-  if (!areNames(remove, /^\w[\w.-]*$/) || !areNames(whole, /^\w[\w-]*\/[\w%!~*'()-]+$/)) throw new Error(`Malformed ${PLAN} in "${ready}"`);
+  if (!areNames(remove, (name) => /^\w[\w.-]*$/.test(name)) || !areNames(whole, isInnerFolder)) throw new Error(`Malformed ${PLAN} in "${ready}"`);
   return { remove, whole };
 }
 

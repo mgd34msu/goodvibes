@@ -53,7 +53,7 @@ import {
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { clearBackupLeftovers, EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -247,6 +247,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
+    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
   }
   bootTimer.endPhase('lockMs');
 

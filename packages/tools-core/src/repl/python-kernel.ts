@@ -1,24 +1,29 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { firstChars, lastChars, unrefTimer, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import {
   carryOverNewFiles,
   ContainmentUnavailableError,
+  IncomingMessage,
+  readPieces,
   sessionFolder,
   spawnContainedProcess,
   stopChildGracefully,
   type ContainedProcessHandle,
   type ContainedProcessOptions,
+  type TooLargeMessage,
 } from '@goodvibes/sandbox';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { toolFailureText } from '../exec-format.ts';
 import {
+  MAX_EXEC_OUTPUT_BYTES,
   resolveToolContainment,
   type CoreToolDefinition,
   type ToolExecutionContext,
   type ToolRegistry,
 } from '../index.ts';
+import { LongAnswer } from '../long-answer.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
@@ -26,215 +31,29 @@ import { keepScriptFiles } from '../tool-files.ts';
 import { parseToolInput } from '../tool-input.ts';
 import {
   applyPythonPtcUpdatedInput,
-  capTextBytes,
   resolveDesiredPythonPtcPosture,
   shouldRespawnForPosture,
   type PythonPtcSecurityPosture,
 } from './python-kernel-helpers.ts';
+import { PTC_FRAME_PREFIX, PYTHON_PTC_KERNEL_BOOTSTRAP } from './python-kernel-script.ts';
 
 // ---------------------------------------------------------------------------
 // Persistent Python PTC Kernel
 // ---------------------------------------------------------------------------
 
-export const PTC_FRAME_PREFIX = '__GV_PTC_JSONRPC__:';
+export { PTC_FRAME_PREFIX };
 export const DEFAULT_PTC_MAX_SESSIONS = 16;
 export const DEFAULT_PTC_IDLE_TIMEOUT_MS = 5 * 60_000;
 export const DEFAULT_PTC_EVAL_TIMEOUT_MS = 60_000;
 export const DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL = 64;
 export const DEFAULT_PTC_MAX_CONCURRENT_TOOL_CALLS = 1;
-export const DEFAULT_PTC_MAX_OUTPUT_BYTES = 256 * 1024;
 export const MAX_PTC_CODE_BYTES = 256 * 1024;
-export const MAX_PTC_FRAME_LINE_BYTES = 4 * 1024 * 1024;
 
 const FORBIDDEN_RECURSIVE_TOOLS = new Set(['python_ptc', 'codemode']);
 
-/**
- * Persistent isolated Python 3 REPL bootstrap communicating with the host via
- * nonce-authenticated newline-delimited JSON-RPC 2.0 over a duplicated private control FD.
- * Standard fd 1 and `sys.__stdout__` are detached from the host pipe so guest code cannot
- * spoof `eval.result` or bypass host-enforced tool-call quotas.
- */
-export const PYTHON_PTC_KERNEL_BOOTSTRAP = `
-def _gv_boot():
-    import ast
-    import contextlib
-    import io
-    import json
-    import math
-    import os
-    import sys
-    import traceback
-
-    try:
-        ctrl_out_fd = os.dup(1)
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull_fd, 1)
-        finally:
-            os.close(devnull_fd)
-        ctrl_out = os.fdopen(ctrl_out_fd, "w", buffering=1, encoding="utf-8")
-    except Exception:
-        ctrl_out = sys.stdout
-    try:
-        ctrl_in_fd = os.dup(0)
-        ctrl_in = os.fdopen(ctrl_in_fd, "r", encoding="utf-8")
-    except Exception:
-        ctrl_in = sys.stdin
-
-    sys.stdout = io.StringIO()
-    sys.__stdout__ = io.StringIO()
-
-    init_line = ctrl_in.readline()
-    if not init_line:
-        return
-    init_cfg = json.loads(init_line)
-    eval_prefix = str(init_cfg["evalPrefix"])
-    tool_prefix = str(init_cfg["toolPrefix"])
-    legacy_prefix = ${JSON.stringify(PTC_FRAME_PREFIX)}
-
-    def _to_jsonable(val, depth=0):
-        if depth > 16:
-            return repr(val)
-        if isinstance(val, float):
-            f = float(val)
-            return f if math.isfinite(f) else repr(f)
-        if val is None or isinstance(val, (bool, int, str)):
-            return val
-        if isinstance(val, (list, tuple)):
-            return [_to_jsonable(x, depth + 1) for x in val]
-        if isinstance(val, dict):
-            return {str(k): _to_jsonable(v, depth + 1) for k, v in val.items()}
-        return repr(val)
-
-    def _make_tool_bridge(t_prefix, c_in, c_out, to_json):
-        state = {"next_id": 1, "calls": 0, "max_calls": 64}
-
-        def _call_tool(name, args=None):
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("call_tool requires a non-empty string tool name")
-            if args is None:
-                args = {}
-            if not isinstance(args, dict):
-                raise ValueError("call_tool args must be a dict")
-            state["calls"] += 1
-            if state["calls"] > state["max_calls"]:
-                raise RuntimeError(f"Python PTC tool call limit ({state['max_calls']}) exceeded")
-            call_id = state["next_id"]
-            state["next_id"] += 1
-            c_out.write(t_prefix + json.dumps({
-                "jsonrpc": "2.0",
-                "id": call_id,
-                "method": "tool.call",
-                "params": {"name": name, "args": to_json(args)},
-            }, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
-            c_out.flush()
-            while True:
-                line = c_in.readline()
-                if not line:
-                    raise RuntimeError("Host closed Python PTC channel during tool call")
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith(legacy_prefix):
-                    line = line[len(legacy_prefix):]
-                msg = json.loads(line)
-                if msg.get("id") == call_id:
-                    if "error" in msg and msg["error"] is not None:
-                        err_obj = msg["error"]
-                        err_msg = err_obj.get("message", "Tool call failed") if isinstance(err_obj, dict) else str(err_obj)
-                        raise RuntimeError(err_msg)
-                    return msg.get("result")
-
-        class _ToolsProxy:
-            def __getattr__(self, tool_name):
-                if tool_name.startswith("__"):
-                    raise AttributeError(tool_name)
-                def _invoke(args_dict=None, **kwargs):
-                    payload = {}
-                    if isinstance(args_dict, dict):
-                        payload.update(args_dict)
-                    elif args_dict is not None:
-                        raise TypeError("Positional argument to tools.<name>() must be a dict")
-                    payload.update(kwargs)
-                    return _call_tool(tool_name, payload)
-                return _invoke
-
-        return _call_tool, _ToolsProxy(), state
-
-    call_tool_fn, tools_proxy, tool_state = _make_tool_bridge(tool_prefix, ctrl_in, ctrl_out, _to_jsonable)
-    user_ns = {"__builtins__": __builtins__, "call_tool": call_tool_fn, "tools": tools_proxy}
-
-    def _send_eval(obj):
-        ctrl_out.write(eval_prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\\n")
-        ctrl_out.flush()
-
-    def _handle_eval(req_id, params):
-        code = params.get("code", "")
-        bindings = params.get("bindings")
-        max_calls = params.get("maxToolCalls")
-        if isinstance(max_calls, int) and max_calls > 0:
-            tool_state["max_calls"] = max_calls
-        tool_state["calls"] = 0
-        if isinstance(bindings, dict):
-            for k, v in bindings.items():
-                if isinstance(k, str) and not (k.startswith("__") and k.endswith("__")) and k not in ("call_tool", "tools"):
-                    user_ns[k] = v
-        stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
-        result_val = None
-        ok = True
-        error_text = None
-        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            try:
-                tree = ast.parse(code, filename="<python-ptc>", mode="exec")
-                if tree.body and isinstance(tree.body[-1], ast.Expr):
-                    last_expr = tree.body.pop()
-                    if tree.body:
-                        exec(compile(tree, "<python-ptc>", "exec"), user_ns, user_ns)
-                    expr_mod = ast.Expression(body=last_expr.value)
-                    ast.fix_missing_locations(expr_mod)
-                    result_val = eval(compile(expr_mod, "<python-ptc>", "eval"), user_ns, user_ns)
-                else:
-                    exec(compile(tree, "<python-ptc>", "exec"), user_ns, user_ns)
-            except Exception as exc:
-                ok = False
-                error_text = "".join(traceback.format_exception_only(type(exc), exc)).strip() or str(exc)
-        payload = {
-            "ok": ok,
-            "stdout": stdout_buf.getvalue(),
-            "stderr": stderr_buf.getvalue(),
-            "toolCalls": tool_state["calls"],
-        }
-        if ok:
-            if result_val is not None:
-                payload["result"] = _to_jsonable(result_val)
-        else:
-            payload["error"] = error_text or "Python execution failed"
-        _send_eval({"jsonrpc": "2.0", "id": req_id, "result": payload})
-
-    _send_eval({"jsonrpc": "2.0", "method": "ready", "params": {"version": sys.version.split()[0]}})
-
-    while True:
-        raw_line = ctrl_in.readline()
-        if not raw_line:
-            break
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(legacy_prefix):
-            line = line[len(legacy_prefix):]
-        try:
-            req = json.loads(line)
-        except Exception:
-            continue
-        method = req.get("method")
-        if method == "shutdown":
-            break
-        if method == "eval":
-            _handle_eval(req.get("id"), req.get("params") or {})
-
-_gv_boot()
-`.trim();
+/** How long what the script has started and left running may hold up the end of its output. */
+const LEFT_RUNNING_MS = 250;
+const ABORTED = 'Python PTC execution aborted.';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -269,7 +88,6 @@ export interface PythonPtcKernelManagerOptions {
   readonly idleTimeoutMs?: number | undefined;
   readonly defaultEvalTimeoutMs?: number | undefined;
   readonly maxToolCallsPerEval?: number | undefined;
-  readonly maxOutputBytes?: number | undefined;
   readonly pythonBin?: string | undefined;
   /** Defaults to `spawnContainedProcess` from `@goodvibes/sandbox`. */
   readonly spawnProcess?: PythonPtcSpawnProcessFn | undefined;
@@ -288,8 +106,12 @@ export interface PythonPtcEvalInput {
 
 export interface PythonPtcEvalResult {
   readonly ok: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
+  /**
+   * What the script and the programs it started printed, also when it was stopped, and below it what it returned. Of a long
+   * one there is the beginning and the end, and where all of it is.
+   */
+  readonly output: string;
+  /** What it returned. A long one is only in the output. */
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly toolCalls: number;
@@ -297,6 +119,18 @@ export interface PythonPtcEvalResult {
   readonly timedOut?: boolean | undefined;
   readonly aborted?: boolean | undefined;
 }
+
+/** How a script ended, before all of its output is there. */
+type ScriptEnd = Omit<PythonPtcEvalResult, 'output' | 'backend'>;
+
+const notRun = (error: string, isAborted = false): PythonPtcEvalResult => ({
+  ok: false,
+  output: '',
+  error,
+  toolCalls: 0,
+  backend: 'local-contained',
+  ...(isAborted ? { aborted: true } : {}),
+});
 
 export interface PythonPtcSessionInfo {
   readonly sessionId: string;
@@ -315,7 +149,7 @@ interface PendingEvalWaiter {
   hostToolCalls: number;
   inFlightToolCalls: number;
   readonly limit: ScriptClock;
-  readonly resolve: (res: PythonPtcEvalResult) => void;
+  readonly resolve: (end: ScriptEnd) => void;
   readonly reject: (err: Error) => void;
   readonly cleanup: () => void;
 }
@@ -341,7 +175,17 @@ interface LocalKernelSession {
   readonly readyPromise: Promise<void>;
   resolveReady: () => void;
   rejectReady: (err: Error) => void;
-  stderrTail: string;
+  /** What was printed since the last script ended. */
+  printed: LongAnswer;
+  /** Written behind what a script printed. */
+  readonly printedMark: Buffer;
+  /** Called at the mark. */
+  onAllPrinted?: (() => void) | undefined;
+  isStoring: boolean;
+  /** Once nothing can be printed any more. */
+  printingEnded: Promise<void>;
+  /** Set once the kernel is being stopped, until it has. */
+  stopping?: Promise<void> | undefined;
 }
 
 type KernelSession = LocalKernelSession;
@@ -356,7 +200,6 @@ export class PythonPtcKernelManager {
   private readonly idleTimeoutMs: number;
   private readonly defaultEvalTimeoutMs: number;
   private readonly maxToolCallsPerEval: number;
-  private readonly maxOutputBytes: number;
   private readonly pythonBin: string;
   private readonly spawnProcess: PythonPtcSpawnProcessFn;
   private readonly folderOf: (sessionId: string) => string | undefined;
@@ -367,7 +210,6 @@ export class PythonPtcKernelManager {
     this.idleTimeoutMs = Math.max(1_000, Math.floor(options.idleTimeoutMs ?? DEFAULT_PTC_IDLE_TIMEOUT_MS));
     this.defaultEvalTimeoutMs = Math.max(100, Math.floor(options.defaultEvalTimeoutMs ?? DEFAULT_PTC_EVAL_TIMEOUT_MS));
     this.maxToolCallsPerEval = Math.max(1, Math.min(256, Math.floor(options.maxToolCallsPerEval ?? DEFAULT_PTC_MAX_TOOL_CALLS_PER_EVAL)));
-    this.maxOutputBytes = Math.max(1_024, Math.floor(options.maxOutputBytes ?? DEFAULT_PTC_MAX_OUTPUT_BYTES));
     this.pythonBin = options.pythonBin?.trim() || 'python3';
     this.spawnProcess = options.spawnProcess ?? spawnContainedProcess;
     this.folderOf = options.folderOf ?? ((sessionId) => sessionFolder(sessionId));
@@ -396,7 +238,7 @@ export class PythonPtcKernelManager {
     const now = this.clock();
     const evicted: string[] = [];
     for (const [sid, session] of [...this.sessions.entries()]) {
-      if (now - session.lastUsedAt >= this.idleTimeoutMs) {
+      if (now - session.lastUsedAt >= this.idleTimeoutMs && !session.activeEval) {
         await this.teardownSession(sid);
         evicted.push(sid);
       }
@@ -424,17 +266,16 @@ export class PythonPtcKernelManager {
       active.reject(new Error(reason ?? `Python PTC kernel for session "${sessionId}" was torn down.`));
     }
 
-    await stopChildGracefully(session.handle, {
-      cancel: () => {
-        try {
-          session.handle.stdin?.write(`${PTC_FRAME_PREFIX}${JSON.stringify({ jsonrpc: '2.0', method: 'shutdown' })}\n`);
-        } catch {
-          // stdin may already be closed
-        }
+    session.stopping = stopChildGracefully(session.handle, {
+      // The kernel ends by itself then, also in the middle of a script, and passes on what that has printed.
+      cancel: async () => {
+        session.handle.stdin?.end?.();
+        await session.handle.exited;
       },
       graceMs: 150,
       forcedExitMs: 1_500,
     });
+    await session.stopping;
     return true;
   }
 
@@ -446,53 +287,15 @@ export class PythonPtcKernelManager {
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
     assertNoUnconsumedSecretRefs({ code: input.code, bindings: input.bindings }, 'python_ptc input');
     if (Buffer.byteLength(input.code, 'utf8') > MAX_PTC_CODE_BYTES) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr: '',
-        error: `Python PTC code exceeds maximum size (${MAX_PTC_CODE_BYTES} bytes).`,
-        toolCalls: 0,
-        backend: 'local-contained',
-      };
-    }
-    if (ctx.signal.aborted) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr: '',
-        error: 'Python PTC execution aborted.',
-        toolCalls: 0,
-        backend: 'local-contained',
-        aborted: true,
-      };
+      return notRun(`Python PTC code exceeds maximum size (${MAX_PTC_CODE_BYTES} bytes).`);
     }
 
-    const backend = 'local-contained' as const;
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (ctx.signal.aborted) {
-        return {
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error: 'Python PTC execution aborted.',
-          toolCalls: 0,
-          backend,
-          aborted: true,
-        };
-      }
+      if (ctx.signal.aborted) return notRun(ABORTED, true);
 
       await this.evictIdleSessions();
       const session = await this.getOrCreateSession(ctx, input);
-      if (!session.ok) {
-        return {
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error: session.error,
-          toolCalls: 0,
-          backend,
-        };
-      }
+      if (!session.ok) return notRun(session.error);
 
       const kernel = session.session;
       this.touchSession(kernel);
@@ -507,17 +310,7 @@ export class PythonPtcKernelManager {
       await prev;
       let shouldReacquire = false;
       try {
-        if (ctx.signal.aborted) {
-          return {
-            ok: false,
-            stdout: '',
-            stderr: '',
-            error: 'Python PTC execution aborted.',
-            toolCalls: 0,
-            backend: kernel.kind,
-            aborted: true,
-          };
-        }
+        if (ctx.signal.aborted) return notRun(ABORTED, true);
 
         const postQueue = resolveDesiredPythonPtcPosture(
           this.withLiveContainment(ctx),
@@ -527,14 +320,7 @@ export class PythonPtcKernelManager {
           if (this.sessions.get(ctx.sessionId) === kernel) {
             await this.teardownSession(ctx.sessionId, postQueue.containment.blockedError);
           }
-          return {
-            ok: false,
-            stdout: '',
-            stderr: '',
-            error: postQueue.containment.blockedError,
-            toolCalls: 0,
-            backend: kernel.kind,
-          };
+          return notRun(postQueue.containment.blockedError);
         }
         if (shouldRespawnForPosture(kernel.posture, postQueue.desiredPosture)) {
           if (this.sessions.get(ctx.sessionId) === kernel) {
@@ -542,16 +328,7 @@ export class PythonPtcKernelManager {
           }
           shouldReacquire = true;
         } else {
-          if (!kernel.alive) {
-            return {
-              ok: false,
-              stdout: '',
-              stderr: '',
-              error: `Python PTC kernel for session "${ctx.sessionId}" is no longer running.`,
-              toolCalls: 0,
-              backend: kernel.kind,
-            };
-          }
+          if (!kernel.alive) return notRun(`Python PTC kernel for session "${ctx.sessionId}" is no longer running.`);
           return await this.evalInLocalKernel(kernel, input, ctx);
         }
       } finally {
@@ -563,14 +340,7 @@ export class PythonPtcKernelManager {
       if (!shouldReacquire) break;
     }
 
-    return {
-      ok: false,
-      stdout: '',
-      stderr: '',
-      error: 'Python PTC kernel security posture changed repeatedly before evaluation could start.',
-      toolCalls: 0,
-      backend,
-    };
+    return notRun('Python PTC kernel security posture changed repeatedly before evaluation could start.');
   }
 
   private touchSession(session: KernelSession): void {
@@ -584,7 +354,9 @@ export class PythonPtcKernelManager {
       clearTimeout(session.idleTimer);
     }
     session.idleTimer = setTimeout(() => {
-      void this.teardownSession(session.sessionId);
+      // A script can take longer than that.
+      if (session.activeEval) this.touchSession(session);
+      else void this.teardownSession(session.sessionId);
     }, this.idleTimeoutMs);
     unrefTimer(session.idleTimer);
   }
@@ -592,8 +364,9 @@ export class PythonPtcKernelManager {
   private async evictLruIfFull(excludingSessionId: string): Promise<void> {
     while (this.sessions.size >= this.maxSessions) {
       let oldestId: string | undefined;
-      for (const sid of this.sessions.keys()) {
-        if (sid !== excludingSessionId) {
+      for (const [sid, session] of this.sessions) {
+        // One with a script that runs stays, even when there are more than wanted then.
+        if (sid !== excludingSessionId && !session.activeEval) {
           oldestId = sid;
           break;
         }
@@ -662,8 +435,10 @@ export class PythonPtcKernelManager {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 
+    // Unlike what people print, it begins with a sign that no text has.
+    const printedMark = `\x1e${randomBytes(16).toString('hex')}\n`;
     try {
-      handle.stdin?.write(`${JSON.stringify({ evalPrefix: evalFramePrefix, toolPrefix: toolFramePrefix })}\n`);
+      await handle.stdin?.write(`${JSON.stringify({ evalPrefix: evalFramePrefix, toolPrefix: toolFramePrefix, printedMark })}\n`);
     } catch (err) {
       await stopChildGracefully(handle, { graceMs: 100, forcedExitMs: 1_000 });
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -696,7 +471,10 @@ export class PythonPtcKernelManager {
       readyPromise,
       resolveReady,
       rejectReady,
-      stderrTail: '',
+      printed: this.newOutput(ctx.sessionId),
+      printedMark: Buffer.from(printedMark),
+      isStoring: false,
+      printingEnded: Promise.resolve(),
     };
 
     this.sessions.set(ctx.sessionId, session);
@@ -706,65 +484,25 @@ export class PythonPtcKernelManager {
   }
 
   private attachLocalStreams(session: LocalKernelSession): void {
-    const stdout = session.handle.stdout;
-    const stderr = session.handle.stderr;
-
-    if (stderr) {
-      void (async () => {
-        const reader = stderr.getReader();
-        const dec = new TextDecoder();
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-            session.stderrTail = lastChars(session.stderrTail + dec.decode(value, { stream: true }), 8_192);
-          }
-        } catch {
-          // Stream closed
-        } finally {
-          reader.releaseLock();
-        }
-      })();
-    }
+    const { stdout, stderr } = session.handle;
+    if (stderr) session.printingEnded = this.readPrinted(session, stderr);
 
     if (stdout) {
-      void (async () => {
-        const reader = stdout.getReader();
-        const dec = new TextDecoder();
-        let buffer = '';
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value) continue;
-            buffer += dec.decode(value, { stream: true });
-            if (Buffer.byteLength(buffer, 'utf8') > MAX_PTC_FRAME_LINE_BYTES) {
-              buffer = '';
-              await this.teardownSession(session.sessionId);
-              break;
-            }
-            let nlIdx = buffer.indexOf('\n');
-            while (nlIdx >= 0) {
-              const line = buffer.slice(0, nlIdx).replace(/\r$/, '');
-              buffer = buffer.slice(nlIdx + 1);
-              if (line.startsWith(session.evalFramePrefix)) {
-                this.handleLocalFrame(session, 'eval', line.slice(session.evalFramePrefix.length));
-              } else if (line.startsWith(session.toolFramePrefix)) {
-                this.handleLocalFrame(session, 'tool', line.slice(session.toolFramePrefix.length));
-              }
-              nlIdx = buffer.indexOf('\n');
-            }
-          }
-        } catch {
-          // Stream terminated
-        } finally {
-          reader.releaseLock();
+      const decoder = new TextDecoder();
+      const message = new IncomingMessage();
+      void readPieces(stdout, (piece) => {
+        const text = decoder.decode(piece, { stream: true });
+        let from = 0;
+        for (let end = text.indexOf('\n'); end >= 0; end = text.indexOf('\n', from)) {
+          message.add(text.slice(from, end));
+          from = end + 1;
+          this.takeLine(session, message.take());
         }
-      })();
+        message.add(text.slice(from));
+      });
     }
 
-    void session.handle.exited.finally(() => {
+    void session.handle.exited.catch(() => undefined).then((code) => {
       session.alive = false;
       if (this.sessions.get(session.sessionId) === session) {
         this.sessions.delete(session.sessionId);
@@ -773,17 +511,62 @@ export class PythonPtcKernelManager {
         clearTimeout(session.idleTimer);
         session.idleTimer = undefined;
       }
-      const errDetail = session.stderrTail.trim();
-      const exitErr = new Error(
-        `Python PTC kernel exited unexpectedly${errDetail ? `: ${errDetail}` : ''}`,
-      );
-      session.rejectReady(exitErr);
+      const how = `Python PTC kernel exited unexpectedly${code === undefined ? '' : ` with code ${code}`}`;
+      session.rejectReady(new Error(`${how}.`));
       if (session.activeEval) {
         const active = session.activeEval;
         session.activeEval = undefined;
         active.cleanup();
-        active.reject(exitErr);
+        active.reject(new Error(`${how}. The variables of this Python session are gone.`));
       }
+    });
+  }
+
+  private newOutput(sessionId: string): LongAnswer {
+    return new LongAnswer(MAX_EXEC_OUTPUT_BYTES, this.folderOf(sessionId));
+  }
+
+  /** Stores what is printed, for each script by itself. */
+  private async readPrinted(session: LocalKernelSession, stream: ReadableStream<Uint8Array>): Promise<void> {
+    const { printedMark: mark } = session;
+    // What may be the beginning of the mark, until the next piece shows it
+    let held = Buffer.alloc(0);
+    const store = async (piece: Uint8Array): Promise<void> => {
+      session.isStoring = true;
+      await session.printed.add(piece);
+      session.isStoring = false;
+    };
+    await readPieces(stream, async (piece) => {
+      let rest = Buffer.concat([held, piece]);
+      for (let at = rest.indexOf(mark); at >= 0; at = rest.indexOf(mark)) {
+        await store(rest.subarray(0, at));
+        session.printed = this.newOutput(session.sessionId);
+        session.onAllPrinted?.();
+        rest = rest.subarray(at + mark.length);
+      }
+      let until = Math.max(0, rest.length - mark.length + 1);
+      while (!mark.subarray(0, rest.length - until).equals(rest.subarray(until))) until += 1;
+      held = Buffer.from(rest.subarray(until));
+      await store(rest.subarray(0, until));
+    });
+    await store(held);
+    await session.printed.finish();
+  }
+
+  private takeLine(session: LocalKernelSession, line: string | TooLargeMessage): void {
+    if (typeof line === 'string') {
+      if (line.startsWith(session.evalFramePrefix)) {
+        this.handleLocalFrame(session, 'eval', line.slice(session.evalFramePrefix.length));
+      } else if (line.startsWith(session.toolFramePrefix)) {
+        this.handleLocalFrame(session, 'tool', line.slice(session.toolFramePrefix.length));
+      }
+      return;
+    }
+    if (line.method !== 'tool.call' || line.asks === undefined) return;
+    this.writeLocalFrame(session, {
+      jsonrpc: '2.0',
+      id: line.asks,
+      error: { code: -32004, message: `The arguments of this tool call have ${line.chars.toLocaleString('en-US')} characters, for which this computer has too little free memory.` },
     });
   }
 
@@ -928,38 +711,28 @@ export class PythonPtcKernelManager {
       session.activeEval = undefined;
       active.cleanup();
       const rawRes = msg['result'];
+      const toolCalls = active.hostToolCalls;
       if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) {
-        active.resolve({
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error: 'Malformed eval response from Python PTC kernel.',
-          toolCalls: active.hostToolCalls,
-          backend: 'local-contained',
-        });
+        active.resolve({ ok: false, error: 'Malformed eval response from Python PTC kernel.', toolCalls });
         return;
       }
       const rec = rawRes as Record<string, unknown>;
-      const rawStdout = typeof rec['stdout'] === 'string' ? rec['stdout'] : '';
-      const rawStderr = typeof rec['stderr'] === 'string' ? rec['stderr'] : '';
       session.evalCount += 1;
       active.resolve({
         ok: rec['ok'] === true,
-        stdout: capTextBytes(rawStdout, this.maxOutputBytes).text,
-        stderr: capTextBytes(rawStderr, this.maxOutputBytes).text,
         ...(rec['result'] !== undefined ? { result: rec['result'] } : {}),
         ...(typeof rec['error'] === 'string' ? { error: rec['error'] } : {}),
-        toolCalls: active.hostToolCalls,
-        backend: 'local-contained',
+        toolCalls,
       });
     }
   }
 
   private writeLocalFrame(session: LocalKernelSession, frame: Record<string, unknown>): void {
+    // The process may have exited, which a long message only notices later.
     try {
-      session.handle.stdin?.write(`${PTC_FRAME_PREFIX}${JSON.stringify(frame)}\n`);
+      void Promise.resolve(session.handle.stdin?.write(`${PTC_FRAME_PREFIX}${JSON.stringify(frame)}\n`)).catch(() => {});
     } catch {
-      // Process may have exited
+      // Said by its exit
     }
   }
 
@@ -968,33 +741,54 @@ export class PythonPtcKernelManager {
     input: PythonPtcEvalInput,
     ctx: ToolExecutionContext,
   ): Promise<PythonPtcEvalResult> {
-    const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
+    const { printed } = session;
 
     // The time of the script begins once the kernel is there, which takes longer on a busy computer. One that can't start ends with the reason.
-    const stopWaiting = (): void => session.rejectReady(new Error('Python PTC execution aborted.'));
+    const stopWaiting = (): void => session.rejectReady(new Error(ABORTED));
     ctx.signal.addEventListener('abort', stopWaiting, { once: true });
     try {
       if (ctx.signal.aborted) stopWaiting();
       await session.readyPromise;
     } catch (err) {
       await this.teardownSession(session.sessionId);
+      await this.printedByStopped(session);
       return {
-        ok: false,
-        stdout: '',
-        stderr: '',
-        error: err instanceof Error ? err.message : String(err),
-        toolCalls: 0,
-        backend: 'local-contained',
-        ...(ctx.signal.aborted ? { aborted: true } : {}),
+        ...notRun(err instanceof Error ? err.message : String(err), ctx.signal.aborted),
+        output: await printed.finish(),
       };
     } finally {
       ctx.signal.removeEventListener('abort', stopWaiting);
     }
 
+    const allPrinted = new Promise<void>((resolve) => {
+      session.onAllPrinted = resolve;
+    });
+    const end = await this.runScript(session, input, ctx);
+    if (session.alive) await Promise.race([allPrinted, session.handle.exited]);
+    if (!session.alive) await this.printedByStopped(session);
+    if (end.result !== undefined) {
+      void printed.addBelow(typeof end.result === 'string' ? end.result : JSON.stringify(end.result, null, 2));
+    }
+    return { ...end, output: await printed.finish(), backend: 'local-contained' };
+  }
+
+  /** Waits until all is stored that was printed before the kernel ended. */
+  private async printedByStopped(session: LocalKernelSession): Promise<void> {
+    await session.stopping;
+    let hasEnded = false;
+    const ended = session.printingEnded.then(() => {
+      hasEnded = true;
+    });
+    // A program that a script left running keeps its output open.
+    do await Promise.race([ended, Bun.sleep(LEFT_RUNNING_MS)]); while (!hasEnded && session.isStoring);
+  }
+
+  private runScript(session: LocalKernelSession, input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<ScriptEnd> {
+    const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
     const reqId = session.nextReqId;
     session.nextReqId += 1;
 
-    return new Promise<PythonPtcEvalResult>((resolve) => {
+    return new Promise<ScriptEnd>((resolve) => {
       let settled = false;
       let limit: ScriptClock | undefined;
       // Ends the tool calls of a script that was stopped: a card still waiting for an answer goes away with it.
@@ -1005,7 +799,7 @@ export class PythonPtcKernelManager {
         ctx.signal.removeEventListener('abort', onAbort);
       };
 
-      const finish = (res: PythonPtcEvalResult): void => {
+      const finish = (res: ScriptEnd): void => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -1019,19 +813,12 @@ export class PythonPtcKernelManager {
       /** Ends the script before its kernel, so that the reason given here is the one that counts. */
       const stop = (error: string, why: { readonly timedOut: true } | { readonly aborted: true }): void => {
         stopped.abort(new Error(error));
-        finish({
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error,
-          toolCalls: session.activeEval?.id === reqId ? session.activeEval.hostToolCalls : 0,
-          backend: 'local-contained',
-          ...why,
-        });
+        const toolCalls = session.activeEval?.id === reqId ? session.activeEval.hostToolCalls : 0;
+        finish({ ok: false, error, toolCalls, ...why });
         void this.teardownSession(session.sessionId);
       };
 
-      const onAbort = (): void => stop('Python PTC execution aborted.', { aborted: true });
+      const onAbort = (): void => stop(ABORTED, { aborted: true });
 
       if (ctx.signal.aborted) {
         onAbort();
@@ -1054,14 +841,7 @@ export class PythonPtcKernelManager {
         inFlightToolCalls: 0,
         limit,
         resolve: (res) => finish(res),
-        reject: (err) => finish({
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error: err.message,
-          toolCalls: session.activeEval?.hostToolCalls ?? 0,
-          backend: 'local-contained',
-        }),
+        reject: (err) => finish({ ok: false, error: err.message, toolCalls: session.activeEval?.hostToolCalls ?? 0 }),
         cleanup,
       };
 
@@ -1228,16 +1008,9 @@ export function createPythonPtcTool(
         },
         { ...ctx, passFiles },
       );
-      const sections: string[] = [];
-      if (res.stdout) sections.push(res.stdout.trimEnd());
-      if (res.result !== undefined) {
-        sections.push(typeof res.result === 'string' ? res.result : JSON.stringify(res.result, null, 2));
-      }
-      if (res.stderr) sections.push(`[stderr]\n${res.stderr.trimEnd()}`);
-      const output = sections.join('\n') || '(no output)';
       return {
         ok: res.ok,
-        output,
+        output: res.output.trimEnd() || '(no output)',
         ...(images.length > 0 ? { images } : {}),
         ...(files.length > 0 ? { files } : {}),
         ...(res.error !== undefined ? { error: res.error } : {}),

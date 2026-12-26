@@ -13,6 +13,7 @@ import {
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePathImpl,
   listGoodVibesProductHomes,
+  listV4GoodVibesWorktreeRoots,
   macPathVariants,
   matchesForbiddenSystemPath,
   normalizePathForCompare,
@@ -21,6 +22,7 @@ import {
   SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import type { KnownWorktree } from './worktree-check.ts';
 
 function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -76,6 +78,21 @@ const socketRules = (what: 'allow' | 'deny', folders: readonly string[]): readon
   folders.map((path) => `(${what} network-outbound (remote unix-socket (subpath "${path}")))\n(${what} network-bind (local unix-socket (subpath "${path}")))`);
 
 /**
+ * What can be closed of the worktrees of a repository, apart from the command's own one, before it is known what the command
+ * does with them (see `worktree-check.ts` for the rest). Of one whose files the command can't change, only what Git writes
+ * there from another worktree is open: when a branch gets another name, or old history is cleared. Of the others, the
+ * settings stay as they are, but can be deleted together with the worktree.
+ */
+const worktreeRules = (worktrees: readonly KnownWorktree[]): readonly string[] => worktrees.filter(({ isOwn }) => !isOwn).flatMap(({ folder, isOfAnother }) =>
+  macPathVariants(folder).map(escapeSbplString).flatMap((path) => (isOfAnother
+    ? [
+        `(deny file-write* (subpath "${path}"))`,
+        `(allow file-write* (literal "${path}/HEAD") (literal "${path}/HEAD.lock") (subpath "${path}/logs") (subpath "${path}/refs"))`,
+        `(deny file-write-unlink (literal "${path}/logs") (literal "${path}/refs"))`,
+      ]
+    : ['create', 'data'].map((what) => `(deny file-write-${what} (literal "${path}/commondir") (literal "${path}/config.worktree"))`))));
+
+/**
  * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
  * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
  * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a dedicated
@@ -93,6 +110,8 @@ export function buildSeatbeltProfile(
     readonly extraRwBinds?: readonly string[] | undefined;
     /** Folders to write to that lie in one of `extraRoBinds`, with what stays fixed in them. */
     readonly writableInRo?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
+    /** The worktrees of the repositories that the command may write to. What can be closed of them, is. */
+    readonly worktrees?: readonly KnownWorktree[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -568,11 +587,16 @@ export function buildSeatbeltProfile(
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
+    // Git takes a worktree for left over when it can't see that its files are there, and deletes what it keeps for it. This
+    // file only says where that is.
+    ...(extra?.worktrees
+      ? listV4GoodVibesWorktreeRoots(homeDir).flatMap((root) => macPathVariants(root)).filter((root) => !root.includes('"'))
+          .map((root) => `(allow file-read* (regex #"^${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/[^/]+/\\.git$"))`)
+      : []),
     // Programs look at every folder above it to find its real path.
-    ...ownReadable.flatMap((p) => [
-      `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`,
-      `(allow file-read* (subpath "${p}"))`,
-    ]),
+    ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map((p) =>
+      `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`),
+    ...ownReadable.map((p) => `(allow file-read* (subpath "${p}"))`),
     ...(extra?.gitIdentity
       ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
       : []),
@@ -582,6 +606,7 @@ export function buildSeatbeltProfile(
     ...worktreeWriteCarveOut,
     ...ownWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...extraRoDenyWriteRules,
+    ...worktreeRules(extra?.worktrees ?? []),
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,
     isolateNetwork ? '(deny network*)' : '(allow network*)',

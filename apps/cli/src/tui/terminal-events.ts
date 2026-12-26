@@ -5,7 +5,7 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, begunMention, completeMention, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import {
@@ -20,6 +20,7 @@ import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './composi
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
+import { insertMention, moveInFiles, pickFile } from './file-search.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -748,7 +749,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const sel = Number.isFinite(idx) ? activeSlash?.items[idx] : undefined;
         if (sel) {
           if (sel.command.startsWith('@')) {
-            tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
+            insertMention(tui, sel.command.slice(1));
             actions.renderNow();
           } else if (PARAMETERIZED_SLASH_COMMANDS.has(sel.command)) {
             tui.composer.setValue(`/${sel.command} `);
@@ -1545,7 +1546,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
 
   // Live floating slash-command autocomplete navigation (Up/Down/Tab/Enter)
   const activeSlash = getActiveSlashCompletions(tui);
-  if (activeSlash && activeSlash.items.length > 0) {
+  const isOfFiles = activeSlash?.items[0]?.command.startsWith('@') === true;
+  if (isOfFiles && (ev.name === 'up' || ev.name === 'down')) {
+    moveInFiles(tui, ev.name === 'up' ? -1 : 1, actions);
+    return;
+  }
+  if (!isBurstBatch && (ev.name === 'tab' || (ev.name === 'return' && !ev.shift && !ev.alt)) && pickFile(tui, ev.name, actions)) return;
+  if (activeSlash && activeSlash.items.length > 0 && !isOfFiles) {
     if (ev.name === 'up') {
       tui.slashCompletionIndex = (activeSlash.selectedIndex - 1 + activeSlash.items.length) % activeSlash.items.length;
       tui.slashSelectionMoved = true;
@@ -1561,12 +1568,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (ev.name === 'tab') {
       const sel = activeSlash.items[activeSlash.selectedIndex];
       if (sel) {
-        if (sel.command.startsWith('@')) {
-          tui.composer.setValue(completeMention(tui.composer.getDisplayText(), sel.command.slice(1)));
-        } else {
-          const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
-          tui.composer.setValue(`/${sel.command}${suffix}`);
-        }
+        const suffix = PARAMETERIZED_SLASH_COMMANDS.has(sel.command) ? ' ' : '';
+        tui.composer.setValue(`/${sel.command}${suffix}`);
         actions.renderNow();
       }
       return;
@@ -1574,23 +1577,6 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (ev.name === 'return' && !ev.shift && !ev.alt) {
       const typed = tui.composer.getDisplayText().trim();
       const sel = activeSlash.items[activeSlash.selectedIndex];
-      if (sel && sel.command.startsWith('@')) {
-        const curText = tui.composer.getDisplayText();
-        const typedName = begunMention(curText) ?? '';
-        const userExplicitlyPicked = activeSlash.selectedIndex > 0 || tui.slashSelectionMoved;
-        if (
-          !userExplicitlyPicked
-          && typedName.length > 0
-          && !typedName.endsWith('/')
-          && activeSlash.items.some((it) => it.command === `@${typedName}`)
-        ) {
-          actions.submitComposer();
-          return;
-        }
-        tui.composer.setValue(completeMention(curText, sel.command.slice(1)));
-        actions.renderNow();
-        return;
-      }
       const typedName = typed.startsWith('/') ? typed.slice(1).toLowerCase() : '';
       const exactBuiltin = typedName.length > 0 && tui.slashMap.has(typedName);
       const exactPlugin = typedName.length > 0

@@ -421,6 +421,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
             };
           }
           if (method === 'git.diff') return { diff: '' };
+          if (method === 'workspace.files') return { files: ['sample-note.md'], total: 1, isListing: false };
           if (method === 'mcp.servers.list') return { servers: [] };
           if (method === 'mcp.servers.importProjectConfig') return { imported: ['github'], warnings: [] };
           if (method === 'modules.list') {
@@ -655,10 +656,10 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('┃  /autonomy');
       expect(gridText(ctrl!)).not.toContain('┃  /agent');
 
-      // `@file` popup with a real workspace file
-      writeFileSync(join(dir, 'sample-note.md'), 'hello', 'utf8');
+      // `@file` popup with what the service finds
       ctrl!.feedInput('\x15'); // clear composer
       ctrl!.feedInput('@sam');
+      await flushMicrotasks();
       const atPopup = gridText(ctrl!);
       expect(atPopup).toContain('workspace files');
       expect(atPopup).toContain('@sample-note.md');

@@ -23,6 +23,7 @@ import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
+  tailText,
   type KitRow,
   type SurfaceHitTarget,
 } from './surface-kit.ts';
@@ -979,6 +980,10 @@ export interface SlashCompletionItem {
 export interface SlashCompletionOverlayState {
   readonly items: readonly SlashCompletionItem[];
   readonly selectedIndex: number;
+  /** How many there are, when that is more than the list holds by now. */
+  readonly count?: string | undefined;
+  /** What is going on, or what went wrong. */
+  readonly note?: string | undefined;
 }
 
 export interface CompositorModalState {
@@ -2035,24 +2040,29 @@ export function buildScreenFrame(
   }
 
   let popupLayer: (SurfaceLayer & { readonly hitTargets?: readonly SurfaceHitTarget[] | undefined }) | null = null;
-  if (state.slashCompletions && state.slashCompletions.items.length > 0 && !state.modal) {
-    const items = state.slashCompletions.items;
-    const clampedSel = Math.max(0, Math.min(items.length - 1, state.slashCompletions.selectedIndex));
-    const isAtFile = items[0]?.command.startsWith('@') ?? false;
+  if (state.slashCompletions && !state.modal) {
+    const { items, selectedIndex, count, note } = state.slashCompletions;
+    const clampedSel = Math.max(0, Math.min(items.length - 1, selectedIndex));
+    const isAtFile = items[0]?.command.startsWith('@') ?? true;
+    const room = cols - 10;
     const popupRows: KitRow[] = items.map((item, idx) => ({
-      label: item.command.startsWith('@') ? item.command : `/${item.command}`,
+      // The end of a long path says which file it is.
+      label: !item.command.startsWith('@') ? `/${item.command}`
+        : getDisplayWidth(item.command) > room ? `@…${tailText(item.command, room - 2)}` : item.command,
+      of: item.command,
       desc: item.summary,
       selected: idx === clampedSel,
       hitId: `popup:${idx}`,
     }));
     const anchorY = headerRows.length + fittedViewportRows.length;
     popupLayer = buildComposerPopupLayer({
-      rows: popupRows,
+      rows: popupRows.length > 0 || !note ? popupRows : [{ label: note, muted: true }],
+      count: count ?? String(items.length),
       screenWidth: cols,
       anchorY,
       maxRows: 8,
       title: isAtFile ? 'workspace files' : 'commands',
-      hint: '↑↓ move · tab complete · ⏎ run',
+      hint: items.length > 0 && note ? note : isAtFile ? '↑↓ move · ⏎ insert' : '↑↓ move · tab complete · ⏎ run',
       tokens,
       isLight: state.isLightTheme,
     });

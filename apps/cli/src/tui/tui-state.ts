@@ -85,6 +85,7 @@ import {
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
@@ -780,6 +781,7 @@ export interface TuiSessionState {
   search: CompositorSearchState;
   /** The search over all chats that the service may be at. */
   chatSearch: FoundInMessages | undefined;
+  readonly fileSearch: FileSearch;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
   /** As the service last said it; empty until then. */
@@ -1113,6 +1115,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     modalResolve: null,
     search: { active: false, query: '', matchIndex: 0 },
     chatSearch: undefined,
+    fileSearch: { isAskingForMore: false },
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
     decisionModel: {},

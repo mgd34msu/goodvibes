@@ -56,6 +56,7 @@ export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
+export { listFilesWithGit } from './project-files.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
 export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, serverAddress, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';

@@ -33,7 +33,6 @@ export * from './commits.ts';
 export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './conversation-list.ts';
-export * from './chat-handover.ts';
 export * from './chat-search.ts';
 export * from './deleted-chats.ts';
 export * from './approval-choices.ts';

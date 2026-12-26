@@ -26,7 +26,8 @@ export interface PublicFile {
   readonly pieces: AsyncIterable<Uint8Array>;
 }
 
-async function* piecesOf(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+/** What a request or an answer brings, as it comes. Bun fails at `for await` over a body itself when all of it was there before the reading begins. */
+export async function* piecesOfBody(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
   const reader = body.getReader();
   try {
     for (let read = await reader.read(); !read.done; read = await reader.read()) yield read.value;
@@ -42,5 +43,5 @@ export async function fetchPublicFile(address: string, stop?: AbortSignal): Prom
     await resp.body?.cancel().catch(() => {});
     throw new Error(`Its server answered with HTTP ${resp.status}.`);
   }
-  return { mimeType: resp.headers.get('content-type')?.split(';', 1)[0]!.trim().toLowerCase() ?? '', pieces: piecesOf(resp.body) };
+  return { mimeType: resp.headers.get('content-type')?.split(';', 1)[0]!.trim().toLowerCase() ?? '', pieces: piecesOfBody(resp.body) };
 }

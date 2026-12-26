@@ -886,7 +886,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
       });
       try {
         await callRpc(daemonB.url, daemonB.token, 'modules.setEnabled', { moduleId: 'mod-peer-links', enabled: true });
-        await callRpc(daemonB.url, daemonB.token, 'project.upsert', { name: 'ws-b', path: wsB });
+        const projectB = await callRpc<{ id: string }>(daemonB.url, daemonB.token, 'project.upsert', { name: 'ws-b', path: wsB });
         // Daemon B issues a peer link token for Daemon A, and Daemon A registers a link pointing to Daemon B
         const bLink = await callRpc<{ link: { id: string }; bearerToken: string }>(
           daemonB.url,
@@ -913,14 +913,12 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
           sessionId: persistedSessionId,
           linkId: aToBLink.result!.link.id,
           bearerToken: bLink.result!.bearerToken,
+          targetProjectId: projectB.result!.id,
         });
-        expect(handoffRes.ok).toBe(true);
-        expect(handoffRes.result?.handedOff).toBe(true);
-        expect(handoffRes.result?.readOnly).toBe(true);
+        expect(handoffRes).toMatchObject({ ok: true, result: { handedOff: true, readOnly: true } });
         expect((handoffRes.result?.messageCount ?? 0) >= 2).toBe(true);
         expect(daemonA.sink.getSession(persistedSessionId)?.status).toBe('closed');
-        const targetSessions = daemonB.sink.listSessions();
-        expect(targetSessions.some((s) => s.title.includes('(handoff)'))).toBe(true);
+        expect(daemonB.sink.listSessions().map((s) => s.title)).toEqual([daemonA.sink.getSession(persistedSessionId)!.title]);
       } finally {
         await daemonB.stop();
       }

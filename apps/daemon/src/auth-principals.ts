@@ -510,9 +510,11 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'delegate.spawn',
   'contracts.run',
   'session.receiveHandoff',
+  'session.handoff.prepare',
+  'session.handoff.files',
+  'session.handoff.commit',
   'session.handoff.init',
   'session.handoff.chunk',
-  'session.handoff.commit',
 ]);
 
 export interface SessionScopeLookup {

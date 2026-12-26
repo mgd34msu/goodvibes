@@ -2152,13 +2152,13 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     );
     expect(ptcPre.ok).toBe(true);
 
-    // Spin up a peer receiver stub for session.handoff
+    // Stands for an older GoodVibes, which takes a chat in one request.
     const handoffPeer = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
-      async fetch() {
-        return Response.json({ ok: true, result: { sessionId: 'remote-ho-1', projectId: 'remote-proj-1' } });
-      },
+      fetch: (req) => (new URL(req.url).pathname === '/api/handoff/upload'
+        ? Response.json({ ok: true, sessionId: 'remote-ho-1', projectId: 'remote-proj-1' })
+        : Response.json({ ok: false, code: 'METHOD_NOT_FOUND', message: 'Unknown RPC method' }, { status: 404 })),
     });
     activeServers.push(handoffPeer);
 

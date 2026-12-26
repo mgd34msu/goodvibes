@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
@@ -15,15 +16,13 @@ import {
   fetchProviderOnce,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
-  MAX_ACCUMULATED_RESPONSE_CHARS,
-  MAX_NON_SSE_RESPONSE_BYTES,
-  MAX_STREAM_TOOL_CALLS,
   mayLackFinalEvent,
   nonEmptyString,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
+  WHOLE_REPLY,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
@@ -236,7 +235,7 @@ export async function callOpenAiCompatible(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, `Provider ${endpoint.kind}`);
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, `Provider ${endpoint.kind}`);
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`Provider ${endpoint.kind} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -290,9 +289,6 @@ export async function callOpenAiCompatible(
           const fnRec = asRecord(tcRec['function']);
           const name = nonEmptyString(fnRec?.['name']);
           if (!name) continue;
-          if (toolCalls.length >= MAX_STREAM_TOOL_CALLS) {
-            throw new Error(`Provider ${endpoint.kind} response exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-          }
           let args: Record<string, unknown> = {};
           let malformedArgs = false;
           const rawArgs = fnRec?.['arguments'];
@@ -339,13 +335,7 @@ export async function callOpenAiCompatible(
       }
 
       let text = '';
-      let accumulatedChars = 0;
-      const chargeAccumulatedChars = (n: number): void => {
-        accumulatedChars += n;
-        if (accumulatedChars > MAX_ACCUMULATED_RESPONSE_CHARS) {
-          throw new Error(`Provider ${endpoint.kind} stream exceeded ${MAX_ACCUMULATED_RESPONSE_CHARS} accumulated character cap`);
-        }
-      };
+      const kept = new KeptInMemory(WHOLE_REPLY);
       const pendingTools = new Map<number, { id: string; name: string; args: string; malformedArgs?: boolean | undefined }>();
       const indexSlotMap = new Map<number, number>();
       let usage: ParsedLlmResponse['usage'];
@@ -418,11 +408,11 @@ export async function callOpenAiCompatible(
           || (typeof deltaRec?.['reasoning'] === 'string' && deltaRec['reasoning'])
           || undefined;
         if (deltaReasoning) {
-          chargeAccumulatedChars(deltaReasoning.length);
+          kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
         if (typeof deltaRec?.['content'] === 'string' && deltaRec['content']) {
-          chargeAccumulatedChars(deltaRec['content'].length);
+          kept.add(deltaRec['content'].length);
           text += deltaRec['content'];
           emitDelta(deltaRec['content']);
         }
@@ -454,21 +444,17 @@ export async function callOpenAiCompatible(
               },
               indexSlotMap,
             );
-            const existing = pendingTools.get(idx);
-            if (!existing && pendingTools.size >= MAX_STREAM_TOOL_CALLS) {
-              throw new Error(`Provider ${endpoint.kind} stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-            }
-            const entry = existing ?? { id: tcId ?? '', name: '', args: '' };
+            const entry = pendingTools.get(idx) ?? { id: tcId ?? '', name: '', args: '' };
             if (tcId && !entry.id) entry.id = tcId;
             if (tcName) {
-              chargeAccumulatedChars(tcName.length);
+              kept.add(tcName.length);
               if (!entry.name) entry.name = tcName;
               else if (tcName !== entry.name) entry.name += tcName;
             }
             if (tcMalformedArgs) {
               entry.malformedArgs = true;
             } else if (tcArgs) {
-              chargeAccumulatedChars(tcArgs.length);
+              kept.add(tcArgs.length);
               entry.args += tcArgs;
             }
             pendingTools.set(idx, entry);

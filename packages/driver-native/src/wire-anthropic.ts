@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { hasRoom, KeptInMemory, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -29,19 +30,15 @@ import {
   finiteNumber,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
-  MAX_ACCUMULATED_RESPONSE_CHARS,
-  MAX_NON_SSE_RESPONSE_BYTES,
-  MAX_SSE_BUFFER_BYTES,
-  MAX_SSE_TOTAL_STREAM_BYTES,
-  MAX_STREAM_THINKING_BLOCKS,
-  MAX_STREAM_TOOL_CALLS,
   mayLackFinalEvent,
   nonEmptyString,
   notePieceOfAnswer,
+  ONE_EVENT,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
+  WHOLE_REPLY,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
@@ -146,12 +143,9 @@ function mapBedrockExceptionToAnthropicErrorType(exceptionType?: string, errorCo
 export async function readBedrockEventStream(
   stream: ReadableStream<Uint8Array>,
   onData: (data: string) => void,
-  options?: { readonly maxTotalBytes?: number | undefined },
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
-  const maxTotalBytes = options?.maxTotalBytes ?? MAX_SSE_TOTAL_STREAM_BYTES;
-  let totalBytes = 0;
   let buf = new Uint8Array(0);
   let bufStart = 0;
   let bufEnd = 0;
@@ -162,10 +156,6 @@ export async function readBedrockEventStream(
       if (done) finished = true;
       if (value && value.length > 0) {
         notePieceOfAnswer();
-        totalBytes += value.length;
-        if (totalBytes > maxTotalBytes) {
-          throw new Error(`Bedrock EventStream exceeded ${maxTotalBytes} byte total cap`);
-        }
         const unread = bufEnd - bufStart;
         if (unread === 0) {
           bufStart = 0;
@@ -196,8 +186,11 @@ export async function readBedrockEventStream(
         const view = new DataView(buf.buffer, buf.byteOffset + bufStart, bufEnd - bufStart);
         const totalLength = view.getUint32(0, false);
         const headersLength = view.getUint32(4, false);
-        if (totalLength < 16 || totalLength > MAX_SSE_BUFFER_BYTES) {
+        if (totalLength < 16) {
           throw new Error(`Bedrock EventStream frame length out of bounds (${totalLength})`);
+        }
+        if (!hasRoom(totalLength)) {
+          throw new TooLargeError(`${ONE_EVENT} is too large for the free memory of this computer (${sizeText(totalLength)}).`);
         }
         if (headersLength > totalLength - 16) {
           throw new Error(`Bedrock EventStream headers length out of bounds (${headersLength} > ${totalLength - 16})`);
@@ -253,8 +246,6 @@ export async function readBedrockEventStream(
         if (buf.byteLength > 64 * 1024) {
           buf = new Uint8Array(0);
         }
-      } else if (bufEnd - bufStart > MAX_SSE_BUFFER_BYTES) {
-        throw new Error(`Bedrock EventStream exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
       }
       if (done) {
         if (bufEnd - bufStart > 0) {
@@ -716,13 +707,7 @@ export async function callAnthropic(
       }
 
       let text = '';
-      let accumulatedChars = 0;
-      const chargeAccumulatedChars = (n: number): void => {
-        accumulatedChars += n;
-        if (accumulatedChars > MAX_ACCUMULATED_RESPONSE_CHARS) {
-          throw new Error(`${anthropicLabel} stream exceeded ${MAX_ACCUMULATED_RESPONSE_CHARS} accumulated character cap`);
-        }
-      };
+      const kept = new KeptInMemory(WHOLE_REPLY);
       const thinkingBlocks: ThinkingBlockRecord[] = [];
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
       type ActiveAnthropicBlock =
@@ -736,16 +721,12 @@ export async function callAnthropic(
             readonly initialInputMalformed?: boolean | undefined;
           };
       const activeBlocks = new Map<number, ActiveAnthropicBlock>();
-      const maxActiveBlocks = MAX_STREAM_TOOL_CALLS + MAX_STREAM_THINKING_BLOCKS;
       let nextSyntheticThinkingIndex = -1;
       const setActiveBlock = (index: number, block: ActiveAnthropicBlock): void => {
         const prior = activeBlocks.get(index);
         if (prior && prior !== block) {
           activeBlocks.delete(index);
           finalizeBlock(prior);
-        }
-        if (!activeBlocks.has(index) && activeBlocks.size >= maxActiveBlocks) {
-          throw new Error(`${anthropicLabel} stream exceeded ${maxActiveBlocks} active content block cap`);
         }
         activeBlocks.set(index, block);
       };
@@ -774,22 +755,13 @@ export async function callAnthropic(
         setActiveBlock(synthIdx, created);
         return created;
       };
-      const pushThinkingBlock = (block: ThinkingBlockRecord): void => {
-        if (thinkingBlocks.length >= MAX_STREAM_THINKING_BLOCKS) {
-          throw new Error(`${anthropicLabel} stream exceeded ${MAX_STREAM_THINKING_BLOCKS} thinking block cap`);
-        }
-        thinkingBlocks.push(block);
-      };
       const finalizeBlock = (block: ActiveAnthropicBlock): void => {
         if (block.kind === 'thinking') {
-          pushThinkingBlock({
+          thinkingBlocks.push({
             thinking: block.thinking,
             ...(block.signature ? { signature: block.signature } : {}),
           });
         } else {
-          if (toolCalls.length >= MAX_STREAM_TOOL_CALLS) {
-            throw new Error(`${anthropicLabel} stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-          }
           let args: Record<string, unknown> = {};
           let malformedArgs = false;
           if (block.json.length > 0) {
@@ -890,8 +862,8 @@ export async function callAnthropic(
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
-          if (initialThinking) chargeAccumulatedChars(initialThinking.length);
-          if (initialSig) chargeAccumulatedChars(initialSig.length);
+          if (initialThinking) kept.add(initialThinking.length);
+          if (initialSig) kept.add(initialSig.length);
           setActiveBlock(idx, {
             kind: 'thinking',
             thinking: initialThinking,
@@ -901,15 +873,15 @@ export async function callAnthropic(
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'text') {
           const initialText = typeof blockRec['text'] === 'string' ? blockRec['text'] : '';
           if (initialText) {
-            chargeAccumulatedChars(initialText.length);
+            kept.add(initialText.length);
             text += initialText;
             emitDelta(initialText);
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'redacted_thinking') {
           const redactedData = nonEmptyString(blockRec['data']);
           if (redactedData) {
-            chargeAccumulatedChars(redactedData.length);
-            pushThinkingBlock({ thinking: '', redacted: true, data: redactedData });
+            kept.add(redactedData.length);
+            thinkingBlocks.push({ thinking: '', redacted: true, data: redactedData });
           }
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'tool_use') {
           const rawInitialInput = blockRec['input'];
@@ -919,12 +891,12 @@ export async function callAnthropic(
             const inputRec = asRecord(rawInitialInput);
             if (inputRec) {
               if (Object.keys(inputRec).length > 0) {
-                chargeAccumulatedChars(JSON.stringify(inputRec).length);
+                kept.add(JSON.stringify(inputRec).length);
                 initialInput = inputRec;
               }
             } else if (typeof rawInitialInput === 'string') {
               if (rawInitialInput.trim().length > 0) {
-                chargeAccumulatedChars(rawInitialInput.length);
+                kept.add(rawInitialInput.length);
                 try {
                   const parsed = parseJsonExactly(rawInitialInput);
                   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -953,7 +925,7 @@ export async function callAnthropic(
           if (deltaType === 'thinking_delta') {
             const thinkingChunk = nonEmptyString(deltaRec['thinking']);
             if (thinkingChunk) {
-              chargeAccumulatedChars(thinkingChunk.length);
+              kept.add(thinkingChunk.length);
               const blk = resolveThinkingBlockForDelta(explicitIdx);
               blk.thinking += thinkingChunk;
               emitThinkingDelta(thinkingChunk);
@@ -961,21 +933,21 @@ export async function callAnthropic(
           } else if (deltaType === 'signature_delta') {
             const sigChunk = nonEmptyString(deltaRec['signature']);
             if (sigChunk) {
-              chargeAccumulatedChars(sigChunk.length);
+              kept.add(sigChunk.length);
               const blk = resolveThinkingBlockForDelta(explicitIdx);
               blk.signature += sigChunk;
             }
           } else if (deltaType === 'text_delta') {
             const textChunk = nonEmptyString(deltaRec['text']);
             if (textChunk) {
-              chargeAccumulatedChars(textChunk.length);
+              kept.add(textChunk.length);
               text += textChunk;
               emitDelta(textChunk);
             }
           } else if (deltaType === 'input_json_delta') {
             const jsonChunk = nonEmptyString(deltaRec['partial_json']);
             if (jsonChunk) {
-              chargeAccumulatedChars(jsonChunk.length);
+              kept.add(jsonChunk.length);
               const blk = activeBlocks.get(idx);
               if (blk && blk.kind === 'tool_use') {
                 blk.json += jsonChunk;
@@ -1010,7 +982,7 @@ export async function callAnthropic(
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, anthropicLabel);
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, anthropicLabel);
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError(`${anthropicLabel} returned a non-object JSON response`, { statusCode: 502 });
         }
@@ -1049,9 +1021,6 @@ export async function callAnthropic(
             const thinkingText = blockRec['thinking'];
             const sig = typeof blockRec['signature'] === 'string' && blockRec['signature'] ? blockRec['signature'] : undefined;
             if (thinkingText || sig) {
-              if (thinkingBlocks.length >= MAX_STREAM_THINKING_BLOCKS) {
-                throw new Error(`${anthropicLabel} response exceeded ${MAX_STREAM_THINKING_BLOCKS} thinking block cap`);
-              }
               thinkingBlocks.push({
                 thinking: thinkingText,
                 ...(sig ? { signature: sig } : {}),
@@ -1059,17 +1028,11 @@ export async function callAnthropic(
               if (thinkingText) emitThinkingDelta(thinkingText);
             }
           } else if (blockType === 'redacted_thinking' && typeof blockRec['data'] === 'string' && blockRec['data']) {
-            if (thinkingBlocks.length >= MAX_STREAM_THINKING_BLOCKS) {
-              throw new Error(`${anthropicLabel} response exceeded ${MAX_STREAM_THINKING_BLOCKS} thinking block cap`);
-            }
             thinkingBlocks.push({ thinking: '', redacted: true, data: blockRec['data'] });
           } else if (blockType === 'text' && typeof blockRec['text'] === 'string' && blockRec['text']) {
             text += blockRec['text'];
             emitDelta(blockRec['text']);
           } else if (blockType === 'tool_use' && typeof blockRec['name'] === 'string' && blockRec['name']) {
-            if (toolCalls.length >= MAX_STREAM_TOOL_CALLS) {
-              throw new Error(`${anthropicLabel} response exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-            }
             const rawInput = blockRec['input'];
             let args: Record<string, unknown> = {};
             let malformedArgs = false;

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { KeptInMemory } from '@goodvibes/sandbox';
 import {
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
@@ -17,15 +18,13 @@ import {
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
-  MAX_ACCUMULATED_RESPONSE_CHARS,
-  MAX_NON_SSE_RESPONSE_BYTES,
-  MAX_STREAM_TOOL_CALLS,
   mayLackFinalEvent,
   nonEmptyString,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
+  WHOLE_REPLY,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
@@ -254,13 +253,7 @@ export async function callGemini(
       }
 
       let text = '';
-      let accumulatedChars = 0;
-      const chargeAccumulatedChars = (n: number): void => {
-        accumulatedChars += n;
-        if (accumulatedChars > MAX_ACCUMULATED_RESPONSE_CHARS) {
-          throw new Error(`Gemini stream exceeded ${MAX_ACCUMULATED_RESPONSE_CHARS} accumulated character cap`);
-        }
-      };
+      const kept = new KeptInMemory(WHOLE_REPLY);
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined; thoughtSignature?: string | undefined }> = [];
       let inputTokens = 0;
       let outputTokens = 0;
@@ -329,7 +322,7 @@ export async function callGemini(
             const partRec = asRecord(rawPart);
             if (!partRec) continue;
             if (typeof partRec['text'] === 'string' && partRec['text']) {
-              chargeAccumulatedChars(partRec['text'].length);
+              kept.add(partRec['text'].length);
               if (partRec['thought'] === true) {
                 emitThinkingDelta(partRec['text']);
               } else {
@@ -339,19 +332,16 @@ export async function callGemini(
             }
             const fcRec = asRecord(partRec['functionCall']);
             if (typeof fcRec?.['name'] === 'string' && fcRec['name']) {
-              if (toolCalls.length >= MAX_STREAM_TOOL_CALLS) {
-                throw new Error(`Gemini stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-              }
               const rawFcArgs = fcRec['args'];
               const fcArgsRec = rawFcArgs === undefined || rawFcArgs === null ? {} : asRecord(rawFcArgs);
               const malformedArgs = rawFcArgs !== undefined && rawFcArgs !== null && !fcArgsRec;
               if (fcArgsRec) {
-                chargeAccumulatedChars(JSON.stringify(fcArgsRec).length);
+                kept.add(JSON.stringify(fcArgsRec).length);
               }
               const thoughtSig = typeof partRec['thoughtSignature'] === 'string' && partRec['thoughtSignature'].length > 0
                 ? partRec['thoughtSignature']
                 : undefined;
-              if (thoughtSig) chargeAccumulatedChars(thoughtSig.length);
+              if (thoughtSig) kept.add(thoughtSig.length);
               toolCalls.push({
                 id: randomUUID(),
                 name: fcRec['name'],
@@ -398,7 +388,7 @@ export async function callGemini(
           throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
         }
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'Gemini response');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, 'Gemini response');
         if (Array.isArray(rawJson)) {
           if (rawJson.length === 0) {
             throw new ProviderHttpError('Gemini returned an empty JSON array response', { statusCode: 502 });

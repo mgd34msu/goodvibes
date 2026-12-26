@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -12,14 +13,12 @@ import {
   fetchProviderOnce,
   finiteNumber,
   nonNegativeFiniteNumber,
-  MAX_ACCUMULATED_RESPONSE_CHARS,
-  MAX_NON_SSE_RESPONSE_BYTES,
-  MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
+  WHOLE_REPLY,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
@@ -149,13 +148,7 @@ export async function callOpenAiResponses(
       );
 
       let text = '';
-      let accumulatedChars = 0;
-      const chargeAccumulatedChars = (n: number): void => {
-        accumulatedChars += n;
-        if (accumulatedChars > MAX_ACCUMULATED_RESPONSE_CHARS) {
-          throw new Error(`OpenAI Responses stream exceeded ${MAX_ACCUMULATED_RESPONSE_CHARS} accumulated character cap`);
-        }
-      };
+      const kept = new KeptInMemory(WHOLE_REPLY);
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
       const fnAccum = new Map<
         string,
@@ -232,9 +225,6 @@ export async function callOpenAiResponses(
           if (prev.malformedArgs) mergedMalformed = true;
           if (k !== canonicalKey) fnAccum.delete(k);
         }
-        if (!fnAccum.has(canonicalKey) && fnAccum.size >= MAX_STREAM_TOOL_CALLS) {
-          throw new Error(`OpenAI Responses stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-        }
         const nextName = patch.name || mergedName;
         const nextArgs = patch.args !== undefined && (patch.overwriteArgs || (patch.args.length > 0 && mergedArgs.length === 0))
           ? patch.args
@@ -242,8 +232,8 @@ export async function callOpenAiResponses(
         const nextMalformed = patch.overwriteArgs
           ? Boolean(patch.malformedArgs)
           : (mergedMalformed || Boolean(patch.malformedArgs));
-        if (patch.name && patch.name !== mergedName) chargeAccumulatedChars(patch.name.length);
-        if (nextArgs.length > mergedArgs.length) chargeAccumulatedChars(nextArgs.length - mergedArgs.length);
+        if (patch.name && patch.name !== mergedName) kept.add(patch.name.length);
+        if (nextArgs.length > mergedArgs.length) kept.add(nextArgs.length - mergedArgs.length);
         fnAccum.set(canonicalKey, {
           id: mergedId ?? canonicalKey,
           name: nextName,
@@ -334,7 +324,7 @@ export async function callOpenAiResponses(
             } else {
               sawUnkeyedTextDelta = true;
             }
-            chargeAccumulatedChars(deltaStr.length);
+            kept.add(deltaStr.length);
             text += deltaStr;
             emitDelta(deltaStr);
           } else if (ev.type === 'response.output_text.done' && typeof ev.text === 'string' && ev.text) {
@@ -347,12 +337,12 @@ export async function callOpenAiResponses(
               } else {
                 sawUnkeyedTextDone = true;
               }
-              chargeAccumulatedChars(ev.text.length);
+              kept.add(ev.text.length);
               text += ev.text;
               emitDelta(ev.text);
             }
           } else if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') && deltaStr) {
-            chargeAccumulatedChars(deltaStr.length);
+            kept.add(deltaStr.length);
             emitThinkingDelta(deltaStr);
           } else if (ev.type === 'response.output_item.added' && itemRec?.['type'] === 'function_call') {
             const itemId = nonEmptyString(itemRec['id']);
@@ -366,14 +356,11 @@ export async function callOpenAiResponses(
               malformedArgs,
             });
           } else if (ev.type === 'response.function_call_arguments.delta' && itemIdStr && deltaStr) {
-            chargeAccumulatedChars(deltaStr.length);
+            kept.add(deltaStr.length);
             const acc = fnAccum.get(itemIdStr);
             if (acc) {
               acc.args += deltaStr;
             } else {
-              if (fnAccum.size >= MAX_STREAM_TOOL_CALLS) {
-                throw new Error(`OpenAI Responses stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-              }
               fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: deltaStr, hasExplicitItemId: true });
             }
           } else if (ev.type === 'response.function_call_arguments.done' && itemIdStr && typeof ev.arguments === 'string') {
@@ -381,16 +368,13 @@ export async function callOpenAiResponses(
             if (acc) {
               if (ev.arguments.length > 0) {
                 if (ev.arguments.length > acc.args.length) {
-                  chargeAccumulatedChars(ev.arguments.length - acc.args.length);
+                  kept.add(ev.arguments.length - acc.args.length);
                 }
                 acc.args = ev.arguments;
                 acc.malformedArgs = undefined;
               }
             } else {
-              if (fnAccum.size >= MAX_STREAM_TOOL_CALLS) {
-                throw new Error(`OpenAI Responses stream exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-              }
-              chargeAccumulatedChars(ev.arguments.length);
+              kept.add(ev.arguments.length);
               fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: ev.arguments, hasExplicitItemId: true });
             }
           } else if (ev.type === 'response.output_item.done' && itemRec?.['type'] === 'function_call') {
@@ -436,7 +420,7 @@ export async function callOpenAiResponses(
               if (text.length === 0) {
                 const directOut = nonEmptyString(respRec['output_text']);
                 if (directOut) {
-                  chargeAccumulatedChars(directOut.length);
+                  kept.add(directOut.length);
                   text = directOut;
                   emitDelta(directOut);
                 } else if (Array.isArray(respRec['output'])) {
@@ -447,7 +431,7 @@ export async function callOpenAiResponses(
                         const partRec = asRecord(part);
                         const partText = nonEmptyString(partRec?.['text']);
                         if (partText) {
-                          chargeAccumulatedChars(partText.length);
+                          kept.add(partText.length);
                           text += partText;
                           emitDelta(partText);
                         }
@@ -524,7 +508,7 @@ export async function callOpenAiResponses(
           if (acc.name) toolCalls.push({ id: acc.id, name: acc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) });
         }
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, MAX_NON_SSE_RESPONSE_BYTES, 'OpenAI Responses');
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, 'OpenAI Responses');
         if (!asRecord(rawJson)) {
           throw new ProviderHttpError('OpenAI Responses returned a non-object JSON response', { statusCode: 502 });
         }
@@ -581,9 +565,6 @@ export async function callOpenAiResponses(
           if (!itemRec) continue;
           const itemType = typeof itemRec['type'] === 'string' ? itemRec['type'] : '';
           if (itemType === 'function_call' && typeof itemRec['name'] === 'string' && itemRec['name']) {
-            if (toolCalls.length >= MAX_STREAM_TOOL_CALLS) {
-              throw new Error(`OpenAI Responses response exceeded ${MAX_STREAM_TOOL_CALLS} tool call cap`);
-            }
             let args: Record<string, unknown> = {};
             let malformedArgs = false;
             const rawArgs = itemRec['arguments'];

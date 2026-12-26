@@ -26,6 +26,8 @@ const PARTS: ReadonlySet<string> = new Set([
   'drivers.auth.flow',
   // What became of a draft that was sent or deleted with a passkey
   'email.drafts.gone',
+  // What this device has typed. It changes no mail and goes nowhere: it only becomes a draft once the one it was typed into is gone.
+  'email.drafts.keepTyped',
   // Ends what was opened with a passkey
   'email.attachments.close',
   // Whether the agent may ask a device is set on that device, and it answers with "no" by itself. What it gives the agent asks.

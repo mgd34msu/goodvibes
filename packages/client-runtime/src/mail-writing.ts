@@ -1,4 +1,5 @@
 /** Writing a mail: what it begins with, which account it goes out from, sending it, and keeping it as a draft. */
+import { shortTitle } from '@goodvibes/contracts';
 import type { GoodVibesClient } from './client.ts';
 import type { MailAccounts } from './mail-accounts.ts';
 
@@ -22,6 +23,8 @@ export interface UnsentMail {
   readonly draftSavedAt?: number | undefined;
   /** The files it had then. */
   readonly draftFiles?: readonly MailFile[] | undefined;
+  /** What it said then. */
+  readonly draftSaid?: Pick<UnsentMail, 'to' | 'subject' | 'body'> | undefined;
   /** The files that were added to it. The service has them. */
   readonly files?: readonly MailFile[] | undefined;
   /** The ids of files of the stored draft that are not to go along any more. */
@@ -90,15 +93,15 @@ const filesOfDraft = ({ attachments = [] }: Pick<MailDraft, 'attachments'>): rea
 /** A draft as it is gone on with. */
 export function draftToWrite(draft: MailDraft): UnsentMail {
   const { id, toAddr, subject, body, receivedAt, accountId, inReplyTo, references } = draft;
+  const said = { to: toAddr ?? '', subject, body };
   return {
-    to: toAddr ?? '',
-    subject,
-    body,
+    ...said,
     ...(accountId ? { from: accountId === 'default' ? '' : accountId } : {}),
     ...(inReplyTo ? { answers: { subject: subject.replace(/^re:\s*/i, ''), inReplyTo, references } } : {}),
     draftId: id,
     draftSavedAt: receivedAt,
     draftFiles: filesOfDraft(draft),
+    draftSaid: said,
   };
 }
 
@@ -166,6 +169,8 @@ export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: 
   };
 }
 
+const namesText = (names: readonly string[]): string => new Intl.ListFormat('en').format(names.map((name) => `"${name}"`));
+
 /** Keeps a mail among the drafts, in place of the one it goes on with unless that says something else by now. */
 export async function saveDraft(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
   const { draftStays, filesGone = [] } = await client.call<{ draftStays?: boolean; filesGone?: readonly string[] }>('email.drafts.save', {
@@ -179,14 +184,68 @@ export async function saveDraft(client: GoodVibesClient, mail: UnsentMail, from:
     ...threadOf(mail),
   });
   if (!draftStays && filesGone.length === 0) return {};
-  const names = new Intl.ListFormat('en').format(filesGone.map((name) => `"${name}"`));
   return {
     remark: Promise.resolve([
       filesGone.length === 0 ? 'Saved in Drafts.'
-        : filesGone.length === 1 ? `Saved in Drafts without ${names}, which is not here any more. Add it again.`
-          : `Saved in Drafts without ${names}, which are not here any more. Add them again.`,
+        : filesGone.length === 1 ? `Saved in Drafts without ${namesText(filesGone)}, which is not here any more. Add it again.`
+          : `Saved in Drafts without ${namesText(filesGone)}, which are not here any more. Add them again.`,
       ...(draftStays ? ['The draft was changed in the meantime, so there are two now: that one and yours.'] : []),
     ].join(' ')),
+  };
+}
+
+/** Whether something was typed into it or added to it, and not only looked at or taken away. */
+function hasOwnWords({ to, subject, body, draftId, draftSaid, files = [] }: UnsentMail): boolean {
+  if (files.length > 0) return true;
+  if (!draftId) return body.trim() !== '';
+  const isSame = draftSaid && draftSaid.to === to && draftSaid.subject === subject && draftSaid.body === body;
+  return !isSame && `${to}${subject}${body}`.trim() !== '';
+}
+
+const MAX_NAME_CHARS = 80;
+
+/** What is known of the draft or the answered mail that something was typed into, as the beginning of a sentence. */
+function goneMail({ draftId, draftSaid, answers, subject }: UnsentMail): string {
+  const name = (draftId ? draftSaid?.subject ?? subject : answers?.subject ?? '').trim();
+  return `The ${draftId ? 'draft' : 'mail'}${name && ` "${shortTitle(name, MAX_NAME_CHARS)}"`} is not there any more`;
+}
+
+/** What became of a mail that was typed and left there. */
+export interface TypedMailKept {
+  /** The app needs it no more: it is among the drafts, or the same went out. */
+  readonly isOver: boolean;
+  readonly remark?: string | undefined;
+}
+
+/**
+ * Makes what was typed into a draft or an answer a draft of its own when the draft or the answered mail (`id`) is gone.
+ * Throws when the service can't be asked, or is an older one that can't do it.
+ */
+export async function keepTyped(client: Pick<GoodVibesClient, 'call'>, id: string, mail: UnsentMail): Promise<TypedMailKept> {
+  if (!hasOwnWords(mail)) return { isOver: false };
+  const { draftId, from } = mail;
+  const { isSaved, isSent, filesGone = [], notSavedBecause } = await client.call<{
+    isSaved?: boolean; isSent?: boolean; filesGone?: readonly string[]; notSavedBecause?: string;
+  }>('email.drafts.keepTyped', {
+    ...(draftId ? { id: draftId, ...threadOf(mail) } : { repliesTo: id }),
+    toAddr: mail.to.trim(),
+    subject: mail.subject.trim(),
+    body: mail.body,
+    ...(from ? { accountId: from } : {}),
+    ...ofWritten(mail),
+  }, { isRepeatable: true, isShown: true });
+  if (notSavedBecause !== undefined) {
+    return { isOver: false, remark: `${goneMail(mail)}, and what you had typed could not be saved in Drafts yet: ${notSavedBecause}` };
+  }
+  if (!isSaved) return { isOver: isSent === true };
+  return {
+    isOver: true,
+    remark: [
+      `${goneMail(mail)}, so ${draftId ? 'what you had typed into it was saved in Drafts as a new one' : 'the answer you had typed was saved in Drafts'}.`,
+      ...(filesGone.length === 0 ? []
+        : filesGone.length === 1 ? [`The file ${namesText(filesGone)} is not here any more. Add it again.`]
+          : [`The files ${namesText(filesGone)} are not here any more. Add them again.`]),
+    ].join(' '),
   };
 }
 

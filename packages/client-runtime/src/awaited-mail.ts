@@ -11,9 +11,6 @@ export interface AwaitedMail {
   readonly matchedAt?: number | undefined;
 }
 
-/** The longest the service waits for one. */
-const MAX_HOURS = 30 * 24;
-
 export interface AwaitedMailDraft {
   readonly label: string;
   readonly sender: string;
@@ -23,14 +20,15 @@ export interface AwaitedMailDraft {
 
 export const NEW_AWAITED_MAIL: AwaitedMailDraft = { label: '', sender: '', subject: '', hours: '72' };
 
-const hoursOf = ({ hours }: AwaitedMailDraft): number => Number(hours.trim().replace(',', '.'));
+const timeToWaitMs = ({ hours }: AwaitedMailDraft): number => Math.ceil(Number(hours.trim().replace(',', '.')) * 3_600_000);
 
 /** What is still missing or wrong. */
 export function awaitedMailProblem(draft: AwaitedMailDraft): string | undefined {
   if (!draft.label.trim()) return 'Enter a name for it';
   if (!draft.sender.trim() && !draft.subject.trim()) return 'Enter its sender, or words in its subject';
-  const hours = hoursOf(draft);
-  return hours > 0 && hours <= MAX_HOURS ? undefined : `Enter for how many hours to wait, ${MAX_HOURS} at most`;
+  const ms = timeToWaitMs(draft);
+  if (!(ms > 0)) return 'Enter for how many hours to wait';
+  return Number.isNaN(new Date(Date.now() + ms).getTime()) ? 'Enter fewer hours, as there is no date that far away' : undefined;
 }
 
 export async function loadAwaitedMails(client: Pick<GoodVibesClient, 'call'>): Promise<readonly AwaitedMail[]> {
@@ -44,7 +42,7 @@ export async function waitForMail(client: Pick<GoodVibesClient, 'call'>, draft: 
     label: draft.label.trim(),
     ...(sender ? { fromPattern: sender } : {}),
     ...(subject ? { subjectPattern: subject } : {}),
-    ttlMs: Math.round(hoursOf(draft) * 3_600_000),
+    ttlMs: timeToWaitMs(draft),
   });
 }
 

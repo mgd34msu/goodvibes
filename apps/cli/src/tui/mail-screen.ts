@@ -12,7 +12,7 @@ import {
 } from '@goodvibes/client-runtime';
 import { fileText, firstChars } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
-import { NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, type MailFormStart } from './mail-form.ts';
+import { keepTypedMails, NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, type MailFormStart } from './mail-form.ts';
 import { openMailboxes } from './mailboxes.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import {
@@ -130,6 +130,13 @@ async function readOpenedAgain(tui: TuiSessionState, actions: TuiSessionActions,
 /** Reads the mails that are shown, and how it stands with the mailboxes they come from. */
 async function readMails(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
   void readOpenedAgain(tui, actions, screen);
+  void keepTypedMails(tui, (text) => {
+    // Also on these mails when something stands over them
+    screen.saidOfTyped = [...screen.saidOfTyped ?? [], text];
+    if (tui.closed) return;
+    if (tui.activeWorkspaceModal === screen) draw(actions, screen);
+    else actions.setTransientStatus(text);
+  });
   await screen.mails.reload();
   // The list says why it could not be read; the mailboxes can't be asked for the same reason.
   const { accounts, configuredSender } = await loadMailAccounts(tui.client).catch(() => ({ accounts: [], configuredSender: undefined }));
@@ -313,6 +320,7 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
   const rows = openedRows(screen, opened);
   const row = rows[opened.rowIndex];
   if ((nav === 'choose' || ev.name === 'return') && row) {
+    screen.saidOfTyped = undefined;
     if (row.does === 'open') openFile(tui, actions, screen, opened, row.file);
     else if (row.does === 'reply') reply(tui, actions, screen, opened.mail);
     else if (row.does === 'write on') writeOn(tui, actions, screen, opened.mail);
@@ -373,6 +381,7 @@ export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, 
   if (ev.ctrl && ev.name === 'r') return void getNewMail(tui, actions, screen);
   if (ev.ctrl && ev.name === 'u') return searchMails(actions, screen, '');
   if (nav === 'choose' || ev.name === 'return') {
+    screen.saidOfTyped = undefined;
     if (above === 'new') writeNewMail(tui, actions, screen);
     else if (above === 'mailboxes') openMailboxes(tui, actions.renderNow, () => showAgain(tui, actions, screen));
     else if (mails.selected) void showMail(tui, actions, screen, mails.selected);

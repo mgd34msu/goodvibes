@@ -1,5 +1,5 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fsync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, write, writeSync,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, write, writeSync,
   type Dirent,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
@@ -7,6 +7,7 @@ import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
+import { carryOver } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
 import { Pace } from './pace.ts';
@@ -570,9 +571,26 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
 
 const WRITTEN_AT_ONCE = 16 * 1024 * 1024;
 
+/** Who may do what with a file that takes the place of this one, and all else that belongs to it. `mode`: for one that is new. */
+function takeOver(folder: HeldFolder, name: string, fd: number, mode: number): void {
+  let old: number;
+  try {
+    old = folder.open(name, TO_READ);
+  } catch (err) {
+    // What can't be looked at may well be closed to others.
+    return setMode(fd, ['ENOENT', 'ELOOP'].includes(codeOf(err)) ? mode : 0o600);
+  }
+  try {
+    if (fstatSync(old).isFile()) carryOver(old, fd);
+    else setMode(fd, mode);
+  } finally {
+    closeSync(old);
+  }
+}
+
 /**
- * The same while everything else goes on, however long the drive takes. `check` runs at the very last moment, and when it
- * throws, the file that is there stays.
+ * The same while everything else goes on, however long the drive takes. A file that is there already gives its group, its
+ * access list and its attributes on. `check` runs at the very last moment, and when it throws, that file stays.
  */
 export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number, check: () => void): Promise<void> {
   for (const hear of folderListeners) hear(folder.path);
@@ -585,7 +603,7 @@ export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8A
         if (bytesWritten <= 0) throw new Error(`Only ${at} of ${bytes.byteLength} bytes could be written.`);
         at += bytesWritten;
       }
-      setMode(fd, mode);
+      takeOver(folder, name, fd, mode);
       await syncFile(fd);
     } finally {
       closeSync(fd);

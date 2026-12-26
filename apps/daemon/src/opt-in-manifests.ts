@@ -55,7 +55,8 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Rules that start work when something happens, in GoodVibes or at a service that calls it',
     capabilities: [
-      'triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.setGrant', 'triggers.delete', 'triggers.firings',
+      'triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.setGrant', 'triggers.delete', 'triggers.stop',
+      'triggers.takeOutWaiting', 'triggers.firings',
       'triggers.grants.register', 'triggers.grants.list', 'triggers.grants.revoke',
       'triggers.stream.create', 'triggers.stream.push', 'triggers.stream.flush', 'triggers.stream.remove',
     ],

@@ -4,11 +4,14 @@ import { z } from 'zod';
 import {
   defineModule,
   firstChars,
+  lastChars,
   projectAskedOrFrom,
   StartedFromSchema,
   type EventEnvelope,
   type GoodVibesModule,
+  type ListedTrigger,
   type ProjectResolver,
+  type TriggerFiring,
 } from '@goodvibes/contracts';
 import { onceAfterImport, runSchemaMigrations, RunPlaces, type LeavePlace } from '@goodvibes/kernel';
 import { doAtOnce, doInSteps, Pace } from '@goodvibes/sandbox';
@@ -61,27 +64,24 @@ export interface TriggerRule {
   readonly lastObservation?: TriggerObservation | undefined;
 }
 
-export interface TriggerFiringRecord {
-  readonly id: string;
+export interface TriggerFiringRecord extends TriggerFiring {
   readonly triggerId: string;
-  readonly eventType: string;
   readonly observationHash: string;
-  readonly observationSample: string;
-  readonly grantId?: string | undefined;
   readonly status: TriggerFiringStatus;
-  readonly detail?: string | undefined;
-  readonly firedAt: number;
 }
 
 /**
  * It waits for a free place, its command runs (`pending`), its chat has begun (`fired`), or it did not come to that
- * (`not_run`). Up to 4.4.0 those for which there was no place were left out, as `storm_capped`.
+ * (`not_run`). `stopped` is a command that was ended before its end. Up to 4.4.0 those for which there was no place were
+ * left out, as `storm_capped`.
  */
 export type TriggerFiringStatus =
-  | 'waiting' | 'pending' | 'fired' | 'not_run' | 'grant_executed' | 'grant_refused' | 'grant_failed' | 'storm_capped';
+  | 'waiting' | 'pending' | 'fired' | 'not_run' | 'stopped' | 'grant_executed' | 'grant_refused' | 'grant_failed' | 'storm_capped';
 
 /** Where an event came from. It is kept with what waits, which may begin only after a restart. */
 export interface TriggerSource {
+  /** What it was about, for the person who reads the history: the chat it came from, or the file. */
+  readonly about?: string | undefined;
   /** The project of the event, for rules that belong to none. */
   readonly projectId?: string | undefined;
   /** The watcher that saw a change, and what changed. */
@@ -203,9 +203,31 @@ interface WaitingFiring {
   readonly leave: () => void;
 }
 
+/** A command that runs for a trigger. */
+interface RunningCommand {
+  readonly triggerId: string;
+  readonly startedAt: number;
+  /** `why` goes into the history. */
+  readonly stop: (why?: string) => void;
+}
+
 const TRIGGERS_OFF = 'Not run: triggers were turned off before its turn came';
 const TRIGGER_GONE = 'Not run: the trigger was deleted before its turn came';
 const FROM_BACKUP = 'Not run: it waited when the backup was made, and it may have run since';
+const TAKEN_OUT = 'Not run: it was taken out while it waited';
+const GOODVIBES_ENDED = 'GoodVibes ended while it ran';
+const TRIGGERS_OFF_MEANWHILE = 'Triggers were turned off while it ran';
+const TRIGGER_GONE_MEANWHILE = 'The trigger was deleted while it ran';
+
+/** How much of what a command wrote stays in the history. */
+const KEPT_OUTPUT_CHARS = 4_000;
+
+/** How a command ended, with the end of what it wrote, where the reason of a failure stands. */
+function endOfCommand(how: string | undefined, { stdout, stderr }: GrantExecutionResult): string | undefined {
+  const written = [stdout, stderr].map((text) => text.trim()).filter(Boolean).join('\n');
+  const end = lastChars(written, KEPT_OUTPUT_CHARS);
+  return [how, end.length < written.length ? `…${end}` : end].filter(Boolean).join('\n') || undefined;
+}
 
 interface OriginSessionDbRow {
   readonly session_id: string;
@@ -265,14 +287,16 @@ export class TriggerEngine {
   private readonly places: RunPlaces;
   /** What waits for a place, by the id of its firing. */
   private readonly waiting = new Map<string, WaitingFiring>();
+  /** The commands that run, by the id of their firing. */
+  private readonly running = new Map<string, RunningCommand>();
   /** What waited when GoodVibes ended, until it goes on. */
-  private readonly leftWaiting: Array<Pick<FiringDbRow, 'id' | 'trigger_id' | 'source_json'>>;
+  private leftWaiting: ReadonlyArray<Pick<FiringDbRow, 'id' | 'trigger_id' | 'source_json'>>;
   /** The event that came last, once it was compared. */
   private lastEvent: Promise<unknown> = Promise.resolve();
   /** Thousands may come at the same moment, as from a watched folder. */
   private readonly pace = new Pace();
   private disposed = false;
-  /** Called when a trigger or a command for triggers comes, changes or goes. */
+  /** Called when a trigger or a command for triggers comes, changes or goes, and when a trigger does something. */
   onListChanged: (() => void) | undefined;
 
   constructor(
@@ -312,9 +336,9 @@ export class TriggerEngine {
     // Recover orphaned pending firings from a prior crashed/restarted process
     this.db.query(`
       UPDATE mod_trigger_firings
-      SET status = 'grant_failed', detail = COALESCE(detail, 'Daemon restarted while action grant was pending')
+      SET status = 'stopped', detail = COALESCE(detail, ?)
       WHERE status = 'pending'
-    `).run();
+    `).run(GOODVIBES_ENDED);
     onceAfterImport(this.db, 'triggers', () => this.leaveOutStored(FROM_BACKUP));
 
     // Prune expired persistent loop-breaker origin sessions on startup
@@ -480,32 +504,68 @@ export class TriggerEngine {
 
   private async runCommand(rule: TriggerRule, firingId: string, { projectId }: TriggerSource, leave: LeavePlace): Promise<GrantExecutionResult | undefined> {
     const project = rule.projectId ?? projectId;
+    const stopping = new AbortController();
+    let whyStopped: string | undefined;
+    this.running.set(firingId, {
+      triggerId: rule.id,
+      startedAt: Date.now(),
+      stop: (why) => {
+        if (!stopping.signal.aborted) whyStopped = why;
+        stopping.abort();
+      },
+    });
+    let status: TriggerFiringStatus = 'grant_failed';
+    let detail: string | undefined;
     try {
       this.updateFiringStatus(firingId, 'pending');
-      const res = await this.executeGrant(rule.grantId ?? '', rule.grantDigest ?? '', undefined, rule.grantApprovedAction, {
+      const res = await this.executeGrant(rule.grantId ?? '', rule.grantDigest ?? '', rule.grantApprovedAction, {
         requirePinnedAction: true,
         cwd: project === undefined ? undefined : this.projectFolder?.(project),
+        signal: stopping.signal,
       });
-      this.updateFiringStatus(
-        firingId,
-        res.ok ? 'grant_executed' : res.refused ? 'grant_refused' : 'grant_failed',
-        res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${firstChars(res.stderr, 200)}`),
-      );
+      status = res.ok ? 'grant_executed' : res.refused ? 'grant_refused' : stopping.signal.aborted ? 'stopped' : 'grant_failed';
+      detail = res.refused
+        ? res.error
+        : endOfCommand(res.ok ? undefined : status === 'stopped' ? whyStopped : res.error ?? `Exit code ${res.exitCode}`, res);
       return res;
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.updateFiringStatus(firingId, 'grant_failed', firstChars(errMsg, 240));
-      return { ok: false, refused: false, exitCode: -1, stdout: '', stderr: errMsg, error: errMsg };
+      detail = err instanceof Error ? err.message : String(err);
+      return { ok: false, refused: false, exitCode: -1, stdout: '', stderr: detail, error: detail };
     } finally {
+      this.running.delete(firingId);
+      this.updateFiringStatus(firingId, status, detail);
       leave();
     }
+  }
+
+  /** Ends a command that runs for a trigger. False when it is over already. */
+  stopRunning(firingId: string): boolean {
+    const command = this.running.get(firingId);
+    command?.stop();
+    return command !== undefined;
+  }
+
+  /** Takes out what waits for a trigger, and says how many that were. */
+  takeOutWaiting(triggerId: string, note = TAKEN_OUT): number {
+    if (this.disposed) throw new Error('TriggerEngine is disposed');
+    this.leftWaiting = this.leftWaiting.filter(({ trigger_id: id }) => id !== triggerId);
+    for (const [firingId, waiting] of [...this.waiting]) {
+      if (waiting.triggerId !== triggerId) continue;
+      this.waiting.delete(firingId);
+      waiting.leave();
+    }
+    const { changes } = this.db.query("UPDATE mod_trigger_firings SET status = 'not_run', detail = ? WHERE status = 'waiting' AND trigger_id = ?").run(note, triggerId);
+    if (changes > 0) this.onListChanged?.();
+    return changes;
   }
 
   /** Begins what waited when GoodVibes ended. */
   goOnWaiting(): void {
     if (this.isOver()) return;
     const rules = new Map(this.listRaw().map((rule) => [rule.id, rule]));
-    for (const { id, trigger_id: triggerId, source_json: source } of this.leftWaiting.splice(0)) {
+    const { leftWaiting } = this;
+    this.leftWaiting = [];
+    for (const { id, trigger_id: triggerId, source_json: source } of leftWaiting) {
       const rule = rules.get(triggerId);
       if (rule) void this.setOff({ rule, firingId: id }, safeParseJson<TriggerSource>(source) ?? {});
       else this.updateFiringStatus(id, 'not_run', TRIGGER_GONE);
@@ -588,7 +648,6 @@ export class TriggerEngine {
   async executeGrant(
     grantId: string,
     pinnedDigest: string,
-    timeoutMs?: number,
     pinnedAction?: TriggerApprovedAction,
     options?: {
       readonly requirePinnedAction?: boolean | undefined;
@@ -632,7 +691,6 @@ export class TriggerEngine {
         ...(this.boundary !== undefined ? { boundary: this.boundary } : {}),
         ...(this.isolateNetwork !== undefined ? { isolateNetwork: this.isolateNetwork } : {}),
         signal: controller.signal,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(options?.requirePinnedAction !== undefined ? { requirePinnedAction: options.requirePinnedAction } : {}),
       });
     } finally {
@@ -782,41 +840,63 @@ export class TriggerEngine {
     return this.listRaw();
   }
 
+  /** The triggers with what runs and waits for each. */
+  listWithRuns(): Array<TriggerRule & Pick<ListedTrigger, 'running' | 'waiting'>> {
+    if (this.disposed) return [];
+    const waiting = new Map(this.db.query<{ trigger_id: string; cnt: number }, []>(
+      "SELECT trigger_id, COUNT(*) AS cnt FROM mod_trigger_firings WHERE status = 'waiting' GROUP BY trigger_id",
+    ).all().map((row) => [row.trigger_id, row.cnt]));
+    const running = [...this.running];
+    return this.listRaw().map((rule) => ({
+      ...rule,
+      running: running.flatMap(([id, { triggerId, startedAt }]) => (triggerId === rule.id ? [{ id, startedAt }] : [])),
+      waiting: waiting.get(rule.id) ?? 0,
+    }));
+  }
+
   delete(id: string): boolean {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
     this.db.query('DELETE FROM mod_trigger_rate_overflow WHERE trigger_id = ?').run(id);
     const isDeleted = this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
-    for (const [firingId, { triggerId, leave }] of [...this.waiting]) {
-      if (triggerId !== id) continue;
-      this.waiting.delete(firingId);
-      this.updateFiringStatus(firingId, 'not_run', TRIGGER_GONE);
-      leave();
-    }
+    this.takeOutWaiting(id, TRIGGER_GONE);
+    for (const { triggerId, stop } of this.running.values()) if (triggerId === id) stop(TRIGGER_GONE_MEANWHILE);
     if (isDeleted) this.onListChanged?.();
     return isDeleted;
   }
 
-  listFirings(triggerId?: string, limit = 50): TriggerFiringRecord[] {
+  listFirings(triggerId?: string, limit = 50, offset = 0): TriggerFiringRecord[] {
     if (this.disposed) return [];
     const cap = Math.max(1, Math.min(limit, 500));
     const rows = triggerId
-      ? this.db.query<FiringDbRow, [string, number]>(
-          'SELECT * FROM mod_trigger_firings WHERE trigger_id = ? ORDER BY fired_at DESC, rowid DESC LIMIT ?',
-        ).all(triggerId, cap)
-      : this.db.query<FiringDbRow, [number]>(
-          'SELECT * FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT ?',
-        ).all(cap);
-    return rows.map((r) => ({
-      id: r.id,
-      triggerId: r.trigger_id,
-      eventType: r.event_type,
-      observationHash: r.observation_hash,
-      observationSample: r.observation_sample,
-      ...(r.grant_id !== null ? { grantId: r.grant_id } : {}),
-      status: r.status as TriggerFiringRecord['status'],
-      ...(r.detail !== null ? { detail: r.detail } : {}),
-      firedAt: r.fired_at,
-    }));
+      ? this.db.query<FiringDbRow, [string, number, number]>(
+          'SELECT * FROM mod_trigger_firings WHERE trigger_id = ? ORDER BY fired_at DESC, rowid DESC LIMIT ? OFFSET ?',
+        ).all(triggerId, cap, offset)
+      : this.db.query<FiringDbRow, [number, number]>(
+          'SELECT * FROM mod_trigger_firings ORDER BY fired_at DESC, rowid DESC LIMIT ? OFFSET ?',
+        ).all(cap, offset);
+    return rows.map((r) => {
+      const { about } = safeParseJson<TriggerSource>(r.source_json) ?? {};
+      return {
+        id: r.id,
+        triggerId: r.trigger_id,
+        eventType: r.event_type,
+        observationHash: r.observation_hash,
+        observationSample: r.observation_sample,
+        ...(about !== undefined ? { about } : {}),
+        ...(r.grant_id !== null ? { grantId: r.grant_id } : {}),
+        status: r.status as TriggerFiringRecord['status'],
+        ...(r.detail !== null ? { detail: r.detail } : {}),
+        firedAt: r.fired_at,
+      };
+    });
+  }
+
+  countFirings(triggerId?: string): number {
+    if (this.disposed) return 0;
+    const row = triggerId
+      ? this.db.query<{ cnt: number }, [string]>('SELECT COUNT(*) AS cnt FROM mod_trigger_firings WHERE trigger_id = ?').get(triggerId)
+      : this.db.query<{ cnt: number }, []>('SELECT COUNT(*) AS cnt FROM mod_trigger_firings').get();
+    return row?.cnt ?? 0;
   }
 
   private countFiringsInLastHour(triggerId: string, now: number): number {
@@ -928,6 +1008,7 @@ export class TriggerEngine {
         detail ?? null,
         firingId,
       );
+      this.onListChanged?.();
     } catch (err) {
       if (this.disposed || (err instanceof Error && /closed/i.test(err.message))) return;
       throw err;
@@ -1013,7 +1094,9 @@ export class TriggerEngine {
       }
       return matches;
     });
-    return runAtomic.immediate();
+    const matches = runAtomic.immediate();
+    if (matches.length > 0) this.onListChanged?.();
+    return matches;
   }
 
   /** Reads and compares one event after the other, as they came. A long one is read in steps. */
@@ -1161,9 +1244,9 @@ export class TriggerEngine {
     try {
       this.db.query(`
         UPDATE mod_trigger_firings
-        SET status = 'grant_failed', detail = COALESCE(detail, 'TriggerEngine disposed while action grant was pending')
+        SET status = 'stopped', detail = COALESCE(detail, ?)
         WHERE status = 'pending'
-      `).run();
+      `).run(this.isEnding?.() ? GOODVIBES_ENDED : TRIGGERS_OFF_MEANWHILE);
       if (!this.isEnding?.()) this.leaveOutStored(TRIGGERS_OFF);
     } catch (err) {
       if (!(err instanceof Error && /closed/i.test(err.message))) {
@@ -1209,6 +1292,8 @@ export function createTriggersModule(
         'triggers.evaluate',
         'triggers.setGrant',
         'triggers.delete',
+        'triggers.stop',
+        'triggers.takeOutWaiting',
         'triggers.firings',
         'triggers.grants.register',
         'triggers.grants.list',
@@ -1277,9 +1362,23 @@ export function createTriggersModule(
       ctx.registerRpc({
         method: 'triggers.list',
         riskClass: 'read',
-        description: 'List trigger rules',
+        description: 'List trigger rules, with their commands that run now and how many wait for a free place',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ triggers: assertActive().list() }),
+        handler: async () => ({ triggers: assertActive().listWithRuns() }),
+      });
+      ctx.registerRpc({
+        method: 'triggers.stop',
+        riskClass: 'admin',
+        description: 'Stop a command that runs for a trigger, by the id of its firing',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async ({ id }) => ({ stopped: assertActive().stopRunning(id) }),
+      });
+      ctx.registerRpc({
+        method: 'triggers.takeOutWaiting',
+        riskClass: 'admin',
+        description: 'Take out what waits for a free place for a trigger, so that it does not run',
+        inputSchema: z.object({ triggerId: z.string().min(1) }),
+        handler: async ({ triggerId }) => ({ takenOut: assertActive().takeOutWaiting(triggerId) }),
       });
       ctx.registerRpc({
         method: 'triggers.evaluate',
@@ -1318,12 +1417,16 @@ export function createTriggersModule(
       ctx.registerRpc({
         method: 'triggers.firings',
         riskClass: 'read',
-        description: 'List recent trigger firings and grant execution statuses',
+        description: 'List what a trigger, or all of them, did, newest first, and how much there is',
         inputSchema: z.object({
           triggerId: z.string().min(1).optional(),
           limit: z.number().int().min(1).max(500).optional(),
+          offset: z.number().int().min(0).optional(),
         }).optional(),
-        handler: async (p) => ({ firings: assertActive().listFirings(p?.triggerId, p?.limit) }),
+        handler: async (p) => ({
+          firings: assertActive().listFirings(p?.triggerId, p?.limit, p?.offset),
+          total: assertActive().countFirings(p?.triggerId),
+        }),
       });
       ctx.registerRpc({
         method: 'triggers.grants.register',

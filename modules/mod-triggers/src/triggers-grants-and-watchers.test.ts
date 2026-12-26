@@ -141,7 +141,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const refused = await engine.evaluateAndExecute('ping', 'go');
       expect(refused.length).toBe(1);
       expect(refused[0]!.grantResult?.ok).toBe(false);
-      expect(refused[0]!.grantResult?.error).toContain('does not match');
+      expect(refused[0]!.grantResult?.error).toContain('was changed');
 
       // Direct SQLite tampering of command + approved_action_json without changing digest MUST fail verification!
       const gTamper = engine.registerGrant({
@@ -208,7 +208,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const blockedRes = await engine.executeGrant(gBlocked.id, gBlocked.digest);
       expect(blockedRes.ok).toBe(false);
       expect(blockedRes.refused).toBe(true);
-      expect(blockedRes.error).toContain('never-run');
+      expect(blockedRes.error).toContain('never runs');
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
@@ -367,13 +367,12 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         override async executeGrant(
           grantId: string,
           expectedDigest: string,
-          timeoutMs?: number,
           pinnedAction?: TriggerApprovedAction,
         ) {
           if (grantId === 'crash-grant') {
             throw new Error('Simulated spawn crash');
           }
-          return super.executeGrant(grantId, expectedDigest, timeoutMs, pinnedAction);
+          return super.executeGrant(grantId, expectedDigest, pinnedAction);
         }
       }
       const engine = new FlakyGrantEngine(db);
@@ -504,8 +503,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(engine.evaluateDetailed('long.ev', `${longPayload}-changed`, 30_000)).toHaveLength(1);
       expect(engine.listFirings(changedRule.id, 5)[0]!.observationSample.length).toBeLessThanOrEqual(512);
 
-      // 2. The reason of a failed grant holds at most 200 characters of its error output
-      const boundaryStderr = `${'e'.repeat(174)} ${'f'.repeat(40)} stderr-tail`;
+      // 2. The history of a failed command has the end of what it wrote, where the reason stands
+      const longStderr = `${'e'.repeat(5_000)} the reason`;
       class FailingStderrGrantEngine extends TriggerEngine {
         override async executeGrant() {
           return {
@@ -513,7 +512,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
             refused: false,
             exitCode: 2,
             stdout: '',
-            stderr: boundaryStderr,
+            stderr: longStderr,
           };
         }
       }
@@ -541,7 +540,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(execOutcomes).toHaveLength(1);
       const persisted = stderrEngine.listFirings(grantRule.id, 5)[0]!;
       expect(persisted.status).toBe('grant_failed');
-      expect(persisted.detail).toBe(`exit=2: ${boundaryStderr.slice(0, 200)}`);
+      expect(persisted.detail).toBe(`Exit code 2\n…${longStderr.slice(-4_000)}`);
     } finally {
       rmSync(ws, { recursive: true, force: true });
       db.close();
@@ -674,18 +673,18 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(beforeStatuses.every((r) => r.status === 'pending')).toBe(true);
 
       engine.dispose();
-      // dispose() immediately finalizes pending firings to 'grant_failed' so they never orphan
+      // dispose() says at once that what ran was stopped
       const disposedStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
         'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
-      expect(disposedStatuses.every((r) => r.status === 'grant_failed')).toBe(true);
-      expect(disposedStatuses.every((r) => r.detail === 'TriggerEngine disposed while action grant was pending')).toBe(true);
+      expect(disposedStatuses.every((r) => r.status === 'stopped')).toBe(true);
+      expect(disposedStatuses.every((r) => r.detail === 'Triggers were turned off while it ran')).toBe(true);
 
       releaseGrants();
       const outcomes = await evalPromise;
       expect(calls).toEqual(['g_r15_2', 'g_r15_1']);
       expect(outcomes).toEqual([]);
-      // Post-dispose grant completion MUST NOT overwrite 'grant_failed' with 'grant_executed'
+      // Post-dispose grant completion MUST NOT overwrite 'stopped' with 'grant_executed'
       const afterStatuses = db1.query<{ grant_id: string; status: string; detail: string | null }, []>(
         'SELECT grant_id, status, detail FROM mod_trigger_firings ORDER BY rowid ASC',
       ).all();
@@ -877,7 +876,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
   });
 
   test('regressions: post-dispose guards across TriggerEngine & its RPCs, startup pending firing recovery, and 1-hour window preservation during firing prune', async () => {
-    // 1. Finding 5: Startup orphan recovery transitions leftover 'pending' firings to 'grant_failed'
+    // 1. What ran when GoodVibes ended counts as stopped after the next start
     const dbOrphan = new Database(':memory:');
     try {
       const e1 = new TriggerEngine(dbOrphan);
@@ -895,9 +894,9 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       const e2 = new TriggerEngine(dbOrphan);
       const firings = e2.listFirings('trig_1', 10);
       const byId = new Map(firings.map((f) => [f.id, f]));
-      expect(byId.get('fire_orphan_null')?.status).toBe('grant_failed');
-      expect(byId.get('fire_orphan_null')?.detail).toBe('Daemon restarted while action grant was pending');
-      expect(byId.get('fire_orphan_detail')?.status).toBe('grant_failed');
+      expect(byId.get('fire_orphan_null')?.status).toBe('stopped');
+      expect(byId.get('fire_orphan_null')?.detail).toBe('GoodVibes ended while it ran');
+      expect(byId.get('fire_orphan_detail')?.status).toBe('stopped');
       expect(byId.get('fire_orphan_detail')?.detail).toBe('existing detail');
       expect(byId.get('fire_done')?.status).toBe('grant_executed');
       e2.dispose();
@@ -1014,6 +1013,8 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         ['triggers.evaluate', { eventType: 'ev', payloadText: 'x' }],
         ['triggers.setGrant', { id: rule.id, grantId: grant.id }],
         ['triggers.delete', { id: rule.id }],
+        ['triggers.stop', { id: 'fire_1' }],
+        ['triggers.takeOutWaiting', { triggerId: rule.id }],
         ['triggers.firings', {}],
         ['triggers.grants.register', { id: 'g2', description: 'd', command: 'echo', confirmedBy: 'owner' }],
         ['triggers.grants.list', {}],

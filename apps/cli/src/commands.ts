@@ -254,6 +254,7 @@ export type WorkspaceModalKind =
   | 'forges'
   | 'board'
   | 'proposals'
+  | 'triggers'
   | 'remote'
   | 'linked'
   | 'chat-handover'

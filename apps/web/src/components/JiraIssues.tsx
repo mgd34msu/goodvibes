@@ -24,9 +24,17 @@ interface JiraIssue {
 
 const SIGN_IN: readonly AccessField[] = [
   { key: 'JIRA_BASE_URL', label: 'Address of your Jira', help: 'As https://your-team.atlassian.net.' },
-  { key: 'JIRA_EMAIL', label: 'Your email address there', help: 'Not needed for a Jira on a server of your own.' },
+  { key: 'JIRA_EMAIL', label: 'Your email address there', help: 'Leave it empty for a Jira on a server of your own.' },
   { key: 'JIRA_API_TOKEN', label: 'API token', isSecret: true },
 ];
+
+/** A Jira of one's own wants the token alone, so an email address that is saved for another Jira goes with the old address. */
+function signInOf(typed: Readonly<Record<string, string>>): Readonly<Record<string, string | null>> {
+  const entered = filledIn(typed);
+  const { JIRA_BASE_URL: address, JIRA_EMAIL: email } = entered;
+  const isOwn = address !== undefined && URL.canParse(address) && !/\.atlassian\.(?:net|com)$/i.test(new URL(address).hostname);
+  return isOwn && email === undefined ? { ...entered, JIRA_EMAIL: null } : entered;
+}
 
 const issueId = ({ id }: JiraIssue): string => id;
 
@@ -182,7 +190,7 @@ export function JiraIssues({ client, isConnected, hostId, onNotify }: {
               fields={SIGN_IN}
               isBusy={isBusy}
               onSave={(entered) => act(async () => {
-                await client?.call('secrets.setAll', { secrets: filledIn(entered) });
+                await client?.call('secrets.setAll', { secrets: signInOf(entered) });
                 setSignInOpen(undefined);
                 void load({ isByPerson: true, isChanged: true });
                 return 'Saved the sign-in for Jira.';

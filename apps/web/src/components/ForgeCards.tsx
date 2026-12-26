@@ -2,7 +2,7 @@
  * What GitHub, GitLab and the like have on one repository, with the forms to send something there. It is the repository
  * of the open project until another one is typed, and its lists load by themselves.
  */
-import { useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   branchFor, FORGE_VERDICTS, FORGES, isRefused, type Forge, type ForgeCheck, type ForgeItem, type GoodVibesClient, type NewPullRequest,
   type ProgramRpcCall, type Review,
@@ -128,6 +128,12 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   /** The repository that is shown while another one is typed. */
   const [held, setHeld] = useState<string>();
   const [isSignInOpen, setSignInOpen] = useState<boolean>();
+  const signInPart = useRef<HTMLDetailsElement>(null);
+  /** How often something could not be sent without a sign-in. Its fields are below the lists, so they are brought into view. */
+  const [refusals, setRefusals] = useState(0);
+  useEffect(() => {
+    if (refusals > 0) signInPart.current?.scrollIntoView({ block: 'nearest' });
+  }, [refusals]);
   const [isReviewBegun, setReviewBegun] = useState(false);
   const { act, isBusy } = useAct(client, onNotify);
   const { tellError } = useClientCalls(client, onNotify);
@@ -209,7 +215,10 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
     try {
       return await work;
     } catch (err) {
-      if (isRefused(err, 'SIGN_IN_NEEDED')) setSignInOpen(true);
+      if (isRefused(err, 'SIGN_IN_NEEDED')) {
+        setSignInOpen(true);
+        setRefusals((n) => n + 1);
+      }
       throw err;
     }
   };
@@ -301,7 +310,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
           onNotify={onNotify}
         />
       )}
-      <details open={isSigningIn}>
+      <details ref={signInPart} open={isSigningIn}>
         <summary
           onClick={(event) => {
             event.preventDefault();
@@ -338,7 +347,7 @@ function ItemRow({ item: { name, title, state, url }, onReview }: { readonly ite
         <span style={{ overflowWrap: 'anywhere' }}>{name} {title}</span>
         <span className="gv-pill" style={{ flex: 'none' }}>{state}</span>
       </button>
-      {onReview && <button type="button" className="gv-btn" aria-label={`Review ${name}`} onClick={onReview}>Review</button>}
+      {onReview && <button type="button" className="gv-btn" style={{ flex: 'none' }} aria-label={`Review ${name}`} onClick={onReview}>Review</button>}
     </div>
   );
 }

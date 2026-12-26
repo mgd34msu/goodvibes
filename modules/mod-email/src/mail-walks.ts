@@ -42,6 +42,8 @@ export interface Place {
   readonly numbering?: number | undefined;
   /** The page of its answer a search has come to; only in Outlook. */
   readonly link?: string | undefined;
+  /** The day that search goes back from, and how many mails it has found. */
+  readonly searched?: { readonly day?: string | undefined; readonly hits: number } | undefined;
 }
 
 export interface Walk {

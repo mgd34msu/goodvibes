@@ -8,6 +8,7 @@ import {
   waitingLine,
   waitingWork,
   type GoodVibesClient,
+  type MailOnServer,
   type RouteKind,
   type WaitingWork,
 } from '@goodvibes/client-runtime';
@@ -388,7 +389,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
-      mails: PagedRows<Mail>;
+      mails: PagedRows<Mail, readonly MailOnServer[]>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */

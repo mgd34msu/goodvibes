@@ -160,6 +160,7 @@ export {
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
 export { isHeldByUser, markWhatIsStarted } from './connection-holder.ts';
+export { shortenCrashFile } from './crash-file.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';

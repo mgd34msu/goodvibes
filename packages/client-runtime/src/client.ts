@@ -78,6 +78,7 @@ import {
   applyShellSnapshot,
   createInitialClientState,
   getOwn,
+  renewOlderMessages,
   setOwnRecordEntry,
   type ClientRuntimeState,
 } from './state-reducer.ts';
@@ -146,6 +147,8 @@ export class GoodVibesClient {
   private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
   private readonly openedSessions = new Set<string>();
+  /** The session the app shows. After a gap in the events it is loaded again at once. */
+  private lastOpened: string | undefined;
   private readonly firstLoads = new Set<FirstLoad>();
   /** The replies that are asked for right now, because they are not here as the service has them. */
   private readonly repliesAsked = new Set<string>();
@@ -829,14 +832,15 @@ export class GoodVibesClient {
             minClientProtocolVersion: frame.minClientProtocolVersion,
           });
         }
-        const clearCaches = this.pendingGapReset;
+        const isAfterGap = this.pendingGapReset;
         this.pendingGapReset = false;
         t.snapshotResyncInFlight = false;
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
         this.ptyBuffers.clear();
         this.loadsAgain.clear();
-        this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
+        this.setState(applyShellSnapshot(t.state, frame.snapshot, isAfterGap));
+        if (this.lastOpened !== undefined && this.isBehind(this.lastOpened) && !this.loadsAgain.has(this.lastOpened)) this.loadAgain(this.lastOpened);
         // A daemon that just started has not read the drivers' status yet.
         if (Array.isArray(frame.snapshot.drivers) && frame.snapshot.drivers.length === 0) {
           void this.refreshDrivers().catch(() => {});
@@ -923,6 +927,8 @@ export class GoodVibesClient {
             && nextState.needsResync
             && nextState.resyncSessionIds?.includes(ev.sessionId)
             && !this.loadsAgain.has(ev.sessionId)
+            // Others that are behind are loaded when they are opened
+            && (!this.isBehind(ev.sessionId) || ev.sessionId === this.lastOpened)
           ) {
             this.loadAgain(ev.sessionId);
           }
@@ -1288,10 +1294,21 @@ export class GoodVibesClient {
     });
   }
 
+  private isBehind(sessionId: string): boolean {
+    return getOwn(this.transport.state.behindSessions, sessionId) === true;
+  }
+
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+    this.lastOpened = sessionId;
+    return this.loadNow(sessionId);
+  }
+
+  private loadNow(sessionId: string): Promise<SessionDetailSnapshot> {
+    const isBehind = this.isBehind(sessionId);
+    if (isBehind && !this.loadsAgain.has(sessionId)) this.loadAgain(sessionId);
     const again = this.loadsAgain.get(sessionId);
-    return again?.cursor === this.transport.state.cursor ? again.load : this.loadWhole(sessionId);
+    return again && (isBehind || again.cursor === this.transport.state.cursor) ? again.load : this.loadWhole(sessionId);
   }
 
   private async loadWhole(sessionId: string): Promise<SessionDetailSnapshot> {
@@ -1327,8 +1344,10 @@ export class GoodVibesClient {
   private async loadNewestPart(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
     const epoch = this.sourceEpoch;
+    const gaps = t.state.resyncEpoch;
+    const wasBehind = this.isBehind(sessionId);
     this.openedSessions.add(sessionId);
-    const isLoaded = (): boolean => getOwn(t.state.loadedSessions, sessionId) === true;
+    const isLoaded = (): boolean => getOwn(t.state.loadedSessions, sessionId) === true && !this.isBehind(sessionId);
     const firstLoad: FirstLoad | undefined = isLoaded() ? undefined : { sessionId, events: [] };
     if (firstLoad) this.firstLoads.add(firstLoad);
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
@@ -1336,12 +1355,18 @@ export class GoodVibesClient {
       { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, ...this.filesAlong() },
     ).finally(() => { if (firstLoad) this.firstLoads.delete(firstLoad); });
     if (t.closed || this.sourceEpoch !== epoch) return detail;
+    // What came in with a gap is shown until the session is here whole
+    const hasGap = t.state.resyncEpoch !== gaps;
+    if (hasGap && isLoaded()) return this.loadNow(sessionId);
     const loaded = firstLoad && !isLoaded()
       ? applyFirstDetail(t.state, detail, firstLoad.events)
       : { state: applySessionDetail(t.state, detail), lacking: [] };
-    const nextState = this.withFiles(loaded.state, detail.session.id);
+    const filled = this.withFiles(loaded.state, detail.session.id);
+    const nextState = hasGap && filled !== t.state
+      ? { ...filled, behindSessions: setOwnRecordEntry(filled.behindSessions, sessionId, true as const) }
+      : filled;
     if (nextState === t.state) {
-      return detail;
+      return hasGap ? this.loadNow(sessionId) : detail;
     }
     this.setState(nextState);
     for (const reply of loaded.lacking) void this.loadReply(reply);
@@ -1355,7 +1380,27 @@ export class GoodVibesClient {
         }
       }
     }
+    if (hasGap) return this.loadNow(sessionId);
+    const firstId = detail.messages[0]?.id;
+    if (wasBehind && firstId !== undefined && mergedMessages[0]?.id !== firstId) void this.renewBefore(sessionId, firstId).catch(() => {});
     return detail;
+  }
+
+  /** Reads the older messages that were kept over a gap once more, from `before` back, behind what is on the screen already. */
+  private async renewBefore(sessionId: string, before: string): Promise<void> {
+    const t = this.transport;
+    const epoch = this.sourceEpoch;
+    const gaps = t.state.resyncEpoch;
+    for (let next: string | undefined = before; next !== undefined;) {
+      const params = { sessionId, maxChars: this.partChars() ?? LARGEST_PART_CHARS, before: next, ...this.filesAlong() };
+      const detail: SessionDetailSnapshot = await this.callUntilAnswered('session.detail', params, { isShown: true });
+      if (t.closed || this.sourceEpoch !== epoch || t.state.resyncEpoch !== gaps) return;
+      const renewed = renewOlderMessages(t.state, detail, next);
+      if (renewed === t.state) return;
+      this.setState(this.withFiles(renewed, sessionId));
+      const firstId = detail.messages[0]?.id;
+      next = getOwn(renewed.messagesBySession, sessionId)?.[0]?.id === firstId ? undefined : firstId;
+    }
   }
 
   /** Loads the messages before the ones loaded so far. False when there are none, or the session changed meanwhile. */

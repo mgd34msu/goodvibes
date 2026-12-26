@@ -579,7 +579,6 @@ export function App() {
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
   const hasCursor = useHasCursor(clientStore);
-  const resyncEpoch = useClientStore(clientStore, (s) => s.resyncEpoch ?? 0);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
   const togglePin = (id: string): void => {
@@ -970,7 +969,7 @@ export function App() {
       return () => { cancelled = true; };
     }
     return undefined;
-  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection, resyncEpoch]);
+  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId),

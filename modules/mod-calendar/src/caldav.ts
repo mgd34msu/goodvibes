@@ -12,7 +12,7 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { createIcsTimeReader } from './ics-times.ts';
-import { asSyncError, refusedSync } from './sync-errors.ts';
+import { asSyncError, refusedSync, whyRequestFailed } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -346,8 +346,7 @@ async function caldavRequest(
       return resp;
     }, stop);
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    throw asSyncError(err, redactKnownValues(rawMsg, [password]));
+    throw asSyncError(err, redactKnownValues(whyRequestFailed(err, method), [password]));
   }
 }
 

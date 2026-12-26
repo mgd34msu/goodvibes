@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { KEEPS_NO_KEYS, type ModuleContext, type SecretChanges } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -16,7 +16,7 @@ import {
 import { notAmong, sinceThere } from './arrived.ts';
 import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
 import type { Route, Sent } from './outgoing.ts';
-import { movedText, refusalOf, serviceName } from './refusals.ts';
+import { movedText, noneSaved, refusalOf, serviceName } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
@@ -32,7 +32,7 @@ export function isExtendedChannelKind(kind: string): kind is ExtendedChannelKind
 
 export interface ExtendedChannelSecretStorePort {
   get(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  setAll(changes: SecretChanges): void;
 }
 
 export interface ExtendedChannel {
@@ -375,7 +375,7 @@ async function resolveTieredTokenAndOrigin(
 }
 
 /** `name` is the one it is saved under. */
-export const noTokenSaved = (service: string, name: string): Error => new Error(`No token for ${service} is saved (${name}).`);
+export const noTokenSaved = (service: string, name: string): Error => new Error(noneSaved(`token for ${service}`, name));
 
 const serverMissing = (what: string): Error =>
   new Error(`The ${what} is only sent to its own server, and no server is saved for it. Enter the server where you entered the ${what}.`);
@@ -620,6 +620,11 @@ export interface ConfigureExtendedChannelsInput {
   readonly mattermostWebhookSecret?: string | undefined;
   readonly ircPassword?: string | undefined;
   readonly ircServerUrl?: string | undefined;
+  readonly ntfyAccessToken?: string | undefined;
+  readonly ntfyServerUrl?: string | undefined;
+  readonly whatsappAccessToken?: string | undefined;
+  readonly whatsappAppSecret?: string | undefined;
+  readonly whatsappVerifyToken?: string | undefined;
 }
 
 function validatePinnedServiceOrigin(rawUrl: string, label: string): string {
@@ -649,20 +654,25 @@ export function configureExtendedChannelCredentials(
   take('MATRIX_ACCESS_TOKEN', 'token for Matrix', input.matrixAccessToken);
   take(MATRIX_ORIGIN_SECRET_KEY, 'Matrix server', input.matrixHomeserverUrl, (url) => validatePinnedServiceOrigin(url, 'Matrix homeserver'));
   take('TEAMS_BOT_TOKEN', 'token for Teams', input.teamsBotToken);
-  take(TEAMS_ORIGIN_SECRET_KEY,'Teams server', input.teamsServiceUrl, (url) => assertSafePublicHttpsUrl(url).origin);
+  take(TEAMS_ORIGIN_SECRET_KEY, 'Teams server', input.teamsServiceUrl, (url) => assertSafePublicHttpsUrl(url).origin);
   take('TEAMS_WEBHOOK_SECRET', 'secret for Teams', input.teamsWebhookSecret);
   take('MATTERMOST_TOKEN', 'token for Mattermost', input.mattermostToken);
-  take(MATTERMOST_ORIGIN_SECRET_KEY,'Mattermost server', input.mattermostServerUrl, (url) => validatePinnedServiceOrigin(url, 'Mattermost server'));
+  take(MATTERMOST_ORIGIN_SECRET_KEY, 'Mattermost server', input.mattermostServerUrl, (url) => validatePinnedServiceOrigin(url, 'Mattermost server'));
   take('MATTERMOST_WEBHOOK_SECRET', 'secret for Mattermost', input.mattermostWebhookSecret);
   take('IRC_PASSWORD', 'password for IRC', input.ircPassword, (password) => assertNoIrcControlChars(password, 'password'));
   take(IRC_ORIGIN_SECRET_KEY, 'IRC server', input.ircServerUrl, (url) => parsePinnedIrcServerOrigin(url).canonicalOrigin);
-  // Only now, so that a refused server does not leave the new token with the former one.
-  for (const [key, value] of toSave) secretStore.set(key, value, 'daemon-needed');
+  take('NTFY_ACCESS_TOKEN', 'token for ntfy', input.ntfyAccessToken);
+  take('NTFY_SERVER_URL', 'ntfy server', input.ntfyServerUrl, (url) => validatePinnedServiceOrigin(url, 'ntfy server'));
+  take('WHATSAPP_ACCESS_TOKEN', 'token for WhatsApp', input.whatsappAccessToken);
+  take('WHATSAPP_APP_SECRET', 'app secret for WhatsApp', input.whatsappAppSecret);
+  take('WHATSAPP_VERIFY_TOKEN', 'verify token for WhatsApp', input.whatsappVerifyToken);
+  // All at once, so that a new token never stands beside the former server.
+  secretStore.setAll(Object.fromEntries(toSave));
   return { updatedKeys: [...toSave.keys()] };
 }
 
 export interface RegisterExtendedChannelRpcDeps {
-  readonly assertOwnerSession: (method: string, sessionId?: string) => string | undefined;
+  readonly assertOwnerSession: (sessionId?: string) => string | undefined;
   readonly secretStore?: ExtendedChannelSecretStorePort | undefined;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
 }
@@ -674,7 +684,7 @@ export function registerExtendedChannelRpcs(
   ctx.registerRpc({
     method: 'channels.extended.configure',
     riskClass: 'admin',
-    description: 'Save the sign-in and the server for Matrix, Teams, Mattermost or IRC',
+    description: 'Save the sign-in and the server for Matrix, Teams, Mattermost, IRC or ntfy, or the keys for WhatsApp',
     inputSchema: z.object({
       matrixAccessToken: z.string().min(1).max(4_096).optional(),
       matrixHomeserverUrl: z.string().min(1).max(2_048).optional(),
@@ -686,12 +696,17 @@ export function registerExtendedChannelRpcs(
       mattermostWebhookSecret: z.string().min(1).max(4_096).optional(),
       ircPassword: z.string().min(1).max(4_096).optional(),
       ircServerUrl: z.string().min(1).max(2_048).optional(),
+      ntfyAccessToken: z.string().min(1).max(4_096).optional(),
+      ntfyServerUrl: z.string().min(1).max(2_048).optional(),
+      whatsappAccessToken: z.string().min(1).max(4_096).optional(),
+      whatsappAppSecret: z.string().min(1).max(4_096).optional(),
+      whatsappVerifyToken: z.string().min(1).max(4_096).optional(),
       sessionId: z.string().trim().min(1).max(256).optional(),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.extended.configure', p.sessionId);
+      deps.assertOwnerSession(p.sessionId);
       if (!deps.secretStore) {
-        throw new Error('Keys and passwords cannot be saved here, as this service keeps none.');
+        throw new Error(KEEPS_NO_KEYS);
       }
       return configureExtendedChannelCredentials(deps.secretStore, p);
     },
@@ -706,7 +721,7 @@ export function registerExtendedChannelRpcs(
       authorizationHeader: z.string().min(1),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.teams.verifyWebhook');
+      deps.assertOwnerSession();
       const secret = await deps.lookupSecretAsync('TEAMS_WEBHOOK_SECRET');
       if (!secret) return { valid: false };
       return { valid: verifyTeamsWebhookSignature(secret, p.rawBody, p.authorizationHeader) };
@@ -723,7 +738,7 @@ export function registerExtendedChannelRpcs(
       token: z.string().optional(),
     }),
     handler: async (p) => {
-      deps.assertOwnerSession('channels.mattermost.verifyWebhook');
+      deps.assertOwnerSession();
       const secret = await deps.lookupSecretAsync('MATTERMOST_WEBHOOK_SECRET');
       if (!secret) return { valid: false };
       return {

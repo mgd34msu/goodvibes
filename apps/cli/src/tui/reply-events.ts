@@ -1,5 +1,6 @@
 import { progressText } from '@goodvibes/client-runtime';
 import {
+  addCosts,
   describeToolOutput,
   diffOutput,
   holdsOnlyStarted,
@@ -9,6 +10,7 @@ import {
   partThinking,
   startingCalls,
   type AgentRunRecord,
+  type Cost,
   type MessageRecord,
   type ProgramServer,
   type ProgramServerRef,
@@ -194,7 +196,7 @@ function serverBead(tool: ToolActivitySummary, server: ProgramServerRef, lane: s
 /** What a lane and everything started from it adds up to. */
 interface Sum {
   tools: number;
-  costUsd: number | undefined;
+  cost: Cost;
   /** Its own calls only. */
   failed: number;
   readonly errors: string[];
@@ -210,12 +212,12 @@ interface Sum {
 }
 
 const newSum = (): Sum => ({
-  tools: 0, costUsd: undefined, failed: 0, errors: [], added: 0, removed: 0, files: new Set(), isUncounted: false,
+  tools: 0, cost: {}, failed: 0, errors: [], added: 0, removed: 0, files: new Set(), isUncounted: false,
   agents: 0, workflows: 0, failedAgents: 0, failedWorkflows: 0,
 });
 
-const addCost = (sum: Sum, costUsd: number | undefined): void => {
-  if (costUsd !== undefined) sum.costUsd = (sum.costUsd ?? 0) + costUsd;
+const addCost = (sum: Sum, cost: Cost | undefined): void => {
+  if (cost) sum.cost = addCosts(sum.cost, cost);
 };
 
 /** A lane that was started, and when it ended if it has. */
@@ -240,7 +242,7 @@ const SPINE = 'spine';
 const MAX_PARTS = 500;
 const MAX_DEPTH = 8;
 
-const factsOf = (sum: Sum): RowFacts => ({ tools: sum.tools, ...(sum.costUsd !== undefined ? { costUsd: sum.costUsd } : {}) });
+const factsOf = (sum: Sum): RowFacts => ({ tools: sum.tools, ...sum.cost });
 
 const timesOf = (startedAt: number | undefined, endedAt: number | undefined): RowFacts => ({
   ...(startedAt !== undefined ? { startedAt } : {}),
@@ -262,7 +264,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
   /** What one message wrote and did, on `lane`. */
   const writeMessage = (out: LaneEvent[], message: MessageRecord, thinking: string, lane: string, depth: number): Sum => {
     const sum = newSum();
-    addCost(sum, message.usage?.costUsd);
+    addCost(sum, message.usage);
     const isOver = message.deliveryState !== 'streaming';
     const all = partsOf(message);
     const parts = all.slice(-MAX_PARTS);
@@ -353,7 +355,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         sum.agents += 1;
         if (status === 'failed') sum.failedAgents += 1;
         sum.tools += inner.tools;
-        addCost(sum, inner.costUsd);
+        addCost(sum, inner.cost);
       } else {
         branchAt(part.run.startedAt);
         const { branch, sum: inner } = writeWorkflow(out, part.run, lane, depth);
@@ -361,7 +363,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         sum.workflows += 1;
         if (part.run.status === 'failed') sum.failedWorkflows += 1;
         sum.tools += inner.tools;
-        addCost(sum, inner.costUsd);
+        addCost(sum, inner.cost);
       }
     });
     joinBranches();
@@ -375,7 +377,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const sum = newSum();
     if (work?.run) {
       sum.tools = work.run.tools;
-      sum.costUsd = work.run.costUsd;
+      addCost(sum, work.run);
       if (!work.message) missing.set(rowId, sessionId);
     }
     return sum;
@@ -479,7 +481,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       const own = step.sessionId ? writeWork(work, step.sessionId, stepLane, id, depth + 1) : newSum();
       if (step.status === 'failed') writeError(work, stepLane, step.error, own);
       sum.tools += own.tools;
-      addCost(sum, own.costUsd);
+      addCost(sum, own.cost);
       const result: readonly ResultPart[] | undefined = step.status === 'done' ? RUN_RESULT.completed
         : step.status === 'failed' ? RUN_RESULT.failed
           : step.status === 'skipped' ? RUN_RESULT.cancelled

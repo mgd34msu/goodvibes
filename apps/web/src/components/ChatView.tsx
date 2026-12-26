@@ -47,6 +47,7 @@ import {
 } from '@goodvibes/contracts';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { shownMessage } from '@goodvibes/contracts/own-turn';
+import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -151,6 +152,11 @@ const ScreenshotAnnotatorModal = lazy(() =>
 );
 
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
+const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
+  estimated: 'The cost is worked out from the tokens at the prices of the providers’ APIs.',
+  incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
+};
+
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
   message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
 
@@ -2280,9 +2286,9 @@ export function ChatView(props: {
                 </button>
               )}
               {lastUsage && (
-                <span className="gv-pill" title="Latest turn token & cost usage">
+                <span className="gv-pill" title={`Latest turn token & cost usage${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
-                  {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
+                  {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
               )}
               {client && activeSessionId && !isNewChat && connection === 'connected' && (

@@ -12,6 +12,7 @@ import {
 } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
+import { COST_KINDS } from './usage.ts';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations
@@ -178,6 +179,7 @@ export const TurnUsageSchema = z.object({
   cacheReadTokens: z.number().int().nonnegative().optional(),
   cacheWriteTokens: z.number().int().nonnegative().optional(),
   costUsd: z.number().nonnegative().optional(),
+  costIs: z.enum(COST_KINDS).optional(),
   model: z.string().optional(),
 });
 export type TurnUsage = z.infer<typeof TurnUsageSchema>;
@@ -393,6 +395,7 @@ export const AgentRunRecordSchema = z.object({
   /** With those of the agents it started. */
   tools: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative().optional(),
+  costIs: z.enum(COST_KINDS).optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
   /** Its work, when that was asked for. */

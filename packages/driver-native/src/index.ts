@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ReasoningEffortSchema, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
+import { ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -9,6 +9,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type RequestTokens,
 } from '@goodvibes/driver-core';
 import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -23,6 +24,7 @@ import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec,
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
+  costOfRequests,
   userPrices,
   type ResolvePricingOptions,
 } from './catalog.ts';
@@ -342,6 +344,10 @@ const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
 
 /** What a conversation always leaves of a model's window for the answer. */
 const shortestAnswerRoom = (window: number): number => Math.min(4_096, Math.floor(window / 8));
+
+/** Where a request goes and what it is let in with: another one when any of it changes. */
+const accessOf = ({ kind, baseUrl, apiKey, awsSigV4, headers }: NativeProviderEndpoint): string =>
+  JSON.stringify([kind, baseUrl, apiKey, awsSigV4, headers]);
 
 export class NativeAgentDriver implements AgentDriver {
   readonly id = 'native' as const;
@@ -669,6 +675,10 @@ export class NativeAgentDriver implements AgentDriver {
       list,
       localProviderIds: this.getLocalProviderIds(),
     };
+  }
+
+  costOfRequests(requests: readonly RequestTokens[]): Cost {
+    return costOfRequests(requests, this.prices());
   }
 
   /** What the name of a model says: which provider it is used with, and who pays. */
@@ -1057,8 +1067,20 @@ export class NativeAgentDriver implements AgentDriver {
         let endpoint: NativeProviderEndpoint | undefined;
         let firstReadyIncapable: { ep: NativeProviderEndpoint; model: string } | undefined;
         let firstUnhealthyReady: { ep: NativeProviderEndpoint; model: string } | undefined;
-        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string; spec?: BuiltinProviderSpec | undefined } | undefined;
+        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string } | undefined;
         let firstEndpointError: unknown;
+        /** Which keys the endpoint in use was made with. */
+        let keysSeen = this.providerHealth.changes;
+        const noKeyError = (ep: NativeProviderEndpoint, model: string): Error => {
+          const customProviders = this.loadCustomProviders();
+          const id = parseProviderModel(model, new Set(customProviders.map((p) => p.id.toLowerCase()))).provider ?? '';
+          const spec = BUILTIN_PROVIDER_MAP.get(id) ?? customProviders.find((p) => p.id.toLowerCase() === id);
+          const kindDefaultEnv = ep.kind === 'anthropic' ? 'ANTHROPIC_API_KEY' : ep.kind === 'google' ? 'GEMINI_API_KEY' : 'OPENAI_API_KEY';
+          const missingKey = spec?.apiKeyEnv ?? kindDefaultEnv;
+          return new Error(
+            `${spec?.displayName ?? ep.kind} credentials not configured for "${model}". Set ${missingKey} via Settings → Providers or \`goodvibes secrets set ${missingKey} <value>\` (or switch to a local ollama/* model or an authenticated CLI harness).`,
+          );
+        };
         for (const cand of candidateModels) {
           let resolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
           try {
@@ -1073,10 +1095,8 @@ export class NativeAgentDriver implements AgentDriver {
           }
           if (!resolved) continue;
           const { ep, fromCustomResolver } = resolved;
-          const candCustomProviders = this.loadCustomProviders();
-          const candCustomIds = new Set(candCustomProviders.map((p) => p.id.toLowerCase()));
+          const candCustomIds = new Set(this.loadCustomProviders().map((p) => p.id.toLowerCase()));
           const candPrefix = parseProviderModel(cand, candCustomIds).provider ?? '';
-          const spec = BUILTIN_PROVIDER_MAP.get(candPrefix) ?? candCustomProviders.find((p) => p.id.toLowerCase() === candPrefix);
           const isReady = canReach(ep) || fromCustomResolver;
           if (isReady) {
             const provKey = normalizeHealthProviderKey(candPrefix || ep.kind);
@@ -1100,7 +1120,7 @@ export class NativeAgentDriver implements AgentDriver {
             if (!firstUnhealthyReady) firstUnhealthyReady = { ep, model: cand };
             continue;
           }
-          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand, spec };
+          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand };
         }
         if (!endpoint && localAbort.signal.aborted && firstEndpointError instanceof Error) {
           throw firstEndpointError;
@@ -1114,16 +1134,7 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         if (!endpoint && firstUnauthenticated) {
-          const kindDefaultEnv = firstUnauthenticated.ep.kind === 'anthropic'
-            ? 'ANTHROPIC_API_KEY'
-            : firstUnauthenticated.ep.kind === 'google'
-              ? 'GEMINI_API_KEY'
-              : 'OPENAI_API_KEY';
-          const missingKey = firstUnauthenticated.spec?.apiKeyEnv ?? kindDefaultEnv;
-          const providerName = firstUnauthenticated.spec?.displayName ?? firstUnauthenticated.ep.kind;
-          throw new Error(
-            `${providerName} credentials not configured for "${firstUnauthenticated.model}". Set ${missingKey} via Settings → Providers or \`goodvibes secrets set ${missingKey} <value>\` (or switch to a local ollama/* model or an authenticated CLI harness).`,
-          );
+          throw noKeyError(firstUnauthenticated.ep, firstUnauthenticated.model);
         }
         if (!endpoint) {
           if (firstEndpointError instanceof Error) throw firstEndpointError;
@@ -1131,6 +1142,24 @@ export class NativeAgentDriver implements AgentDriver {
         }
         currentResolvedModel = resolvedModel;
         lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
+        /** Takes the key and the address that count now. False when they are the same as before, or cannot be read. */
+        const renewAccess = async (before: NativeProviderEndpoint): Promise<boolean> => {
+          const changes = this.providerHealth.changes;
+          const now = await this.resolveLiveEndpoint(resolvedModel, env, fetchImpl, localAbort.signal).catch((err: unknown) => {
+            if (isAbortLikeError(err, localAbort.signal)) throw err;
+            return undefined;
+          });
+          if (!now) return false;
+          if (!canReach(now.ep) && !now.fromCustomResolver) throw noKeyError(now.ep, resolvedModel);
+          keysSeen = changes;
+          endpoint = now.ep;
+          lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
+          return accessOf(now.ep) !== accessOf(before);
+        };
+        /** What came of a request, unless a key was changed in the meantime: then it was sent with the former one. */
+        const noteOutcome = (provider: string, err?: unknown): void => {
+          if (this.providerHealth.changes === keysSeen) this.providerHealth.recordCallOutcome(provider, err);
+        };
 
         let turnUsage: DriverTurnUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
         let fullText = '';
@@ -1162,18 +1191,30 @@ export class NativeAgentDriver implements AgentDriver {
           fullText += chunk;
         };
 
+        const usageByModel = new Map<string, DriverTurnUsage>();
+        let isPriceMissing = false;
+        const addUsage = (before: DriverTurnUsage, usage: NonNullable<ParsedLlmResponse['usage']>, cost: number | undefined): DriverTurnUsage => {
+          const sum = (known: number | undefined, more: number | undefined): number | undefined =>
+            (more === undefined ? known : (known ?? 0) + more);
+          return {
+            inputTokens: before.inputTokens + usage.inputTokens,
+            outputTokens: before.outputTokens + usage.outputTokens,
+            cacheReadTokens: (before.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0),
+            cacheWriteTokens: sum(before.cacheWriteTokens, usage.cacheWriteTokens),
+            thinkingTokens: sum(before.thinkingTokens, usage.thinkingTokens),
+            costUsd: sum(before.costUsd, cost),
+          };
+        };
         const countUsage = (usage: NonNullable<ParsedLlmResponse['usage']>, model: string, usedEndpoint: NativeProviderEndpoint): void => {
           const cost = this.usageCost(model, usage, usedEndpoint);
           if (cost !== undefined) sessionSpendUsd += cost;
-          const sum = (before: number | undefined, more: number | undefined): number | undefined =>
-            (more === undefined ? before : (before ?? 0) + more);
+          else if (!usedEndpoint.localOnly && !this.usedModel(model).isSubscription) isPriceMissing = true;
+          usageByModel.set(model, { ...addUsage(usageByModel.get(model) ?? { inputTokens: 0, outputTokens: 0 }, usage, cost), model });
+          const all = addUsage(turnUsage, usage, cost);
           turnUsage = {
-            inputTokens: turnUsage.inputTokens + usage.inputTokens,
-            outputTokens: turnUsage.outputTokens + usage.outputTokens,
-            cacheReadTokens: (turnUsage.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0),
-            cacheWriteTokens: sum(turnUsage.cacheWriteTokens, usage.cacheWriteTokens),
-            thinkingTokens: sum(turnUsage.thinkingTokens, usage.thinkingTokens),
-            costUsd: sum(turnUsage.costUsd, cost),
+            ...all,
+            ...(isPriceMissing && all.costUsd !== undefined ? { costIs: 'incomplete' } : {}),
+            byModel: [...usageByModel.values()],
           };
         };
         const reportUsage = (): void => {
@@ -1435,6 +1476,7 @@ export class NativeAgentDriver implements AgentDriver {
                 usage: turnUsage,
               };
             }
+            if (this.providerHealth.changes !== keysSeen) await renewAccess(endpoint);
             // Now it is known how much the files take.
             await this.modelFiles.decide(fileTarget(resolvedModel, endpoint, localAbort.signal), history, localAbort.signal);
             // Proactive CompactionManager check against learned/catalog context window
@@ -1675,7 +1717,7 @@ export class NativeAgentDriver implements AgentDriver {
               res = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
                 canRetry: () => !deliveredOutput,
               });
-              this.providerHealth.recordCallOutcome(providerIdFor(resolvedModel, endpoint));
+              noteOutcome(providerIdFor(resolvedModel, endpoint));
               errorBreaker.recordSuccess();
             } catch (primaryErr) {
               if (isAbortLikeError(primaryErr, localAbort.signal)) {
@@ -1686,9 +1728,15 @@ export class NativeAgentDriver implements AgentDriver {
               let recoveredFromPrimary: ParsedLlmResponse | undefined;
               let effectivePrimaryErr: unknown = primaryErr;
 
+              const hasNewKeys = this.providerHealth.changes !== keysSeen;
+              const madeKeys = this.options.resolveEndpoint?.(resolvedModel) ? undefined
+                : resolvedProvider === 'anthropic-vertex' ? this.vertexAuth
+                : resolvedProvider === 'github-copilot' ? this.copilotAuth
+                : undefined;
               // 1a. OpenAI Codex 401/403 post-rejection token refresh backstop (single retry)
               if (
                 !deliveredOutput
+                && !hasNewKeys
                 && !this.options.resolveEndpoint?.(resolvedModel)
                 && resolvedProvider === 'openai-codex'
                 && primaryErr instanceof ProviderHttpError
@@ -1725,7 +1773,7 @@ export class NativeAgentDriver implements AgentDriver {
                       recoveredFromPrimary = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
                         canRetry: () => !deliveredOutput,
                       });
-                      this.providerHealth.recordCallOutcome(primaryProv);
+                      noteOutcome(primaryProv);
                       errorBreaker.recordSuccess();
                     } catch (retryErr) {
                       effectivePrimaryErr = retryErr;
@@ -1742,69 +1790,21 @@ export class NativeAgentDriver implements AgentDriver {
                     : Object.assign(new Error('Request aborted'), { name: 'AbortError' });
                 }
               } else if (
-                // 1b. Anthropic Vertex 401 token invalidation + single refresh retry
+                // 1b. A key that was changed while the request ran, and one that is made from a sign-in and is no longer good: once more
                 !deliveredOutput
-                && !this.options.resolveEndpoint?.(resolvedModel)
-                && resolvedProvider === 'anthropic-vertex'
-                && primaryErr instanceof ProviderHttpError
-                && primaryErr.statusCode === 401
+                && (hasNewKeys || (madeKeys && primaryErr instanceof ProviderHttpError && primaryErr.statusCode === 401))
               ) {
-                this.vertexAuth.invalidate();
-                let refreshedEp: NativeProviderEndpoint | undefined;
+                if (!hasNewKeys) madeKeys?.invalidate();
                 try {
-                  refreshedEp = (await this.resolveLiveEndpoint(resolvedModel, env, fetchImpl, localAbort.signal))?.ep;
-                } catch (refreshErr) {
-                  if (isAbortLikeError(refreshErr, localAbort.signal)) {
-                    effectivePrimaryErr = refreshErr;
-                  }
-                }
-                if (!localAbort.signal.aborted && refreshedEp?.apiKey && refreshedEp.apiKey !== endpoint.apiKey) {
-                  endpoint = refreshedEp;
-                  lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
-                  try {
+                  if (await renewAccess(endpoint)) {
                     recoveredFromPrimary = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
                       canRetry: () => !deliveredOutput,
                     });
-                    this.providerHealth.recordCallOutcome(primaryProv);
+                    noteOutcome(primaryProv);
                     errorBreaker.recordSuccess();
-                  } catch (retryErr) {
-                    effectivePrimaryErr = retryErr;
                   }
-                }
-                if (localAbort.signal.aborted && !isAbortLikeError(effectivePrimaryErr)) {
-                  effectivePrimaryErr = localAbort.signal.reason instanceof Error
-                    ? localAbort.signal.reason
-                    : Object.assign(new Error('Request aborted'), { name: 'AbortError' });
-                }
-              } else if (
-                // 1c. GitHub Copilot 401 session token invalidation + single refresh retry
-                !deliveredOutput
-                && !this.options.resolveEndpoint?.(resolvedModel)
-                && resolvedProvider === 'github-copilot'
-                && primaryErr instanceof ProviderHttpError
-                && primaryErr.statusCode === 401
-              ) {
-                this.copilotAuth.invalidate();
-                let refreshedEp: NativeProviderEndpoint | undefined;
-                try {
-                  refreshedEp = (await this.resolveLiveEndpoint(resolvedModel, env, fetchImpl, localAbort.signal))?.ep;
-                } catch (refreshErr) {
-                  if (isAbortLikeError(refreshErr, localAbort.signal)) {
-                    effectivePrimaryErr = refreshErr;
-                  }
-                }
-                if (!localAbort.signal.aborted && refreshedEp?.apiKey && refreshedEp.apiKey !== endpoint.apiKey) {
-                  endpoint = refreshedEp;
-                  lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
-                  try {
-                    recoveredFromPrimary = await invokeWithEndpoint(endpoint, resolvedModel, wireHistory, tools, llmCallbacks, {
-                      canRetry: () => !deliveredOutput,
-                    });
-                    this.providerHealth.recordCallOutcome(primaryProv);
-                    errorBreaker.recordSuccess();
-                  } catch (retryErr) {
-                    effectivePrimaryErr = retryErr;
-                  }
+                } catch (retryErr) {
+                  effectivePrimaryErr = retryErr;
                 }
                 if (localAbort.signal.aborted && !isAbortLikeError(effectivePrimaryErr)) {
                   effectivePrimaryErr = localAbort.signal.reason instanceof Error
@@ -1909,7 +1909,7 @@ export class NativeAgentDriver implements AgentDriver {
                     activeWireMessageCount = compactedMessages.length;
                     preCallMutationSeq = compactionManager.getMutationSeq();
                     afterCompaction(reactiveOutcome.snapshot?.snapshotId);
-                    this.providerHealth.recordCallOutcome(primaryProv);
+                    noteOutcome(primaryProv);
                     errorBreaker.recordSuccess();
                     if (retryResponse?.usage) {
                       accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
@@ -1963,7 +1963,7 @@ export class NativeAgentDriver implements AgentDriver {
                 if (isAbortLikeError(effectivePrimaryErr, localAbort.signal)) {
                   throw effectivePrimaryErr;
                 }
-                this.providerHealth.recordCallOutcome(primaryProv, effectivePrimaryErr);
+                noteOutcome(primaryProv, effectivePrimaryErr);
                 failedModelsThisTurn.add(resolvedModel);
                 const pendingFallbacks = deliveredOutput
                   ? []
@@ -1984,6 +1984,7 @@ export class NativeAgentDriver implements AgentDriver {
                 for (let fbModel = pickNextFallback(); fbModel !== undefined; fbModel = pickNextFallback()) {
                   if (localAbort.signal.aborted || deliveredOutput) break;
                   let fbResolved: { readonly ep: NativeProviderEndpoint; readonly fromCustomResolver: boolean } | undefined;
+                  keysSeen = this.providerHealth.changes;
                   try {
                     fbResolved = await this.resolveLiveEndpoint(fbModel, env, fetchImpl, localAbort.signal);
                   } catch (fbEpErr) {
@@ -2017,7 +2018,7 @@ export class NativeAgentDriver implements AgentDriver {
                       throw fbErr;
                     }
                     failedModelsThisTurn.add(fbModel);
-                    this.providerHealth.recordCallOutcome(fbProv, fbErr);
+                    noteOutcome(fbProv, fbErr);
                     const safeFbMsg = redactKnownValues(
                       fbErr instanceof Error ? fbErr.message : String(fbErr),
                       this.getEffectiveSecretValues(),
@@ -2029,7 +2030,7 @@ export class NativeAgentDriver implements AgentDriver {
                   resolvedModel = fbModel;
                   currentResolvedModel = fbModel;
                   lastWarmEndpoint = { ep: fbEp, model: fbModel };
-                  this.providerHealth.recordCallOutcome(fbProv);
+                  noteOutcome(fbProv);
                   errorBreaker.recordSuccess();
                   break;
                 }

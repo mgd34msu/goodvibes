@@ -4,6 +4,7 @@ import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, ty
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
+  costText,
   endedForSignIn,
   partsOf,
   partTexts,
@@ -1519,9 +1520,9 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
 
 function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): readonly string[] {
   const theme = getTuiTheme(s);
-  const cost = usage?.costUsd !== undefined ? ` · $${usage.costUsd.toFixed(4)}` : '';
+  const cost = usage && costText(usage);
   return [
-    ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost}]`)] : []),
+    ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
     ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
     ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor, endedForSignIn(error) ? programToSignInTo(s) : undefined) : ['']),
   ];

@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import { HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { DriverBackgroundWork } from './background-work.ts';
@@ -100,7 +100,6 @@ export {
   isForbiddenMcpEnvName,
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
-  MAX_HARNESS_APPEND_PROMPT_CHARS,
   NESTED_HOST_SESSION_ENV_KEYS,
   readOnlyFoldersNote,
   resolveEffectiveTurnInputParty,
@@ -145,6 +144,7 @@ export {
   type ProgramAccount,
 } from './provider-service.ts';
 export { ProgramSignIns, type SignInRequest, type SignInSource } from './program-sign-ins.ts';
+export { SharedQuestion } from './shared-question.ts';
 export { orAborted, SignInFlows, type SignInRun, type SignInStage } from './sign-in-flow.ts';
 export { checkedReturnAddress, deliverReturn, signInReturnOf, type SignInReturn } from './sign-in-return.ts';
 export { askLocalPort, type LocalRequest } from './local-port.ts';
@@ -183,7 +183,20 @@ export interface DriverApprovalOutcome {
   readonly isolateNetwork?: boolean | undefined;
 }
 
-export interface DriverTurnUsage {
+/** What one request to a model used. */
+export interface RequestTokens {
+  readonly model: string;
+  /** Without the cache. */
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  /** The part of `cacheWriteTokens` that is kept for an hour instead of five minutes. */
+  readonly cacheWriteLongTokens: number;
+  readonly isFast?: boolean | undefined;
+}
+
+export interface DriverTurnUsage extends Cost {
   /** Contains what was read from the cache and written to it, except in what Claude Code reports. */
   readonly inputTokens: number;
   /** Contains `thinkingTokens`. */
@@ -193,8 +206,12 @@ export interface DriverTurnUsage {
   readonly thinkingTokens?: number | undefined;
   /** Missing when nobody knows it; 0 is said only of what cost nothing. */
   readonly costUsd?: number | undefined;
+  /** What the program has not said the cost of. It is worked out from these and added to `costUsd`. */
+  readonly withoutCost?: readonly RequestTokens[] | undefined;
   /** The model that did the work, when the program says which it was. */
   readonly model?: string | undefined;
+  /** Each model's part, from a driver that can use more than one for a reply. */
+  readonly byModel?: readonly DriverTurnUsage[] | undefined;
 }
 
 /** Waits until `work` is done, or until the user has stopped what it is for. A failure of the work is passed on. */
@@ -234,8 +251,8 @@ export interface DriverTurnCallbacks {
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
-  /** What the reply has cost, when the program says it only after its usage, which can be after the turn. */
-  readonly onLateCost?: ((costUsd: number) => void) | undefined;
+  /** What the reply has cost, when the program says some of it only after its usage, which can be after the turn. */
+  readonly onLateCost?: ((cost: Pick<DriverTurnUsage, 'costUsd' | 'withoutCost'>) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   /** The answer still comes in, though none of it can be shown yet. */
   readonly onSignOfLife?: (() => void) | undefined;
@@ -256,6 +273,8 @@ export interface DriverTurnCallbacks {
   readonly onPromptSent?: (() => void) | undefined;
   /** The program refused the request that carried the prompt, so it does not have it after all. */
   readonly onPromptRefused?: (() => void) | undefined;
+  /** The program is started within the turn. `ready` is false when it ended before it could take the prompt. */
+  readonly onStarting?: ((ready: Promise<boolean>) => void) | undefined;
   /**
    * The program could not reopen the conversation it was asked to and began a new one, with the
    * history as text.
@@ -564,6 +583,12 @@ export interface DriverSignInOptions extends ProgramAccount {
   readonly openTerminal?: OpenSignInTerminal | undefined;
 }
 
+/** A program that is started for a question and has all the time it needs to start and to answer. */
+export interface ProgramQuestion {
+  /** Nobody waits for the answer any more: the program ends. */
+  readonly signal?: AbortSignal | undefined;
+}
+
 /** Where a program keeps its conversations. Some of the folders may not be there. */
 export interface ProgramRecordFolders {
   /** The folder GoodVibes runs it with. */
@@ -587,11 +612,11 @@ export interface AgentDriver {
   refreshStatus?(account?: ProgramAccount): Promise<void>;
   probeUsage?(options?: { readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
-   * Asks the program for the models of its signed-in account. Throws when it does not answer. With
-   * `forceRefresh` the user asked for it.
+   * Asks the program for the models of its signed-in account, and waits as long as the program runs.
+   * `signal` ends the program with the question. With `forceRefresh` the user asked for it.
    */
-  probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
-  authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
+  probeModels?(options?: ProgramAccount & ProgramQuestion & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
+  authStatus?(options?: ProgramAccount & ProgramQuestion): Promise<DriverAuthStatus>;
   /** Answered without starting the program. */
   recordFolders?(): ProgramRecordFolders;
   /** The ways to sign in, the usual one first. */
@@ -602,10 +627,11 @@ export interface AgentDriver {
   cancelAuthLogin?(flowId: string): Promise<boolean>;
   /**
    * The conversations the program keeps itself, those begun outside GoodVibes among them. `cwd` is
-   * where a program is started that has to be. Throws `ProgramNotInstalledError`,
-   * `ProgramSignInNeededError` or `CannotListConversationsError` when that is why there are none.
+   * where a program is started that has to be; `signal` ends one that is still starting. Throws
+   * `ProgramNotInstalledError`, `ProgramSignInNeededError` or `CannotListConversationsError` when that
+   * is why there are none.
    */
-  openConversations?(options: ProgramAccount & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
+  openConversations?(options: ProgramAccount & ProgramQuestion & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
   readonly signInHelp?: string | undefined;
@@ -980,7 +1006,7 @@ export function formatHandoffPrefix(
 ): string {
   const sections: string[] = [];
   if (sessionOpts.systemPrompt?.trim()) {
-    sections.push(`<system_context>\n${sessionOpts.systemPrompt.trim().slice(0, 6000)}\n</system_context>`);
+    sections.push(`<system_context>\n${sessionOpts.systemPrompt.trim()}\n</system_context>`);
   }
   const { recent } = newestWithin(sessionOpts.history ?? [], sessionOpts.historyTokens ?? HISTORY_AS_TEXT.initial);
   if (recent.length > 0) {

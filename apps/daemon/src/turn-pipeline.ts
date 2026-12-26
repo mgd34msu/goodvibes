@@ -3,6 +3,7 @@ import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
+  addCosts,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   effortSettingKey,
@@ -10,11 +11,13 @@ import {
   permissionModeToAutonomyLevel,
   type AttachmentRecord,
   type AutonomyLevel,
+  type Cost,
   type DriverId,
   type EventEnvelope,
   type OptionValue,
   type PermissionMode,
   type ToolActivitySummary,
+  type TurnUsage,
   nameProgramWork,
   sameValues,
   unrefTimer,
@@ -28,6 +31,7 @@ import {
   hasHarnessWritePayload,
   hasRawInputCommandPayload,
   noteMessage,
+  orAborted,
   programCommand,
   resolveEffectiveHarnessRiskClass,
   sameProgramMode,
@@ -99,6 +103,8 @@ const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
 /** So much a workflow step is told of all the steps before it together. */
 const MAX_PRIOR_OUTPUT_CHARS = 32_000;
+/** A program that starts faster is not worth a line in the chat. */
+const SHOW_START_AFTER_MS = 3_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -1425,7 +1431,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             includeIdentity: false,
           });
         }
-        parts.push(sanitizedProfileMd.trim().slice(0, 2000));
+        parts.push(sanitizedProfileMd.trim());
       }
     }
     // Pure read-only skills index rendering (NEVER mutates `skillsTurnOneRendered` or `skillsDeltaTrackers`
@@ -1509,8 +1515,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   /** Counts what a turn has used, or a program outside any turn, for the session. The answer is the id of the record. */
-  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): string | undefined => {
-    if (live.daemonStopped || sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
+  const bookUsage = (sessionId: string, driverId: DriverId, model: string, { byModel, ...said }: DriverTurnUsage): string | undefined => {
+    if (byModel) {
+      for (const part of byModel) bookUsage(sessionId, driverId, part.model ?? model, part);
+      return undefined;
+    }
+    const usage = { ...said, ...usageHistory.costOf(said) };
+    if (sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
     const entry = activeDriverSessions.get(sessionId);
     const program = driverId !== 'native' && entry?.session.driverId === driverId ? entry : undefined;
     try {
@@ -1737,6 +1748,36 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           await doneOrAborted(harnessProviderService.accountReady(driver.id, account), ctx.signal);
           if (!ctx.signal.aborted) engine.emitToolCall(ctx.session.id, ctx.turnId, { ...row, status: 'done', finishedAt: Date.now() });
         };
+        let startRows = 0;
+        /** Shows that a program is still starting, when that takes longer than usual. It has all the time it needs. */
+        const showStart = (started: Promise<unknown>): void => {
+          const row: ToolActivitySummary = {
+            callId: `start-${ctx.turnId}-${++startRows}`,
+            toolName: 'start_program',
+            label: `Starting ${programAsking(driver.id)}`,
+            status: 'running',
+            startedAt: Date.now(),
+          };
+          let isShown = false;
+          const timer = setTimeout(() => {
+            if (ctx.signal.aborted || live.daemonStopped) return;
+            isShown = true;
+            engine.showRow(ctx.session.id, ctx.turnId, row);
+          }, SHOW_START_AFTER_MS);
+          unrefTimer(timer);
+          const end = (hasStarted: boolean): void => {
+            clearTimeout(timer);
+            if (!isShown || ctx.signal.aborted || live.daemonStopped) return;
+            engine.showRow(ctx.session.id, ctx.turnId, { ...row, status: hasStarted ? 'done' : 'error', finishedAt: Date.now() });
+          };
+          started.then((hasStarted) => end(hasStarted !== false), () => end(false));
+        };
+        /** Stop also ends a program that does not answer to a change; the next message starts it as it is set then. */
+        const changeRunning = async (entry: ActiveDriverSessionEntry, change: Promise<void> | void): Promise<void> => {
+          let isOver = false;
+          await doneOrAborted(Promise.resolve(change).finally(() => { isOver = true; }), ctx.signal);
+          if (!isOver) void idleDriverSessions.close(ctx.session.id, entry);
+        };
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
         let reusedCached = goesOn !== undefined && cached === goesOn;
@@ -1750,7 +1791,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const { reasoning } = liveSec;
             try {
               // An ACP agent is sent its own model name; `candidate.model` stays the full one.
-              await candidate.session.setModel?.(liveSec.driverModel ?? effectiveModel, { reasoningEffort: reasoning, options: chosen.options });
+              await changeRunning(
+                candidate,
+                candidate.session.setModel?.(liveSec.driverModel ?? effectiveModel, { reasoningEffort: reasoning, options: chosen.options }),
+              );
               candidate.model = effectiveModel;
               if (candidate.session.setOptions) {
                 candidate.reasoningEffort = reasoning;
@@ -1783,7 +1827,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (hasOldOptions && (candidate.session.setOptions || candidate.session.setReasoningEffort)) {
               awaitedReasoning = true;
               try {
-                await (candidate.session.setOptions
+                await changeRunning(candidate, candidate.session.setOptions
                   ? candidate.session.setOptions({ reasoningEffort: reasoning, options: chosen.options })
                   : candidate.session.setReasoningEffort?.(reasoning));
                 candidate.reasoningEffort = reasoning;
@@ -1954,6 +1998,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(before.history?.length ? before : {}),
               startSignal: ctx.signal,
             });
+            if (driver.id !== 'native') showStart(startSessionPromise);
             const started = await new Promise<DriverSession>((resolveStart, rejectStart) => {
               let settled = false;
               const onAbort = (): void => {
@@ -2022,7 +2067,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 continue;
               }
               // The conversation is longer than what the transcript still shows of it.
-              if (resume && shared?.rewindTo !== undefined && !(await started.rollback?.(1, shared.rewindTo))) {
+              if (
+                resume
+                && shared?.rewindTo !== undefined
+                && !(await orAborted(Promise.resolve(started.rollback?.(1, shared.rewindTo)), ctx.signal))
+              ) {
                 idleDriverSessions.forget(ctx.session.id, driver.id, attemptAcpAgentId);
                 void idleDriverSessions.end(ctx.session.id, started, driver.id, attemptAcpAgentId);
                 // Once more, for a new conversation from the transcript.
@@ -2122,39 +2171,44 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           });
         }
 
-        const isCurrentTurnActive = (): boolean => {
-          if (live.daemonStopped || sink.isClosed()) return false;
+        const isTurnOpen = (): boolean => {
+          if (sink.isClosed()) return false;
           const current = sink.getSession(ctx.session.id);
           return Boolean(current && current.status !== 'closed' && current.activeTurnId === ctx.turnId);
         };
+        const isCurrentTurnActive = (): boolean => !live.daemonStopped && isTurnOpen();
 
-        let lateCostUsd: number | undefined;
+        /** What the program said of the cost after it had said the tokens. */
+        let lateCost: Cost | undefined;
+        const usageForReply = (u: DriverTurnUsage): TurnUsage => ({
+          inputTokens: u.inputTokens,
+          outputTokens: u.outputTokens,
+          ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+          ...addCosts(u),
+          model: u.model ?? recordedModel ?? driver.id,
+        });
         const emitUsageIfChanged = (said: DriverTurnUsage): void => {
-          if (!isCurrentTurnActive()) return;
-          const u = lateCostUsd !== undefined && said.costUsd === undefined ? { ...said, costUsd: lateCostUsd } : said;
-          const isCounted = latestUsage !== undefined
-            && latestUsage.inputTokens === u.inputTokens
-            && latestUsage.outputTokens === u.outputTokens
-            && latestUsage.cacheReadTokens === u.cacheReadTokens
-            && latestUsage.cacheWriteTokens === u.cacheWriteTokens
-            && latestUsage.thinkingTokens === u.thinkingTokens
-            && latestUsage.costUsd === u.costUsd;
+          // What a reply has used that the end of the service cuts off counts too.
+          if (!isTurnOpen()) return;
+          const hasSameTokens = latestUsage !== undefined
+            && latestUsage.inputTokens === said.inputTokens
+            && latestUsage.outputTokens === said.outputTokens
+            && latestUsage.cacheReadTokens === said.cacheReadTokens
+            && latestUsage.cacheWriteTokens === said.cacheWriteTokens
+            && latestUsage.thinkingTokens === said.thinkingTokens;
+          const { costUsd: _saidUsd, costIs: _saidKind, withoutCost: _saidLater, ...tokens } = said;
+          const u: DriverTurnUsage = { ...tokens, ...(hasSameTokens && lateCost ? lateCost : usageHistory.costOf(said)) };
+          const isCounted = hasSameTokens && latestUsage?.costUsd === u.costUsd && latestUsage?.costIs === u.costIs;
           if (isCounted && latestUsage?.model === u.model) return;
           const prevUsage = latestUsage;
           latestUsage = u;
-          engine.emitUsage(ctx.session.id, ctx.turnId, {
-            inputTokens: u.inputTokens,
-            outputTokens: u.outputTokens,
-            ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
-            ...(u.costUsd !== undefined ? { costUsd: u.costUsd } : {}),
-            model: u.model ?? recordedModel ?? driver.id,
-          });
+          engine.emitUsage(ctx.session.id, ctx.turnId, usageForReply(u));
           if (activeFleetNodeId && !isCounted) {
             const deltaInput = Math.max(0, u.inputTokens - (prevUsage?.inputTokens ?? 0));
             const deltaOutput = Math.max(0, u.outputTokens - (prevUsage?.outputTokens ?? 0));
             const deltaCacheRead = Math.max(0, (u.cacheReadTokens ?? 0) - (prevUsage?.cacheReadTokens ?? 0));
             const deltaCost = u.costUsd !== undefined
-              ? Math.max(0, u.costUsd - (prevUsage?.costUsd ?? 0))
+              ? Math.max(prevUsage?.costIs ? -Infinity : 0, u.costUsd - (prevUsage?.costUsd ?? 0))
               : undefined;
             fleet.recordUsage(activeFleetNodeId, {
               inputTokens: deltaInput,
@@ -2443,6 +2497,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 `The earlier conversation with ${programAsking(driver.id)} could not be reopened. A new one was started with the history.`,
               );
             },
+            onStarting: showStart,
             onOptionsRefused: (refused) => leaveOut(refused, 'did not take'),
             onRetry: ({ attempt, maxAttempts, delayMs, reason }) => {
               if (!isCurrentTurnActive()) return;
@@ -2498,13 +2553,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onUsage: (u) => {
               emitUsageIfChanged(u);
             },
-            onLateCost: (costUsd) => {
+            onLateCost: (said) => {
               if (live.daemonStopped || sink.isClosed() || !latestUsage) return;
-              lateCostUsd = costUsd;
-              latestUsage = { ...latestUsage, costUsd };
-              engine.addLateCost(ctx.session.id, ctx.turnId, costUsd);
-              if (activeFleetNodeId) fleet.recordUsage(activeFleetNodeId, { costUsd, costSource: 'provider' });
-              if (usageRecordId) usageHistory.recordCost(usageRecordId, costUsd);
+              const before = latestUsage;
+              const cost = usageHistory.costOf(said);
+              if (cost.costUsd === undefined) return;
+              lateCost = cost;
+              latestUsage = { ...before, ...cost, costIs: cost.costIs };
+              engine.addLateCost(ctx.session.id, ctx.turnId, usageForReply(before), cost);
+              // It takes the place of what was worked out until then.
+              if (activeFleetNodeId) fleet.recordUsage(activeFleetNodeId, { costUsd: cost.costUsd - (before.costUsd ?? 0), costSource: 'provider' });
+              if (usageRecordId) usageHistory.recordCost(usageRecordId, cost.costUsd);
             },
             onUsageLimitsUpdate: (limits) => {
               if (live.daemonStopped || sink.isClosed()) return;

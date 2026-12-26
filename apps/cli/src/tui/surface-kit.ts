@@ -49,6 +49,11 @@ export interface KitSpan {
   readonly strikethrough?: boolean | undefined;
 }
 
+export interface TypedText {
+  readonly text: string;
+  readonly cursor: number;
+}
+
 export interface KitRow {
   readonly header?: string | undefined;
   readonly headerAsWritten?: boolean | undefined;
@@ -58,6 +63,8 @@ export interface KitRow {
   readonly desc?: string | undefined;
   readonly sub?: string | undefined;
   readonly right?: string | undefined;
+  /** What is typed in at the right, in place of `right`, and where its cursor stands. */
+  readonly typed?: TypedText | undefined;
   readonly rightFg?: string | undefined;
   readonly mark?: string | undefined;
   readonly markFg?: string | undefined;
@@ -136,6 +143,18 @@ export function tailText(text: string, width: number): string {
     start = i;
   }
   return clusters.slice(start).join('');
+}
+
+/** A line that is typed in, with its cursor at `cursor`: as much around it as there is room for, with `…` where more follows. */
+export function typedText(typed: string, width: number, cursor = typed.length, mark = '▌'): string {
+  const before = sanitizeCanvasText(typed.slice(0, cursor));
+  const after = sanitizeCanvasText(typed.slice(cursor));
+  const room = Math.max(1, width - getDisplayWidth(mark));
+  const needed = getDisplayWidth(before);
+  if (needed + getDisplayWidth(after) <= room) return `${before}${mark}${after}`;
+  const shownAfter = clipText(after, Math.max(Math.floor(room / 3), room - needed));
+  const left = room - getDisplayWidth(shownAfter);
+  return `${needed <= left ? before : `…${tailText(before, left - 1)}`}${mark}${shownAfter}`;
 }
 
 export function wrapLines(text: string, width: number): string[] {
@@ -698,6 +717,18 @@ export function inset(
 export interface InsetLine {
   readonly text: string;
   readonly style?: KitStyle | undefined;
+  /** What is typed in behind `text`, and where its cursor stands. */
+  readonly typed?: TypedText | undefined;
+}
+
+/** A line to type in with its name in front, or under it where there is little room. */
+function typedInset({ text, style, typed }: InsetLine, width: number): InsetLine[] {
+  if (!typed) return [];
+  const left = width - getDisplayWidth(text) - 3;
+  const isBeside = text !== '' && left >= 12;
+  const field = `▏ ${typedText(typed.text, isBeside ? left : width - 2, typed.cursor)}`;
+  if (isBeside) return [{ text: `${text} ${field}`, style }];
+  return [...(text === '' ? [] : wrapLines(text, width).map((line) => ({ text: line, style }))), { text: field, style }];
 }
 
 export function insetLines(
@@ -711,7 +742,9 @@ export function insetLines(
   const maxW = Math.max(1, p.r - x + 1);
   const lines: InsetLine[] = [];
   for (const para of paragraphs) {
-    if (para.text === '') {
+    if (para.typed) {
+      lines.push(...typedInset(para, maxW));
+    } else if (para.text === '') {
       lines.push(para);
     } else {
       for (const wrapped of wrapLines(para.text, maxW)) {
@@ -770,7 +803,10 @@ export function drawRow(
     canvas.put(markX, y, row.mark, { fg: sel ? ink : (row.markFg ?? t.brand), bold: sel });
   }
 
-  const rightW = row.right ? getDisplayWidth(row.right) + 2 : 0;
+  const right = row.typed
+    ? typedText(row.typed.text, Math.max(8, x1 - x0 - 1 - getDisplayWidth(row.label ?? '')), row.typed.cursor, '▏')
+    : row.right;
+  const rightW = right ? getDisplayWidth(right) + 2 : 0;
   const labelBudget = Math.max(4, x1 - x0 + 1 - rightW);
   const baseFg = sel
     ? ink
@@ -804,8 +840,8 @@ export function drawRow(
     }
   }
 
-  if (row.right) {
-    canvas.right(x1, y, clipText(row.right, Math.max(1, x1 - x0 + 1)), {
+  if (right) {
+    canvas.right(x1, y, clipText(right, Math.max(1, x1 - x0 + 1)), {
       fg: sel ? ink : (row.rightFg ?? t.textFaint),
       bold: false,
     });

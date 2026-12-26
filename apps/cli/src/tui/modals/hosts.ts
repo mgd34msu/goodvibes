@@ -81,14 +81,6 @@ export function filterHostModalEntries(
   });
 }
 
-function formatEditableField(val: string, focused: boolean, placeholder: string, room: number): string {
-  const safe = tailText(sanitizeModalInput(val), room - 1);
-  if (focused) {
-    return safe ? `${safe}▏` : '▏';
-  }
-  return safe || placeholder;
-}
-
 /** A host of the user's that wasn't called yet has no state to show. */
 const stateOf = ({ powerState, status }: HostModalEntry): string =>
   powerState === 'unknown' ? 'not called yet' : status === powerState ? powerState : `${powerState}, ${status}`;
@@ -102,6 +94,8 @@ export function buildHostsModal(input: {
   readonly statusNotice?: string | undefined;
   readonly powerSummary?: string | undefined;
   readonly form?: HostFormModalState | undefined;
+  /** Where the cursor stands in the text of the row it is on. */
+  readonly cursor?: number | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -113,7 +107,10 @@ export function buildHostsModal(input: {
   const focused = filtered[clamped];
 
   const hints = input.mode === 'form'
-    ? [['↑↓/tab', 'field'], ['←→', 'other value'], ['⏎', 'save'], ['esc', 'back']] as const
+    ? [
+        ['↑↓/tab', 'field'], ...(input.form?.focusedField === 3 || input.form?.focusedField === 4 ? [['←→', 'other value']] as const : []),
+        ['⏎', 'save'], ['esc', 'back'],
+      ] as const
     : input.confirmRemoveId
       ? [['y/⏎', 'confirm remove'], ['n/esc', 'cancel']] as const
       : [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'add'], ['ctrl+d', 'remove'], ['ctrl+r', 'refresh'], ['esc', 'close']] as const;
@@ -141,24 +138,26 @@ export function buildHostsModal(input: {
     const listX1 = twoCol ? frame.l + Math.floor(innerW * 0.56) : frame.r;
     const room = Math.max(8, listX1 - frame.l - 'Address of a relay'.length - 3);
     const over = reachedOver(f);
+    const typedOrShown = (text: string, field: HostField, whenEmpty: string): Pick<KitRow, 'typed' | 'right'> => f.focusedField === field
+      ? { typed: { text, cursor: input.cursor ?? text.length } } : { right: tailText(sanitizeModalInput(text), room) || whenEmpty };
     const formRows: KitRow[] = [
       { header: 'another computer with GoodVibes' },
       {
         label: 'Name',
-        right: formatEditableField(f.label, f.focusedField === 0, 'e.g. prod-gpu', room),
+        ...typedOrShown(f.label, 0, 'e.g. prod-gpu'),
         selected: f.focusedField === 0,
         hitId: 'host-field:0',
       },
       {
         label: 'Address',
-        right: formatEditableField(f.url, f.focusedField === 1, ADDRESS_EXAMPLE, room),
+        ...typedOrShown(f.url, 1, ADDRESS_EXAMPLE),
         selected: f.focusedField === 1,
         hitId: 'host-field:1',
       },
       {
         label: 'Address of a relay',
         // There is a secret in the text for a relay.
-        right: formatEditableField(f.relayUrl.replace(/(?<=^gvrelay1\.).+/s, '••••••••'), f.focusedField === 2, 'none, or gvrelay1.…', room),
+        ...typedOrShown(f.relayUrl.replace(/(?<=^gvrelay1\..*)./gs, '•'), 2, 'none, or gvrelay1.…'),
         selected: f.focusedField === 2,
         hitId: 'host-field:2',
       },
@@ -176,7 +175,7 @@ export function buildHostsModal(input: {
       },
       {
         label: 'Pairing code',
-        right: formatEditableField(f.pairingCode, f.focusedField === 5, 'from "goodvibes pair" there', room),
+        ...typedOrShown(f.pairingCode, 5, 'from "goodvibes pair" there'),
         selected: f.focusedField === 5,
         hitId: 'host-field:5',
       },

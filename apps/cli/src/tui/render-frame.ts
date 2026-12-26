@@ -52,7 +52,10 @@ import { programServerOnScreen } from './program-sign-in.ts';
 import { purchasesOnScreen } from './purchase-screen.ts';
 import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
+import { mcpFieldTyped, mcpFormFields } from './mcp-form.ts';
+import { typedHostText } from './modal-keys/hosts.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
+import { cursorIn, cursorKey } from './typed-line.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
   blockStarts,
@@ -196,7 +199,7 @@ function computeWorkspaceModalCacheKey(
   rows: number,
   isLight: boolean,
 ): string {
-  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}`;
+  const base = `${wm.kind}|${cols}x${rows}|${s.themeId}|${isLight ? 1 : 0}|${s.client.getState().rights ?? ''}|${cursorKey(wm)}`;
   switch (wm.kind) {
     case 'context': {
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
@@ -368,6 +371,7 @@ function buildWorkspaceModalLayerUncached(
       recentCommits: wm.recentCommits,
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
+      cursor: cursorIn(wm, wm.commentMode ? wm.commentDraft : wm.commitDraft),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       commit: commitViewOf(wm, s.client.getState().rights),
       problem: wm.problem,
@@ -404,6 +408,7 @@ function buildWorkspaceModalLayerUncached(
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
+      cursor: cursorIn(wm, wm.mode === 'form' ? mcpFieldTyped(wm.form, mcpFormFields(wm.form)[wm.formField]) : wm.codeDraft),
       isLight,
       tokens,
     });
@@ -442,6 +447,7 @@ function buildWorkspaceModalLayerUncached(
       keyDraft: wm.keyDraft,
       ...(wm.setKeyTarget ? { setKeyTarget: wm.setKeyTarget } : {}),
       codeDraft: wm.codeDraft,
+      cursor: cursorIn(wm, wm.mode === 'set-key' ? wm.keyDraft : wm.codeDraft),
       oauthInfo: wm.oauthInfo,
       programSignIn: wm.programSignIn,
       showsEmail: wm.showsEmail,
@@ -506,6 +512,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
+      cursor: cursorIn(wm, wm.codeDraft),
       statusNotice: wm.statusNotice,
       isLight,
       tokens,
@@ -525,6 +532,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       addingNeverRun: wm.addingNeverRun,
       neverRunDraft: wm.neverRunDraft,
+      cursor: cursorIn(wm, wm.neverRunDraft),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -690,6 +698,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.activeTabId ? { activeTabId: wm.activeTabId } : {}),
       formEditing: wm.formEditing,
       formValues: wm.formValues,
+      cursorOf: (text) => cursorIn(wm, text),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -708,6 +717,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       ...(wm.powerSummary ? { powerSummary: wm.powerSummary } : {}),
       form: { ...wm.form, focusedField: wm.formField },
+      cursor: cursorIn(wm, typedHostText(wm)),
       isLight,
       tokens,
     });
@@ -729,6 +739,7 @@ function buildWorkspaceModalLayerUncached(
     topic,
     fields,
     selectedIndex: wm.selectedIndex,
+    cursor: cursorIn(wm, String(fields[wm.selectedIndex]?.value ?? '')),
     isLight,
     tokens,
   });

@@ -14,7 +14,8 @@ import {
   handlePluginsPanelsMouseHit,
   typeInPanel,
 } from './modal-keys/plugins-panels.ts';
-import { chooseTheme } from './modal-keys/settings-modules.ts';
+import { chooseTheme, typeInSetup } from './modal-keys/settings-modules.ts';
+import { typedInLine } from './typed-line.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -952,12 +953,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const secretPaste = (): string => stripAllAnsi(pastedSecret(ev.text));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
+      const paste = typedInLine(wm, singleLinePaste);
       if (wm.kind === 'changes') {
         if (wm.commentMode) {
-          wm.commentDraft += singleLinePaste;
+          wm.commentDraft = paste(wm.commentDraft);
           actions.renderNow();
         } else if (wm.commitMode) {
-          wm.commitDraft += singleLinePaste;
+          wm.commitDraft = paste(wm.commitDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'bookmarks') {
@@ -967,11 +969,10 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
           const field = mcpFormFields(wm.form)[wm.formField];
-          const pasted = typeof field === 'number' && isMcpSecret(wm.form, field) ? secretPaste() : singleLinePaste;
-          wm.form = changeMcpField(wm.form, field, (typed) => typed + pasted);
+          wm.form = changeMcpField(wm.form, field, typeof field === 'number' && isMcpSecret(wm.form, field) ? typedInLine(wm, secretPaste()) : paste);
           actions.renderNow();
         } else if (wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
           actions.renderNow();
         } else if (!wm.confirmRemoveId) {
           wm.query += singleLinePaste;
@@ -984,9 +985,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         actions.renderNow();
       } else if (wm.kind === 'providers') {
         if (wm.mode === 'set-key') {
-          wm.keyDraft += singleLinePaste;
+          wm.keyDraft = paste(wm.keyDraft);
         } else if (wm.mode === 'oauth-pending' || wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
         } else if (wm.mode === 'browse') {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;
@@ -1013,12 +1014,12 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
-          wm.codeDraft += singleLinePaste;
+          wm.codeDraft = paste(wm.codeDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'permissions') {
         if (wm.addingNeverRun) {
-          wm.neverRunDraft += singleLinePaste;
+          wm.neverRunDraft = paste(wm.neverRunDraft);
           actions.renderNow();
         }
       } else if (wm.kind === 'inspector') {
@@ -1040,14 +1041,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         }
         actions.renderNow();
       } else if (wm.kind === 'setup') {
-        const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
-        const fields = wm.fieldsByTopic[topic] ?? [];
-        const f = fields[wm.selectedIndex];
-        if (f && typeof f.value === 'string' && (f.kind === 'text' || f.kind === 'masked' || f.kind === 'modelPicker')) {
-          wm.pendingYoloConfirm = false;
-          fields[wm.selectedIndex] = { ...f, value: f.value + singleLinePaste, dirty: true, validationError: undefined };
-          actions.renderNow();
-        }
+        typeInSetup(actions, wm, paste);
       }
       return;
     }

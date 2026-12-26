@@ -13,6 +13,7 @@ import {
   resolveKitTokens,
   scrollCountText,
   tailText,
+  typedText,
   wrapLines,
   type InsetLine,
   type KitHint,
@@ -68,6 +69,8 @@ export interface PageEditorView {
   readonly text: string;
   /** Where in a text of several lines something is typed. */
   readonly cursor?: number | undefined;
+  /** The same in a text of one line, when it isn't at its end. */
+  readonly cursorInLine?: number | undefined;
   readonly problem?: string | undefined;
 }
 
@@ -203,8 +206,8 @@ function layOutAs(page: PageToMeasure, tokens: TuiThemeTokens, { height: wanted,
       ...(editor.help ? [{ text: text(editor.help), style: { fg: tokens.textFaint } }] : []),
     ];
     if (editor.cursor === undefined) {
-      const typed = editor.isHidden ? '•'.repeat(editor.text.length) : stripAllAnsi(editor.text);
-      const field = [label, { text: `▏ ${tailText(typed, textWidth - 3)}${CURSOR}`, style: { fg: tokens.text } }];
+      const typed = editor.isHidden ? '•'.repeat(editor.text.length) : editor.text;
+      const field = [label, { text: `▏ ${typedText(typed, textWidth - 2, editor.cursorInLine)}`, style: { fg: tokens.text } }];
       // What is typed is always in sight
       lines = [[...said, ...field, ...after], [...told, ...field, ...after]].find((some) => rowsOf(some) + INSET_ROWS <= room) ?? [...field, ...told, ...after];
     } else {

@@ -27,6 +27,7 @@ import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
 import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard, formatCopyReceipt } from '../selection-clipboard.ts';
+import { pressedInLine } from '../typed-line.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { askToDeleteWorkflow, openWorkflow } from '../workflow-screen.ts';
 import {
@@ -385,11 +386,8 @@ export function handleChangesModalKey(
       }
       wm.commentMode = false;
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.commentDraft = deleteLastCodePoint(wm.commentDraft);
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.commentDraft += ev.char;
+    } else {
+      wm.commentDraft = pressedInLine(wm, ev)?.(wm.commentDraft) ?? wm.commentDraft;
       actions.renderNow();
     }
     return;
@@ -413,11 +411,8 @@ export function handleChangesModalKey(
       }
       if (msg) startCommit(tui, actions, wm, msg);
       actions.renderNow();
-    } else if (ev.name === 'backspace') {
-      wm.commitDraft = deleteLastCodePoint(wm.commitDraft);
-      actions.renderNow();
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      wm.commitDraft += ev.char;
+    } else {
+      wm.commitDraft = pressedInLine(wm, ev)?.(wm.commitDraft) ?? wm.commitDraft;
       actions.renderNow();
     }
     return;

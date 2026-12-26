@@ -45,7 +45,7 @@ import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from
 import { copyNotice, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
-import { deleteLastCodePoint } from './width.ts';
+import { pressedInLine } from './typed-line.ts';
 
 type LoginScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
 type ServerScreen = Extract<ActiveWorkspaceModal, { kind: 'program-server' }>;
@@ -536,9 +536,8 @@ export function handleSignInKey(tui: TuiSessionState, actions: Actions, screen: 
     else visit.answer({ kind: 'form', values: filled });
     return;
   }
-  if (ev.name === 'backspace') screen.codeDraft = deleteLastCodePoint(screen.codeDraft);
-  else if (ev.ctrl && ev.name === 'u') screen.codeDraft = '';
-  else if (ev.char && !ev.ctrl && !ev.alt) screen.codeDraft += ev.char;
-  else return;
+  const press = pressedInLine(screen, ev);
+  if (!press) return;
+  screen.codeDraft = press(screen.codeDraft);
   actions.renderNow();
 }

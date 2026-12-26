@@ -475,6 +475,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           onOutput: (piece) => onPiece(piece, 0),
           onErrorOutput: (piece) => onPiece(piece, 1),
           signal,
+          typedByUser: true,
         }),
         view: hooks.commandView,
         ...(isLocalOnly ? {} : {

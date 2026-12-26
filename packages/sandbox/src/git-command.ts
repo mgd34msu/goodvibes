@@ -1,8 +1,9 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { BY_NAME, REPORTS, type GitPush, type GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
-import { moveEntry } from './move-entry.ts';
+import { openFolder, type HeldFolder } from './held-folder.ts';
+import { moveBetween } from './move-entry.ts';
 import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting } from './worktree-git.ts';
@@ -97,13 +98,18 @@ export class GitFolderCopy {
   begin(top: string): boolean {
     if (!this.settings.prepare()) return false;
     writeFileSync(`${this.folder}.never`, this.never.join('\n'), { mode: 0o600 });
-    const worktrees = join(this.real, 'worktrees');
-    if (!existsSync(worktrees)) {
-      // A new worktree notes where its own folder is, so that has to be the real one from the start.
-      mkdirSync(worktrees);
-      this.hasMadeWorktrees = true;
+    const real = openFolder(this.real);
+    let names: readonly string[];
+    try {
+      if (!real.has('worktrees')) {
+        // A new worktree notes where its own folder is, so that has to be the real one from the start.
+        real.folder('worktrees', 'make').close();
+        this.hasMadeWorktrees = true;
+      }
+      names = real.names().filter((name) => name !== 'config' && name !== 'hooks' && !name.endsWith('.lock'));
+    } finally {
+      real.close();
     }
-    const names = readdirSync(this.real).filter((name) => name !== 'config' && name !== 'hooks' && !name.endsWith('.lock'));
     for (const name of new Set([...names, ...MAY_COME])) symlinkSync(join(this.real, name), join(this.folder, name));
     symlinkSync(this.writeHooks(top) ? this.hooks : join(this.real, 'hooks'), join(this.folder, 'hooks'));
     return true;
@@ -135,36 +141,52 @@ export class GitFolderCopy {
    * `settings`.
    */
   finish(): readonly string[] {
-    const notes: string[] = [];
     openForOwner(this.folder, OWNER);
-    const names = readdirSync(this.folder);
-    // The history is complete now, so the list of where it was cut off is gone.
-    const shallow = join(this.real, 'shallow');
-    if (names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(shallow)?.isFile()) rmSync(shallow, { force: true });
-    this.isSaved = true;
-    for (const name of names) {
-      const path = join(this.folder, name);
-      const st = lstatOrNull(path);
-      if (name === 'config' || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
-      const place = join(this.real, name);
-      if (this.never.some((one) => isPathEqual(one, name))) {
-        notes.push(`${place} is protected and was not saved.`);
-        continue;
-      }
-      if (lstatOrNull(place)) continue;
-      try {
-        moveEntry(path, this.real, name, st);
-      } catch (err) {
-        this.isSaved = false;
-        notes.push(`${place} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${path}, and moved at the next start of GoodVibes.`);
-      }
+    const own = openFolder(this.folder);
+    try {
+      const made = own.names().flatMap((name) => {
+        const st = lstatOrNull(join(this.folder, name));
+        return name !== 'config' && !name.endsWith('.lock') && (st?.isFile() || st?.isDirectory()) ? [[name, st] as const] : [];
+      });
+      // The history is complete now, so the list of where it was cut off is gone.
+      const isComplete = own.has('packed-refs') && !own.has('shallow') && lstatOrNull(join(this.real, 'shallow'))?.isFile() === true;
+      this.isSaved = true;
+      return made.length > 0 || isComplete || this.hasMadeWorktrees ? this.save(own, made, isComplete) : [];
+    } finally {
+      own.close();
     }
-    if (this.hasMadeWorktrees) {
-      try {
-        rmdirSync(join(this.real, 'worktrees'));
-      } catch {
-        // There is one now.
+  }
+
+  private save(own: HeldFolder, made: readonly (readonly [name: string, st: Stats])[], isComplete: boolean): readonly string[] {
+    const notes: string[] = [];
+    let real: HeldFolder | undefined;
+    let problem: unknown;
+    try {
+      real = openFolder(this.real);
+      if (isComplete) real.remove('shallow');
+    } catch (err) {
+      problem = err;
+    }
+    try {
+      for (const [name, st] of made) {
+        const place = join(this.real, name);
+        if (this.never.some((one) => isPathEqual(one, name))) {
+          notes.push(`${place} is protected and was not saved.`);
+          continue;
+        }
+        try {
+          if (!real) throw problem;
+          if (!real.has(name)) moveBetween(own, name, real, st);
+        } catch (err) {
+          this.isSaved = false;
+          notes.push(`${place} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${join(this.folder, name)}, and moved at the next start of GoodVibes.`);
+        }
       }
+      if (this.hasMadeWorktrees) real?.removeEmpty('worktrees');
+    } catch {
+      // There is a worktree now.
+    } finally {
+      real?.close();
     }
     return notes;
   }

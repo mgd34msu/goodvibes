@@ -27,7 +27,9 @@ import { removeTreeSync } from './fs-safety.ts';
 import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
+import type { ForGit } from './git-box.ts';
 import { listenForPushes } from './git-pushes.ts';
+import { FIRST_FREE_NUMBER } from './git-relay.ts';
 import type { GitPush } from './git-reports.ts';
 import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
@@ -43,8 +45,7 @@ import { wrapContainedCommand } from './wrap.ts';
 // so direct `Bun.spawn` / `Bun.spawnSync` calls in `@goodvibes/sandbox` remain confined to `spawn.ts`.
 setBackendSyncProbeRunner((cmd, options) => {
   const res = Bun.spawnSync([...cmd], {
-    stdout: options.stdout,
-    stderr: options.stderr,
+    stdio: ['ignore', options.stdout, options.stderr, ...(options.open ? [...UP_TO_FIRST_FREE, ...options.open] : [])],
   });
   return {
     exitCode: res.exitCode,
@@ -134,6 +135,8 @@ export function unrefTimer(timer: unknown): void {
 
 export interface ContainedRunOptions {
   readonly cwd: string;
+  /** `cwd` is a folder from `makeWorkFolder` or in it. No program may start in GoodVibes' own folder otherwise. */
+  readonly isWorkFolder?: boolean | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
@@ -180,6 +183,8 @@ export interface ContainedRunOptions {
   readonly onErrorOutput?: ((piece: Uint8Array) => Promise<void> | void) | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
+  /** What the command finds open, from `FIRST_FREE_NUMBER` on. */
+  readonly open?: readonly number[] | undefined;
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
@@ -281,6 +286,8 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
+const UP_TO_FIRST_FREE = Array.from({ length: FIRST_FREE_NUMBER - 3 }, () => 'ignore' as const);
+
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -295,11 +302,13 @@ export async function runContained(
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const { workspaceRoot, additionalWorkspaceRoots = [] } = options;
   if (workspaceRoot) assertSafeWorkspaceDir(workspaceRoot, 'workspace root');
-  const cwd = !workspaceRoot
-    ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
-    : additionalWorkspaceRoots.length > 0
-      ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
-      : assertWithinWorkspace(workspaceRoot, options.cwd);
+  const cwd = options.isWorkFolder
+    ? options.cwd
+    : !workspaceRoot
+      ? assertSafeWorkspaceDir(options.cwd, 'command working directory')
+      : additionalWorkspaceRoots.length > 0
+        ? assertWithinAnyWorkspace([workspaceRoot, ...additionalWorkspaceRoots], options.cwd).resolvedPath
+        : assertWithinWorkspace(workspaceRoot, options.cwd);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
@@ -367,7 +376,7 @@ export async function runContained(
     const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
       env: { ...env, ...mark },
-      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
+      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...(options.open ? [...UP_TO_FIRST_FREE, ...options.open] : []), ...descriptors],
       detached: true,
     }));
     const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
@@ -541,6 +550,9 @@ export interface ContainedProcessOptions {
   readonly sessionFolder?: string | undefined;
   /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
   readonly noOtherPrograms?: boolean | undefined;
+  readonly forGit?: ForGit | undefined;
+  /** What starts the sandbox, instead of this process itself. It gets the command behind its own arguments. */
+  readonly around?: readonly string[] | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /**
    * Only with `sandboxPolicy: 'host'`: a command that is given `argv` behind its own arguments and in the
@@ -653,6 +665,7 @@ export function spawnContainedProcess(
           sessionFolder: options.sessionFolder,
           temporaryFolder,
           noOtherPrograms: options.noOtherPrograms,
+          forGit: options.forGit,
           isDetached: true,
           resourceLimits: options.resourceLimits,
         })
@@ -683,7 +696,7 @@ export function spawnContainedProcess(
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe'],
           detached: true,
         })
-      : startMarked(mark, (descriptors) => Bun.spawn(wrapped.cmd, {
+      : startMarked(mark, (descriptors) => Bun.spawn([...(options.around ?? []), ...wrapped.cmd], {
           cwd: safeCwd,
           env: { ...cleanEnv, ...mark },
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', ...descriptors],

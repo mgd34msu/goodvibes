@@ -1,7 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
@@ -10,32 +8,22 @@ import {
   asItCounts,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
-  buildSanitizedEnv,
   type FailedJobMeans,
-  type GitFilterInput,
-  type GitFilterPlan,
-  hasOsContainmentBackend,
   isRestrictedHost,
-  isV4GoodVibesWorktreePath,
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
   meaningOfFailedJob,
   nextPageQuery,
   pageQuery,
   pinnedHttpRequestAnyAddress,
-  planGitFilters,
   readBoundedJsonStrict,
-  readStreamBounded,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
-  runContained,
-  spawnContainedProcess,
-  untilSandboxIsKnown,
   type DnsLookupFn,
   type RunOfCheck,
 } from '@goodvibes/sandbox';
-import { commitStaged, leavesSubmodules, stageFiles } from '@goodvibes/vcs-git';
-import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
+import { commitStaged, execHardenedGit, stageFiles, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
 
@@ -51,38 +39,6 @@ const MAX_KNOWN_WORKFLOWS = 100;
 export const GITHUB_ACTIONS_APP = 'github-actions';
 const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 'neutral']);
 const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
-
-function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
-  const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-  const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
-  if (candNorm === ancNorm) return true;
-  const rel = relative(ancNorm, candNorm);
-  return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
-}
-
-function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string | undefined)[]): string[] {
-  let realSandboxCwd = resolve(sandboxCwd);
-  try { realSandboxCwd = realpathSync(realSandboxCwd); } catch { /* ignore */ }
-  const resolved = new Set<string>();
-  for (const candidate of rawCandidates) {
-    if (!candidate) continue;
-    try {
-      if (!existsSync(candidate)) continue;
-      const realCand = realpathSync(candidate);
-      if (isPathEqualOrInside(realCand, realSandboxCwd)) continue;
-      resolved.add(realCand);
-    } catch {
-      // Skip missing or unreadable candidate
-    }
-  }
-  const sorted = [...resolved].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
-  const kept: string[] = [];
-  for (const cand of sorted) {
-    if (kept.some((existing) => isPathEqualOrInside(cand, existing))) continue;
-    kept.push(cand);
-  }
-  return kept;
-}
 
 function canonicalizeGitHubHost(hostname: string): string {
   return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
@@ -729,124 +685,8 @@ export class GitHubForgeService {
     return res.data;
   }
 
-  private async runHardenedGit(
-    safeCwd: string,
-    args: readonly string[],
-    options?: {
-      readonly maxOutputBytes?: number | undefined;
-      readonly allowHttpsProtocol?: boolean | undefined;
-      readonly pinnedCurloptResolves?: readonly string[] | undefined;
-    },
-  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
-    const requireContainment =
-      typeof this.requireOsContainment === 'function'
-        ? Boolean(this.requireOsContainment())
-        : Boolean(this.requireOsContainment);
-    const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
-    if (effectiveUseBubblewrap) await untilSandboxIsKnown();
-    const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
-    const gitEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env), { allowHttpsProtocol });
-    let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
-    const safetyFlags = buildHardenedGitArgs(safeCwd, [], {
-      allowHttpsProtocol,
-      ...(options?.pinnedCurloptResolves !== undefined
-        ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
-        : {}),
-      ...(leavesSubmodules(args) ? { submodules: [] } : {}),
-      onRepository: (found) => { repository = found; },
-    });
-    const filters = await planGitFilters({
-      cwd: safeCwd,
-      safetyFlags,
-      args,
-      env: gitEnv,
-      contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
-      ...repository,
-    });
-    try {
-      return await this.runPreparedGit(safeCwd, filters, args, gitEnv, { requireContainment, effectiveUseBubblewrap, maxOutputBytes: options?.maxOutputBytes });
-    } finally {
-      filters.finish();
-    }
-  }
-
-  private async runPreparedGit(
-    safeCwd: string,
-    filters: GitFilterPlan,
-    args: readonly string[],
-    gitEnv: Readonly<Record<string, string>>,
-    options: {
-      readonly requireContainment: boolean;
-      readonly effectiveUseBubblewrap: boolean;
-      readonly maxOutputBytes: number | undefined;
-    },
-  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
-    const { requireContainment, effectiveUseBubblewrap, maxOutputBytes } = options;
-    const hardenedArgs = [...filters.flags, ...args];
-    const hardenedEnv = { ...gitEnv, ...filters.env };
-    const maxBytes = maxOutputBytes ?? 256 * 1024;
-
-    if (effectiveUseBubblewrap) {
-      const layout = discoverRepoLayout(safeCwd);
-      let effectiveSandboxCwd = safeCwd;
-      if (
-        layout.worktreeRoot
-        && isV4GoodVibesWorktreePath(layout.worktreeRoot)
-        && !isPathEqualOrInside(layout.worktreeRoot, effectiveSandboxCwd)
-      ) {
-        effectiveSandboxCwd = assertSafeWorkspaceDir(layout.worktreeRoot, 'git worktree root');
-      }
-      const effectiveGitArgs = effectiveSandboxCwd !== safeCwd
-        ? ['-C', safeCwd, ...hardenedArgs]
-        : hardenedArgs;
-      const extraRwBinds = pruneMinimalBinds(effectiveSandboxCwd, [
-        safeCwd,
-        layout.worktreeRoot,
-        layout.commonDir,
-        layout.gitDir,
-      ]);
-      const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
-        cwd: effectiveSandboxCwd,
-        env: hardenedEnv,
-        allowDangerousEnvKeys: ['GIT_ASKPASS'],
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
-        sandboxPolicy: 'contain',
-        boundary: requireContainment ? 'required' : 'host-allowed',
-        noOtherPrograms: !filters.active,
-        sessionFolder: filters.sessionFolder,
-        ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
-        ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
-        ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
-      });
-      filters.begun(handle.pid);
-
-      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-        readStreamBounded(handle.stdout, maxBytes),
-        readStreamBounded(handle.stderr, maxBytes),
-        handle.exited,
-      ]);
-      return {
-        exitCode,
-        stdout: stdoutRes.text,
-        stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-        truncated: stdoutRes.truncated || stderrRes.truncated,
-      };
-    }
-
-    const res = await runContained(['git', ...hardenedArgs], {
-      cwd: safeCwd,
-      workspaceRoot: safeCwd,
-      env: hardenedEnv,
-      replaceEnv: true,
-      allowDangerousEnvKeys: ['GIT_ASKPASS'],
-      ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
-      boundary: 'host-allowed',
-      useBubblewrap: false,
-      onStart: filters.begun,
-    });
-    return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
+  private get containment(): VcsContainmentOptions {
+    return { requireOsContainment: this.requireOsContainment, useBubblewrap: this.useBubblewrap };
   }
 
   /** Commit the folder `cwd`: all of its changes, or only those that are staged. What is staged elsewhere stays staged. */
@@ -855,10 +695,9 @@ export class GitHubForgeService {
     if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
-    const containment = { requireOsContainment: this.requireOsContainment, useBubblewrap: this.useBubblewrap };
     try {
-      if (stageAll) await stageFiles(safeCwd, ['.'], containment);
-      const { sha } = await commitStaged(safeCwd, message, containment);
+      if (stageAll) await stageFiles(safeCwd, ['.'], this.containment);
+      const { sha } = await commitStaged(safeCwd, message, this.containment);
       return { sha };
     } catch (err) {
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), this.secretValues()));
@@ -872,10 +711,10 @@ export class GitHubForgeService {
     // Verify ALL effective push URLs (`--push --all`) for `safeRemote` so repo-local `pushurl`
     // overrides cannot redirect `git push` to local paths, `file://`, `ext::`, `fd::`, SSH,
     // embedded-credential URLs, or internal/metadata hosts. Fail closed on output truncation.
-    const remoteUrlRes = await this.runHardenedGit(
+    const remoteUrlRes = await execHardenedGit(
       safeCwd,
       ['remote', 'get-url', '--push', '--all', '--', safeRemote],
-      { maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES },
+      { ...this.containment, maxOutputBytes: MAX_REMOTE_URL_LIST_BYTES },
     );
     if (remoteUrlRes.truncated) {
       throw new Error(`Refused git push: remote URL listing for "${safeRemote}" exceeded output limit and was truncated`);
@@ -917,18 +756,15 @@ export class GitHubForgeService {
     }
     let targetBranch = safeBranch;
     if (targetBranch === undefined) {
-      const headRefRes = await this.runHardenedGit(safeCwd, ['symbolic-ref', '--quiet', 'HEAD']);
+      const headRefRes = await execHardenedGit(safeCwd, ['symbolic-ref', '--quiet', 'HEAD'], this.containment);
       if (headRefRes.exitCode !== 0 || headRefRes.truncated || !headRefRes.stdout.trim()) {
         throw new Error('Cannot push detached HEAD without an explicit branch name');
       }
       targetBranch = safeGitBranchName(headRefRes.stdout.trim().replace(/^refs\/heads\//, ''));
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
-    const args = ['push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
-    const res = await this.runHardenedGit(safeCwd, args, {
-      allowHttpsProtocol: true,
-      pinnedCurloptResolves: [...pinnedByHostPort.values()],
-    });
+    const args = [...pinnedAddresses(pinnedByHostPort.values()), 'push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];
+    const res = await execHardenedGit(safeCwd, args, { ...this.containment, allowHttps: true });
     const secrets = this.secretValues();
     if (res.exitCode !== 0) {
       throw new Error(`git push failed: ${redactKnownValues(res.stderr || res.stdout, secrets)}`);

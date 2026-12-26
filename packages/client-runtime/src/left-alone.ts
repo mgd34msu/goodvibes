@@ -4,7 +4,7 @@ export interface RestoreAnswer {
   readonly leftAlone?: readonly string[] | undefined;
   /** What the checkpoint does not hold and that can have been there all the same. */
   readonly notRemoved?: readonly string[] | undefined;
-  /** What can't be read and could therefore not be saved first. */
+  /** What no checkpoint holds, because GoodVibes can't read it or commands must not. */
   readonly unreadable?: readonly string[] | undefined;
 }
 
@@ -14,7 +14,7 @@ const named = (paths: readonly string[]): string =>
 /** Says what a rewind left alone, and why. Empty for nothing. */
 export function describeLeftAlone({ leftAlone = [], notRemoved = [], unreadable = [] }: RestoreAnswer = {}): string {
   return [
-    ...(unreadable.length > 0 ? [`Left as they are, since they can't be read: ${named(unreadable)}`] : []),
+    ...(unreadable.length > 0 ? [`Left as they are, since GoodVibes can't read them or commands must not: ${named(unreadable)}`] : []),
     ...(leftAlone.length > 0 ? [`Left alone, as part of another repository: ${named(leftAlone)}`] : []),
     ...(notRemoved.length > 0 ? [`Not removed, since the checkpoint can't tell whether they were there: ${named(notRemoved)}`] : []),
   ].join('. ');

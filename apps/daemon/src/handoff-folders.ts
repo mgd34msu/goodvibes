@@ -12,6 +12,7 @@ import {
   MissingCommitsError,
   packHandoffRepository,
   removeManagedWorktree,
+  removeWorktree,
   resolveGitRepoRoot,
   sanitizeHandoffSlug,
   type VcsContainmentOptions,
@@ -413,7 +414,7 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
   if (existsSync(worktree)) {
     await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
-      await execHardenedGit(repoRoot, ['worktree', 'remove', '--force', '--force', worktree], c).catch(() => {});
+      await removeWorktree(repoRoot, worktree, true, { ...c, evenLocked: true }).catch(() => {});
       removeTreeSync(worktree);
     });
   }

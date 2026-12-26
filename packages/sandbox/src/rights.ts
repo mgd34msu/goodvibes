@@ -1,7 +1,8 @@
 import { chmodSync, closeSync, constants, lchmodSync, lstatSync, openSync, readlinkSync, type Stats } from 'node:fs';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
+import { openFolder } from './held-folder.ts';
 
 /**
  * A command can take its own rights on a folder away (`chmod 000 .git`), and they are GoodVibes' rights as well. What
@@ -29,8 +30,17 @@ const withoutHandle = (path: string): string => path.replace(/^\/proc\/self\/fd\
 
 /** Sets the permissions of what is at this place, but not of what a link there leads to. */
 export function setMode(path: string, mode: number): void {
-  // Only macOS has it.
-  if (typeof lchmodSync === 'function') return lchmodSync(path, mode);
+  // Only macOS has it, where nothing tells what a path has led to.
+  if (typeof lchmodSync === 'function') {
+    const above = dirname(path);
+    if (above === path) return lchmodSync(path, mode);
+    const folder = openFolder(above);
+    try {
+      return folder.chmod(basename(path), mode);
+    } finally {
+      folder.close();
+    }
+  }
   const fd = openSync(path, PLACE | (constants.O_NOFOLLOW ?? 0));
   try {
     // A link on the way would have led elsewhere.

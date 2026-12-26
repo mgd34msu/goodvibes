@@ -584,7 +584,7 @@ export function defaultHostFsWrite(ctx: HostConfinementContext, relPath: string,
   }
   const folder = openOrMakeFolder(dirname(safeFull));
   try {
-    writeWholeIn(folder, basename(safeFull), Buffer.from(content), 0o644);
+    writeWholeIn(folder, basename(safeFull), Buffer.from(content));
   } finally {
     folder.close();
   }

@@ -435,16 +435,16 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
       // Unknown sessionId is rejected via injected isKnownSession (not SQLite sessions table)
       const ownerRes = await registry.invoke('owner.update', { displayName: 'Alice', sessionId: 'sess-forged' });
       expect(ownerRes.ok).toBe(false);
-      if (!ownerRes.ok) expect(ownerRes.message).toMatch(/unknown or closed sessionId/i);
+      if (!ownerRes.ok) expect(ownerRes.message).toMatch(/closed or no longer exists/);
       expect(checkedSessions).toContain('sess-forged');
 
       const tmplRes = await registry.invoke('templates.save', { name: 't1', body: 'hello', sessionId: 'sess-forged' });
       expect(tmplRes.ok).toBe(false);
-      if (!tmplRes.ok) expect(tmplRes.message).toMatch(/unknown or closed sessionId/i);
+      if (!tmplRes.ok) expect(tmplRes.message).toMatch(/closed or no longer exists/);
 
       const sshRes = await registry.invoke('ssh.hosts.list', { sessionId: 'sess-forged' });
       expect(sshRes.ok).toBe(false);
-      if (!sshRes.ok) expect(sshRes.message).toMatch(/unknown or closed sessionId/i);
+      if (!sshRes.ok) expect(sshRes.message).toMatch(/closed or no longer exists/);
 
       const payRes = await registry.invoke('payments.windows.open', {
         profileId: 'prof_test',
@@ -456,7 +456,7 @@ describe('Opt-in module ABI: storage namespaces, relocated ABI wrappers, domain 
         sessionId: 'sess-forged',
       });
       expect(payRes.ok).toBe(false);
-      if (!payRes.ok) expect(payRes.message).toMatch(/unknown or closed sessionId/i);
+      if (!payRes.ok) expect(payRes.message).toMatch(/closed or no longer exists/);
 
       const chRes = await registry.invoke('channels.receiveInbound', {
         channelId: 'ch_1',

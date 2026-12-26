@@ -6,6 +6,7 @@ import {
   firstChars,
   foldSearchText,
   type GoodVibesModule,
+  ledSoOnly,
   shortTitle,
   textPiece,
   unrefTimer,
@@ -2090,18 +2091,12 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot search owner knowledge without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('search the knowledge of its project, and it has no project'), isError: true };
             }
             allowedSpace = `project:${projectId}`;
             const requestedSpace = parsed.space?.trim();
             if (requestedSpace && requestedSpace !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot search knowledge space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`search the knowledge of its project ("${allowedSpace}"), not "${requestedSpace}"`), isError: true };
             }
             effectiveSpace = allowedSpace;
           }
@@ -2209,18 +2204,12 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot resolve knowledge aliases without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('look up names in the knowledge of its project, and it has no project'), isError: true };
             }
             allowedSpace = `project:${projectId}`;
             const requestedSpace = parsed.space?.trim();
             if (requestedSpace && requestedSpace !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot resolve knowledge aliases in space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`look up names in the knowledge of its project ("${allowedSpace}"), not in "${requestedSpace}"`), isError: true };
             }
             effectiveSpace = allowedSpace;
           }
@@ -2233,10 +2222,7 @@ export function createKnowledgeModule(
           });
           if (res.resolved && res.node) {
             if (allowedSpace && res.node.space !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot resolve alias "${parsed.name}" outside "${allowedSpace}".`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`look up names in the knowledge of its project ("${allowedSpace}"), and "${parsed.name}" is not in it`), isError: true };
             }
             const nonOwnerWriter = res.node.writtenBy && res.node.writtenBy !== 'owner' ? res.node.writtenBy : undefined;
             const isUntrusted = isUntrustedKnowledgeSpace(res.node.space) || Boolean(nonOwnerWriter);
@@ -2309,17 +2295,11 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot commit work plan updates without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('change the work plans of its project, and it has no project'), isError: true };
             }
             const allowedSpace = `project:${projectId}`;
             if (normalizedSpaceId !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot commit work plan updates in space "${normalizedSpaceId}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`change the work plans of its project ("${allowedSpace}"), not those of "${normalizedSpaceId}"`), isError: true };
             }
           }
           const writtenBy = nonOwner

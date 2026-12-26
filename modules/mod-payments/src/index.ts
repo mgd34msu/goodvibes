@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { calendarDayIn, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import { calendarDayIn, chatsOf, defineModule, startOfDayIn, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
@@ -772,45 +772,21 @@ export function createPaymentsModule(
           return false;
         }
       };
-      const isVerifiedSession = (sessionId: string): boolean => {
-        if (options?.isKnownSession) {
-          return Boolean(options.isKnownSession(sessionId));
-        }
-        if (hasSessionsTable()) {
-          try {
-            const row = db.query<{ status: string }, [string]>(
-              'SELECT status FROM sessions WHERE id = ?',
-            ).get(sessionId);
-            return row !== null && row.status !== 'closed';
-          } catch {
-            return false;
-          }
-        }
-        return false;
-      };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        if (sessionId !== undefined && sessionId.trim().length === 0) {
-          throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
-        }
-        const normalized = sessionId?.trim();
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(`Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot execute payment operations.`,
-          );
-        }
-        return effectiveSessionId;
-      };
-      const assertVerifiedSession = (method: string, sessionId: string): void => {
-        const hasSessionVerifier = options?.isKnownSession !== undefined || hasSessionsTable();
-        if (hasSessionVerifier && !isVerifiedSession(sessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${sessionId}".`);
+      const isKnownInDb = (sessionId: string): boolean => {
+        if (!hasSessionsTable()) return true;
+        try {
+          const row = db.query<{ status: string }, [string]>(
+            'SELECT status FROM sessions WHERE id = ?',
+          ).get(sessionId);
+          return row !== null && row.status !== 'closed';
+        } catch {
+          return false;
         }
       };
+      const YOUR_PAYMENTS = 'your payments';
+      /** Which chats may use the payments. Closed ones still see their purchases. */
+      const chats = chatsOf({ ...options, isKnownSession: undefined }, YOUR_PAYMENTS);
+      const openChats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? isKnownInDb }, YOUR_PAYMENTS);
       const listCards = () => getStore().listProfiles().map((profile) => {
         const { hasStoredCard, hasSecurityCode } = cardStore.summarize(profile.id);
         return { ...profile, hasStoredCard, hasSecurityCode };
@@ -909,11 +885,10 @@ export function createPaymentsModule(
           sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.recordPurchase', p.sessionId);
+          const sessionId = openChats.ofCall(p.sessionId);
           if (redactor.containsLiveMaterial(JSON.stringify({ merchant: p.merchant, note: p.note }), sessionId)) {
             throw new Error('Refused payments.recordPurchase: live card material detected in purchase payload.');
           }
-          if (sessionId) assertVerifiedSession('payments.recordPurchase', sessionId);
           return getStore().recordPurchase({
             ...p,
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
@@ -1040,7 +1015,7 @@ export function createPaymentsModule(
         description: 'Whether a card and its CVV are stored, with the last four digits and the expiry date',
         inputSchema: z.object({ profileId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          assertOwnerSession('payments.card.status', p.sessionId);
+          chats.ofCall(p.sessionId);
           return cardStore.summarize(p.profileId);
         },
       });
@@ -1063,7 +1038,7 @@ export function createPaymentsModule(
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
-          assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
+          chats.ofCall(p.sessionId);
           if (!getStore().getProfile(p.profileId)) throw new Error(`Unknown payment profile: ${p.profileId}`);
           return cardStore.setSecurityCode(p.profileId, p.securityCode);
         },
@@ -1098,10 +1073,8 @@ export function createPaymentsModule(
 
       const handleCheckoutReprice = (
         p: Omit<z.infer<typeof checkoutRepriceSchema>, 'currency'> & { readonly currency?: string | undefined },
-        methodName = 'payments.checkout.reprice',
       ) => {
-        const sessionId = assertOwnerSession(methodName, p.sessionId);
-        if (sessionId) assertVerifiedSession(methodName, sessionId);
+        openChats.ofCall(p.sessionId);
         const currency = normalizeCurrencyCode(p.currency);
         const approvedTotalMinor = parseMinorUnits(p.approvedTotal, currency);
         const newTotalMinor = parseMinorUnits(p.newTotal, currency);
@@ -1186,8 +1159,7 @@ export function createPaymentsModule(
           );
         }
 
-        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId);
+        const sessionId = openChats.ofCall(p.sessionId)!;
         const currency = normalizeCurrencyCode(p.currency);
         const fxRate = resolveFxRate(currency);
         const amountUsd = convertMinorUnitsToUsd(p.totalMinor, currency, fxRate);
@@ -1281,7 +1253,7 @@ export function createPaymentsModule(
         riskClass: 'admin',
         description: 'Whether a purchase can go on with the total the shop shows now, or has to be opened again with it',
         inputSchema: checkoutRepriceSchema,
-        handler: async (p) => handleCheckoutReprice(p, 'payments.checkout.reprice'),
+        handler: async (p) => handleCheckoutReprice(p),
       });
 
       // Purchase window lifecycle, owner replies & boot recovery
@@ -1302,7 +1274,7 @@ export function createPaymentsModule(
           through: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
+          const sessionId = chats.ofCall(p?.sessionId);
           const manager = getWindows();
           const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
           const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
@@ -1442,8 +1414,7 @@ export function createPaymentsModule(
         p: z.infer<typeof checkoutFillCardSchema>,
         methodName = 'payments.checkout.fillCard',
       ) => {
-        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId);
+        openChats.ofCall(p.sessionId);
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to run browser checkout autofill.');
         const win = getWindows().getWindow(p.windowId);
@@ -1550,8 +1521,7 @@ export function createPaymentsModule(
         p: z.infer<typeof checkoutSubmitSchema>,
         methodName = 'payments.checkout.submit',
       ) => {
-        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId);
+        const sessionId = openChats.ofCall(p.sessionId)!;
         const fillWith = methodName === 'payments_window_submit_order' ? 'payments_window_fill_card' : 'payments.checkout.fillCard';
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');
@@ -1776,16 +1746,12 @@ export function createPaymentsModule(
 
       // Governed payment agent tools — bind toolCtx.sessionId strictly so models can NEVER spoof another session's ID,
       // enforce owner-session checks on every tool, and forward directly through the exact same fail-closed handlers.
-      const resolveToolSessionId = (toolName: string, toolCtx?: { readonly sessionId?: string | undefined }): string | undefined => {
-        const rawToolSid = toolCtx?.sessionId?.trim() || undefined;
-        return assertOwnerSession(toolName, rawToolSid);
-      };
+      const chatOfTool = (toolCtx?: { readonly sessionId?: string | undefined }): string | undefined =>
+        openChats.ofCall(toolCtx?.sessionId?.trim() || undefined);
 
-      const requireToolSessionId = (toolName: string, toolCtx?: { readonly sessionId?: string | undefined }): string => {
-        const sid = resolveToolSessionId(toolName, toolCtx);
-        if (!sid) {
-          throw new Error(`Refused ${toolName}: an active owner sessionId is required.`);
-        }
+      const buyingChat = (toolCtx?: { readonly sessionId?: string | undefined }): string => {
+        const sid = chatOfTool(toolCtx);
+        if (!sid) throw new Error('Something can only be bought from a chat.');
         return sid;
       };
 
@@ -1828,8 +1794,7 @@ export function createPaymentsModule(
         activityLabel: () => 'Listing the cards',
         execute: async (_input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = resolveToolSessionId('payments_profiles_list', toolCtx);
-            if (sid) assertVerifiedSession('payments_profiles_list', sid);
+            chatOfTool(toolCtx);
             return { data: { profiles: listCards() } };
           }),
       });
@@ -1842,8 +1807,7 @@ export function createPaymentsModule(
         activityLabel: () => 'Listing saved shipping addresses',
         execute: async (_input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = resolveToolSessionId('payments_addresses_list', toolCtx);
-            if (sid) assertVerifiedSession('payments_addresses_list', sid);
+            chatOfTool(toolCtx);
             return { data: { addresses: getStore().listAddresses() } };
           }),
       });
@@ -1860,8 +1824,7 @@ export function createPaymentsModule(
         activityLabel: (input) => `Verifying checkout at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = resolveToolSessionId('payments_checkout_verify', toolCtx);
-            if (sid) assertVerifiedSession('payments_checkout_verify', sid);
+            const sid = chatOfTool(toolCtx);
             const parsed = toolVerifySchema.parse(input);
             assertNoRawCardOrCvv(parsed.merchantName, 'merchantName');
             assertNoRawCardOrCvv(parsed.merchantDomain, 'merchantDomain');
@@ -1909,9 +1872,8 @@ export function createPaymentsModule(
         activityLabel: () => 'Comparing the total',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = resolveToolSessionId('payments_checkout_reprice', toolCtx);
-            const parsed = toolRepriceSchema.parse(input);
-            return { data: handleCheckoutReprice({ ...parsed, ...(sid ? { sessionId: sid } : {}) }, 'payments_checkout_reprice') };
+            const sessionId = chatOfTool(toolCtx);
+            return { data: handleCheckoutReprice({ ...toolRepriceSchema.parse(input), sessionId }) };
           }),
       });
 
@@ -1924,7 +1886,7 @@ export function createPaymentsModule(
         activityLabel: (input) => `Opening the purchase at ${String((input as { merchantName?: unknown })?.merchantName ?? 'the shop')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = requireToolSessionId('payments_window_open', toolCtx);
+            const sid = buyingChat(toolCtx);
             const parsed = toolWindowOpenSchema.parse(input);
             const win = await handleWindowOpen({ ...parsed, sessionId: sid }, 'payments_window_open', { signal: toolCtx.signal });
             return {
@@ -2002,8 +1964,7 @@ export function createPaymentsModule(
         },
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = resolveToolSessionId('payments_window_status', toolCtx);
-            if (sid) assertVerifiedSession('payments_window_status', sid);
+            const sid = chatOfTool(toolCtx);
             const parsed = toolWindowStatusSchema.parse(input ?? {});
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
@@ -2037,7 +1998,7 @@ export function createPaymentsModule(
         activityLabel: () => 'Filling in the card',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = requireToolSessionId('payments_window_fill_card', toolCtx);
+            const sid = buyingChat(toolCtx);
             const parsed = toolFillCardSchema.parse(input);
             const data = await handleCheckoutFillCard(
               { ...parsed, sessionId: sid },
@@ -2056,7 +2017,7 @@ export function createPaymentsModule(
         activityLabel: () => 'Sending the order',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
-            const sid = requireToolSessionId('payments_window_submit_order', toolCtx);
+            const sid = buyingChat(toolCtx);
             const parsed = toolSubmitOrderSchema.parse(input);
             const data = await handleCheckoutSubmit(
               { ...parsed, sessionId: sid },

@@ -287,14 +287,14 @@ describe('mod-calendar', () => {
             toIso: '2026-06-11T00:00:00Z',
             sessionId: '   ',
           }),
-        ).rejects.toThrow(/empty or whitespace-only/i);
+        ).rejects.toThrow(/ID of the chat is empty/);
         await expect(
           rpcs.get('calendar.exportIcs')!({
             fromIso: '2026-06-09T00:00:00Z',
             toIso: '2026-06-11T00:00:00Z',
             sessionId: '   ',
           }),
-        ).rejects.toThrow(/empty or whitespace-only/i);
+        ).rejects.toThrow(/ID of the chat is empty/);
       } finally {
         await mod.dispose?.();
       }

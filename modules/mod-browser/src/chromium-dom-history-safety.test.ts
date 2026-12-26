@@ -1326,10 +1326,10 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     // 1. Unknown/phantom sessionId MUST be refused on RPC and tool without opening a tab or polluting ExposureTracker
     await expect(
       rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: 'sess-phantom' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     const phantomToolRes = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-phantom' });
     expect(phantomToolRes.isError).toBe(true);
-    expect(phantomToolRes.output).toMatch(/unknown or closed sessionId/i);
+    expect(phantomToolRes.output).toMatch(/closed or no longer exists/);
     expect(ctrl.list()).toHaveLength(0);
     expect(exposure.hasAnyExposed()).toBe(false);
 
@@ -1337,15 +1337,15 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     callerSession = 'sess-peer-1';
     const nonOwnerViaCaller = await tools.get('browser_open')!({ url: 'https://example.com' }, {});
     expect(nonOwnerViaCaller.isError).toBe(true);
-    expect(nonOwnerViaCaller.output).toMatch(/non-owner/i);
+    expect(nonOwnerViaCaller.output).toMatch(/led by messages from a channel/);
 
     callerSession = 'sess-owner-1';
     await expect(
       rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: 'sess-other' }),
-    ).rejects.toThrow(/does not match caller session/i);
+    ).rejects.toThrow(/only act in its own name/);
     const mismatchTool = await tools.get('browser_open')!({ url: 'https://example.com' }, { sessionId: 'sess-other' });
     expect(mismatchTool.isError).toBe(true);
-    expect(mismatchTool.output).toMatch(/does not match caller session/i);
+    expect(mismatchTool.output).toMatch(/only act in its own name/);
 
     // Known owner session succeeds cleanly
     const okPage = (await rpcs.get('browser.open')!({ url: 'https://example.com' })) as { pageId: string; sessionId?: string };

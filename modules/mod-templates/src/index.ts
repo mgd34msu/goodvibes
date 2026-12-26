@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_TEMPLATES_V2_REBUILD_SQL = `
@@ -351,15 +351,18 @@ interface RawTemplateRow {
 export class TemplateStore {
   /** Called when a template comes, changes or goes. */
   onListChanged: (() => void) | undefined;
+  /** Which chats may use the templates. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
-    private readonly options?: TemplateStoreOptions,
+    options?: TemplateStoreOptions,
   ) {
     this.ensureSchema();
+    this.chats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? ((id) => this.isKnownInDb(id)) }, 'your templates');
   }
 
-  hasSessionsTable(): boolean {
+  private hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
@@ -370,48 +373,15 @@ export class TemplateStore {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
-  isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertWritable(sessionId?: string): void {
-    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-    if (sessionId !== undefined && !normalized) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(`Refused template write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused template write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused template write: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
-      return;
-    }
-    if (this.options?.isNonOwnerSession?.('')) {
-      throw new Error('Refused template write without sessionId: non-owner / fail-closed session policy active.');
+  private isKnownInDb(sessionId: string): boolean {
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
   }
 
@@ -458,7 +428,7 @@ export class TemplateStore {
     readonly projectId?: string | undefined;
     readonly sessionId?: string | undefined;
   }): TemplateRecord {
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const name = input.name.trim();
     if (!name) throw new Error('Template name cannot be empty');
     if (name.length > MAX_TEMPLATE_NAME_CHARS) {
@@ -616,7 +586,7 @@ export class TemplateStore {
     id: string,
     opts?: { readonly projectId?: string | undefined; readonly sessionId?: string | undefined },
   ): boolean {
-    this.assertWritable(opts?.sessionId);
+    this.chats.ofCall(opts?.sessionId);
     const requestedProjectId = opts?.projectId?.trim() || undefined;
     const { changes } = requestedProjectId === undefined
       ? this.db.query('DELETE FROM mod_templates WHERE id = ?').run(id)
@@ -660,29 +630,7 @@ export function createTemplatesModule(
         }
         return activeStore;
       };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId ?? '(unattributed)'}" cannot access private owner templates.`,
-          );
-        }
-        const active = assertActive();
-        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const { chats } = activeStore;
       ctx.registerRpc({
         method: 'templates.save',
         riskClass: 'write',
@@ -696,7 +644,7 @@ export function createTemplatesModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('templates.save', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return assertActive().save({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
@@ -711,7 +659,7 @@ export function createTemplatesModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
-          assertOwnerSession('templates.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { templates: assertActive().list(p) };
         },
       });
@@ -726,7 +674,7 @@ export function createTemplatesModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('templates.render', p.sessionId);
+          chats.ofCall(p.sessionId);
           return { rendered: assertActive().render(p.nameOrId, p.values, { projectId: p.projectId }) };
         },
       });
@@ -740,7 +688,7 @@ export function createTemplatesModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('templates.delete', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return {
             deleted: assertActive().delete(p.id, {
               ...(p.projectId !== undefined ? { projectId: p.projectId } : {}),

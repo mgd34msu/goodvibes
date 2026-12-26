@@ -5,6 +5,7 @@ import { posix } from 'node:path';
 import { z } from 'zod';
 import {
   aboutDeletingWorkflow,
+  chatsOf,
   clockTime,
   defineModule,
   firstChars,
@@ -2656,6 +2657,7 @@ export function createWorkflowsModule(
   const db = engineOrDb && !(engineOrDb instanceof WorkflowEngine) ? engineOrDb : undefined;
   let disposed = false;
   let generation = 0;
+  const chats = chatsOf({ isNonOwnerSession: options?.isNonOwnerSession }, 'your workflows');
   const getEngine = (): WorkflowEngine => {
     engine ??= new WorkflowEngine(db, {
       toolRunner: options?.toolRunner,
@@ -2920,12 +2922,8 @@ export function createWorkflowsModule(
         activityLabel: (i) => `Running workflow ${(i as { workflowId?: string }).workflowId ?? ''}`,
         execute: async (i, toolCtx) => {
           const active = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
-            return {
-              output: 'Non-owner session cannot run owner workflows.',
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const parsed = i as { workflowId: string; projectId?: string; inputs?: Record<string, string> };
           const resolvedParentRunId = toolCtx?.sessionId
             ? options?.resolveParentRunId?.(toolCtx.sessionId)?.trim() || undefined
@@ -2966,8 +2964,8 @@ export function createWorkflowsModule(
         activityLabel: (i) => ((i as { runsOf?: string }).runsOf ? 'Reading the runs of a workflow' : 'Listing workflows'),
         execute: async (i, toolCtx) => {
           const active = assertActive();
-          const sessionId = toolCtx?.sessionId ?? '';
-          if (options?.isNonOwnerSession?.(sessionId)) return { output: 'Non-owner session cannot list owner workflows.', isError: true };
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
           const id = runsOf?.trim();
           if (!id) {
@@ -2984,7 +2982,7 @@ export function createWorkflowsModule(
           const last = offset + runs.length;
           const lines = runs.map((run) => {
             const why = failedStepsText(run, MAX_FAILED_STEPS_CHARS / runs.length);
-            if (why && sessionId) options?.onRunRead?.(sessionId, run.runId, why);
+            if (why && from.sessionId) options?.onRunRead?.(from.sessionId, run.runId, why);
             return `- ${new Date(clockTime(run.startedAt, zone)).toISOString().slice(0, 16)} ${run.runId} ${run.waitsOn ?? run.status}${why ? `\n${why}` : ''}`;
           });
           return {
@@ -3003,7 +3001,8 @@ export function createWorkflowsModule(
         activityLabel: (i) => firstChars(`Deleting workflow ${(i as { workflowId?: string }).workflowId ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const active = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) return { output: 'Non-owner session cannot delete owner workflows.', isError: true };
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const id = (i as { workflowId: string }).workflowId.trim();
           const name = active.list().find((def) => def.id === id)?.name;
           const use = active.useOf(id, options?.starters?.());

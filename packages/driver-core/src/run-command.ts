@@ -17,6 +17,8 @@ export interface CommandOptions {
   readonly timeoutMs?: number | undefined;
   /** Ends it when it has not got on for this long. A command that works may take any time. */
   readonly stuckAfterMs?: number | undefined;
+  /** Ends it when it has written nothing for this long. For one that waits for a server and says how far it is. */
+  readonly silentAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
 }
@@ -48,7 +50,10 @@ class Output {
   text = '';
   private line = '';
 
-  constructor(private readonly onLine: ((line: string) => void) | undefined) {}
+  constructor(
+    private readonly onLine: ((line: string) => void) | undefined,
+    private readonly onOutput: () => void,
+  ) {}
 
   async read(stream: ReadableStream<Uint8Array> | undefined): Promise<void> {
     if (!stream) return;
@@ -58,6 +63,7 @@ class Output {
       const { value, done } = await reader.read();
       this.add(done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true }));
       if (done) return;
+      this.onOutput();
     }
   }
 
@@ -98,8 +104,11 @@ export const runCommand: CommandRunner = async (argv, options) => {
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
   if (timer) unrefTimer(timer);
   const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
-  const stdout = new Output(options.onLine);
-  const stderr = new Output(options.onLine);
+  const silence = options.silentAfterMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.silentAfterMs);
+  if (silence) unrefTimer(silence);
+  const listenOn = (): void => { silence?.refresh(); };
+  const stdout = new Output(options.onLine, listenOn);
+  const stderr = new Output(options.onLine, listenOn);
   const read = Promise.all([stdout.read(child.stdout), stderr.read(child.stderr)]).catch(() => {});
   let late: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -109,6 +118,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   } finally {
     clearTimeout(late);
     clearTimeout(timer);
+    clearTimeout(silence);
     endWatch?.();
     options.signal?.removeEventListener('abort', cancel);
   }

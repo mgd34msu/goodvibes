@@ -15,7 +15,7 @@ import {
 } from '@goodvibes/contracts';
 import { isLongerThan, jsonOf, type LongJson } from '@goodvibes/contracts/long-json';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { EventFeed } from '@goodvibes/kernel';
+import { ClientLiveDeltaTracker, EventFeed } from '@goodvibes/kernel';
 import {
   isMutatingMethod,
   RELAY_CODE_HEADER,
@@ -740,11 +740,16 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             }
           };
           const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
-          const sendEvent = (env: EventEnvelope): void => {
+          /** For apps since 4.5.0. Other readers may leave out the pieces without an id. */
+          const pieces = url.searchParams.has('files') ? new ClientLiveDeltaTracker() : undefined;
+          const sendEvent = (whole: EventEnvelope): void => {
             const liveSsePrincipal = revalidateSsePrincipal();
             if (!liveSsePrincipal) return;
-            if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return;
-            if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return;
+            if (sessionFilter && whole.sessionId && whole.sessionId !== sessionFilter) return;
+            if (domainFilter && !domainFilter.has(getEventDomain(whole.event))) return;
+            const env = pieces ? pieces.inPlaceOf(whole, true) : whole;
+            if (!env) return;
+            pieces?.given(whole);
             const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
               env,
               liveSsePrincipal,

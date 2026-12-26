@@ -173,7 +173,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
       expect(nullDigestOutcomes[0]!.grantResult?.refused).toBe(true);
 
       // Non-regular regexes & giant NFA expansions are rejected at creation time; hostile backtracking patterns run in O(N) linear time
-      for (const badPattern of ['(a)\\1', '(?=foo)bar', '(?i:foo)', 'a{0,50}'.repeat(15) + '!']) {
+      for (const badPattern of ['(a)\\1', '(?=foo)bar', '(?i:foo)', '(?:a{0,500}){500}!']) {
         expect(() => engine.create({
           name: 'Unsafe trigger',
           eventType: 'log',

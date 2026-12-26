@@ -1,4 +1,5 @@
 import { GoodVibesClient, type ClientAccess } from '@goodvibes/client-runtime';
+import { connectOrFail } from '@goodvibes/client-runtime/hosts';
 import type {
   AutonomyLevel,
   PermissionMode,
@@ -39,6 +40,8 @@ export interface DaemonSessionLifecycleState {
   bootstrapHostToken: string | undefined;
   /** Address and key of the service as it runs now. Unset when it runs inside this process. */
   renewAccess: (() => Promise<ClientAccess | null>) | undefined;
+  /** Another connection to a host the window was on, which has more than an address and a key. */
+  connectAgain?: (() => GoodVibesClient) | undefined;
   isStillOnBootstrapHost: () => boolean;
   overrideSessionToRestore: TransientSessionOverridesRestore | null;
   readonly priorConfigToRestore: Map<string, { readonly exists: boolean; readonly value: unknown }>;
@@ -244,6 +247,50 @@ export async function connectCliDaemonSession(input: {
   return { wsUrl, token, switchableClient, activeClient, snapshot };
 }
 
+/** Takes back the rules, settings and levels that held for this run only, and says what could not be taken back. */
+export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, client: GoodVibesClient): Promise<readonly string[]> {
+  const { transientRuleIds, priorConfigToRestore, overrideSessionToRestore } = lifecycle;
+  const failures: string[] = [];
+  for (const ruleId of transientRuleIds.splice(0)) {
+    await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
+      failures.push(`revoke transient rule ${ruleId}`);
+    });
+  }
+  const configEntries = [...priorConfigToRestore.entries()].reverse();
+  priorConfigToRestore.clear();
+  for (const [key, prior] of configEntries) {
+    if (!prior.exists) {
+      await client.call('settings.delete', { key }).catch(() => {
+        failures.push(`delete transient config "${key}"`);
+      });
+    } else {
+      await client.call('settings.set', { key, value: prior.value }).catch(() => {
+        failures.push(`restore config "${key}"`);
+      });
+    }
+  }
+  lifecycle.overrideSessionToRestore = null;
+  if (overrideSessionToRestore) {
+    if (overrideSessionToRestore.previous) {
+      await client.call('session.setOverrides', {
+        sessionId: overrideSessionToRestore.sessionId,
+        replace: true,
+        ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
+        ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
+        ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
+        ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
+      }).catch(() => {
+        failures.push(`restore session overrides on ${overrideSessionToRestore.sessionId}`);
+      });
+    } else {
+      await client.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {
+        failures.push(`clear session overrides on ${overrideSessionToRestore.sessionId}`);
+      });
+    }
+  }
+  return failures;
+}
+
 export async function cleanupCliDaemonSession(
   lifecycle: DaemonSessionLifecycleState,
   errOut: (s: string) => void,
@@ -254,6 +301,7 @@ export async function cleanupCliDaemonSession(
     ephemeralStandaloneDir,
     bootstrapHostWsUrl,
     bootstrapHostToken,
+    connectAgain,
     isStillOnBootstrapHost,
     overrideSessionToRestore,
     priorConfigToRestore,
@@ -270,18 +318,18 @@ export async function cleanupCliDaemonSession(
     if (hasTransientCleanup) {
       if (isStillOnBootstrapHost() && client.getState().connection === 'connected') {
         cleanupClient = client;
-      } else if (bootstrapHostWsUrl) {
+      } else if (connectAgain || bootstrapHostWsUrl) {
         // Never mutate a foreign peer host with the original host's transient rules/config/overrides,
         // and recover when the main client disconnected (e.g. `goodvibes run` with `reconnect: false`):
         // reconnect briefly to the original bootstrap host to restore cleanly instead.
         const access = await lifecycle.renewAccess?.();
-        const candidate = new GoodVibesClient({
-          wsUrl: access?.wsUrl ?? bootstrapHostWsUrl,
+        const candidate = connectAgain?.() ?? new GoodVibesClient({
+          wsUrl: access?.wsUrl ?? bootstrapHostWsUrl ?? undefined,
           token: access?.token ?? bootstrapHostToken,
           reconnect: false,
           compact: true,
         });
-        const connected = await candidate.connect().then(() => true).catch(() => false);
+        const connected = await connectOrFail(candidate, bootstrapHostWsUrl ?? '').then(() => true).catch(() => false);
         if (connected) {
           cleanupClient = candidate;
           ownsCleanupClient = true;
@@ -290,51 +338,17 @@ export async function cleanupCliDaemonSession(
         }
       }
     }
-    const cleanupFailures: string[] = [];
+    let cleanupFailures: readonly string[] = [];
     if (cleanupClient) {
       try {
-        for (const ruleId of transientRuleIds) {
-          await cleanupClient.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
-            cleanupFailures.push(`revoke transient rule ${ruleId}`);
-          });
-        }
-        const configEntries = [...priorConfigToRestore.entries()].reverse();
-        for (const [key, prior] of configEntries) {
-          if (!prior.exists) {
-            await cleanupClient.call('settings.delete', { key }).catch(() => {
-              cleanupFailures.push(`delete transient config "${key}"`);
-            });
-          } else {
-            await cleanupClient.call('settings.set', { key, value: prior.value }).catch(() => {
-              cleanupFailures.push(`restore config "${key}"`);
-            });
-          }
-        }
-        if (overrideSessionToRestore) {
-          if (overrideSessionToRestore.previous) {
-            await cleanupClient.call('session.setOverrides', {
-              sessionId: overrideSessionToRestore.sessionId,
-              replace: true,
-              ...(overrideSessionToRestore.previous.permissionMode ? { permissionMode: overrideSessionToRestore.previous.permissionMode } : {}),
-              ...(overrideSessionToRestore.previous.autonomyLevel ? { autonomyLevel: overrideSessionToRestore.previous.autonomyLevel } : {}),
-              ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
-              ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
-            }).catch(() => {
-              cleanupFailures.push(`restore session overrides on ${overrideSessionToRestore.sessionId}`);
-            });
-          } else {
-            await cleanupClient.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {
-              cleanupFailures.push(`clear session overrides on ${overrideSessionToRestore.sessionId}`);
-            });
-          }
-        }
+        cleanupFailures = await undoSettingsOfRun(lifecycle, cleanupClient);
       } finally {
         if (ownsCleanupClient) {
           cleanupClient.disconnect();
         }
       }
     } else if (hasTransientCleanup && !embeddedDaemon) {
-      cleanupFailures.push('could not reconnect to daemon to restore transient CLI overrides/rules/config');
+      cleanupFailures = ['could not reconnect to daemon to restore transient CLI overrides/rules/config'];
     }
     if (cleanupFailures.length > 0 && !embeddedDaemon) {
       errOut(`Warning: Failed to clean up transient CLI overrides on daemon: ${stripAllAnsi(cleanupFailures.join('; '))}\n`);

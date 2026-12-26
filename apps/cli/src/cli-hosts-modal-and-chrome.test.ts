@@ -178,7 +178,7 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
       expect(hosts.some((h) => h.id === 'local' && h.active)).toBe(true);
       expect(hosts.some((h) => h.id === 'lab-lan' && h.saved && h.routeTier === 'lan')).toBe(true);
 
-      ctrl.saveHostProfile({
+      upsertSavedHostProfile(dataDir, {
         id: 'relay-node',
         label: 'Relay Worker',
         url: 'https://relay.example:4878',

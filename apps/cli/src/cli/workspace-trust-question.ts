@@ -165,9 +165,11 @@ export async function askWorkspaceTrust(input: {
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly typedAhead: TypedAhead | undefined;
+  /** The folder is on another computer. With the window open already, nothing is asked. */
+  readonly host?: { readonly label: string; readonly isWindowOpen: boolean } | undefined;
   readonly out: (s: string) => void;
 }): Promise<WorkspaceTrustAnswer> {
-  const { options, parsed, cwd, client, typedAhead, out } = input;
+  const { options, parsed, cwd, client, typedAhead, host, out } = input;
   const isInteractiveTty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const inputStream = (options.stdin ?? process.stdin) as TypingStdin & {
     isTTY?: boolean;
@@ -182,12 +184,13 @@ export async function askWorkspaceTrust(input: {
   }
   const { folder, status } = await trustOf(client, cwd);
   if (status !== 'unknown') return { isRefused: status === 'untrusted' };
+  if (host?.isWindowOpen) return { isRefused: true };
   const hasRepoLocalSkills =
     existsSync(join(folder, '.goodvibes', 'skills'))
     || existsSync(join(folder, '.agents', 'skills'));
   if (!isRealTtyInput && !hasRepoLocalSkills) return { isRefused: false };
 
-  const question = `Trust workspace ${sanitizeDisplayText(folder)}? [Y/n] `;
+  const question = `Trust workspace ${sanitizeDisplayText(folder)}${host ? ` on ${sanitizeDisplayText(host.label)}` : ''}? [Y/n] `;
   let typed: YesNoAnswer;
   if (!typedAhead && inputStream.readableEnded) {
     out(question);

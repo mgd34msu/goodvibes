@@ -187,6 +187,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'calendar.account.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted per-account Google/Graph/CalDAV calendar credentials managed by mod-calendar.' },
   { key: 'calendar.subscription.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted external ICS subscription feed URLs managed by mod-calendar.' },
   { key: 'channels.target.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted Slack/Discord/ntfy/webhook channel target URLs managed by mod-channels.' },
+  { key: 'host.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the other computers in the list of hosts, each sent to the address it was given for alone; never one to fill into a web page.' },
   { key: 'hooks.url.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted HTTP lifecycle hook URLs (may carry query tokens) managed by mod-hooks.' },
   { key: 'OTEL_EXPORTER_OTLP_AUTH_HEADER', match: 'exact', scope: 'daemon-needed', why: 'Live OTLP telemetry exporter in mod-observe sends this Authorization header to the configured OTLP collector.' },
 ];
@@ -222,6 +223,7 @@ const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
   'channels.',
   'mcp.',
   'hooks.url.',
+  'host.',
   'cloudflare.',
   'goodvibes_cloudflare_',
   'goodvibes_relay_',

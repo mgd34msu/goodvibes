@@ -274,6 +274,7 @@ export class SessionEngine {
     readonly turnId: string;
     readonly controller: AbortController;
     readonly explicitOwnerTurn: boolean;
+    readonly startedAt: number;
   }>();
   private readonly stops = new Map<string, number>();
   /** Turns being stopped for a message that was steered into them. */
@@ -371,8 +372,10 @@ export class SessionEngine {
     return this.activeAbortControllers.has(sessionId);
   }
 
-  hasRunningTurns(): boolean {
-    return this.activeAbortControllers.size > 0;
+  /** When the longest running turn began, by `performance.now()`; undefined while none runs. */
+  runningSince(): number | undefined {
+    const [longest] = this.activeAbortControllers.values();
+    return longest?.startedAt;
   }
 
   /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
@@ -2588,7 +2591,7 @@ export class SessionEngine {
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
-    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn });
+    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
     if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {

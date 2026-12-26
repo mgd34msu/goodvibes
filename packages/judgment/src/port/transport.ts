@@ -172,7 +172,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
   for (const [index, watch] of watches.entries()) {
     watch.ownedBy({
       test: () => testTarget(targets[index]!),
-      isNeeded: () => config.isNeeded?.() ?? false,
+      runningSince: () => config.runningSince?.(),
       onSilent: () => { if (watches.every(each => each.isSilent)) noteAnswering(false); },
       onAnswer: () => noteAnswering(true),
     });
@@ -323,13 +323,13 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
               let attemptTimedOut = false;
               let failure: unknown;
               const waitOver = watch.questionSent(() => { attemptTimedOut = true; attemptController.abort(new APITimeoutError(timeoutMs)); });
-              const answersBefore = watch.answers;
+              const restartsBefore = watch.timesRestarted;
               let stopAttemptTimer: (() => void) | undefined;
               const giveUpAfter = (ms: number): void => {
                 stopAttemptTimer = startAttemptTimer(Math.max(1, Math.ceil(ms)), () => {
-                  const leftMs = timeoutMs - (performance.now() - attemptStarted);
-                  // The model answered other questions meanwhile, so this one gets its whole time.
-                  if (watch.answers !== answersBefore && leftMs >= 1) giveUpAfter(leftMs);
+                  const leftMs = timeoutMs - Math.max(performance.now() - attemptStarted, watch.waitedMs);
+                  // The model answered other questions meanwhile, or the user stopped one, so this one has more time.
+                  if (watch.timesRestarted !== restartsBefore && leftMs >= 1) giveUpAfter(leftMs);
                   else watch.gaveNoAnswer();
                 });
               };
@@ -425,7 +425,7 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                   attemptController.abort(failure);
                 }
                 stopAttemptTimer?.();
-                waitOver();
+                waitOver(controller.signal.aborted && controller.signal.reason !== missedDeadline);
                 controller.signal.removeEventListener('abort', abortAttempt);
                 stop.signal.removeEventListener('abort', stopAttempt);
               }

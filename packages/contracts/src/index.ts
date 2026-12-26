@@ -316,6 +316,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),
   /** A work contract, or one of its tasks or attempts, changed. A screen that shows it loads it again. Not stored. */
   z.object({ type: z.literal('contract.updated'), contractId: z.string() }),
+  /** A messaging channel changed, or has begun or stopped to listen. A screen that shows the channels loads them again. Not stored. */
+  z.object({ type: z.literal('channels.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -452,6 +454,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'project.upserted':
     case 'project.deleted':
     case 'contract.updated':
+    case 'channels.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

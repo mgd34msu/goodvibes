@@ -156,7 +156,7 @@ export class SlackSocketModeClient {
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly webSocketFactory?: ((url: string) => WebSocket) | undefined;
       readonly onEvent: (ev: SlackSocketEvent) => void;
-      readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error', detail?: string) => void) | undefined;
+      readonly onStateChange?: ((state: 'connected' | 'disconnected' | 'error' | 'fatal', detail?: string) => void) | undefined;
     },
   ) {}
 
@@ -495,7 +495,7 @@ export class SlackSocketModeClient {
         if (this.stopped || this.startGen !== attemptGen) return;
         if (err instanceof SlackFatalAuthError) {
           this.stopped = true;
-          this.options.onStateChange?.('error', err.message);
+          this.options.onStateChange?.('fatal', err.message);
           return;
         }
         this.scheduleReconnect();

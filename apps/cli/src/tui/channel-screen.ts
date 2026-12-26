@@ -1,6 +1,5 @@
 /** A messaging channel as pages of the terminal app, opened from the list of channels: its project, the accounts that can write there, and a message to send. */
 import { changeChannel, channelListener, sendToChannel, typedAccountIds, type MessagingChannel } from '@goodvibes/client-runtime';
-import { unrefTimer } from '@goodvibes/contracts';
 import { showItems, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,
@@ -41,9 +40,6 @@ export interface ChannelScreen extends Pages<ChannelPage, ChannelVisit> {
 type Row = PagesRow<ChannelVisit>;
 type View = PagesView<ChannelVisit>;
 
-const LOOK_EVERY_MS = 3_000;
-const looking = new WeakSet<InspectorModal>();
-
 const channelOf = (list: InspectorModal, channelId: string): MessagingChannel | undefined => list.items.find(({ id }) => id === channelId)?.channel;
 
 /** Whether the list of channels or one of them is open. */
@@ -55,50 +51,42 @@ function whileShown(tui: TuiSessionState, list: InspectorModal): () => boolean {
   };
 }
 
-/** Reads the channels again. A later reading counts, not this one. */
-async function reload(tui: TuiSessionState, list: InspectorModal): Promise<void> {
+/** Reads the channels again. When they are being read once more by then, that counts and this answers `false`. */
+async function reload(tui: TuiSessionState, list: InspectorModal): Promise<boolean> {
   const isShown = whileShown(tui, list);
   const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
   inspectorRefreshTicketMap.set(list, ticket);
   const fresh = await loadResourceInspector(tui, 'channels');
-  if (isShown() && inspectorRefreshTicketMap.get(list) === ticket) showItems(list, fresh);
+  if (!isShown() || inspectorRefreshTicketMap.get(list) !== ticket) return false;
+  showItems(list, fresh);
+  return true;
 }
 
-/** While a one-time code waits to be sent and the channels are open, look whether it has arrived. */
-export function followAccountCodes(tui: TuiSessionState, actions: Actions, list: InspectorModal): void {
+/** Something about the channels changed, or may have while there was no connection: what is shown of them is read again. */
+export function refreshChannels(tui: TuiSessionState, actions: Actions): void {
+  const open = tui.activeWorkspaceModal;
+  const list = open?.kind === 'channel' ? open.list : open;
+  if (list?.kind !== 'inspector' || list.resourceKind !== 'channels') return;
   const waiting = list.items.flatMap(({ channel }) => (channel && waitingCode(channel) ? [channel] : []));
-  if (list.resourceKind !== 'channels' || looking.has(list) || waiting.length === 0) return;
-  looking.add(list);
-  const isShown = whileShown(tui, list);
-  unrefTimer(setTimeout(() => {
-    looking.delete(list);
-    if (!isShown()) return;
-    void reload(tui, list).then(() => {
-      if (!isShown()) return;
-      const added = waiting.find(({ id, allowedSenderIds }) => {
-        const now = channelOf(list, id);
-        return now && !waitingCode(now) && (now.allowedSenderIds?.length ?? 0) > (allowedSenderIds?.length ?? 0);
-      });
-      const shown = tui.activeWorkspaceModal;
-      if (added && (shown?.kind === 'channel' || shown?.kind === 'inspector')) shown.statusNotice = doneNotice(`Your account was added to ${added.label}`);
-      actions.renderNow();
-      followAccountCodes(tui, actions, list);
+  void reload(tui, list).then((isNew) => {
+    if (!isNew) return;
+    const added = waiting.find(({ id, allowedSenderIds }) => {
+      const now = channelOf(list, id);
+      return now && !waitingCode(now) && (now.allowedSenderIds?.length ?? 0) > (allowedSenderIds?.length ?? 0);
     });
-  }, LOOK_EVERY_MS));
+    const shown = tui.activeWorkspaceModal;
+    if (added && (shown?.kind === 'channel' || shown?.kind === 'inspector')) shown.statusNotice = doneNotice(`Your account was added to ${added.label}`);
+    actions.renderNow();
+  });
 }
 
 class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> {
-  constructor(tui: TuiSessionState, private readonly actions: Actions, screen: ChannelScreen) {
-    super(tui, actions.renderNow, screen);
-  }
-
   leave(notice?: string): void {
     if (this.isOver()) return;
     const { list } = this.screen;
     list.statusNotice = notice;
     this.tui.activeWorkspaceModal = list;
     this.renderNow();
-    followAccountCodes(this.tui, this.actions, list);
   }
 
   /** What is typed stays open until the service has taken it. */
@@ -108,7 +96,6 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
       await work();
       this.screen.editor = undefined;
       await reload(this.tui, this.screen.list);
-      followAccountCodes(this.tui, this.actions, this.screen.list);
     }, said);
   }
 
@@ -263,11 +250,11 @@ export function openChannel(tui: TuiSessionState, actions: Actions, list: Inspec
 /** Esc: out of what is typed in, then a page back. */
 export function leaveChannel(tui: TuiSessionState, actions: Actions, screen: ChannelScreen): void {
   if (escapeOnPage(screen)) actions.renderNow();
-  else new ChannelVisit(tui, actions, screen).back();
+  else new ChannelVisit(tui, actions.renderNow, screen).back();
 }
 
 export function handleChannelKey(tui: TuiSessionState, actions: Actions, screen: ChannelScreen, ev: ModalKeyEvent, nav: ModalNav): void {
-  if (pressOnPage(screen, shownView(screen, tui), new ChannelVisit(tui, actions, screen), ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, shownView(screen, tui), new ChannelVisit(tui, actions.renderNow, screen), ev, nav)) actions.renderNow();
 }
 
 export function typeInChannel(actions: Actions, screen: ChannelScreen, text: string): void {

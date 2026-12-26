@@ -28,6 +28,12 @@ function isGone(pid: number): boolean {
   }
 }
 
+/** Whether nobody goes on with what has this unfinished name. Not for what this process may be in the middle of. */
+export function isLeftBehind(name: string): boolean {
+  const pid = writerOf(name);
+  return pid !== undefined && (pid === process.pid || isGone(pid));
+}
+
 /** Whether it can't be one that this process is writing: with the same number, another one had that before. */
 export const isFromBefore = (st: { readonly mtimeMs: number }): boolean => st.mtimeMs < performance.timeOrigin;
 

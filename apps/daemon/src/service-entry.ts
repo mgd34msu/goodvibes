@@ -8,31 +8,48 @@ import { writeFileAtomic } from '@goodvibes/sandbox';
 export type ServiceManager = 'systemd' | 'launchd';
 
 export const SYSTEMD_UNIT = 'goodvibes-daemon.service';
+export const LAUNCHD_LABEL = 'dev.goodvibes.daemon';
 
-/** After a line of the entry: a service that still stores what it has is not ended by force. */
-const WAITS_FOR_THE_END: Readonly<Record<ServiceManager, { readonly after: string; readonly line: string }>> = {
-  systemd: { after: 'RestartSec=3', line: 'TimeoutStopSec=infinity' },
-  // The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
-  launchd: { after: '  <key>KeepAlive</key><true/>', line: '  <key>ExitTimeOut</key><integer>600</integer>' },
+interface Life {
+  /** The line that says when the service is started again. */
+  readonly restart: string;
+  readonly rest: readonly { readonly isSet: RegExp; readonly line: string }[];
+}
+
+const LIFE: Readonly<Record<ServiceManager, Life>> = {
+  systemd: {
+    restart: 'RestartSec=3',
+    // A service that still stores what it has is not ended by force.
+    rest: [{ isSet: /TimeoutStopSec|TimeoutSec/, line: 'TimeoutStopSec=infinity' }],
+  },
+  launchd: {
+    restart: '  <key>KeepAlive</key><true/>',
+    rest: [
+      // The same. The manual of `launchd.plist` warns of waiting without an end, which can keep a Mac from shutting down for good.
+      { isSet: /ExitTimeOut/, line: '  <key>ExitTimeOut</key><integer>600</integer>' },
+      // Otherwise macOS slows down the service, and with it everything the agent runs.
+      { isSet: /ProcessType/, line: '  <key>ProcessType</key><string>Interactive</string>' },
+    ],
+  },
 };
 
-/** The part of an entry that says when the service is started again, and how long its end may take. */
+/** The part of an entry that says how the service is kept running, and how long its end may take. */
 export function lifeOfService(kind: ServiceManager): readonly string[] {
-  const { after, line } = WAITS_FOR_THE_END[kind];
-  return [after, line];
+  const { restart, rest } = LIFE[kind];
+  return [restart, ...rest.map(({ line }) => line)];
 }
 
 export function resolveServiceFilePath(kind: ServiceManager): string {
   return kind === 'launchd'
-    ? join(homedir(), 'Library', 'LaunchAgents', 'dev.goodvibes.daemon.plist')
+    ? join(homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`)
     : join(homedir(), '.config', 'systemd', 'user', SYSTEMD_UNIT);
 }
 
-/** Entries that GoodVibes 4.4.0 and earlier wrote do not say how long the end may take. */
+/** Entries that GoodVibes 4.4.0 and earlier wrote lack some of it. */
 export async function completeServiceEntry(): Promise<void> {
   const kind = process.platform === 'darwin' ? 'launchd' : 'systemd';
   const path = resolveServiceFilePath(kind);
-  const { after, line } = WAITS_FOR_THE_END[kind];
+  const { restart, rest } = LIFE[kind];
   let text: string;
   try {
     // A link belongs to somebody who keeps the file elsewhere.
@@ -42,9 +59,10 @@ export async function completeServiceEntry(): Promise<void> {
     return;
   }
   const lines = text.split('\n');
-  const at = lines.indexOf(after);
-  if (at === -1 || /TimeoutStopSec|TimeoutSec|ExitTimeOut/.test(text)) return;
-  lines.splice(at + 1, 0, line);
+  const at = lines.indexOf(restart);
+  const missing = rest.filter(({ isSet }) => !isSet.test(text)).map(({ line }) => line);
+  if (at === -1 || missing.length === 0) return;
+  lines.splice(at + 1, 0, ...missing);
   writeFileAtomic(path, lines.join('\n'), { mode: 0o600, ensurePrivateParent: false });
   // launchd reads it at the next login.
   if (kind === 'launchd') return;

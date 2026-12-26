@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -49,7 +49,6 @@ type ForgejoListState = 'open' | 'closed' | 'all';
 export type ForgejoFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
-const REF_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_PAGES = 20;
@@ -78,15 +77,7 @@ function assertSlug(raw: string, label: string): string {
 
 function assertRef(raw: string): string {
   const s = raw.trim();
-  if (
-    !REF_RE.test(s)
-    || s === '.'
-    || s.includes('..')
-    || s.startsWith('-')
-    || s.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
-  ) {
-    throw new Error(`Invalid git ref: "${raw}"`);
-  }
+  if (!isBranchName(s)) throw new Error(`Invalid git ref: "${raw}"`);
   return encodeURIComponent(s);
 }
 

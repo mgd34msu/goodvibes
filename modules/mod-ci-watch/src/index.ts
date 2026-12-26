@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  isBranchName,
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
@@ -370,7 +371,7 @@ function validateRepoSlug(value: string, label: string, allowSubgroups = false):
 
 function validateWatchRef(value: string): string {
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 256 || trimmed.startsWith('-') || trimmed.includes('..') || !/^[a-zA-Z0-9._/@+-]+$/.test(trimmed)) {
+  if (trimmed.length > 256 || !isBranchName(trimmed)) {
     throw new CiWatchValidationError(`Invalid git ref: "${value.slice(0, 80)}"`);
   }
   return trimmed;

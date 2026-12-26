@@ -25,7 +25,7 @@ import {
   type GoodVibesClient,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { DRIVER_IDS, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
@@ -1327,10 +1327,10 @@ export function InspectorPanels(props: {
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={creatingWorktree || !newBranch.trim() || !activeCwd}
+                  disabled={creatingWorktree || !isBranchName(toBranchName(newBranch)) || !activeCwd}
                   onClick={async () => {
-                    if (!newBranch.trim() || !activeCwd || creatingWorktreeRef.current) return;
-                    const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
+                    const safe = toBranchName(newBranch);
+                    if (!isBranchName(safe) || !activeCwd || creatingWorktreeRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
                     const reqCwd = activeCwd;

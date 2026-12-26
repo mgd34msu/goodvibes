@@ -37,6 +37,7 @@ import {
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './branch-names.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';

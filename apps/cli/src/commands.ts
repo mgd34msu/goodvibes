@@ -37,6 +37,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toBranchName,
   toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
@@ -1448,7 +1449,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'create' && args[1]) {
-          const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
+          const safe = toBranchName(args[1]);
           await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;

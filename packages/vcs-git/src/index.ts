@@ -21,6 +21,7 @@ import {
   runContained,
   runGitAlsoOutsideSparse,
   spawnContainedProcess,
+  untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
@@ -601,6 +602,7 @@ export async function execHardenedGit(cwd: string, args: readonly string[], opti
 
 async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
   const hookRun = options?.hookRun;
+  if (isContainmentRequested(options)) await untilSandboxIsKnown();
   options?.signal?.throwIfAborted();
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true

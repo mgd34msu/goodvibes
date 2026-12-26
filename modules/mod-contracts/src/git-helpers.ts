@@ -9,6 +9,7 @@ import {
   runContained,
   runGitAlsoOutsideSparse,
   spawnContainedProcess,
+  untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   buildHardenedGitEnv,
@@ -156,6 +157,7 @@ async function runPreparedGit(
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
 
   if (requireContainment) {
+    await untilSandboxIsKnown();
     const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
     const writableGitDirs = opts?.writableGitDirs || filters.active;
     const extraRoBinds = [...filters.programs, ...(writableGitDirs ? [] : gitDirBinds)];

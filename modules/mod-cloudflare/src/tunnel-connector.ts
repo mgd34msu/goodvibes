@@ -13,6 +13,7 @@ import {
   resolvePathThroughSymlinks,
   spawnContainedProcess,
   stopChildGracefully,
+  untilSandboxIsKnown,
   verifyHomeCustody,
   writeFileAtomic,
   type ContainedProcessHandle,
@@ -478,6 +479,7 @@ export class CloudflareTunnelConnector {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let proc: ContainedProcessHandle | null = null;
     try {
+      await untilSandboxIsKnown();
       if (this.stopping || this.lifecycleGen !== expectedGen) {
         return false;
       }
@@ -791,6 +793,7 @@ export class CloudflareTunnelConnector {
       useTokenFile = await this.probeTokenFileSupport(binary, expectedGen);
     }
 
+    await untilSandboxIsKnown();
     if (this.stopping || this.running !== target || this.lifecycleGen !== expectedGen) {
       if (this.lifecycleGen === expectedGen) {
         this.removeTokenFile();

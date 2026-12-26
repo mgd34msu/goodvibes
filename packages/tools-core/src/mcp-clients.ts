@@ -22,6 +22,7 @@ import {
   startExpendable,
   startIn,
   temporaryPath,
+  untilSandboxIsKnown,
   wasConnectionLost,
   watchMemory,
   wrapContainedCommand,
@@ -1042,6 +1043,8 @@ export class McpStdioPluginClient extends McpClientBase {
   /** Ends the running program with everything it started, and tidies up when nothing of it is left. */
   private endProgram: () => Promise<void> = async () => {};
   private teardownPromise?: Promise<void> | undefined;
+  /** Ends the wait for the sandbox of a start that is stopped. */
+  private stopWaiting?: (() => void) | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private serverRequestChain: Promise<void> = Promise.resolve();
@@ -1073,6 +1076,12 @@ export class McpStdioPluginClient extends McpClientBase {
     this.begin();
     if (this.teardownPromise) {
       await this.teardownPromise;
+      if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
+      if (this.proc) return;
+    }
+    const sandbox = untilSandboxIsKnown();
+    if (sandbox) {
+      await Promise.race([sandbox, new Promise<void>((resolve) => { this.stopWaiting = resolve; })]);
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
       if (this.proc) return;
     }
@@ -1317,6 +1326,7 @@ export class McpStdioPluginClient extends McpClientBase {
 
   async stop(): Promise<void> {
     this.closed = true;
+    this.stopWaiting?.();
     const isRunning = this.proc !== undefined;
     this.proc = undefined;
     for (const p of this.pending.values()) {

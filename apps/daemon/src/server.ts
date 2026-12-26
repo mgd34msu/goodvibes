@@ -50,11 +50,13 @@ import {
   ensurePrivateDir,
   hasOsContainmentBackend,
   isDiskFull,
+  isSandboxBeingTried,
   markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
+  untilSandboxIsKnown,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
@@ -229,7 +231,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       `Managed policy (${managedPolicy.organization}) prohibits remote access; refusing non-loopback bind host "${host}".`,
     );
   }
-  const hasOsContainment = (): boolean => hasOsContainmentBackend();
+  const hasOsContainment = (): boolean | Promise<boolean> => untilSandboxIsKnown()?.then(hasOsContainmentBackend) ?? hasOsContainmentBackend();
   const assertDriverAllowedByManagedPolicy = (driverId: DriverId): void => {
     if (!isDriverAllowedByManagedPolicy(driverId, managedPolicy)) {
       const allowedList = managedPolicy?.limits?.allowedDrivers?.join(', ') ?? 'none';
@@ -354,6 +356,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   };
 
   try {
+    // Beside the rest: whatever needs the sandbox waits for it, and the start itself doesn't.
+    void untilSandboxIsKnown();
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
@@ -566,7 +570,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
     policyRef = policy;
     const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
-    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    // Until it is known whether there is a sandbox, nothing is done in a folder that leads somewhere else now.
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && (isSandboxBeingTried() || hasOsContainmentBackend()) && !isSandboxOff());
     cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {

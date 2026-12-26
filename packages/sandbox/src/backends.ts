@@ -80,6 +80,7 @@ export function startForAfterEnd(cmd: readonly string[]): void {
 
 let cachedBwrapPath: string | null | undefined;
 let cachedBwrapNetIsolated: boolean | undefined;
+let bwrapProblem: string | undefined;
 let cachedSeatbeltPath: string | null | undefined;
 let cachedLandlockBackend: LandlockBackendInfo | null | undefined;
 
@@ -164,42 +165,57 @@ export function detectLandlockBackend(): LandlockBackendInfo | null {
   return null;
 }
 
-function tryBubblewrap(bwrap: string, more: readonly string[]): { readonly exitCode: number; readonly stderr: string } {
-  const { exitCode, stderr } = runBackendSyncProbe(
-    [bwrap, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', ...more, '--new-session', '--cap-drop', 'ALL', '--', 'true'],
-    { stdout: 'ignore', stderr: 'pipe' },
-  );
-  return { exitCode, stderr: new TextDecoder().decode(stderr) };
+/** What came of a trial. Undefined when it was ended because it hung. */
+export type Tried = { readonly exitCode: number; readonly stderr: string } | undefined;
+
+/**
+ * The commands that show whether bubblewrap works here, with user namespaces, a `/proc` of its own and without capabilities.
+ * Each is to be run, and what came of it handed in for the next one. The answer is noted once there are no more.
+ */
+export function* bubblewrapTrials(): Generator<readonly string[], void, Tried> {
+  if (cachedBwrapPath !== undefined) return;
+  const found = process.platform === 'linux' ? Bun.which('bwrap') : null;
+  let path: string | null = null;
+  let isNetIsolated = false;
+  let problem: string | undefined;
+  if (found && existsSync(found)) {
+    for (const more of [['--unshare-net'], []]) {
+      const tried = yield [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', ...more, '--new-session', '--cap-drop', 'ALL', '--', 'true'];
+      if (tried?.exitCode === 0) {
+        path = found;
+        isNetIsolated = more.length > 0;
+        break;
+      }
+      const said = tried?.stderr.trim().split('\n').at(-1);
+      problem = tried ? `does not work here${said ? ` ("${said}")` : ''}` : 'does not answer';
+      if (!tried) break;
+    }
+  }
+  // Somebody who couldn't wait may have found it out meanwhile.
+  if (cachedBwrapPath !== undefined) return;
+  cachedBwrapPath = path;
+  cachedBwrapNetIsolated = isNetIsolated;
+  bwrapProblem = problem;
 }
 
+/** Holds up everything else when it is not known yet. Whoever can wait calls `untilSandboxIsKnown` first. */
 export function detectBubblewrapPath(): string | null {
   if (cachedBwrapPath !== undefined) return cachedBwrapPath;
-  if (process.platform !== 'linux') {
-    cachedBwrapPath = null;
-    cachedBwrapNetIsolated = false;
-    return null;
-  }
-  const found = Bun.which('bwrap');
-  if (!found || !existsSync(found)) {
-    cachedBwrapPath = null;
-    cachedBwrapNetIsolated = false;
-    return null;
-  }
-  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts + --new-session + --cap-drop ALL are actually permitted on this Linux host
-  try {
-    if (tryBubblewrap(found, ['--unshare-net']).exitCode === 0) {
-      cachedBwrapPath = found;
-      cachedBwrapNetIsolated = true;
-      return cachedBwrapPath;
+  const trials = bubblewrapTrials();
+  for (let next = trials.next(); !next.done;) {
+    let tried: Tried;
+    try {
+      const { exitCode, stderr } = runBackendSyncProbe(next.value, { stdout: 'ignore', stderr: 'pipe' });
+      tried = { exitCode, stderr: new TextDecoder().decode(stderr) };
+    } catch (err) {
+      tried = { exitCode: -1, stderr: err instanceof Error ? err.message : String(err) };
     }
-    cachedBwrapPath = tryBubblewrap(found, []).exitCode === 0 ? found : null;
-    cachedBwrapNetIsolated = false;
-  } catch {
-    cachedBwrapPath = null;
-    cachedBwrapNetIsolated = false;
+    next = trials.next(tried);
   }
-  return cachedBwrapPath;
+  return cachedBwrapPath ?? null;
 }
+
+export const isBubblewrapKnown = (): boolean => cachedBwrapPath !== undefined;
 
 export function detectBubblewrapNetworkIsolation(): boolean {
   detectBubblewrapPath();
@@ -238,8 +254,7 @@ function explainNoBubblewrap(): readonly [why: string, help?: string] {
       `To allow them, run this and restart GoodVibes: echo ${name}=${allows} | sudo tee /etc/sysctl.d/${file} && sudo sysctl -p /etc/sysctl.d/${file}`,
     ];
   }
-  const said = tryBubblewrap(found, []).stderr.trim().split('\n').at(-1);
-  return [`Bubblewrap is installed, but does not work here${said ? ` ("${said}")` : ''}`];
+  return [`Bubblewrap is installed, but ${bwrapProblem ?? 'does not work here'}`];
 }
 
 function explainNoSandbox(isLandlockThere: boolean): string {

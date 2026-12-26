@@ -673,7 +673,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           rawInput: { uri: trimmedUri },
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
           canIsolateNetwork: false,
           autonomous: true,
           signal,
@@ -701,7 +701,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           mode: effectiveMode,
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
         });
         if (decision.action !== 'allow') {
           throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
@@ -836,7 +836,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
             goodvibesHomes: [daemon.dataDir],
-            sandboxed: daemon.hasOsContainment(),
+            sandboxed: await daemon.hasOsContainment(),
             canIsolateNetwork: false,
             autonomous: p.approved !== true,
             signal,
@@ -871,7 +871,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
           rawInput: argsObj,
           goodvibesHomes: [daemon.dataDir],
-          sandboxed: daemon.hasOsContainment(),
+          sandboxed: await daemon.hasOsContainment(),
         });
         if (decision.action === 'deny') {
           throw new Error(`Policy denied MCP App tool "${p.toolName}": ${decision.reason}`);

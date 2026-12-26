@@ -457,7 +457,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         summary: `HTTP MCP ${req.toolName}`,
         mode,
         goodvibesHomes: [dataDir],
-        sandboxed: hasOsContainment(),
+        sandboxed: await hasOsContainment(),
         rawInput: argsRec,
         ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),

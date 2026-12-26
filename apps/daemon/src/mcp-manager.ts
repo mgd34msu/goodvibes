@@ -790,7 +790,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             workspaceRoot: activeCall.workspaceRoot,
             ...(gateParty ? { turnInputParty: gateParty } : {}),
             goodvibesHomes: [dataDir],
-            sandboxed: hasOsContainment(),
+            sandboxed: await hasOsContainment(),
             signal: activeCall.signal,
           });
           return decision.allowed ? { action: 'accept', content: {} } : { action: 'decline' };

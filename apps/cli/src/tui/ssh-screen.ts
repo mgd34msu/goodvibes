@@ -198,9 +198,9 @@ class SshScreen extends PagesScreen<SshPage> {
         ...(output?.isWhole === false ? [{ text: 'This is the end of what it has written. All of it can be saved.' }] : []),
       ],
       rows: [
-        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
+        ...(state === 'running' ? [{ id: 'stop', label: 'Stop', decides: true, run: () => this.attempt(() => stopSshCommand(this.client, run.id)) }] : []),
         ...(text ? [{ id: 'save', label: 'Save the whole output', run: () => this.save(run) }] : []),
-        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, run: () => this.remove(run) }] : []),
+        ...(state === 'ended' ? [{ id: 'remove', label: 'Remove from the list', isDanger: true, decides: true, run: () => this.remove(run) }] : []),
       ],
       written: text ? output?.written : undefined,
     };

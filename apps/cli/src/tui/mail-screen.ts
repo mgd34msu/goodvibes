@@ -46,19 +46,20 @@ async function loadMails(tui: TuiSessionState, actions: TuiSessionActions, scree
     if (screen.folder !== folder) return;
     const selected = shownMails(screen)[screen.selectedIndex]?.id;
     screen.mails = messages;
+    screen.problem = undefined;
     screen.selectedIndex = Math.max(0, shownMails(screen).findIndex(({ id }) => id === selected));
     draw(actions, screen);
   } catch (err) {
-    if (screen.folder !== folder) return;
-    screen.mails ??= [];
-    say(tui, actions, screen, messageOf(err), true);
+    if (screen.folder !== folder || tui.closed) return;
+    screen.problem = messageOf(err);
+    draw(actions, screen);
   }
 }
 
 export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
   const screen: MailModal = {
     kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
-    folder: 'inbox', mails: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
+    folder: 'inbox', mails: undefined, problem: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
   };
   tui.activeWorkspaceModal = screen;
   draw(actions, screen);
@@ -66,7 +67,7 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
 }
 
 function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
-  Object.assign(screen, { folder, mails: undefined, selectedIndex: 0, notice: undefined });
+  Object.assign(screen, { folder, mails: undefined, problem: undefined, selectedIndex: 0, notice: undefined });
   draw(actions, screen);
   void loadMails(tui, actions, screen);
 }

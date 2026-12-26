@@ -156,6 +156,7 @@ import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
+import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -1455,6 +1456,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       fleet,
       pluginHost,
       exposure,
+      pageContexts: new PageContexts(),
       bootRollback,
       autoUpdater,
       updates,

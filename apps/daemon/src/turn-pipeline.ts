@@ -83,6 +83,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
+import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { removeUnheldFiles } from './seen-files.ts';
@@ -370,6 +371,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const undelivered = new UndeliveredMessages(sink);
   sink.subscribe(({ event }) => {
     if (event.type === 'session.deleted') {
+      daemon.pageContexts.forget(event.sessionId);
       void removeAttachmentFiles(dataDir, event.sessionId).then(() => removeUnheldFiles(dataDir)).catch(() => {});
       void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
     } else if (event.type === 'session.created' && event.agent && event.session.parentSessionId) {
@@ -2371,6 +2373,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);
           if (skillsDeltaBlock) promptBlocks.push(skillsDeltaBlock);
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
+          const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
+          promptBlocks.push(...fromPages.values());
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
           const transcript = sink.listMessages(ctx.session.id);
@@ -2435,6 +2439,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               program.seenThrough = ctx.assistantMessageId;
               program.instructionsHash = currentInstructions;
             }
+            if (!isHeldBack) daemon.pageContexts.told(ctx.session.id, fromPages);
             program.turnMessageId = ctx.userMessageId;
             program.isWorkStopped = false;
             noteMessage(ctx.session.id);
@@ -2474,6 +2479,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
           };
           let notesOnFiles = 0;
+          const pages = new PagesOfTurn(daemon.mcpClients, sink, { sessionId: ctx.session.id, turnId: ctx.turnId });
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
             onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
@@ -2492,6 +2498,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (program.seenThrough === ctx.assistantMessageId) program.seenThrough = seenBefore;
               program.instructionsHash = instructionsBefore;
               for (const message of handed) undelivered.add(ctx.session.id, message);
+              if (!isHeldBack) daemon.pageContexts.notTold(ctx.session.id, fromPages);
             },
             onStartedAnew: () => {
               // A new conversation holds nothing until the program has its first message.
@@ -2595,10 +2602,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               });
             },
             onSignOfLife: () => noteSignOfLife(ctx.session.id),
+            onMcpCall: (callId, call) => {
+              if (isCurrentTurnActive()) pages.note(callId, call);
+            },
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
               endRetry('done');
-              engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
+              engine.emitToolCall(ctx.session.id, ctx.turnId, pages.withPage(tool));
               if (activeFleetNodeId) {
                 fleet.recordActivity(activeFleetNodeId, {
                   kind: 'tool',
@@ -2614,6 +2624,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onToolResult: (callId, status, detail, error, output) => {
               if (!isCurrentTurnActive()) return undefined;
+              const withPage = pages.lateRow(callId);
+              if (withPage) engine.emitToolCall(ctx.session.id, ctx.turnId, withPage);
               const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
               if (p) {
                 pendingToolResultHooks.add(p);

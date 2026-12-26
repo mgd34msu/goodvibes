@@ -37,6 +37,7 @@ import {
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
 } from './mcp-app-html.ts';
+import { folderWithoutChat } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
@@ -80,12 +81,14 @@ export async function readBoundedMcpResource(input: {
   readonly uri: string;
   readonly cleanText?: ((raw: string) => string) | undefined;
   readonly maxBytes?: number | undefined;
+  /** The usual ones when it is missing. */
+  readonly allowedSchemes?: readonly string[] | undefined;
 }): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
   const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
   const cleanText = input.cleanText ?? ((raw: string): string => raw);
   let readRes: McpReadResourceResult;
   try {
-    readRes = await input.client.readResource(input.uri, { maxBytes });
+    readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
     const msg = cleanText(err instanceof Error ? err.message : String(err));
     if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
@@ -536,7 +539,9 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {});
     }
     if (method === 'tools/list') {
-      const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
+      const offered = new Set(entry.toolNames
+        .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
+        .map((name) => readToolNameSuffix(name, record.serverName)));
       // A program that starts up doesn't wait for the calls of others.
       const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
       const rawTools = listed.filter((tool) => offered.has(tool.name));
@@ -572,7 +577,7 @@ export class McpUpstreamGateway {
         (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
       );
       const tool = registeredName ? this.daemon.tools.get(registeredName) : undefined;
-      if (!tool) {
+      if (!tool || tool.isForPagesOnly) {
         return jsonRpcError(id, -32601, `Tool "${requestedName}" is not registered on MCP server "${record.serverName}"`);
       }
 
@@ -1071,7 +1076,7 @@ export class McpUpstreamGateway {
         explicitSessionId,
       );
     }
-    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
+    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
     let effectiveUri = uri;
     // The page belongs to a tool the program ran: in a session of another program it is not judged

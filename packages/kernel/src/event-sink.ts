@@ -2216,12 +2216,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return kept;
   }
 
-  /** The calls of a turn that still run. */
-  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+  callsOfTurn(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
     const row = this.db.query<{ tools_json: string | null }, [string, string]>(
       "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
     ).get(sessionId, turnId);
-    return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
+    return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
+  }
+
+  /** The calls of a turn that still run. */
+  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+    return this.callsOfTurn(sessionId, turnId).filter(({ status }) => status === 'running');
   }
 
   /** What a turn said it used, and whether a later one of the session has said so too. */

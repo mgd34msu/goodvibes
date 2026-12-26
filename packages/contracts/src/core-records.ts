@@ -339,6 +339,8 @@ export const ToolActivitySummarySchema = z.object({
   output: ToolOutputInfoSchema.optional(),
   /** The row says that this MCP server needs a sign-in. */
   server: ProgramServerRefSchema.optional(),
+  /** The page its MCP server has for it; `mcp.apps.ofCall` says what to tell that page. */
+  page: z.object({ server: z.string(), uri: z.string() }).optional(),
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 

@@ -19,6 +19,7 @@ import {
   type ScheduleDraft,
   type ScheduleList,
 } from '@goodvibes/contracts/schedules';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -76,7 +77,7 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
   /** False when the service did not take it, and what is filled in stays then. */
   readonly onMake: (input: Record<string, unknown>) => Promise<boolean>;
 }) {
-  const [typed, setTyped] = useState<Partial<ScheduleDraft>>({});
+  const [typed, setTyped] = usePlaceState<Partial<ScheduleDraft>>('typed.schedules.new', {});
   const [isMaking, setIsMaking] = useState(false);
   const zonesId = useId();
   const draft: ScheduleDraft = { ...EMPTY_SCHEDULE, projectId: activeProjectId, timeZone: defaultTimeZone ?? '', ...typed };
@@ -175,7 +176,7 @@ export function SchedulesPanel(props: {
 }) {
   const { client, isConnected, projects, activeProjectId, fleet, onNotify, onModuleOff } = props;
   const [listed, setListed] = useState<ScheduleList>();
-  const [openId, setOpenId] = useState<string>();
+  const [openId, setOpenId] = usePlaceState<string | undefined>('schedules.open', undefined);
   const [deleting, setDeleting] = useState<Schedule>();
   const { run, tellError } = useClientCalls(client, onNotify, () => {
     setListed(undefined);

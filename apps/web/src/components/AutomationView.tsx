@@ -21,16 +21,19 @@ import { CI_WATCH_NODE_PREFIX, joinCommandLine, splitCommandLine } from '@goodvi
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { JiraIssues } from './JiraIssues.tsx';
 import { LinearIssues } from './LinearIssues.tsx';
+import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
@@ -154,6 +157,29 @@ function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCh
   return checks.length === 0 ? 'no checks yet' : 'not finished';
 }
 
+const firstNames = (names: readonly string[], count: number): string =>
+  `${names.slice(0, count).join(', ')}${names.length > count ? ` and ${names.length - count} more` : ''}`;
+
+/** What the last look at a watched branch has found. A commit can have thousands of checks. */
+function CiCheckRows({ checks }: { readonly checks: readonly CiCheckView[] }) {
+  const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
+  return (
+    <div className="gv-long-list" style={{ fontSize: 12, gap: 2, maxHeight: 320 }}>
+      {checks.slice(0, drawn).map((check, i) => (
+        <div key={`${check.name}:${i}`}>
+          {check.name}: {check.status === 'completed' ? (check.conclusion ?? 'done') : 'not finished'}{' '}
+          {check.detailsUrl && (
+            <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
+              Open
+            </button>
+          )}
+        </div>
+      ))}
+      <ListEnd shown={drawn} hasMore={drawn < checks.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+    </div>
+  );
+}
+
 /** Whether a step may run here instead of on another machine: not when it always runs here, or never does. */
 function canFallBack(step: WorkflowDraftStep): boolean {
   if (step.placementAffinity) return step.placementAffinity === 'prefer-remote';
@@ -188,7 +214,7 @@ export function AutomationView(props: {
 }) {
   const { client, hostId = 'default', state, activeProjectId, activeCwd, initialTab, onNotify } = props;
   const madeHere = activeProjectId ? { from: { projectId: activeProjectId } } : {};
-  const [tab, setTab] = useState<AutomationSubTab>(initialTab ?? 'workflows');
+  const [tab, setTab] = usePlaceState<AutomationSubTab>('automation', initialTab ?? 'workflows');
   /** The tab that found its part of GoodVibes switched off, where it isn't one of the readings. */
   const [offTab, setOffTab] = useState<AutomationSubTab>();
   const { readings, read } = useReadings(client);
@@ -199,7 +225,7 @@ export function AutomationView(props: {
   const [wfId, setWfId] = useState('');
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
-  const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const [wfSteps, setWfSteps] = usePlaceState<WorkflowDraftStep[]>('typed.workflow.steps', () => [createDraftStep(1)]);
   const wfRows = useRowKeys(wfSteps.length);
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 
@@ -1096,20 +1122,9 @@ export function AutomationView(props: {
                       </div>
                       {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
-                        <div className="gv-long-list" style={{ fontSize: 12, gap: 2 }}>
-                          {ciChecks[t.id]!.map((check, i) => (
-                            <div key={`${check.name}:${i}`}>
-                              {check.name}: {check.status === 'completed' ? (check.conclusion ?? 'done') : 'not finished'}{' '}
-                              {check.detailsUrl && (
-                                <button type="button" className="gv-btn" aria-label={`Open ${check.name}`} onClick={() => void openExternalUrl(check.detailsUrl!)}>
-                                  Open
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
+                        <CiCheckRows checks={ciChecks[t.id]!} />
                       ) : t.failingChecks && t.failingChecks.length > 0 ? (
-                        <div style={{ fontSize: 12 }}>Failed: {t.failingChecks.join(', ')}</div>
+                        <div style={{ fontSize: 12 }}>Failed: {firstNames(t.failingChecks, 20)}</div>
                       ) : null}
                     </div>
                     <div className="gv-row">
@@ -1124,7 +1139,7 @@ export function AutomationView(props: {
                               setCiChecks((prev) => ({ ...prev, [t.id]: [...checks].sort((a, b) => Number(a.conclusion === 'success') - Number(b.conclusion === 'success')) }));
                               const failed = target.failingChecks ?? [];
                               onNotify(
-                                `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ` and ${failed.length - 3} more` : ''})` : ''}`,
+                                `${t.owner}/${t.repo} @ ${t.ref}: ${ciStatusText(target.lastStatus, checks)}${failed.length > 0 ? ` (${firstNames(failed, 3)})` : ''}`,
                                 target.lastStatus === 'passing' ? 'success' : target.lastStatus === 'failing' ? 'error' : 'info',
                               );
                               await loadTab();

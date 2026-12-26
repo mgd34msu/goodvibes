@@ -1,8 +1,9 @@
 /** The user's machines and what GoodVibes uses on them and around them, each on a page of its own. */
-import { Suspense, useState } from 'react';
+import { Suspense } from 'react';
 import { Cloud, Globe, KeyRound, Link2, Mic, Network, Server, Terminal } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import type { ScreenPart } from '../lib/use-client-calls.ts';
 import { BrowserPages } from './BrowserPages.tsx';
 import { ConnectedHosts } from './ConnectedHosts.tsx';
@@ -41,7 +42,7 @@ export function InfraView({ state, connections, ...part }: ScreenPart & {
   readonly state: ClientRuntimeState;
   readonly connections: AppConnections;
 }) {
-  const [page, setPage] = useState<(typeof PAGES)[number][0]>('machines');
+  const [page, setPage] = usePlaceState<(typeof PAGES)[number][0]>('infra', 'machines');
   const { poolEnvironments, activeEnvironmentId, others, onSelectEnvironment, onDisconnectEnvironment } = connections;
   return (
     <div className="gv-dest-stack">

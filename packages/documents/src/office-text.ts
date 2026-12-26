@@ -1,21 +1,7 @@
 /** The text of an Office file as Markdown, for a model that cannot open the file itself. It comes piece by piece. */
-import { Archive, DamagedDocument, type ArchiveOptions, type FileParts } from './archive.ts';
-import {
-  docxBlocks,
-  docxNotes,
-  noteMark,
-  pptxSlides,
-  Workbook,
-  type DocxBlock,
-  type Keeps,
-  type OfficeKind,
-  type PptxSlide,
-  type SheetRow,
-} from './office.ts';
-
-export interface OfficeTextOptions extends ArchiveOptions {
-  readonly keeps?: Keeps | undefined;
-}
+import { Archive, DamagedDocument, type FileParts } from './archive.ts';
+import type { DocxBlock } from './blocks.ts';
+import { noteText, pptxSlides, WordFile, Workbook, type OfficeKind, type OfficeOptions, type PptxSlide, type SheetRow } from './office.ts';
 
 /** The first rows of a sheet say how wide its table is. */
 const FIRST_ROWS = 1_000;
@@ -88,8 +74,19 @@ function docxText(block: DocxBlock): string {
   return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
 }
 
+/** Rising numbers, those in a row as "2-5". */
+function rangesOf(numbers: readonly number[]): string {
+  const ranges: Array<{ readonly from: number; to: number }> = [];
+  for (const number of numbers) {
+    const last = ranges.at(-1);
+    if (last?.to === number - 1) last.to = number;
+    else ranges.push({ from: number, to: number });
+  }
+  return ranges.map(({ from, to }) => (from === to ? String(from) : `${from}-${to}`)).join(', ');
+}
+
 /** All that a file says. Throws when it is not what its name says or holds no text; when it is damaged further on, that stands at the end. */
-export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: OfficeTextOptions = {}): AsyncGenerator<string> {
+export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: OfficeOptions = {}): AsyncGenerator<string> {
   let hasBegun = false;
   /** Sections have an empty line between them. */
   const section = (text: string): string => {
@@ -103,17 +100,24 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
   try {
     const archive = await Archive.open(file, options);
     if (kind === 'docx') {
-      for await (const block of docxBlocks(archive)) yield section(docxText(block));
-      for await (const note of docxNotes(archive)) yield section(`${noteMark(note.kind, note.id)}: ${note.author ? `${note.author}: ` : ''}${note.text}`);
+      const word = await WordFile.open(archive, options.keeps);
+      for await (const block of word.blocks()) yield section(docxText(block));
+      for await (const note of word.notes()) yield section(noteText(note));
     } else if (kind === 'xlsx') {
       const workbook = await Workbook.open(archive, options.keeps);
       for (const [i, name] of workbook.names().entries()) {
         const table = new SheetText();
+        let isNamed = false;
+        const inSheet = (text: string): string => {
+          const before = isNamed ? '' : `## ${name}\n\n`;
+          isNamed = true;
+          return section(before + text);
+        };
         let isInTable = false;
         const next = (text: string): string => {
           if (text === '' || isInTable) return text;
           isInTable = true;
-          return section(`## ${name}\n\n${text}`);
+          return inSheet(text);
         };
         gathered = () => next(table.end());
         for await (const rows of workbook.rows(i)) {
@@ -123,22 +127,33 @@ export async function* officeTextPieces(kind: OfficeKind, file: FileParts, optio
           place = `The sheet "${name}" goes on after row ${inThousands(last.number)}`;
         }
         yield gathered();
+        place = `There is more on the sheet "${name}" than its cells`;
+        for (const line of await workbook.beside(i)) yield inSheet(line);
       }
       if (hasBegun && workbook.hasMissingResults) {
         yield section('[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]');
       }
     } else {
       const slides: PptxSlide[] = [];
+      /** The slides that have each of these texts. */
+      const behind = new Map<string, number[]>();
       for await (const slide of pptxSlides(archive)) {
         slides.push(slide);
+        for (const text of new Set(slide.background)) {
+          const on = behind.get(text);
+          if (on) on.push(slide.index);
+          else behind.set(text, [slide.index]);
+        }
         // The numbers of slides that say nothing are no text.
-        if (!hasBegun && slide.paragraphs.length === 0 && !slide.notes) continue;
-        for (const { index, title, paragraphs, notes } of slides.splice(0)) {
-          yield section(`## Slide ${index}${paragraphs.length > 0 ? `: ${title}` : ''}`);
-          for (const paragraph of paragraphs) if (paragraph !== title || paragraphs.length > 1) yield section(paragraph);
+        if (!hasBegun && slide.title === undefined && !slide.notes && !slide.comments) continue;
+        for (const { index, title, paragraphs, notes, comments } of slides.splice(0)) {
+          yield section(`## Slide ${index}${title === undefined ? '' : `: ${title}`}`);
+          for (const paragraph of paragraphs) yield section(paragraph);
           if (notes) yield section(`Notes: ${notes.join('\n')}`);
+          for (const comment of comments ?? []) yield section(comment);
         }
       }
+      for (const [text, on] of behind) yield section(`On slide${on.length === 1 ? '' : 's'} ${rangesOf(on)}: ${text}`);
     }
   } catch (err) {
     yield gathered();

@@ -8,6 +8,7 @@ import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   commitsHere,
   execHardenedGit,
+  findGitRepoRoot,
   importGitBundle,
   materializeHandoffWorktree,
   MissingCommitsError,
@@ -290,9 +291,14 @@ export async function describeHandoffFolders(
   const placeAt = async (folder: string, owner: string, project: ProjectRecord | undefined): Promise<HandoffPlace> => {
     const place = { project: await projectAt(owner, project), inside: below(real(owner), real(folder)) ?? '' };
     if (!opts.includeGit) return place;
-    const root = await resolveGitRepoRoot(folder, c);
+    let why = '';
+    const root = await findGitRepoRoot(folder, c).catch((err: unknown) => {
+      why = ` ${err instanceof Error ? err.message : String(err)}`;
+      return null;
+    });
     if (!root) {
-      warnings.add(`"${project?.name ?? (basename(folder) || folder)}" is not a Git repository, so its files do not travel: the session works with the ones on the computer it moves to.`);
+      const name = project?.name ?? (basename(folder) || folder);
+      warnings.add(`"${name}" is not a Git repository${why && ' that can be used'}, so its files do not go along: the session works with the ones on the computer where it goes on.${why}`);
       return place;
     }
     const top = real(root);
@@ -523,6 +529,11 @@ export const lacksCommits = (project: string): Error => new Error(
   `"${project}" on the other computer lacks commits this session is based on, and not all of its history could be sent along. Fetch them there, then send the session again.`,
 );
 
+/** The same for a file that a person takes in. */
+const fileLacksCommits = (project: string): Error => new Error(
+  `"${project}" lacks commits this session is based on, and the file doesn't have them either. Fetch them, then take in the file again.`,
+);
+
 /** Where the folders that are asked for are here. An error names those that aren't. */
 async function foldersHere(
   daemon: DaemonContext,
@@ -531,6 +542,7 @@ async function foldersHere(
     /** The project picked for the session itself. */
     readonly picked?: ProjectRecord | undefined;
     readonly caller: AuthPrincipal | undefined;
+    readonly isFromFile?: boolean | undefined;
   },
 ): Promise<ReadonlyMap<string, LocalFolder>> {
   const find = createFolderFinder(daemon, opts.caller);
@@ -544,9 +556,10 @@ async function foldersHere(
     else missing.push(`"${project.name}"`);
   }
   if (missing.length > 0) {
-    throw new Error(
-      `The other computer has no project ${missing.join(' or ')}. Open ${missing.length === 1 ? 'its folder' : 'their folders'} in GoodVibes there, then send the session again.`,
-    );
+    const [names, theirs] = [missing.join(' or '), missing.length === 1 ? 'its folder' : 'their folders'];
+    throw new Error(opts.isFromFile
+      ? `There is no project ${names} here. Open ${theirs} in GoodVibes, then take in the file again.`
+      : `The other computer has no project ${names}. Open ${theirs} in GoodVibes there, then send the session again.`);
   }
   return local;
 }
@@ -582,9 +595,12 @@ export async function arriveHandoffFolders(
     readonly caller: AuthPrincipal | undefined;
     /** Where the files that came along are. */
     readonly fileOf: (sha256: string) => string;
+    /** A person here takes in a file, and no other computer waits for an answer. */
+    readonly isFromFile: boolean;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<ArrivedHandoffFolders> {
+  const { isFromFile } = opts;
   const c = { ...containment(daemon), signal: opts.signal };
   const rootPlace = sent.sessions[opts.rootSessionId]?.place;
   if (!rootPlace) throw new Error('The session that was sent has no folder.');
@@ -592,7 +608,7 @@ export async function arriveHandoffFolders(
     projects: sent.projects,
     sessionProjects: Object.values(sent.sessions).map((s) => s.place.project),
     rootProject: rootPlace.project,
-  }, { picked: opts.rootProject, caller: opts.caller });
+  }, { picked: opts.rootProject, caller: opts.caller, isFromFile });
 
   const warnings = new Set<string>();
   /** The names the bundles brought along, by repository. */
@@ -615,7 +631,10 @@ export async function arriveHandoffFolders(
       const here = local.get(place.project);
       if (!here) throw new Error('The session did not arrive as a whole.');
       if (!here.repoRoot) {
-        warnings.add(`"${sent.projects[place.project]!.name}" is not a Git repository on the computer the session moved to, so its files did not travel: the session works with the ones on that computer.`);
+        const { name } = sent.projects[place.project]!;
+        warnings.add(isFromFile
+          ? `"${name}" is not a Git repository here, so its files were not taken in: the session works with the ones on this computer.`
+          : `"${name}" is not a Git repository on the computer the session moved to, so its files did not travel: the session works with the ones on that computer.`);
         continue;
       }
       const worktree = sent.worktrees[place.worktree];
@@ -628,7 +647,7 @@ export async function arriveHandoffFolders(
       if (!imported.has(madeKey(worktree.repository, here.repoRoot))) {
         for (const { sha256 } of repository.bundles) {
           const { refs: arrived } = await importGitBundle(here.repoRoot, opts.fileOf(sha256), slug, { ...c, expectedSha256: sha256 }).catch((err: unknown) => {
-            throw err instanceof MissingCommitsError ? lacksCommits(sent.projects[place.project]!.name) : err;
+            throw err instanceof MissingCommitsError ? (isFromFile ? fileLacksCommits : lacksCommits)(sent.projects[place.project]!.name) : err;
           });
           refs.set(here.repoRoot, [...refs.get(here.repoRoot) ?? [], ...arrived.map(({ targetRef }) => targetRef)]);
         }

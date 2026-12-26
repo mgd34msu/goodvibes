@@ -365,7 +365,7 @@ export function storedAttachment(id: string, name: string, mimeType: string, dat
   const padding = dataBase64.endsWith('==') ? 2 : dataBase64.endsWith('=') ? 1 : 0;
   const sizeBytes = Math.floor((dataBase64.length * 3) / 4) - padding;
   if (!mimeType || sizeBytes <= 0) return { name, lost: 'not kept by the program' };
-  return { id: id.slice(0, 256), name: name.slice(0, 512), mimeType: mimeType.slice(0, 256), sizeBytes, dataBase64 };
+  return { id: id.slice(0, 256), name: firstChars(name, 512), mimeType: mimeType.slice(0, 256), sizeBytes, dataBase64 };
 }
 
 /** One of which the program keeps only where it is. */

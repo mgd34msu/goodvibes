@@ -6,13 +6,14 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { appendFile, open } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { z } from 'zod';
 import {
   fileSizeText,
   HandoffContextEditSchema,
   HandoffSecurityStateSchema,
   MessageRecordSchema,
+  noRoomFor,
   QueuedMessageRecordSchema,
   SessionNoteSchema,
   SessionRecordSchema,
@@ -20,9 +21,18 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { parseLongJson } from '@goodvibes/driver-core';
-import { Pace, roomForGrowing } from '@goodvibes/sandbox';
+import { freeSpaceIn, Pace, roomForGrowing } from '@goodvibes/sandbox';
+import type { PackedHandoffRepository } from '@goodvibes/vcs-git';
 import type { DaemonContext } from './daemon-context.ts';
-import { FileOfChatSchema, HandoffFoldersSchema, Sha256Schema, type FileHere, type HandoffFolders } from './handoff-folders.ts';
+import {
+  FileOfChatSchema,
+  HandoffFoldersSchema,
+  Sha256Schema,
+  withPacked,
+  type DescribedFolders,
+  type FileHere,
+  type HandoffFolders,
+} from './handoff-folders.ts';
 import { collectSecurityStateForSession, toHandoffContextEdits } from './handoff-security.ts';
 import { pageRecordOf } from './mcp-pages.ts';
 import { filesOfPart, MovedPartSchema, partsToMove } from './model-conversation.ts';
@@ -147,19 +157,38 @@ export interface ChatToWrite {
   readonly warnings: readonly string[];
 }
 
+/** What the lines say of the folders, once the repositories are packed. `bundles` has the files of each, by its key. */
+export const foldersToWrite = (
+  described: DescribedFolders,
+  packed: ReadonlyMap<string, PackedHandoffRepository>,
+  bundles: ReadonlyMap<string, readonly FileHere[]>,
+): Pick<ChatToWrite, 'folders' | 'bundles' | 'warnings'> => ({
+  folders: withPacked(described, packed, Object.fromEntries([...bundles].map(
+    ([key, files]) => [key, { bundles: files.map(({ sha256, sizeBytes }) => ({ sha256, sizeBytes })) }],
+  ))),
+  bundles: [...bundles.values()].flat(),
+  warnings: [...described.warnings, ...[...packed.values()].flatMap(({ warnings }) => warnings)],
+});
+
+/** Changes the words of a chat before they are written. */
+export interface WordsOfChat {
+  readonly head: (head: ChatHead) => ChatHead;
+  readonly entry: (entry: ChatEntry) => Promise<ChatEntry>;
+}
+
 /**
- * Writes the lines of a chat to `path`, where nothing is yet. `isWhole` puts its files into them. The words are as they are
- * here: the model needs them on the other computer too, with the names, addresses and passwords in them.
+ * Writes the lines of a chat to `path`, where nothing is yet. `isWhole` puts its files into them. Without `words`, the words
+ * are as they are here: the model needs them on the other computer too, with the names, addresses and passwords in them.
  */
 export async function writeChat(
   daemon: DaemonContext,
   { sessions, folders, bundles, targetProjectId, warnings }: ChatToWrite,
   path: string,
-  { isWhole, signal }: { readonly isWhole: boolean; readonly signal?: AbortSignal | undefined },
+  { isWhole, words, signal }: { readonly isWhole: boolean; readonly words?: WordsOfChat | undefined; readonly signal?: AbortSignal | undefined },
 ): Promise<WrittenChat> {
   const { sink, dataDir } = daemon;
   const writer = new LineWriter(path);
-  const head: ChatHead = {
+  const asItIs: ChatHead = {
     format: FORMAT,
     version: VERSION,
     ...(daemon.live.clusterService ? { sourceNodeId: daemon.live.clusterService.group.nodeId } : {}),
@@ -173,7 +202,8 @@ export async function writeChat(
     folders,
     ...(targetProjectId ? { targetProjectId } : {}),
   };
-  await writer.write(head, [head.sessions, { ...folders, repositories: undefined }, targetProjectId]);
+  const head = words ? words.head(asItIs) : asItIs;
+  await writer.write(head, [head.sessions, { ...head.folders, repositories: undefined }, targetProjectId]);
 
   const files = new Map<string, FileHere>(bundles.map((bundle) => [bundle.sha256, bundle]));
   const gone = new Set<string>();
@@ -189,8 +219,9 @@ export async function writeChat(
 
   let messageCount = 0;
   for (const [index, { id: sessionId }] of sessions.entries()) {
-    const entry = async (line: ChatEntry): Promise<void> => {
+    const entry = async (written: ChatEntry): Promise<void> => {
       signal?.throwIfAborted();
+      const line = words ? await words.entry(written) : written;
       await writer.write(line, line);
     };
     const turnIds = new Set<string>();
@@ -231,7 +262,12 @@ export async function writeChat(
       : `${goneWithoutName.size} pictures or PDFs the model has seen are not there any more.`]),
   ];
   const all = [...files.values()];
-  if (isWhole) for (const { sha256, path: from } of all) await writeFileInto(writer, sha256, from, signal);
+  if (isWhole) {
+    const needed = all.reduce((sum, { sizeBytes }) => sum + Math.ceil(sizeBytes / 3) * 4, 0);
+    const free = freeSpaceIn(dirname(path)) ?? Infinity;
+    if (needed > free) throw noRoomFor(head.sessions[0]!.session.title, needed, free);
+    for (const { sha256, path: from } of all) await writeFileInto(writer, sha256, from, signal);
+  }
   const id = writer.id();
   await writer.write({
     kind: 'end', id, files: all.map(({ sha256, sizeBytes }) => ({ sha256, sizeBytes })), ...(isWhole ? { holdsFiles: true } : {}), warnings: said,

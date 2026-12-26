@@ -22,6 +22,7 @@ import {
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -70,7 +71,7 @@ export function McpServers({ client, call, isConnected, projects, activeCwd, onN
   const [servers, setServers] = useState<readonly McpServer[]>([]);
   const [typed, setTyped] = useState(NOTHING_TYPED);
   /** The server that is being changed. */
-  const [openId, setOpenId] = useState<string>();
+  const [openId, setOpenId] = usePlaceState<string | undefined>('places.mcp', undefined);
   const [reconnectingId, setReconnectingId] = useState<string>();
   const [removing, setRemoving] = useState<McpServer>();
   const [isAskingForProject, setAskingForProject] = useState(false);

@@ -2,6 +2,7 @@
 import { useState, type FormEvent } from 'react';
 import { Trash2 } from 'lucide-react';
 import { GOODVIBES_HERE, tunnelState, type CloudflarePart } from '../lib/cloudflare.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { CloudflareList, useCloudflareRead } from './CloudflareList.tsx';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -25,7 +26,7 @@ export function CloudflareTunnels(part: InAccount) {
   const { call, act, isOff, accountId } = part;
   const list = useCloudflareRead<Tunnel>(part, 'cloudflare.tunnels.list', { accountId }, ({ tunnels }: { readonly tunnels: readonly Tunnel[] }) => tunnels);
   const [name, setName] = useState('');
-  const [open, setOpen] = useState<string>();
+  const [open, setOpen] = usePlaceState<string | undefined>('cloudflare.tunnel', undefined);
   const [leaving, setLeaving] = useState<Tunnel>();
 
   const create = (event: FormEvent): void => {

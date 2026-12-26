@@ -2,7 +2,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { programKey } from '@goodvibes/contracts/programs';
+import { programKey, type ProgramAccountSettings } from '@goodvibes/contracts/programs';
 import { useReadings } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -45,11 +45,13 @@ const NOTHING = { id: '', name: '', command: '', args: '', address: '' };
 
 const commandLine = ({ binary, args }: { readonly binary: string; readonly args: readonly string[] }): string => [binary, ...args].join(' ');
 
-export function AcpAgentsPanel({ client, call, connected, onNotify }: {
+export function AcpAgentsPanel({ client, call, connected, accounts, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
   readonly call: ProgramRpcCall;
   readonly connected: boolean;
+  /** Others than before mean that the agents are read again. */
+  readonly accounts: readonly ProgramAccountSettings[] | undefined;
   readonly onNotify: Notify;
 }) {
   const [agents, setAgents] = useState<readonly AcpAgent[]>([]);
@@ -69,7 +71,7 @@ export function AcpAgentsPanel({ client, call, connected, onNotify }: {
   );
   useEffect(() => {
     if (connected) void readAgents();
-  }, [client, connected]);
+  }, [client, connected, accounts]);
 
   /** The list is read again also when it failed: a list of agents may have been added in part. */
   const change = (work: () => Promise<string>): Promise<boolean> => act(work).finally(() => void readAgents());

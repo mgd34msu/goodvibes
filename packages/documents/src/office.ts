@@ -1,15 +1,16 @@
 /** What a Word, Excel or PowerPoint file says, without its looks. Of a long one it comes piece by piece. */
-import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf } from './archive.ts';
+import { Archive, DamagedDocument, elementsOf, holdsNothing, LONGEST_PART, partsOf, type ArchiveOptions } from './archive.ts';
+import { blockText, BlockReader, linesOf, noteMark, type BlockOptions, type DocxBlock, type Remark } from './blocks.ts';
+import { dateStyle, shownDate, type DateStyle } from './dates.ts';
+import { drawnIn } from './drawings.ts';
+import { mainPart, partsInOrder, relationsOf, targetsOf, type Relation } from './parts.ts';
+import { attribute, decodeXmlEntities, elementsIn, isOn, readXml, relationId, rootTag, withoutRawTexts, XmlReader } from './xml.ts';
 
 export type OfficeKind = 'docx' | 'xlsx' | 'pptx';
 
-export type DocxBlock =
-  | { readonly kind: 'heading'; readonly level: number; readonly text: string }
-  | { readonly kind: 'paragraph'; readonly text: string; readonly listLevel?: number | undefined }
-  | { readonly kind: 'table'; readonly rows: readonly (readonly string[])[] };
-
 export interface DocxNote {
-  readonly kind: 'footnote' | 'endnote' | 'comment';
+  readonly kind: 'header' | 'footer' | 'footnote' | 'endnote' | 'comment';
+  /** With which the text refers to it. A header or footer has none. */
   readonly id: string;
   readonly author?: string | undefined;
   readonly text: string;
@@ -23,10 +24,15 @@ export interface ParsedDocxDocument {
 
 export interface PptxSlide {
   readonly index: number;
-  readonly title: string;
+  /** Its first text; missing when it says nothing. */
+  readonly title?: string | undefined;
+  /** Its other texts. */
   readonly paragraphs: readonly string[];
   /** The speaker's notes. */
   readonly notes?: readonly string[] | undefined;
+  readonly comments?: readonly string[] | undefined;
+  /** What stands on all slides that are made like this one. */
+  readonly background?: readonly string[] | undefined;
 }
 
 export interface ParsedPptxDocument {
@@ -34,149 +40,13 @@ export interface ParsedPptxDocument {
   readonly slides: readonly PptxSlide[];
 }
 
-export function decodeXmlEntities(raw: string): string {
-  if (!raw.includes('&')) return raw;
-  return raw.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
-    if (ent === 'amp') return '&';
-    if (ent === 'lt') return '<';
-    if (ent === 'gt') return '>';
-    if (ent === 'quot') return '"';
-    if (ent === 'apos') return "'";
-    if (ent.startsWith('#x') || ent.startsWith('#X')) {
-      const cp = Number.parseInt(ent.slice(2), 16);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-    }
-    if (ent.startsWith('#')) {
-      const cp = Number.parseInt(ent.slice(1), 10);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-    }
-    return '';
-  });
-}
-
-function attribute(tag: string, name: string): string | undefined {
-  const value = new RegExp(`\\s${name}="([^"]*)"`, 'i').exec(tag)?.[1];
-  return value === undefined ? undefined : decodeXmlEntities(value);
-}
-
-/** The files a part of the document refers to, by the id it uses for them; those of the archive itself for ''. */
-async function relationsOf(archive: Archive, path: string): Promise<ReadonlyMap<string, { readonly type: string; readonly target: string }>> {
-  const at = path.lastIndexOf('/');
-  const folder = path.slice(0, Math.max(at, 0));
-  const xml = await archive.text(`${folder ? `${folder}/` : ''}_rels/${path.slice(at + 1)}.rels`);
-  const relations = new Map<string, { readonly type: string; readonly target: string }>();
-  for (const [tag] of xml.matchAll(/<Relationship\s[^>]*>/gi)) {
-    const id = attribute(tag, 'Id');
-    const target = attribute(tag, 'Target');
-    if (!id || !target || attribute(tag, 'TargetMode') === 'External') continue;
-    const parts = target.startsWith('/') || !folder ? [] : folder.split('/');
-    for (const part of target.split('/')) {
-      if (part === '..') parts.pop();
-      else if (part && part !== '.') parts.push(part);
-    }
-    relations.set(id, { type: attribute(tag, 'Type')?.split('/').at(-1) ?? '', target: parts.join('/') });
-  }
-  return relations;
-}
-
-/** The part everything else hangs from. Word on the web gives it another name. */
-async function mainPart(archive: Archive, usual: string): Promise<string> {
-  const named = [...(await relationsOf(archive, '')).values()].find((relation) => relation.type === 'officeDocument')?.target;
-  return named && archive.has(named) ? named : usual;
-}
-
-/** The parts a file lists in the order they are shown, or else all of them by the number in their name. */
-function partsInOrder(archive: Archive, listed: readonly (string | undefined)[], numbered: RegExp): readonly string[] {
-  const known = new Set(listed.filter((path): path is string => path !== undefined && archive.has(path)));
-  if (known.size > 0) return [...known];
-  const numberOf = (path: string): number => Number.parseInt(numbered.exec(path)?.[1] ?? '0', 10);
-  return archive.names().filter((path) => numbered.test(path)).sort((a, b) => numberOf(a) - numberOf(b));
-}
-
-// --- Word ------------------------------------------------------------------------------------------
-
-/** The text of a paragraph. Japanese ones can hold, in `w:rt`, how a word is read, which Word shows only as a small aid. */
-function docxText(xml: string): string {
-  let text = '';
-  for (const m of xml.matchAll(/<w:rt\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rt>)|<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr|noBreakHyphen)\b[^>]*\/>|<w:(footnote|endnote|comment)Reference\b[^>]*>/gi)) {
-    if (m[1] !== undefined) text += decodeXmlEntities(m[1]);
-    else if (m[2]) text += m[2].toLowerCase() === 'tab' ? '\t' : m[2].toLowerCase() === 'nobreakhyphen' ? '-' : '\n';
-    else if (m[3]) text += noteMark(m[3].toLowerCase(), attribute(m[0], 'w:id') ?? '');
-  }
-  return text.trim();
-}
-
-export function noteMark(kind: string, id: string): string {
-  return `[^${kind === 'footnote' ? '' : `${kind}-`}${id}]`;
-}
-
-function docxTable(xml: string): readonly (readonly string[])[] {
-  const rows: string[][] = [];
-  for (const rowMatch of xml.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/gi)) {
-    const cells: string[] = [];
-    for (const cellMatch of (rowMatch[1] ?? '').matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/gi)) {
-      const paragraphs = [...(cellMatch[1] ?? '').matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi)].map(([paragraph]) => docxText(paragraph));
-      cells.push((paragraphs.length > 0 ? paragraphs.filter(Boolean).join('\n') : docxText(cellMatch[1] ?? '')).trim());
-    }
-    if (cells.length > 0) rows.push(cells);
-  }
-  return rows;
-}
-
-function docxBlock(element: string): DocxBlock | undefined {
-  // Text that was moved is also where it was moved to.
-  const xml = element.includes('<w:moveFrom') ? element.replace(/<w:moveFrom\b[^>]*>[\s\S]*?<\/w:moveFrom>/gi, '') : element;
-  if (xml.startsWith('<w:tbl')) {
-    const rows = docxTable(xml);
-    return rows.length > 0 ? { kind: 'table', rows } : undefined;
-  }
-  const text = docxText(xml);
-  if (!text) return undefined;
-  const heading = /<w:pStyle\b[^>]*w:val="(?:Heading|Title)(\d)?"/i.exec(xml);
-  if (heading) {
-    const level = heading[1] ? Number.parseInt(heading[1], 10) : 1;
-    return { kind: 'heading', level: Math.min(6, Math.max(1, level)), text };
-  }
-  const list = /<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/i.exec(xml)?.[1];
-  const listLevel = list === undefined ? undefined : Number.parseInt(/<w:ilvl\b[^>]*w:val="(\d+)"/i.exec(list)?.[1] ?? '0', 10);
-  return { kind: 'paragraph', text, ...(listLevel !== undefined ? { listLevel } : {}) };
-}
-
-/** The headings, paragraphs and tables of a document, in their order. */
-export async function* docxBlocks(archive: Archive): AsyncGenerator<DocxBlock> {
-  const main = await mainPart(archive, 'word/document.xml');
-  if (!archive.has(main)) throw new DamagedDocument('The file is damaged: its text is missing.');
-  let empty = 0;
-  for await (const elements of elementsOf(archive.pieces(main), ['w:tbl', 'w:p'])) {
-    for (const element of elements) {
-      const block = docxBlock(element);
-      empty = block ? 0 : empty + element.length;
-      if (block) yield block;
-    }
-    if (empty > LONGEST_PART) throw holdsNothing();
-  }
-}
-
-/** The footnotes, endnotes and comments of a document. */
-export async function* docxNotes(archive: Archive): AsyncGenerator<DocxNote> {
-  const relations = [...(await relationsOf(archive, await mainPart(archive, 'word/document.xml'))).values()];
-  for (const kind of ['footnote', 'endnote', 'comment'] as const) {
-    const path = relations.find((relation) => relation.type === `${kind}s`)?.target;
-    if (path === undefined) continue;
-    for await (const elements of elementsOf(archive.pieces(path), [`w:${kind}`])) {
-      for (const element of elements) {
-        const tag = element.slice(0, element.indexOf('>') + 1);
-        // The line above the footnotes is stored as one of them.
-        if (/separator|continuationNotice/i.test(attribute(tag, 'w:type') ?? '')) continue;
-        const text = [...element.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi)].map(([paragraph]) => docxText(paragraph)).filter(Boolean).join('\n');
-        if (text) yield { kind, id: attribute(tag, 'w:id') ?? '', author: attribute(tag, 'w:author'), text };
-      }
-    }
-  }
-}
-
 /** Told how many characters more stay in memory; throws when that is too much. */
 export type Keeps = (chars: number) => void;
+
+export interface OfficeOptions extends ArchiveOptions {
+  readonly keeps?: Keeps | undefined;
+}
+
 /** What a text takes besides its characters, about. */
 const TEXT_ITSELF = 16;
 
@@ -194,9 +64,109 @@ async function allOf<T>(some: AsyncIterable<T>, keeps: Keeps | undefined): Promi
   return all;
 }
 
-export async function parseDocxDocument(bytes: Uint8Array, keeps?: Keeps): Promise<ParsedDocxDocument> {
-  const archive = await Archive.open(partsOf(bytes));
-  return { kind: 'docx', blocks: await allOf(docxBlocks(archive), keeps), notes: await allOf(docxNotes(archive), keeps) };
+/** Reads a part that can be long while it is unpacked. `take`: takes out of the reader what is whole by then. */
+async function* readOf<T>(archive: Archive, path: string, reader: BlockReader, take: () => readonly T[]): AsyncGenerator<T> {
+  const xml = new XmlReader(reader);
+  let said = 0;
+  let without = 0;
+  for await (const piece of archive.pieces(path)) {
+    xml.push(piece);
+    without = reader.said > said ? 0 : without + piece.length;
+    said = reader.said;
+    if (without - xml.waiting > LONGEST_PART) throw holdsNothing();
+    yield* take();
+  }
+  try {
+    xml.end();
+  } finally {
+    reader.end();
+    yield* take();
+  }
+}
+
+/** What the paragraphs, tables, charts and so on in a part say that is read as a whole. */
+async function blocksIn(archive: Archive, path: string, relations: ReadonlyMap<string, Relation>, options: BlockOptions = {}): Promise<{ readonly blocks: readonly DocxBlock[]; readonly root: string }> {
+  const xml = await archive.text(path);
+  const reader = new BlockReader({ drawn: await drawnIn(archive, relations), ...options });
+  readXml(xml, reader);
+  return { blocks: reader.blocks, root: rootTag(xml) };
+}
+
+/** What is noted in a part, such as comments, each in an element with one of these names. */
+async function remarksIn(archive: Archive, path: string, names: readonly string[]): Promise<readonly Remark[]> {
+  const reader = new BlockReader({ remarks: names });
+  readXml(await archive.text(path), reader);
+  return reader.takeRemarks().filter(({ text }) => text !== '');
+}
+
+/** One line for a remark on a cell or a slide. */
+const remarkLine = (what: string, author: string | undefined, text: string): string => `${what}${author ? ` by ${author}` : ''}: ${text}`;
+
+// --- Word ------------------------------------------------------------------------------------------
+
+/** A Word file. First its text is read, then what belongs to it. */
+export class WordFile {
+  private readonly reader: BlockReader;
+
+  private constructor(
+    private readonly archive: Archive,
+    private readonly main: string,
+    private readonly relations: ReadonlyMap<string, Relation>,
+    drawn: Map<string, readonly DocxBlock[]>,
+  ) {
+    this.reader = new BlockReader({ drawn });
+  }
+
+  static async open(archive: Archive, keeps?: Keeps): Promise<WordFile> {
+    const main = await mainPart(archive, 'word/document.xml');
+    if (!archive.has(main)) throw new DamagedDocument('The file is damaged: its text is missing.');
+    const relations = await relationsOf(archive, main);
+    const drawn = await drawnIn(archive, relations);
+    keeps?.(charsIn([...drawn.values()]));
+    return new WordFile(archive, main, relations, drawn);
+  }
+
+  /** The headings, paragraphs and tables, in their order. */
+  blocks(): AsyncGenerator<DocxBlock> {
+    return readOf(this.archive, this.main, this.reader, () => this.reader.blocks.splice(0));
+  }
+
+  /** Its headers and footers, each different one once, then the footnotes, endnotes and comments. */
+  async *notes(): AsyncGenerator<DocxNote> {
+    const { archive, relations } = this;
+    const [settings] = targetsOf(relations, 'settings');
+    const [evenPages] = settings === undefined || this.reader.onEvenPages.size === 0 ? [] : elementsIn(await archive.text(settings), 'evenAndOddHeaders');
+    const said = new Set<string>();
+    for (const id of [...this.reader.onPages, ...(evenPages && isOn(evenPages.tag) ? this.reader.onEvenPages : [])]) {
+      const { type: kind, target } = relations.get(id) ?? {};
+      if ((kind !== 'header' && kind !== 'footer') || target === undefined) continue;
+      const text = linesOf((await blocksIn(archive, target, await relationsOf(archive, target))).blocks);
+      if (text === '' || said.has(`${kind} ${text}`)) continue;
+      said.add(`${kind} ${text}`);
+      yield { kind, id: '', text };
+    }
+    for (const kind of ['footnote', 'endnote', 'comment'] as const) {
+      const [path] = targetsOf(relations, `${kind}s`);
+      if (path === undefined) continue;
+      const reader = new BlockReader({ remarks: [kind] });
+      for await (const { tag, text } of readOf(archive, path, reader, () => reader.takeRemarks())) {
+        // The line above the footnotes is stored as one of them.
+        if (text === '' || /separator|continuationNotice/i.test(attribute(tag, 'type') ?? '')) continue;
+        yield { kind, id: attribute(tag, 'id') ?? '', author: attribute(tag, 'author'), text };
+      }
+    }
+  }
+}
+
+export function noteText({ kind, id, author, text }: DocxNote): string {
+  const mark = kind === 'header' ? 'Header' : kind === 'footer' ? 'Footer' : noteMark(kind, id);
+  return `${mark}: ${author ? `${author}: ` : ''}${text}`;
+}
+
+export async function parseDocxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedDocxDocument> {
+  const { keeps } = options;
+  const file = await WordFile.open(await Archive.open(partsOf(bytes), options), keeps);
+  return { kind: 'docx', blocks: await allOf(file.blocks(), keeps), notes: await allOf(file.notes(), keeps) };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------
@@ -219,51 +189,46 @@ function columnOf(cell: string): number | undefined {
   return column === 0 ? undefined : column - 1;
 }
 
-type DateStyle = 'date' | 'time' | 'both';
-
-/** Some programs write a prefix before each tag. */
-async function sheetXml(archive: Archive, path: string): Promise<string> {
-  const xml = await archive.text(path);
-  const prefix = /<([\w.-]+):(?:workbook|styleSheet)[\s>]/.exec(xml)?.[1];
-  return prefix === undefined ? xml : xml.replaceAll(`<${prefix}:`, '<').replaceAll(`</${prefix}:`, '</');
-}
-
 /** How each cell style shows a number, if it shows it as a date. */
 function dateStyles(xml: string): readonly (DateStyle | undefined)[] {
   const formats = new Map<number, string>();
-  for (const [tag] of xml.matchAll(/<numFmt\s[^>]*>/gi)) {
-    formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
-  }
-  const cellFormats = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/i.exec(xml)?.[1] ?? '';
-  return [...cellFormats.matchAll(/<xf\b[^>]*>/gi)].map(([tag]) => {
-    const id = Number(attribute(tag, 'numFmtId') ?? '0');
-    const code = formats.get(id);
-    if (code === undefined) {
-      if (id >= 14 && id <= 17) return 'date';
-      return id === 22 ? 'both' : (id >= 18 && id <= 21) || (id >= 45 && id <= 47) ? 'time' : undefined;
-    }
-    // Text in quotes, escapes, and colours or conditions in brackets are not the format itself.
-    const plain = code.replace(/"[^"]*"|\\.|\[(?!h+\]|m+\]|s+\])[^\]]*\]/gi, '');
-    const hasDate = /[yd]/i.test(plain);
-    const hasTime = /[hs]/i.test(plain);
-    return hasDate && hasTime ? 'both' : hasDate ? 'date' : hasTime ? 'time' : undefined;
+  const styles: Array<DateStyle | undefined> = [];
+  let isOfCells = false;
+  readXml(xml, {
+    wantsText: false,
+    open: (name, tag) => {
+      if (name === 'cellXfs') isOfCells = true;
+      else if (name === 'numFmt') formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
+      else if (name === 'xf' && isOfCells) {
+        const id = Number(attribute(tag, 'numFmtId') ?? '0');
+        styles.push(dateStyle(id, formats.get(id)));
+      }
+    },
+    close: (name) => { if (name === 'cellXfs') isOfCells = false; },
+    text: () => {},
   });
+  return styles;
 }
 
-function shownDate(serial: number, style: DateStyle, startsIn1904: boolean): string {
-  // Excel counts 29 February 1900, which did not exist.
-  const days = startsIn1904 ? serial + 1462 : serial < 60 ? serial + 1 : serial;
-  const at = new Date(Date.UTC(1899, 11, 30) + Math.round(days * 86_400) * 1000);
-  if (Number.isNaN(at.getTime())) return String(serial);
-  const [day, clock] = at.toISOString().split('T');
-  const time = clock?.slice(0, 8) ?? '';
-  if (style === 'time') return time;
-  return style === 'both' ? `${day} ${time}` : day ?? '';
+/** Without how Japanese words are read, which Excel shows only as a small aid. */
+function withoutAids(xml: string): string {
+  let shown = '';
+  let from = 0;
+  for (let at = xml.indexOf('<rPh'); at >= 0; at = xml.indexOf('<rPh', from)) {
+    shown += xml.slice(from, at);
+    const open = xml.indexOf('>', at);
+    const isEmpty = open > 0 && xml.charCodeAt(open - 1) === SLASH;
+    const end = isEmpty ? open : xml.indexOf('</rPh>', at);
+    if (end < 0) return shown;
+    from = end + (isEmpty ? 1 : '</rPh>'.length);
+  }
+  return shown + xml.slice(from);
 }
 
-/** The text of a cell. Japanese ones can hold, in `rPh`, how it is read, which Excel shows only as a small aid. */
+/** The text of a cell. */
 function cellText(xml: string): string {
-  const shown = xml.includes('<rPh') ? xml.replace(/<rPh\b[^>]*?(?:\/>|>[\s\S]*?<\/rPh>)/g, '') : xml;
+  let shown = xml.includes('<rPh') ? withoutAids(xml) : xml;
+  if (shown.includes('<![')) shown = withoutRawTexts(shown);
   let text = '';
   for (let at = shown.indexOf('<t'); at >= 0; at = shown.indexOf('<t', at + 2)) {
     const after = shown.charCodeAt(at + 2);
@@ -272,7 +237,9 @@ function cellText(xml: string): string {
     const end = shown.indexOf('<', open);
     if (open > 0 && end > 0 && shown.charCodeAt(open - 1) !== SLASH) text += decodeXmlEntities(shown.slice(open + 1, end));
   }
-  return text;
+  // So Excel writes what XML has no sign for, such as the end of a line on Windows.
+  if (text.includes('_x')) text = text.replace(/_x([\da-f]{4})_/gi, (_whole, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))).replace(/\r\n?/g, '\n');
+  return text.includes('\0') ? text.replaceAll('\0', '') : text;
 }
 
 /** A short value from the attributes of a tag. There are millions of them in a large sheet, which patterns are too slow for. */
@@ -281,6 +248,27 @@ function shortAttribute(attributes: string, name: string): string {
   let at = attributes.indexOf(sign);
   while (at > 0 && attributes.charCodeAt(at - 1) > 32) at = attributes.indexOf(sign, at + 1);
   return at <= 0 ? '' : attributes.slice(at + sign.length, attributes.indexOf('"', at + sign.length));
+}
+
+/** What the codes in a printed line stand for. The others are looks. */
+const PRINTED: Readonly<Record<string, string>> = { '&': '&', L: '\n', C: '\n', R: '\n', P: '[page]', N: '[pages]', D: '[date]', T: '[time]', F: '[file]', A: '[sheet]' };
+
+/** Excel allows 255 characters. */
+const LONGEST_PRINTED = 100_000;
+
+/** What is printed above and below a sheet, each different line once. */
+function printedLines(xml: string): readonly string[] {
+  const tag = rootTag(xml);
+  const isUsed = (which: string): boolean => /^(?:1|true|on)$/.test(attribute(tag, which) ?? '');
+  const sides = ['odd', ...(isUsed('differentFirst') ? ['first'] : []), ...(isUsed('differentOddEven') ? ['even'] : [])];
+  return [...new Set(elementsIn(xml, ...sides.flatMap((side) => [`${side}Header`, `${side}Footer`])).flatMap(({ name, text }) => {
+    if (text.length > LONGEST_PRINTED) return '[A printed line of this sheet is too long to be real.]';
+    const inWords = (words: Readonly<Record<string, string>>): string =>
+      text.replace(/&(?:"[^"]*"|K(?:[\dA-F]{6}|\d\d[+-]\d{3})|\d+|([&A-Z]))/gi, (_whole, code?: string) => words[code?.toUpperCase() ?? ''] ?? '');
+    // Only the name of the sheet or the number of the page says nothing.
+    if (inWords({ '&': '&' }).trim() === '') return [];
+    return `${name.endsWith('Header') ? 'Header' : 'Footer'}: ${inWords(PRINTED).split('\n').map((part) => part.trim()).filter(Boolean).join(' | ')}`;
+  }))];
 }
 
 /** A row that holds something. */
@@ -296,9 +284,11 @@ export interface SheetRow {
 export class Workbook {
   /** A formula was saved without its result, so its cell is missing. Known of what was read so far. */
   hasMissingResults = false;
+  private printed: readonly string[] = [];
 
   private constructor(
     private readonly archive: Archive,
+    private readonly relations: ReadonlyMap<string, Relation>,
     private readonly sheets: ReadonlyArray<{ readonly name: string; readonly path: string }>,
     private readonly shared: readonly string[],
     private readonly styles: readonly (DateStyle | undefined)[],
@@ -308,27 +298,26 @@ export class Workbook {
   /** `keeps` is told of the texts that all sheets share. */
   static async open(archive: Archive, keeps?: Keeps): Promise<Workbook> {
     const main = await mainPart(archive, 'xl/workbook.xml');
-    const xml = await sheetXml(archive, main);
     const relations = await relationsOf(archive, main);
-    const listed = [...xml.matchAll(/<sheet\s[^>]*>/gi)].map(([tag]) => ({
-      name: attribute(tag, 'name') ?? 'Sheet',
-      path: relations.get(attribute(tag, 'r:id') ?? '')?.target,
-    }));
+    const said = elementsIn(await archive.text(main), 'sheet', 'workbookPr');
+    const listed = said.filter(({ name }) => name === 'sheet').map(({ tag }) => ({ name: attribute(tag, 'name') ?? 'Sheet', path: relations.get(relationId(tag))?.target }));
     const paths = partsInOrder(archive, listed.map((sheet) => sheet.path), /^xl\/worksheets\/sheet(\d+)\.xml$/i);
     if (paths.length === 0) throw new DamagedDocument('The file is damaged: its sheets are missing.');
     const sheets = paths.map((path, i) => ({
       name: listed.find((sheet) => sheet.path === path)?.name ?? listed[i]?.name ?? `Sheet ${i + 1}`,
       path,
     }));
+    const partNamed = (type: string, usual: string): string => targetsOf(relations, type).find((path) => archive.has(path)) ?? usual;
 
     const shared: string[] = [];
-    for await (const elements of elementsOf(archive.pieces('xl/sharedStrings.xml'), ['si'])) {
+    for await (const elements of elementsOf(archive.pieces(partNamed('sharedStrings', 'xl/sharedStrings.xml')), 'si')) {
       const texts = elements.map(cellText);
       keeps?.(charsIn(texts));
       // As they are, each would keep the whole piece it comes from in memory.
       for (const text of texts.join('\0').split('\0', texts.length)) shared.push(text);
     }
-    return new Workbook(archive, sheets, shared, dateStyles(await sheetXml(archive, 'xl/styles.xml')), /<workbookPr\b[^>]*\sdate1904="(?:1|true)"/i.test(xml));
+    const styles = dateStyles(await archive.text(partNamed('styles', 'xl/styles.xml')));
+    return new Workbook(archive, relations, sheets, shared, styles, said.some(({ tag }) => /^(?:1|true|on)$/.test(attribute(tag, 'date1904') ?? '')));
   }
 
   names(): readonly string[] {
@@ -339,11 +328,16 @@ export class Workbook {
   async *rows(sheet: number): AsyncGenerator<readonly SheetRow[]> {
     let last = 0;
     let read = 0;
-    for await (const elements of elementsOf(this.archive.pieces(this.sheets[sheet]?.path ?? ''), ['row'], 'sheetData')) {
+    this.printed = [];
+    for await (const elements of elementsOf(this.archive.pieces(this.sheets[sheet]?.path ?? ''), 'row', 'sheetData', 'headerFooter')) {
       read += elements.length;
-      if (read > MOST_ROWS) throw new DamagedDocument('The file is refused: a sheet in it has more rows than Excel allows.');
+      if (read > MOST_ROWS + 1) throw new DamagedDocument('The file is refused: a sheet in it has more rows than Excel allows.');
       const rows: SheetRow[] = [];
       for (const element of elements) {
+        if (element.startsWith('<headerFooter')) {
+          this.printed = printedLines(element);
+          continue;
+        }
         const row = this.row(element, last);
         last = row.number;
         if (row.texts.length > 0) rows.push(row);
@@ -352,8 +346,52 @@ export class Workbook {
     }
   }
 
+  /** What else there is on a sheet once its rows are read: comments, text boxes, charts, and what is printed above and below. */
+  async beside(sheet: number): Promise<readonly string[]> {
+    const { archive } = this;
+    const relations = await relationsOf(archive, this.sheets[sheet]?.path ?? '');
+    const lines: string[] = [];
+    const threads = targetsOf(relations, 'threadedComment');
+    const people = new Map<string, string>();
+    if (threads.length > 0) {
+      for (const path of targetsOf(this.relations, 'person')) {
+        for (const { tag } of elementsIn(await archive.text(path), 'person')) people.set(attribute(tag, 'id') ?? '', attribute(tag, 'displayName') ?? '');
+      }
+    }
+    /** For older versions of Excel, these stand among the notes too. */
+    const inThreads = new Set<string>();
+    for (const path of threads) {
+      for (const { tag, text } of await remarksIn(archive, path, ['threadedComment'])) {
+        const cell = attribute(tag, 'ref') ?? '';
+        inThreads.add(cell);
+        lines.push(remarkLine(`${attribute(tag, 'parentId') === undefined ? 'Comment' : 'Answer'} on ${cell}`, people.get(attribute(tag, 'personId') ?? ''), text));
+      }
+    }
+    for (const path of targetsOf(relations, 'comments')) {
+      const authors = elementsIn(await archive.text(path), 'author');
+      for (const { tag, text } of await remarksIn(archive, path, ['comment'])) {
+        const cell = attribute(tag, 'ref') ?? '';
+        if (inThreads.has(cell)) continue;
+        const author = authors[Number(attribute(tag, 'authorId'))]?.text.trim() ?? '';
+        // Excel begins the text with the name.
+        lines.push(remarkLine(`Note on ${cell}`, author, author !== '' && text.startsWith(`${author}:`) ? text.slice(author.length + 1).trim() : text));
+      }
+    }
+    for (const path of targetsOf(relations, 'drawing')) {
+      const shape = (blocks: readonly DocxBlock[]): readonly DocxBlock[] => (blocks.length === 0 ? [] : [{ kind: 'paragraph', text: `Text box: ${linesOf(blocks)}` }]);
+      const beside = await relationsOf(archive, path);
+      // What a chart shows is in the cells already.
+      const { blocks } = await blocksIn(archive, path, beside, { drawn: await drawnIn(archive, beside, false), shape });
+      lines.push(...blocks.map(blockText));
+    }
+    return [...lines, ...this.printed];
+  }
+
   private row(xml: string, before: number): SheetRow {
     const tagEnd = xml.indexOf('>');
+    // Hardly any program writes its attributes in single quotes.
+    const isPlain = !xml.includes("'");
+    const inDouble = (tag: string): string => (isPlain ? tag : tag.replaceAll("'", '"'));
     const columns: number[] = [];
     const texts: string[] = [];
     let next = 0;
@@ -369,7 +407,7 @@ export class Workbook {
       // Other tags can begin with the same letter.
       const after = xml.charCodeAt(start);
       if (after > BLANK && after !== SLASH && after !== TAG_END) continue;
-      const attributes = xml.slice(start, open);
+      const attributes = inDouble(xml.slice(start, open));
       const column = columnOf(shortAttribute(attributes, 'r')) ?? next;
       next = column + 1;
       if (isEmpty || column >= MOST_COLUMNS || column <= last) continue;
@@ -379,7 +417,7 @@ export class Workbook {
       columns.push(column);
       texts.push(text);
     }
-    return { number: Number(shortAttribute(xml.slice(0, tagEnd), 'r')) || before + 1, columns, texts };
+    return { number: Number(shortAttribute(inDouble(xml.slice(0, tagEnd)), 'r')) || before + 1, columns, texts };
   }
 
   private cell(attributes: string, inner: string): string {
@@ -391,9 +429,10 @@ export class Workbook {
       return '';
     }
     const raw = decodeXmlEntities(inner.slice(inner.lastIndexOf('>', saved) + 1, saved).trim());
-    if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? '';
+    if (raw === '') return inner.includes('<![') ? this.cell(attributes, withoutRawTexts(inner)) : '';
+    if (type === 's') return this.shared[Number.parseInt(raw, 10)] ?? `[the text ${raw} of this cell is missing in the file]`;
     if (type === 'b') return raw === '1' ? 'TRUE' : 'FALSE';
-    if (raw === '' || (type !== '' && type !== 'n')) return raw;
+    if (type !== '' && type !== 'n') return raw;
     const style = this.styles[Number(shortAttribute(attributes, 's') || '0')];
     const serial = Number(raw);
     return style && Number.isFinite(serial) ? shownDate(serial, style, this.startsIn1904) : raw;
@@ -456,6 +495,8 @@ export class SheetRows {
 export interface ShownSheet {
   readonly name: string;
   readonly rows: SheetRows;
+  /** Comments, text boxes and what else there is on it, once its rows are read. */
+  readonly beside: readonly string[];
 }
 
 /** An Excel file to look at. Its rows can still be coming. */
@@ -470,19 +511,23 @@ export interface ParsedXlsxDocument {
 }
 
 /** Reads the sheets one after the other. What there is so far comes out after each piece, always with the same rows. */
-export async function* readXlsx(bytes: Uint8Array, keeps?: Keeps): AsyncGenerator<ParsedXlsxDocument> {
-  const workbook = await Workbook.open(await Archive.open(partsOf(bytes)), keeps);
-  const sheets = workbook.names().map((name) => ({ name, rows: new SheetRows(keeps) }));
+export async function* readXlsx(bytes: Uint8Array, options: OfficeOptions = {}): AsyncGenerator<ParsedXlsxDocument> {
+  const { keeps, signal } = options;
+  const workbook = await Workbook.open(await Archive.open(partsOf(bytes), options), keeps);
+  const sheets = workbook.names().map((name) => ({ name, rows: new SheetRows(keeps), beside: [] as readonly string[] }));
   const soFar = (more: Pick<ParsedXlsxDocument, 'reading' | 'problem'>): ParsedXlsxDocument =>
     ({ kind: 'xlsx', sheets, hasMissingResults: workbook.hasMissingResults, ...more });
   try {
-    for (const [reading, { rows }] of sheets.entries()) {
+    for (const [reading, sheet] of sheets.entries()) {
       for await (const some of workbook.rows(reading)) {
-        rows.add(some);
+        sheet.rows.add(some);
         yield soFar({ reading });
       }
+      sheet.beside = await workbook.beside(reading);
+      keeps?.(charsIn(sheet.beside));
     }
   } catch (err) {
+    signal?.throwIfAborted();
     yield soFar({ problem: err instanceof Error ? err.message : String(err) });
     return;
   }
@@ -491,47 +536,87 @@ export async function* readXlsx(bytes: Uint8Array, keeps?: Keeps): AsyncGenerato
 
 // --- PowerPoint ------------------------------------------------------------------------------------
 
-function drawingText(xml: string): string {
-  let text = '';
-  for (const m of xml.matchAll(/<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>|<a:br\b[^>]*>/gi)) {
-    text += m[1] === undefined ? '\n' : decodeXmlEntities(m[1]);
-  }
-  return text.trim();
+/** What the slides of a kind have in common. */
+interface Layout {
+  readonly texts: readonly string[];
+  /** The layout of the layout, unless it stays hidden. */
+  readonly master: string | undefined;
 }
 
-function drawingParagraphs(xml: string): readonly string[] {
-  return [...xml.matchAll(/<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>|<a:p\b[^>]*>([\s\S]*?)<\/a:p>/gi)].flatMap((m) => {
-    if (m[1] === undefined) return drawingText(m[2] ?? '') || [];
-    const cells = [...m[1].matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/gi)].map((cell) => drawingParagraphs(cell[1] ?? '').join(' '));
-    return cells.some(Boolean) ? cells.join(' | ') : [];
-  });
+const textsOfBlocks = (blocks: readonly DocxBlock[]): readonly string[] => blocks.map(blockText).filter(Boolean);
+const showsMaster = (root: string): boolean => !/^(?:0|false|off)$/.test(attribute(root, 'showMasterSp') ?? '');
+
+class Slides {
+  private readonly layouts = new Map<string, Layout>();
+  private authors: ReadonlyMap<string, string> | undefined;
+
+  constructor(private readonly archive: Archive, private readonly relations: ReadonlyMap<string, Relation>) {}
+
+  async read(path: string, index: number): Promise<PptxSlide> {
+    const { archive } = this;
+    const relations = await relationsOf(archive, path);
+    const { blocks, root } = await blocksIn(archive, path, relations);
+    const [title, ...paragraphs] = textsOfBlocks(blocks);
+    const notes: string[] = [];
+    // The page of notes also holds the number of the slide and the date. Not every program marks the notes as such.
+    const shape = (all: readonly DocxBlock[], place: string | undefined): readonly DocxBlock[] => (place === 'sldNum' || place === 'dt' ? [] : all);
+    for (const target of targetsOf(relations, 'notesSlide')) notes.push(...textsOfBlocks((await blocksIn(archive, target, new Map(), { shape })).blocks));
+    const comments: string[] = [];
+    for (const target of targetsOf(relations, 'comments')) {
+      const authors = await this.authorNames();
+      for (const { name, tag, text } of await remarksIn(archive, target, ['cm', 'reply'])) {
+        comments.push(remarkLine(name === 'reply' ? 'Answer' : 'Comment', authors.get(attribute(tag, 'authorId') ?? ''), text));
+      }
+    }
+    const [layout] = targetsOf(relations, 'slideLayout');
+    const background = layout !== undefined && showsMaster(root) ? await this.behind(layout) : [];
+    return {
+      index,
+      ...(title === undefined ? {} : { title }),
+      paragraphs,
+      ...(notes.length > 0 ? { notes } : {}),
+      ...(comments.length > 0 ? { comments } : {}),
+      ...(background.length > 0 ? { background } : {}),
+    };
+  }
+
+  private async authorNames(): Promise<ReadonlyMap<string, string>> {
+    if (this.authors) return this.authors;
+    const names = new Map<string, string>();
+    for (const target of [...targetsOf(this.relations, 'commentAuthors'), ...targetsOf(this.relations, 'authors')]) {
+      for (const { tag } of elementsIn(await this.archive.text(target), 'cmAuthor', 'author')) names.set(attribute(tag, 'id') ?? '', attribute(tag, 'name') ?? '');
+    }
+    this.authors = names;
+    return names;
+  }
+
+  /** What a layout and its master show on each slide. Their places for a title and the like only say what belongs there. */
+  private async behind(path: string): Promise<readonly string[]> {
+    const { texts, master } = this.layouts.get(path) ?? await this.layout(path);
+    return master === undefined ? texts : [...texts, ...(this.layouts.get(master) ?? await this.layout(master)).texts];
+  }
+
+  private async layout(path: string): Promise<Layout> {
+    const shape = (blocks: readonly DocxBlock[], place: string | undefined): readonly DocxBlock[] => (place === undefined ? blocks : []);
+    const relations = await relationsOf(this.archive, path);
+    const { blocks, root } = await blocksIn(this.archive, path, relations, { shape });
+    const layout = { texts: textsOfBlocks(blocks), master: showsMaster(root) ? targetsOf(relations, 'slideMaster')[0] : undefined };
+    this.layouts.set(path, layout);
+    return layout;
+  }
 }
 
 /** The slides in the order they are shown. */
 export async function* pptxSlides(archive: Archive): AsyncGenerator<PptxSlide> {
   const main = await mainPart(archive, 'ppt/presentation.xml');
   const relations = await relationsOf(archive, main);
-  const listed = [...(await archive.text(main)).matchAll(/<p:sldId\s[^>]*>/gi)]
-    .map(([tag]) => relations.get(attribute(tag, 'r:id') ?? '')?.target);
+  const listed = elementsIn(await archive.text(main), 'sldId').map(({ tag }) => relations.get(relationId(tag))?.target);
   const paths = partsInOrder(archive, listed, /^ppt\/slides\/slide(\d+)\.xml$/i);
   if (paths.length === 0) throw new DamagedDocument('The file is damaged: its slides are missing.');
-  for (const [i, path] of paths.entries()) {
-    const paragraphs = drawingParagraphs(await archive.text(path));
-    const notesPath = [...(await relationsOf(archive, path)).values()].find((relation) => relation.type === 'notesSlide')?.target;
-    const notesXml = notesPath === undefined ? '' : await archive.text(notesPath);
-    // The page of notes also holds the slide's number and picture.
-    const notes = [...notesXml.matchAll(/<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/gi)]
-      .filter(([shape]) => /<p:ph\b[^>]*\stype="body"/i.test(shape))
-      .flatMap(([shape]) => drawingParagraphs(shape));
-    yield {
-      index: i + 1,
-      title: paragraphs[0] ?? `Slide ${i + 1}`,
-      paragraphs: paragraphs.length > 1 ? paragraphs.slice(1) : paragraphs,
-      ...(notes.length > 0 ? { notes } : {}),
-    };
-  }
+  const slides = new Slides(archive, relations);
+  for (const [i, path] of paths.entries()) yield slides.read(path, i + 1);
 }
 
-export async function parsePptxDocument(bytes: Uint8Array, keeps?: Keeps): Promise<ParsedPptxDocument> {
-  return { kind: 'pptx', slides: await allOf(pptxSlides(await Archive.open(partsOf(bytes))), keeps) };
+export async function parsePptxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedPptxDocument> {
+  return { kind: 'pptx', slides: await allOf(pptxSlides(await Archive.open(partsOf(bytes), options)), options.keeps) };
 }

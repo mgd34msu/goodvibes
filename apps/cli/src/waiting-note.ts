@@ -52,6 +52,23 @@ export function noteWaiting(client: WaitingClient, write: (text: string) => void
   });
 }
 
+const LONG_MS = 1_000;
+
+/** For what a command does itself, without the service, and ends by itself. Ctrl+C stops it, and `onLong` says so when it takes a moment. */
+export async function doStoppably<T>(work: (stop: AbortSignal) => Promise<T>, onLong: () => void): Promise<T> {
+  const stopped = new AbortController();
+  const stop = (): void => stopped.abort(new StoppedCallError());
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  const timer = setTimeout(onLong, LONG_MS);
+  for (const name of signals) process.once(name, stop);
+  try {
+    return await work(stopped.signal);
+  } finally {
+    clearTimeout(timer);
+    for (const name of signals) process.off(name, stop);
+  }
+}
+
 /** The same for a command that ends by itself, which Ctrl+C would end otherwise without telling GoodVibes. */
 export function noteWaitingCommand(client: WaitingClient, write: (text: string) => void): void {
   const onStop = (): void => {

@@ -696,7 +696,7 @@ describe('mesh-transport regressions', () => {
         try {
           await expect(
             mesh.connectPeer({ peerId: 'dead-peer', url: 'ws://127.0.0.1:19999/mesh' }, { waitForOpenMs: 60_000 }),
-          ).rejects.toThrow('WebSocket closed before opening');
+          ).rejects.toThrow('No GoodVibes answered at 127.0.0.1:19999.');
           expect(created.length).toBe(1);
           expect(created[0]!.closeCalls).toBe(1);
           expect(mesh.outboundConnectionCount()).toBe(0);
@@ -781,7 +781,7 @@ describe('mesh-transport regressions', () => {
         expect(pendingLookups.length).toBe(1);
         mesh.revokeAllPeers();
         pendingLookups.shift()!([{ address: '127.0.0.1' }]);
-        await expect(p1).rejects.toThrow('superseded or disconnected');
+        await expect(p1).rejects.toThrow('ended by a newer one');
         expect(wsFactoryCalls).toBe(0);
 
         // 2. revokePeerAuth(peerId) while DNS in flight
@@ -790,7 +790,7 @@ describe('mesh-transport regressions', () => {
         expect(pendingLookups.length).toBe(1);
         mesh.revokePeerAuth('peer-2');
         pendingLookups.shift()!([{ address: '127.0.0.1' }]);
-        await expect(p2).rejects.toThrow('superseded or disconnected');
+        await expect(p2).rejects.toThrow('ended by a newer one');
         expect(wsFactoryCalls).toBe(0);
 
         // 3. disconnectPeer(peerId) while DNS in flight
@@ -799,7 +799,7 @@ describe('mesh-transport regressions', () => {
         expect(pendingLookups.length).toBe(1);
         mesh.disconnectPeer('peer-3');
         pendingLookups.shift()!([{ address: '127.0.0.1' }]);
-        await expect(p3).rejects.toThrow('superseded or disconnected');
+        await expect(p3).rejects.toThrow('ended by a newer one');
         expect(wsFactoryCalls).toBe(0);
 
         // 4. Newer connectPeer(samePeerId) supersedes older in-flight DNS; older MUST NOT clobber newer socket!
@@ -819,7 +819,7 @@ describe('mesh-transport regressions', () => {
 
         // Resolve older second -> rejects and NEVER touches wsFactory or newer socket!
         resolveOld([{ address: '127.0.0.1' }]);
-        await expect(pOld).rejects.toThrow('superseded or disconnected');
+        await expect(pOld).rejects.toThrow('ended by a newer one');
         expect(wsFactoryCalls).toBe(1);
         expect(createdSockets[0]!.closeCalls).toBe(0);
         expect(mesh.isOutboundPeer('peer-4')).toBe(true);

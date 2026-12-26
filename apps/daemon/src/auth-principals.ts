@@ -1246,6 +1246,8 @@ export const ADMIN_ONLY_RPC_METHODS = new Set([
   'git.checkpoint.restore',
   'session.restoreCheckpoint',
   'session.handoff',
+  'session.handoff.save',
+  'session.handoff.piece',
   'phone.dispatch',
   'git.worktree.create',
   'git.worktree.inspect',

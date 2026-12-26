@@ -1,6 +1,7 @@
 /** Tailscale on the computer GoodVibes runs on: how it stands, opening a port to the person's own devices, and which devices there are. */
 import { useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { tailscaleText } from '@goodvibes/client-runtime/tailscale';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -39,16 +40,6 @@ function portOf(client: GoodVibesClient | null): number {
   const base = client?.getActiveRoute()?.httpBaseUrl;
   const { protocol = '', port = '' } = base && URL.canParse(base) ? new URL(base) : {};
   return protocol === 'http:' && port ? Number(port) : USUAL_PORT;
-}
-
-function statusLine({ backendState, self }: TailscaleStatus): string {
-  switch (backendState) {
-    case 'Running': return self?.dnsName ? `Tailscale is connected. This computer is ${self.dnsName} there.` : 'Tailscale is connected.';
-    case 'Stopped': return 'Tailscale is not connected on this computer.';
-    case 'NeedsLogin': return 'Nobody is signed in to Tailscale on this computer.';
-    case 'Starting': return 'Tailscale is starting.';
-    default: return 'Tailscale is not running on this computer.';
-  }
 }
 
 export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenPart) {
@@ -106,7 +97,7 @@ export function TailscaleAccess({ client, call, isConnected, onNotify }: ScreenP
       >
         <strong>Open GoodVibes on Your Tailscale Devices</strong>
         <ReadingLine reading={reading} what="Your Tailscale devices" onLoad={() => load({ isByPerson: true })} />
-        {status && <div style={SMALL}>{statusLine(status)}</div>}
+        {status && <div style={SMALL}>{tailscaleText(status)}</div>}
         <Field label="Port on this computer" help={`GoodVibes usually answers at ${USUAL_PORT}.`}>
           <input className="gv-input" style={{ width: 100 }} inputMode="numeric" value={portText} onChange={(event) => setTypedPort(event.target.value)} />
         </Field>

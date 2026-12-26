@@ -141,6 +141,15 @@ export function normalizeWhatsAppPhone(raw: string): string {
   return raw.trim().replace(/^\+/, '').replace(/[\s()-]+/g, '');
 }
 
+/** The ID that Meta gives a number, which becomes a part of the address messages are sent to. */
+export function whatsAppNumberId(raw: string): string {
+  const id = raw.trim();
+  if (!/^\d{1,32}$/.test(id)) {
+    throw new Error('The ID of your WhatsApp number has only digits. Meta shows it beside the number.');
+  }
+  return id;
+}
+
 export async function sendWhatsAppMessage(params: {
   readonly phoneNumberId: string;
   readonly to: string;
@@ -155,10 +164,7 @@ export async function sendWhatsAppMessage(params: {
     throw new Error('The saved token for WhatsApp is not one (WHATSAPP_ACCESS_TOKEN).');
   }
   const fetchImpl = params.fetchImpl ?? fetch;
-  const phoneId = params.phoneNumberId.trim();
-  if (!/^\d{1,32}$/.test(phoneId)) {
-    throw new Error('The ID of your WhatsApp number has only digits. Meta shows it beside the number.');
-  }
+  const phoneId = whatsAppNumberId(params.phoneNumberId);
   const recipient = params.to.trim();
   const normalizedRecipient = normalizeWhatsAppPhone(recipient);
   if (!recipient || recipient === '*' || !/^\d{5,20}$/.test(normalizedRecipient)) {

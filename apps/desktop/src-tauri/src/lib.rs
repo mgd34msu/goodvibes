@@ -377,6 +377,11 @@ async fn open_workspace_file(path: String, workspace_root: String) -> Result<(),
 }
 
 fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<String, String> {
+    build_window(app, route, None)
+}
+
+/// `nth` is the place a window had among those the app was started again with. The page takes from it what was kept for it.
+fn build_window(app: &tauri::AppHandle, route: Option<&str>, nth: Option<usize>) -> Result<String, String> {
     let safe_route = validate_window_route(route)?;
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
@@ -387,6 +392,7 @@ fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<Strin
         .min_inner_size(860.0, 580.0)
         // Files that are dropped are for the page, as in the main window (`dragDropEnabled`).
         .disable_drag_drop_handler()
+        .initialization_script(nth.map(|nth| format!("window.goodvibesWindow = {nth};")).unwrap_or_default())
         .build()
         .map_err(|e| format!("Failed to open new window: {e}"))?;
     let app_handle = app.clone();
@@ -594,14 +600,39 @@ async fn install_app_update(app: tauri::AppHandle) -> Result<serde_json::Value, 
     .map_err(|e| format!("The desktop app can't be updated: {e}"))?
 }
 
-/// All windows as they are now, the main one first.
-fn windows_now(app: &tauri::AppHandle) -> Vec<KeptWindow> {
+/// The windows that are opened again when the app is started again, in that order: the main one first.
+fn windows_to_keep(app: &tauri::AppHandle) -> Vec<(String, tauri::WebviewWindow)> {
     let mut windows: Vec<_> = app.webview_windows().into_iter().collect();
     windows.retain(|(label, _)| label != PREVIEW_WINDOW_LABEL);
     windows.sort_by_key(|(label, _)| (label != "main", label.len(), label.clone()));
+    windows
+}
+
+/// Has the page in each window keep what is typed and open there for the window that takes its place, and waits for that. A
+/// page that hangs is no longer waited for once the app is asked again to start again.
+fn keep_pages(app: &tauri::AppHandle) {
+    static IS_ASKED: AtomicBool = AtomicBool::new(false);
+    if IS_ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let windows = windows_to_keep(app);
+    let (tell, kept) = std::sync::mpsc::channel();
+    for (nth, (_, win)) in windows.iter().enumerate() {
+        let tell = tell.clone();
+        let script = format!("window.dispatchEvent(new CustomEvent('goodvibes:app-ends', {{ detail: {nth} }}))");
+        let _ = win.eval_with_callback(script, move |_| {
+            let _ = tell.send(());
+        });
+    }
+    drop(tell);
+    let _ = kept.iter().take(windows.len()).count();
+}
+
+/// Those windows as they are now.
+fn windows_now(app: &tauri::AppHandle) -> Vec<KeptWindow> {
     let hosts = app.state::<WindowHosts>();
     let shown = hosts.0.lock().map(|shown| shown.by_window.clone()).unwrap_or_default();
-    windows
+    windows_to_keep(app)
         .iter()
         .map(|(label, win)| KeptWindow {
             route: shown.get(label).and_then(route_of),
@@ -621,6 +652,7 @@ async fn restart_desktop_app(app: tauri::AppHandle) -> Result<(), String> {
         return Err("A file is still being saved. Start the app again when that is done.".to_string());
     }
     tauri::async_runtime::spawn_blocking(move || {
+        keep_pages(&app);
         start_again_with(windows_now(&app));
         app.exit(0);
     })
@@ -1038,8 +1070,8 @@ pub fn run() {
             if kept_windows.len() > 0 {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    for KeptWindow { route, state, zoom } in kept_windows {
-                        let label = build_new_window(&handle, route.as_deref());
+                    for (KeptWindow { route, state, zoom }, nth) in kept_windows.zip(1..) {
+                        let label = build_window(&handle, route.as_deref(), Some(nth));
                         let Some(win) = label.ok().and_then(|label| handle.get_webview_window(&label)) else {
                             continue;
                         };

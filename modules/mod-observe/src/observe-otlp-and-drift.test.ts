@@ -12,6 +12,7 @@ import {
   extractLoggedReadings,
   JudgmentVolumeMonitor,
   ObserveService,
+  OTLP_HEADER_KEY,
   OtlpExporter,
   sanitizeTelemetryAttributes,
   type JudgmentVolumeAlert,
@@ -601,7 +602,7 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       redirectExporter.enqueue('metrics', { resourceMetrics: [] });
       const redirRes = await redirectExporter.flush();
       expect(redirRes).toEqual({ exported: 0, failed: 1 });
-      expect(redirectExporter.status().lastError).toBe('OTLP collector redirects are not allowed');
+      expect(redirectExporter.status().lastError).toBe(`127.0.0.1:${server.port} sends to another address (HTTP 302). Enter that one instead.`);
       expect(redirectHits).toBe(1);
       expect(received.filter((r) => r.path === '/ok/v1/metrics')).toHaveLength(1);
 
@@ -633,6 +634,58 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       expect(rebindExporter.status().lastError).toMatch(/metadata|blocked/i);
     } finally {
       server.stop(true);
+    }
+  });
+
+  test('the key for the measurements goes only to the server it was entered for', async () => {
+    const db = new Database(':memory:');
+    const kept = new Map<string, { readonly value: string; readonly isFor?: string | undefined }>();
+    const sent: Array<readonly [host: string, header: string | null]> = [];
+    const fetchImpl = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+      sent.push([new URL(String(input)).host, new Headers(init?.headers).get('authorization')]);
+      return new Response('{}');
+    }, { preconnect: fetch.preconnect });
+    const secretStore = {
+      getAsync: async (key: string) => kept.get(key)?.value,
+      set: (key: string, value: string, isFor?: string) => { kept.set(key, { value, isFor }); },
+      delete: (key: string) => kept.delete(key),
+      has: (key: string) => kept.has(key),
+      savedFor: (key: string) => kept.get(key)?.isFor,
+      noteFor: (places: Readonly<Record<string, string | undefined>>) => {
+        for (const [key, isFor] of Object.entries(places)) {
+          const entry = kept.get(key);
+          if (entry && entry.isFor === undefined) kept.set(key, { ...entry, isFor });
+        }
+      },
+    };
+    const send = async (svc: ObserveService): Promise<void> => {
+      svc.recordUsage({ sessionId: 's', driverId: 'native', model: 'm', inputTokens: 1, outputTokens: 1 });
+      await svc.flushOtlp();
+    };
+    try {
+      const first = new ObserveService(db, { fetchImpl });
+      first.configureOtlp({ enabled: true, endpoint: 'http://127.0.0.1:4318' });
+      first.dispose();
+      // Saved without its address, as GoodVibes up to 4.4 did.
+      kept.set(OTLP_HEADER_KEY, { value: 'made-up-one' });
+
+      const svc = new ObserveService(db, { fetchImpl, secretStore });
+      await send(svc);
+      svc.configureOtlp({ endpoint: 'http://127.0.0.1:4319' });
+      await send(svc);
+      svc.configureOtlp({ authorization: 'made-up-two' });
+      await send(svc);
+      svc.configureOtlp({ endpoint: 'http://127.0.0.1:4318' });
+      await send(svc);
+      expect(sent).toEqual([
+        ['127.0.0.1:4318', 'made-up-one'],
+        ['127.0.0.1:4319', null],
+        ['127.0.0.1:4319', 'made-up-two'],
+        ['127.0.0.1:4318', null],
+      ]);
+      svc.dispose();
+    } finally {
+      db.close();
     }
   });
 

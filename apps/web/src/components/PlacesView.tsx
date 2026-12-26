@@ -3,6 +3,7 @@ import { Suspense, useEffect, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -45,7 +46,7 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   readonly onNotify: Notify;
 }) {
   const { tab: wanted, seq } = resolveTabDeepLink(initialTab);
-  const [tab, setTab] = useState<PlacesTab>(wanted ?? 'mcp');
+  const [tab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));

@@ -447,7 +447,6 @@ async function readResourceInspector(
           status: 'ok' as const,
           hook: h,
           detailLines: [
-            hookText(h),
             `Message: ${h.message}`,
             ...(h.command ? [`Command: ${h.command}`] : []),
             ...(h.url ? [`Address: ${h.url}`] : []),

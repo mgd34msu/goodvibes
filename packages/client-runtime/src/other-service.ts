@@ -16,6 +16,10 @@ export interface OtherServiceCall {
   readonly signal?: AbortSignal | undefined;
   /** Whether the call may be under way there although its request ended with this error. */
   readonly mayHaveArrived: (err: unknown) => boolean;
+  /** How long to go on asking when nothing is heard of the other service. A minute when left out. */
+  readonly silenceMs?: number | undefined;
+  /** Hears when nothing is heard of the other service any more, and when something is again. */
+  readonly onConnection?: ((isThere: boolean) => void) | undefined;
 }
 
 /** The other service answered, and did not do it. */
@@ -46,9 +50,14 @@ function refusalOf(err: GoodVibesRpcError, isLarge: boolean): RefusedThereError 
  * version doesn't know the question; with it the wait lasts as long as the connection does.
  */
 export async function callOtherService(send: SendRequest, call: OtherServiceCall): Promise<unknown> {
-  const { method, params, token, signal, mayHaveArrived } = call;
+  const { method, params, token, signal, mayHaveArrived, silenceMs = SILENCE_MS, onConnection } = call;
   const connection = {};
   let silentSince: number | undefined;
+  const hasSpoken = (): void => {
+    if (silentSince === undefined) return;
+    silentSince = undefined;
+    onConnection?.(true);
+  };
   let hasNotArrived = false;
   const line: CallLine = {
     connection: () => connection,
@@ -58,18 +67,21 @@ export async function callOtherService(send: SendRequest, call: OtherServiceCall
     send: async ({ stepUpAssertion: _forPeople, ...request }) => {
       try {
         const result = resultIn(await postRpc(send, { ...request, token }));
-        silentSince = undefined;
+        hasSpoken();
         return result;
       } catch (err) {
-        if (err instanceof GoodVibesRpcError && err.code !== undefined) silentSince = undefined;
+        if (err instanceof GoodVibesRpcError && err.code !== undefined) hasSpoken();
         if (request.method === method) hasNotArrived = err instanceof NotReachedError && !mayHaveArrived(err.cause);
         throw err;
       }
     },
     nextConnection: async () => {
       if (hasNotArrived) return 'closed';
-      silentSince ??= Date.now();
-      return Date.now() - silentSince < SILENCE_MS ? 'same' : 'none';
+      if (silentSince === undefined) {
+        silentSince = Date.now();
+        onConnection?.(false);
+      }
+      return Date.now() - silentSince < silenceMs ? 'same' : 'none';
     },
     onWaiting: () => {},
     onEnded: () => {},

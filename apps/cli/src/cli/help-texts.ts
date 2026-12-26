@@ -10,6 +10,8 @@ interface CommandHelp {
   readonly usage: readonly string[];
 }
 
+const LINES_OR_JSON = 'On a terminal you get lines to read, in a file or another program JSON. With --json it is always JSON.';
+
 const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: readonly CommandHelp[] }> = [
   {
     heading: 'Start',
@@ -205,7 +207,7 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes plugin trust list | revoke <id>',
           '',
           'goodvibes plugin bundles list',
-          'goodvibes plugin bundles browse <address or file of a list>',
+          'goodvibes plugin bundles browse <address or file of a catalog>',
           'goodvibes plugin bundles install <from> --sha256 <checksum> [--ref <branch or tag>] [--yes]',
           'goodvibes plugin bundles uninstall <id>',
           '',
@@ -303,13 +305,13 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
         id: 'memory',
         name: 'memory',
         does: 'What the agent keeps in mind from chat to chat',
-        usage: ['goodvibes memory [list|search <words>|save <title> <text>|delete <id> [--yes]]'],
+        usage: ['goodvibes memory [list|search <words>|save <title> <text>|delete <id> [--yes]]', LINES_OR_JSON],
       },
       {
         id: 'knowledge',
         name: 'knowledge',
         does: 'What you and the agent have written down',
-        usage: ['goodvibes knowledge [search <words>|save <title> <text>|delete <id> [--yes]]'],
+        usage: ['goodvibes knowledge [search <words>|save <title> <text>|delete <id> [--yes]]', LINES_OR_JSON],
       },
       {
         id: 'skills',
@@ -319,19 +321,20 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes skills [list|read <id>|enable <id>|disable <id>]',
           'goodvibes skills approve <id> | reject <id>',
           'goodvibes skills discover                   Look for skills in your folders',
+          'On a terminal you get lines to read, in a file or another program JSON for all but the list. With --json it is always JSON.',
         ],
       },
       {
         id: 'hooks',
         name: 'hooks',
         does: 'What runs by itself when something happens in a chat',
-        usage: ['goodvibes hooks [list|remove <id> [--yes]]'],
+        usage: ['goodvibes hooks [list|remove <id> [--yes]]', LINES_OR_JSON],
       },
       {
         id: 'schedules',
         name: 'schedules',
         does: 'What runs at certain times',
-        usage: ['goodvibes schedules [list|toggle <id> <on|off>|delete <id> [--yes]]'],
+        usage: ['goodvibes schedules [list|toggle <id> <on|off>|delete <id> [--yes]]', LINES_OR_JSON],
       },
       {
         id: 'workflows',
@@ -342,43 +345,51 @@ const COMMANDS: ReadonlyArray<{ readonly heading: string; readonly commands: rea
           'goodvibes workflows run <id> [--wait [--timeout <time>]]',
           '  --wait       Stay until it has ended: 0 when it is done, 1 when it failed, 130 when it was stopped',
           '  --timeout    Wait no longer than this, and end with 124. The workflow goes on',
+          LINES_OR_JSON,
         ],
       },
       {
         id: 'channels',
         name: 'channels',
         does: 'Messages over Telegram, Slack and others',
-        usage: ['goodvibes channels [list|send <channel> <text>]'],
+        usage: ['goodvibes channels [list|send <channel> <text>]', LINES_OR_JSON],
       },
       {
         id: 'ci',
         name: 'ci',
         does: 'Wait for the checks of a branch on GitHub',
-        usage: ['goodvibes ci [list|add <owner> <repository> <branch>|check <id>]'],
+        usage: ['goodvibes ci [list|add <owner> <repository> <branch>|check <id>]', LINES_OR_JSON],
       },
       {
         id: 'browser',
         name: 'browser',
         does: 'The pages the agent has open',
-        usage: ['goodvibes browser [list|open <address>|close <id>]'],
+        usage: ['goodvibes browser [list|open <address>|close <id>]', LINES_OR_JSON],
       },
       {
         id: 'ssh',
         name: 'ssh',
         does: 'Computers GoodVibes reaches over SSH',
-        usage: ['goodvibes ssh [list|exec <id> <command>]'],
+        usage: [
+          'goodvibes ssh [list|exec <id> <command>]',
+          'On a terminal the list is lines to read, in a file or another program JSON. With --json it is always JSON.',
+        ],
       },
       {
         id: 'cluster',
         name: 'cluster',
         does: 'Your linked computers',
-        usage: ['goodvibes cluster [list]', 'goodvibes cluster route [needs...]          Say which of them would take a job with these needs'],
+        usage: [
+          'goodvibes cluster [list]',
+          'goodvibes cluster route [needs...]          Say which of them would take a job with these needs',
+          LINES_OR_JSON,
+        ],
       },
       {
         id: 'tailscale',
         name: 'tailscale',
         does: 'Tailscale on this computer, and the devices in its network',
-        usage: ['goodvibes tailscale [status|peers]'],
+        usage: ['goodvibes tailscale [status|peers]', LINES_OR_JSON],
       },
     ],
   },

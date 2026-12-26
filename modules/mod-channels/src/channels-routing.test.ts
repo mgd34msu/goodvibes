@@ -828,10 +828,17 @@ describe('mod-channels', () => {
         fetchImpl: fakeFetch,
       });
 
+      // One that was saved before it was refused at saving still leads nowhere.
+      const savedBefore = (id: string, target: string): void => {
+        db.query('UPDATE mod_channel_profiles SET target = ? WHERE id = ?').run(target, id);
+      };
+
       // 1. Home Assistant notify service slug validation
+      const badHa = mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: 'notify.phone' });
       for (const badHaTarget of ['../homeassistant/restart', 'notify.../', 'mobile/app', 'UPPER_CASE', 'notify.']) {
-        const ch = mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: badHaTarget });
-        await expect(mgr.send(ch.id, 'ping', { skipDlq: true })).rejects.toThrow(/name of a notification/);
+        expect(() => mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: badHaTarget })).toThrow(/name of a notification/);
+        savedBefore(badHa.id, badHaTarget);
+        await expect(mgr.send(badHa.id, 'ping', { skipDlq: true })).rejects.toThrow(/name of a notification/);
       }
       expect(seenUrls.length).toBe(0);
 
@@ -840,22 +847,26 @@ describe('mod-channels', () => {
       expect(seenUrls.at(-1)).toBe('http://homeassistant.local:8123/api/services/notify/mobile_app_phone');
 
       // 2. Discord non-URL channel ID validation (never falls back to raw '..')
+      const badDiscord = mgr.upsertProfile({ kind: 'discord', label: 'Bad Discord', target: '123' });
       for (const badDiscordTarget of ['..', 'abc', '123/../../guilds', '123456789012345678901234567890123']) {
-        const ch = mgr.upsertProfile({ kind: 'discord', label: 'Bad Discord', target: badDiscordTarget });
-        await expect(mgr.send(ch.id, 'ping', { skipDlq: true })).rejects.toThrow(/ID of a Discord channel/);
-        await expect(mgr.startDiscordGateway(ch.id)).rejects.toThrow(/ID of the Discord channel/);
+        expect(() => mgr.upsertProfile({ kind: 'discord', label: 'Bad Discord', target: badDiscordTarget })).toThrow(/ID of a Discord channel/);
+        savedBefore(badDiscord.id, badDiscordTarget);
+        await expect(mgr.send(badDiscord.id, 'ping', { skipDlq: true })).rejects.toThrow(/ID of a Discord channel/);
+        await expect(mgr.startDiscordGateway(badDiscord.id)).rejects.toThrow(/ID of the Discord channel/);
       }
       const okDiscord = mgr.upsertProfile({ kind: 'discord', label: 'Good Discord', target: '123456789012345678' });
       expect((await mgr.send(okDiscord.id, 'hello', { skipDlq: true })).delivered).toBe(true);
       expect(seenUrls.at(-1)).toBe('https://discord.com/api/v10/channels/123456789012345678/messages');
 
       // 3. WhatsApp phoneNumberId validation (both direct helper and ChannelManager.send)
+      const badWa = mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: '123:+15550001111' });
       for (const badWaId of ['..', 'abc', '123/messages?x=1', '123456789012345678901234567890123']) {
         await expect(
           sendWhatsAppMessage({ phoneNumberId: badWaId, to: '+15550001111', text: 'hi', accessToken: 'tok', fetchImpl: fakeFetch }),
         ).rejects.toThrow(/ID of your WhatsApp number/);
-        const ch = mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: `${badWaId}:+15550001111` });
-        await expect(mgr.send(ch.id, 'ping', { skipDlq: true })).rejects.toThrow(/ID of your WhatsApp number/);
+        expect(() => mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: `${badWaId}:+15550001111` })).toThrow(/ID of your WhatsApp number/);
+        savedBefore(badWa.id, `${badWaId}:+15550001111`);
+        await expect(mgr.send(badWa.id, 'ping', { skipDlq: true })).rejects.toThrow(/ID of your WhatsApp number/);
       }
       const okWa = mgr.upsertProfile({ kind: 'whatsapp', label: 'Good WA', target: '123456789012345:+15550001111' });
       expect((await mgr.send(okWa.id, 'hello', { skipDlq: true })).delivered).toBe(true);

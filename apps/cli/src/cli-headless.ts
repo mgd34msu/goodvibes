@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -195,7 +195,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       };
     }
     if (!existing) {
-      return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.',parsed.output, out, errOut) };
+      return { kind: 'exit', exitCode: emitUsageError('No run was cut off in this folder.', parsed.output, out, errOut) };
     }
     try {
       intakeJournal.remove(binding, existing.command.requestId, existing.command.inputId);
@@ -316,11 +316,11 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
       try {
         const sObj = JSON.parse(schemaText) as unknown;
         if (!sObj || typeof sObj !== 'object' || Array.isArray(sObj)) {
-          return { kind: 'exit', exitCode: emitUsageError('--schema takes a JSON schema, or a file with one.',parsed.output, out, errOut) };
+          return { kind: 'exit', exitCode: emitUsageError('--schema takes a JSON schema, or a file with one.', parsed.output, out, errOut) };
         }
         parsedSchemaObj = sObj as Record<string, unknown>;
       } catch {
-        return { kind: 'exit', exitCode: emitUsageError('What --schema was given is no JSON.',parsed.output, out, errOut) };
+        return { kind: 'exit', exitCode: emitUsageError('What --schema was given is no JSON.', parsed.output, out, errOut) };
       }
       resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
     }
@@ -536,7 +536,8 @@ export function classifyTurnFailureStopReason(errorMessage: string): HeadlessSto
     return 'context_overflow';
   }
   if (
-    lower.includes('preflight')
+    saysNoKeyYet(errorMessage)
+    || lower.includes('preflight')
     || lower.includes('api key')
     || lower.includes('not authenticated')
     || lower.includes('no provider')

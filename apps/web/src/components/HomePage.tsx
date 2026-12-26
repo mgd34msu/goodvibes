@@ -6,6 +6,7 @@ import {
   nextHomeReading, NO_HOME_ACCESS, NO_HOME_ACTION, runHomeAction, switchHomeDevice, whyNotDone, withNewStates,
   type GoodVibesClient, type HomeAccess, type HomeDevice, type HomeRooms, type HomeStates,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -59,7 +60,7 @@ export function HomePage({ client, isConnected, onNotify, onModuleOff }: {
   const [switching, setSwitching] = useState<ReadonlySet<string>>(new Set());
   const [isChangingAccess, setChangingAccess] = useState(false);
   const [access, setAccess] = useState<HomeAccess>(NO_HOME_ACCESS);
-  const [action, setAction] = useState(NO_HOME_ACTION);
+  const [action, setAction] = usePlaceState('typed.home.action', NO_HOME_ACTION);
   const [isWorking, setWorking] = useState(false);
   const { readings, load } = useReadings(client);
   const { run } = useClientCalls(client, onNotify, () => {

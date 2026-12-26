@@ -432,7 +432,7 @@ function exportedChat(sent: Record<string, unknown>): ChatToRead {
         security: { exposure: [{ surface: 'mcp', origin: 'exported chat', at: session.updatedAt }], tainted: true, taintIncomplete: true, turnInputParty: { party: 'owner' } },
       }],
     },
-    end: { kind: 'end', id, files: [], warnings: [] },
+    end: { kind: 'end', id, files: [], holdsFiles: true, warnings: [] },
     entriesWith: (change) => changedEntries([
       ...messagesOnly(messages, 0),
       ...notes.map((note) => ({ kind: 'note' as const, of: 0, note })),

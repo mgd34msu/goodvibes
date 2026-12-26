@@ -399,7 +399,7 @@ export function createPeerLinksModule(
           if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
             throw new Error('Forbidden: short-lived or continuation credentials cannot forward peer RPCs');
           }
-          return getStore().forwardRpc({ ...p, signal: call.signal });
+          return getStore().forwardRpc({ ...p, signal: call?.signal });
         },
       });
       ctx.registerRpc({

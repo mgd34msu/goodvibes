@@ -271,5 +271,5 @@ export async function readStoredImapMails<M extends KnownMail & { readonly isTex
       attachments: attachmentsInImapMail(content),
     };
   });
-  return new Map([...found, ...[...refused.keys()].map((mail) => [mail, 'refused'] as const)]);
+  return new Map<M, FoundMail | 'refused'>([...found, ...[...refused.keys()].map((mail) => [mail, 'refused'] as const)]);
 }

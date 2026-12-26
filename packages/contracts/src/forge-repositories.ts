@@ -59,7 +59,7 @@ export async function nameRepository<F extends ForgeId, P extends keyof Reposito
   let isOwn = true;
   for (const part of parts) {
     // Below something else than the project's, its repository would be a guess.
-    const value = given[part] ?? (isOwn ? own?.[part] : undefined);
+    const value: string | undefined = given[part] ?? (isOwn ? own?.[part] : undefined);
     if (value === undefined) {
       const why = own ? '' : `This project has no remote at the ${FORGE_NAMES[forge]} that is set up. `;
       throw new Error(`${why}Name the repository with ${parts.join(', ')}.`);

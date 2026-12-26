@@ -212,10 +212,10 @@ function smallerPictures(path: string, sizeBytes: number): ReturnType<typeof pic
 }
 
 /** What there is to do once after a start with the files that are kept. */
-export async function tidyAttachmentFiles(dataDir: string): Promise<void> {
+export async function tidyAttachmentFiles(dataDir: string, isStopped: () => boolean): Promise<void> {
   const folder = join(dataDir, 'attachments');
   await removeUnfinished(folder);
-  await renewOfficeTexts(folder);
+  if (!isStopped()) await renewOfficeTexts(folder);
 }
 
 /** The same for an outside program: with copies it can work with, outside of GoodVibes' own data. */

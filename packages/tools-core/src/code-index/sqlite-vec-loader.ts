@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Database } from 'bun:sqlite';
 
 /**
@@ -24,10 +25,30 @@ export function resetSqliteVecLoaderCacheForTests(): void {
   platformRefusal = null;
 }
 
-function resolveCompiledVecExtensionPath(): string {
-  const execDir = dirname(process.execPath);
-  const ext = process.platform === 'darwin' ? 'dylib' : 'so';
-  return join(execDir, 'lib', `sqlite-vec-${process.platform}-${process.arch}`, `vec0.${ext}`);
+/** The library inside a compiled program. Not in one for macOS, whose SQLite loads none. */
+function builtInVecLibrary(): string {
+  let path: unknown;
+  // Only the package for the computer the program is compiled for is there. In a `try` of its own the other one may be missing.
+  if (process.arch === 'arm64') {
+    try { path = require('sqlite-vec-linux-arm64/vec0.so'); } catch { /* not in this program */ }
+  } else {
+    try { path = require('sqlite-vec-linux-x64/vec0.so'); } catch { /* not in this program */ }
+  }
+  if (typeof path !== 'string') throw new SqliteVecPlatformUnsupportedError('This program has no sqlite-vec library inside.');
+  return path;
+}
+
+/** SQLite loads only from a real file, and only while it opens it: it is written out for that moment. */
+function loadBuiltInVec(db: Database): void {
+  const library = readFileSync(builtInVecLibrary());
+  const folder = mkdtempSync(join(tmpdir(), 'goodvibes-vec-'));
+  try {
+    const file = join(folder, 'vec0.so');
+    writeFileSync(file, library, { mode: 0o700 });
+    db.loadExtension(file);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -40,12 +61,7 @@ export function loadSqliteVecOrFallback(db: Database): VectorBackend {
   try {
     const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
     if (inBunfs) {
-      const extPath = resolveCompiledVecExtensionPath();
-      if (!existsSync(extPath)) {
-        platformRefusal = `Packaged sqlite-vec library missing at ${extPath}`;
-        return 'pure-ts-cosine';
-      }
-      db.loadExtension(extPath);
+      loadBuiltInVec(db);
       return 'sqlite-vec';
     }
     const req = createRequire(import.meta.url);

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, speechLanguage, spokenText, unrefTimer } from '@goodvibes/contracts';
+import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -23,18 +24,22 @@ import {
   type RecorderCommandSpec,
 } from './capture/recorder.ts';
 import {
+  MAX_WAV_BYTES,
   SAFE_VOICE_AUDIO_MIME_RE,
   audioFilenameForMimeType,
   sanitizeTtsResponseMimeType,
   synthesizeAzureSpeech,
   synthesizeElevenLabs,
+  synthesizeGemini,
   synthesizeGoogleCloud,
   transcribeAzureSpeech,
   transcribeDeepgram,
   transcribeGoogleCloud,
   whisperLanguage,
 } from './providers/cloud-providers.ts';
-import { azureVoice, googleVoiceLanguage, spokenLanguage } from './providers/voices.ts';
+import { synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
+import { piperVoiceFor, readPiperVoices, type PiperVoices } from './providers/piper-voices.ts';
+import { NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import {
   MAX_SPOKEN_DELTA_CHARS,
   MAX_SPOKEN_SESSION_CHARS,
@@ -64,6 +69,13 @@ export interface VoiceCaptureStatus {
 }
 
 export type VoiceFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+interface ServiceRequestInit {
+  readonly headers?: Record<string, string> | undefined;
+  readonly body?: string | Uint8Array<ArrayBuffer> | undefined;
+  readonly formData?: FormData | undefined;
+  readonly signal: AbortSignal;
+}
 
 const MAX_AUDIO_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_JSON_RESPONSE_BYTES = 256 * 1024;
@@ -122,7 +134,13 @@ async function resolvePublicHttpsProviderDestination(
   return { url: parsed, addresses: [] };
 }
 
-export type VoiceTtsProvider = 'openai' | 'elevenlabs' | 'google' | 'azure' | 'local-piper';
+export type VoiceTtsProvider = SpeechService | 'local-piper';
+
+/** When none is chosen, the first one that is set up speaks. */
+const TTS_PROVIDERS: readonly VoiceTtsProvider[] = ['local-piper', 'elevenlabs', 'google', 'azure', 'openai'];
+
+/** Also its addresses for one part of the world ("eu.api.openai.com"). */
+const isOpenAiItself = (url: URL): boolean => /(?:^|\.)api\.openai\.com$/.test(url.hostname);
 
 function normalizeVoiceTtsProvider(raw?: string): VoiceTtsProvider | undefined {
   const trimmed = raw?.trim().toLowerCase();
@@ -148,6 +166,8 @@ export class VoiceService {
   private readonly extraSecrets?: (() => readonly string[]) | undefined;
   private disposeController = new AbortController();
   private disposed = false;
+  /** What the local Piper server has said, `voices` only when it knows how to. */
+  private piperVoices: { readonly url: string; readonly voices: PiperVoices | undefined } | undefined;
 
   constructor(
     private readonly fetchImpl: VoiceFetchLike = fetch,
@@ -161,6 +181,7 @@ export class VoiceService {
     private readonly hasVaultKey?: (key: string) => boolean,
     /** The language chosen in the voice settings. */
     private readonly chosenLanguage?: () => unknown,
+    private readonly socketFactory?: SpeechSocketFactory,
   ) {
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
@@ -332,19 +353,15 @@ export class VoiceService {
     };
   }
 
-  private async postServiceEndpoint(
-    dest: ResolvedDestination,
-    pathSuffix: string,
-    init: {
-      readonly headers?: Record<string, string> | undefined;
-      readonly body?: string | Uint8Array<ArrayBuffer> | undefined;
-      readonly formData?: FormData | undefined;
-      readonly signal: AbortSignal;
-    },
-  ): Promise<Response> {
+  private async postServiceEndpoint(dest: ResolvedDestination, pathSuffix: string, init: ServiceRequestInit): Promise<Response> {
     const targetUrl = pathSuffix
       ? new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}${pathSuffix}${dest.url.search}`)
       : dest.url;
+    return this.requestService('POST', targetUrl, dest, init);
+  }
+
+  /** `targetUrl` is at the host of `dest`. */
+  private async requestService(method: 'GET' | 'POST', targetUrl: URL, dest: ResolvedDestination, init: ServiceRequestInit): Promise<Response> {
     if (this.fetchImpl === fetch && dest.addresses.length > 0) {
       let headers: Record<string, string> = { ...(init.headers ?? {}) };
       let body: string | Uint8Array | undefined = init.body;
@@ -355,7 +372,7 @@ export class VoiceService {
         body = new Uint8Array(await encoded.arrayBuffer());
       }
       const resp = await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-        method: 'POST',
+        method,
         headers,
         ...(body !== undefined ? { body } : {}),
         signal: init.signal,
@@ -367,7 +384,7 @@ export class VoiceService {
       return resp;
     }
     return this.fetchImpl(targetUrl.toString(), {
-      method: 'POST',
+      method,
       redirect: 'error',
       ...(init.headers ? { headers: init.headers } : {}),
       signal: init.signal,
@@ -417,8 +434,9 @@ export class VoiceService {
   }
 
   /**
-   * Without a voice, Google and Azure speak with one for the language of the text; OpenAI and ElevenLabs hear it from the
-   * text themselves. `language` is that of the browser, `message` what is spoken up to the end of `text` when that is a piece.
+   * Without a voice, the service speaks with one for the language of the text. When it has none, another one that is set
+   * up speaks, and when none of them can, this ends with a `NoVoiceError`. `language` is that of the browser, `message`
+   * what is spoken up to the end of `text` when that is a piece.
    */
   async synthesize(input: {
     readonly text: string;
@@ -443,22 +461,95 @@ export class VoiceService {
       }
     }
 
-    let provider: VoiceTtsProvider | undefined = input.provider === 'auto' ? undefined : input.provider;
-    if (!provider) {
-      if (await this.lookupAsync('GOODVIBES_PIPER_URL')) provider = 'local-piper';
-      else if (await this.lookupAsync('ELEVENLABS_API_KEY')) provider = 'elevenlabs';
-      else if ((await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) || (await this.lookupAsync('GOOGLE_API_KEY'))) provider = 'google';
-      else if ((await this.lookupAsync('AZURE_SPEECH_KEY')) && (await this.lookupAsync('AZURE_SPEECH_REGION'))) provider = 'azure';
-      else provider = 'openai';
-    }
+    const chosen = input.provider === 'auto' ? undefined : input.provider;
+    const service = chosen ?? await this.firstSetUpAsync(TTS_PROVIDERS) ?? 'openai';
     this.assertNotDisposed();
     if (opSignal.aborted) {
       throw new Error('Voice synthesis aborted');
     }
     // The settings stored OpenAI's "alloy" when the field was left empty. No other service has a voice of that name.
-    const voice = input.voice?.trim().toLowerCase() === 'alloy' ? undefined : input.voice;
-    const language = (): string => spokenLanguage(text, input.message ?? text, this.languagesOfPerson(input.language));
+    const voice = input.voice?.trim().toLowerCase() === 'alloy' ? undefined : input.voice?.trim();
+    const { tag, isAssumed } = spokenLanguage(text, input.message ?? text, this.languagesOfPerson(input.language));
+    if (voice !== undefined) {
+      // One voice of ElevenLabs speaks every language, as far as the model knows it.
+      const model = service === 'elevenlabs' ? serviceVoice(service, tag)?.model : undefined;
+      return this.speakWith(service, { name: voice, model }, text, opSignal);
+    }
+    const own = await this.voiceForAsync(service, tag, opSignal)
+      ?? (!isAssumed ? undefined : service === 'local-piper' ? {} : serviceVoice(service, 'en-US'));
+    if (own) return this.speakWith(service, own, text, opSignal);
+    // What is spoken on this computer because the person chose so doesn't leave it.
+    if (chosen === 'local-piper') throw new NoVoiceError(tag, 'Local Piper');
+    for (const other of TTS_PROVIDERS) {
+      if (other === service || !(await this.isSetUpAsync(other))) continue;
+      const found = await this.voiceForAsync(other, tag, opSignal);
+      if (found) return this.speakWith(other, found, text, opSignal);
+    }
+    throw new NoVoiceError(tag);
+  }
 
+  private async isSetUpAsync(service: VoiceTtsProvider): Promise<boolean> {
+    switch (service) {
+      case 'local-piper': return Boolean(await this.lookupAsync('GOODVIBES_PIPER_URL'));
+      case 'elevenlabs': return Boolean(await this.lookupAsync('ELEVENLABS_API_KEY'));
+      case 'google': return Boolean((await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) || (await this.lookupAsync('GOOGLE_API_KEY')));
+      case 'azure': return Boolean((await this.lookupAsync('AZURE_SPEECH_KEY')) && (await this.lookupAsync('AZURE_SPEECH_REGION')));
+      case 'openai': return Boolean(await this.lookupAsync('OPENAI_API_KEY'));
+    }
+  }
+
+  private async firstSetUpAsync(services: readonly VoiceTtsProvider[]): Promise<VoiceTtsProvider | undefined> {
+    for (const service of services) if (await this.isSetUpAsync(service)) return service;
+    return undefined;
+  }
+
+  /** What a service speaks a language with, or nothing when it has no voice for it. */
+  private async voiceForAsync(service: VoiceTtsProvider, tag: string, signal: AbortSignal): Promise<ServiceVoice | undefined> {
+    if (service === 'local-piper') return this.localVoiceAsync(tag, signal);
+    const found = serviceVoice(service, tag);
+    if (found || service !== 'openai') return found;
+    // A server that is only like OpenAI's may read more languages.
+    const baseUrl = await this.lookupAsync('OPENAI_BASE_URL');
+    return baseUrl && URL.canParse(baseUrl) && !isOpenAiItself(new URL(baseUrl)) ? {} : undefined;
+  }
+
+  private async localVoiceAsync(tag: string, signal: AbortSignal): Promise<ServiceVoice | undefined> {
+    const url = await this.lookupAsync('GOODVIBES_PIPER_URL');
+    if (!url) return {};
+    if (this.piperVoices?.url === url) {
+      const { voices } = this.piperVoices;
+      const known = voices ? piperVoiceFor(voices, tag) : {};
+      if (known) return known;
+    }
+    // Not asked yet, or a voice may have been added since.
+    const dest = await resolveProviderDestination(url, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
+    const read = async (name: string): Promise<unknown> => {
+      const resp = await this.requestService('GET', new URL(name, dest.url), dest, { signal: this.requestSignal(signal) });
+      const answer = new TextDecoder().decode(await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Piper voices'));
+      try {
+        return resp.ok ? JSON.parse(answer) : undefined;
+      } catch {
+        return undefined; // Another kind of server
+      }
+    };
+    let voices: PiperVoices | undefined;
+    try {
+      const [ofVoices, ofInfo] = await Promise.all([read('voices'), read('info')]);
+      voices = readPiperVoices(ofVoices, ofInfo);
+    } catch {
+      return {}; // The server doesn't answer. Reading aloud says why.
+    }
+    this.piperVoices = { url, voices };
+    return voices ? piperVoiceFor(voices, tag) : {};
+  }
+
+  /** Without a name in `voice` the service speaks with its own one. */
+  private async speakWith(
+    provider: VoiceTtsProvider,
+    voice: ServiceVoice,
+    text: string,
+    opSignal: AbortSignal,
+  ): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
     if (provider === 'elevenlabs') {
       const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
       this.assertNotDisposed();
@@ -468,7 +559,8 @@ export class VoiceService {
         return await synthesizeElevenLabs({
           apiKey,
           text,
-          ...(voice ? { voiceId: voice } : {}),
+          voiceId: voice.name,
+          modelId: voice.model,
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -483,11 +575,18 @@ export class VoiceService {
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
       if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud TTS');
+      if (voice.model) {
+        // A key made for speech alone may not be let in here.
+        const ofGemini = (await this.lookupAsync('GEMINI_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY')) ?? apiKey;
+        const { fetchImpl, dnsLookupFn } = this;
+        return synthesizeGemini({ apiKey: ofGemini, model: voice.model, text, fetchImpl, dnsLookupFn, signal: opSignal });
+      }
       try {
         return await synthesizeGoogleCloud({
           apiKey,
           text,
-          ...(voice ? { voiceName: voice } : { languageCode: googleVoiceLanguage(language()) }),
+          voiceName: voice.name,
+          languageCode: voice.languageCode,
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -508,7 +607,7 @@ export class VoiceService {
           apiKey,
           region,
           text,
-          voiceName: voice || azureVoice(language()),
+          voiceName: voice.name,
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -529,14 +628,14 @@ export class VoiceService {
       try {
         const resp = await this.postServiceEndpoint(dest, '', {
           headers: { 'content-type': 'application/json' },
-          signal: this.requestSignal(input.signal),
-          body: JSON.stringify({ text, voice: input.voice ?? 'default' }),
+          signal: this.requestSignal(opSignal),
+          body: JSON.stringify({ text, voice: voice.name ?? 'default' }),
         });
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
           throw new Error(`Local Piper TTS failed: HTTP ${resp.status}`);
         }
-        const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
+        const bytes = await readBoundedBytesStrict(resp, MAX_WAV_BYTES, 'Voice provider response');
         return {
           mimeType: sanitizeTtsResponseMimeType(resp.headers.get('content-type'), 'audio/wav'),
           audioBase64: Buffer.from(bytes).toString('base64'),
@@ -553,10 +652,14 @@ export class VoiceService {
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     try {
+      if (isOpenAiItself(openaiDest.url)) {
+        const { url } = openaiDest;
+        return await synthesizeOpenAiSpeech({ apiKey, baseUrl: url, text, voiceName: voice.name, signal: opSignal, socketFactory: this.socketFactory });
+      }
       const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        signal: this.requestSignal(input.signal),
-        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: text }),
+        signal: this.requestSignal(opSignal),
+        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: voice.name ?? 'alloy', input: text }),
       });
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
@@ -714,8 +817,10 @@ export class VoiceService {
       const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
       this.assertNotDisposed();
       const form = new FormData();
-      form.append('model', 'gpt-4o-mini-transcribe');
-      if (toWhisper) form.append('language', toWhisper);
+      // OpenAI switches the older models off on February 26, 2027. Other servers may only know those.
+      const isOpenAi = isOpenAiItself(openaiDest.url);
+      form.append('model', isOpenAi ? 'gpt-transcribe' : 'gpt-4o-mini-transcribe');
+      if (toWhisper) form.append(isOpenAi ? 'languages[]' : 'language', toWhisper);
       const uploadMime = input.mimeType?.trim() || 'audio/wav';
       form.append(
         'file',

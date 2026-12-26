@@ -23,6 +23,32 @@ import {
   type VoiceFetchLike,
 } from './index.ts';
 
+/** OpenAI's Realtime API on this computer, as far as reading aloud uses it. It says every text as it was given. */
+function openAiStandIn(seen: (url: string, auth: string, request: string) => void) {
+  const server = Bun.serve<{ readonly url: string; readonly auth: string }>({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch(req, self) {
+      const data = { url: req.headers.get('x-meant-for') ?? '', auth: req.headers.get('authorization') ?? '' };
+      return self.upgrade(req, { data }) ? undefined : new Response('not a web socket', { status: 400 });
+    },
+    websocket: {
+      message(ws, raw) {
+        const request = String(raw);
+        seen(ws.data.url, ws.data.auth, request);
+        ws.send(JSON.stringify({ type: 'response.output_audio.delta', delta: Buffer.alloc(480).toString('base64') }));
+        ws.send(JSON.stringify({ type: 'response.output_audio_transcript.done', transcript: JSON.parse(request).response.input[0].content[0].text }));
+        ws.send(JSON.stringify({ type: 'response.done', response: { status: 'completed' } }));
+      },
+    },
+  });
+  return {
+    socketFactory: (url: string, headers: Record<string, string>): WebSocket =>
+      Reflect.construct(WebSocket, [`ws://127.0.0.1:${server.port}`, { headers: { ...headers, 'x-meant-for': url } }]),
+    [Symbol.dispose]: (): void => void server.stop(true),
+  };
+}
+
 describe('mod-voice', () => {
   test('embedded SpeexDSP 1.2.1 WASM noise suppressor compiles, filters real 16kHz frames, and encodes RIFF WAV', async () => {
     expect(noiseSuppressionSupport().supported).toBe(true);
@@ -125,9 +151,6 @@ describe('mod-voice', () => {
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (typeof init?.body === 'string' && !url.includes('/speech:recognize')) sentPayloads.push(init.body);
-      if (url.includes('api.openai.com/v1/audio/speech')) {
-        return new Response(new Uint8Array([9, 8]), { status: 200 });
-      }
       if (url.includes('texttospeech.googleapis.com')) {
         return Response.json({ audioContent: Buffer.from([7, 6]).toString('base64') });
       }
@@ -143,6 +166,7 @@ describe('mod-voice', () => {
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
 
+    using openAi = openAiStandIn((_url, _auth, request) => sentPayloads.push(request));
     const svc = new VoiceService(
       fakeFetch,
       {
@@ -151,6 +175,15 @@ describe('mod-voice', () => {
         AZURE_SPEECH_KEY: 'az-test-key',
         AZURE_SPEECH_REGION: 'eastus',
       },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      openAi.socketFactory,
     );
 
     // What is spoken is what was asked for, with OpenAI, Google Cloud & Azure
@@ -930,7 +963,8 @@ process.stdout.write(Buffer.alloc(640));
     await expect(mismatchSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' })).rejects.toThrow(/vault OPENAI_API_KEY/i);
     expect(requests.length).toBe(0);
 
-    // 2. Vault OPENAI_API_KEY with NO OPENAI_BASE_URL anywhere uses default https://api.openai.com/v1
+    // 2. Vault OPENAI_API_KEY with NO OPENAI_BASE_URL anywhere uses OpenAI itself
+    using openAi = openAiStandIn((url, auth) => requests.push({ url, auth }));
     const defaultSvc = new VoiceService(
       fakeFetch,
       {},
@@ -938,11 +972,16 @@ process.stdout.write(Buffer.alloc(640));
       undefined,
       undefined,
       (k) => (k === 'OPENAI_API_KEY' ? 'openai-vault-key-r35' : undefined),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      openAi.socketFactory,
     );
     await defaultSvc.synthesize({ text: 'Hello default', provider: 'openai' });
     await defaultSvc.transcribe({ audioBase64: sampleAudioB64, provider: 'openai' });
-    expect(requests.map((r) => r.url)).toEqual([
-      'https://api.openai.com/v1/audio/speech',
+    expect(requests.map((r) => r.url.split('?')[0])).toEqual([
+      'wss://api.openai.com/v1/realtime',
       'https://api.openai.com/v1/audio/transcriptions',
     ]);
     expect(requests.every((r) => r.auth === 'Bearer openai-vault-key-r35')).toBe(true);
@@ -994,11 +1033,24 @@ process.stdout.write(Buffer.alloc(640));
       });
     };
 
-    const svc = new VoiceService(fakeFetch, {
-      GOODVIBES_PIPER_URL: 'http://127.0.0.1:5000/tts',
-      OPENAI_API_KEY: 'openai-spoken-key-test',
-      ELEVENLABS_API_KEY: 'eleven-spoken-key-test',
-    });
+    using openAi = openAiStandIn((url) => calledUrls.push(url));
+    const svc = new VoiceService(
+      fakeFetch,
+      {
+        GOODVIBES_PIPER_URL: 'http://127.0.0.1:5000/tts',
+        OPENAI_API_KEY: 'openai-spoken-key-test',
+        ELEVENLABS_API_KEY: 'eleven-spoken-key-test',
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      openAi.socketFactory,
+    );
 
     const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
     const mod = createVoiceModule(svc);
@@ -1015,7 +1067,7 @@ process.stdout.write(Buffer.alloc(640));
       await rpcs.get('voice.spoken.push')!({ sessionId: sOpenAi.sessionId, delta: 'Hello from OpenAI streaming.' });
       const resOpenAi = (await rpcs.get('voice.spoken.finish')!({ sessionId: sOpenAi.sessionId })) as { chunks: Array<{ audioBase64: string }> };
       expect(resOpenAi.chunks).toHaveLength(1);
-      expect(calledUrls.at(-1)).toBe('https://api.openai.com/v1/audio/speech');
+      expect(calledUrls.at(-1)).toStartWith('wss://api.openai.com/v1/realtime?');
 
       // 2. Explicit provider: 'elevenlabs' routes to ElevenLabs
       const sEleven = (await rpcs.get('voice.spoken.start')!({ provider: 'elevenlabs' })) as { sessionId: string };

@@ -30,19 +30,34 @@ export interface ToolOutput {
 
 export const MAX_TOOL_OUTPUT_KEPT_CHARS = 256 * 1024;
 
-/** Cut an output to what is kept. A command's end says how it went, so text loses its middle; code and diffs lose their end. */
+/** Where to cut a text at or before `at`: at the end of a line when one is near, and never inside of a letter. */
+function cutBefore(text: string, at: number, near: number): number {
+  const nl = text.lastIndexOf('\n', at);
+  if (nl > at - near) return nl;
+  const isInsideLetter = /[\uDC00-\uDFFF]/.test(text.charAt(at)) && /[\uD800-\uDBFF]/.test(text.charAt(at - 1));
+  return isInsideLetter ? at - 1 : at;
+}
+
+/** A text of at most about `maxChars`. A command's end says how it went, so a longer one loses its middle, and says so. */
+export function withoutMiddle(text: string, maxChars: number, fate: 'left out' | 'not kept' = 'left out'): string {
+  if (text.length <= maxChars) return text;
+  const near = Math.min(4_096, Math.floor(maxChars / 8));
+  const head = text.slice(0, cutBefore(text, Math.floor(maxChars * 0.6), near));
+  const tail = text.slice(cutBefore(text, text.length - Math.floor(maxChars * 0.4), near)).replace(/^\n/, '');
+  const left = text.length - head.length - tail.length;
+  return `${head}\n… ${left.toLocaleString('en-US')} characters ${fate} …\n${tail}`;
+}
+
+/** Cut an output to what is kept: text loses its middle, code and diffs lose their end. */
 export function boundToolOutput(output: ToolOutput): ToolOutput {
   const { text } = output;
   if (text.length <= MAX_TOOL_OUTPUT_KEPT_CHARS) return output;
-  const lineEnd = (at: number): number => {
-    const nl = text.lastIndexOf('\n', at);
-    return nl > at - 4_096 ? nl : at;
+  return {
+    ...output,
+    text: output.kind === 'text'
+      ? withoutMiddle(text, MAX_TOOL_OUTPUT_KEPT_CHARS, 'not kept')
+      : text.slice(0, cutBefore(text, MAX_TOOL_OUTPUT_KEPT_CHARS, 4_096)),
   };
-  if (output.kind !== 'text') return { ...output, text: text.slice(0, lineEnd(MAX_TOOL_OUTPUT_KEPT_CHARS)) };
-  const head = text.slice(0, lineEnd(Math.floor(MAX_TOOL_OUTPUT_KEPT_CHARS * 0.6)));
-  const tail = text.slice(lineEnd(text.length - Math.floor(MAX_TOOL_OUTPUT_KEPT_CHARS * 0.4)) + 1);
-  const left = text.length - head.length - tail.length;
-  return { ...output, text: `${head}\n… ${left.toLocaleString('en-US')} characters not kept …\n${tail}` };
 }
 
 export function describeToolOutput(output: ToolOutput): ToolOutputInfo {

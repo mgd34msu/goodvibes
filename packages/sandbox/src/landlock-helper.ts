@@ -15,7 +15,8 @@ import { callsForLandlock } from './mounts.ts';
  * a process outside of Landlock, which does them in the folders it is told to look after, and only these:
  *
  * - `held`: a folder of which some names are closed (`never`), whether there is something or not. `unread`: it can't be read
- *   as a whole either. `later`: a folder that is missing and will hold something closed. It can be made, and is `held` then.
+ *   as a whole either, so it is opened for the command when that wants to list it. `later`: a folder that is missing and will
+ *   hold something closed. It can be made, and is `held` then.
  * - `shared`: a folder that belongs to nobody. What the commands of the session have made there is theirs, by the number
  *   and the time of birth of each thing, as `names` lists them. Everything else is closed.
  *
@@ -36,7 +37,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @pools, $shared, $names, $names_read, $names_number) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -45,6 +46,8 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'unread') { $held[-1]{unread} = 1 }
   elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
   elsif ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
+  elsif ($kind eq 'above') { push @above, [$value, ''] }
+  elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') { $rights |= 1 << 13 if $value >= 2; $rights |= 1 << 14 if $value >= 3 }
@@ -92,7 +95,7 @@ open STDIN, '<', '/dev/null';
 open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
-my ($listener, $calls, $asker, $request, %untold, %known, %given, @opened) = (-1);
+my ($listener, $calls, $asker, $request, %untold, %known, %above, %given, @opened) = (-1);
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
 {
@@ -117,6 +120,7 @@ $SIG{IO} = 'IGNORE';
     substr($most, 0, 8) = substr $most, 8;
     syscall($n{prlimit64}, 0, 7, $most, 0);
     look_after(open_exactly($_->{path}), $_) for @held;
+    for (@above) { my @s = stat $_->[0]; $above{"$s[0] $s[1]"} = $_->[1] if @s }
     syswrite $said, 'x';
   }
   close $said;
@@ -420,10 +424,18 @@ sub cut {
   my $cut = rindex $path, '/';
   my $name = substr $path, $cut + 1;
   return if $name eq '' || $name eq '.' || $name eq '..';
+  return (as_seen($folder, substr $path, 0, $cut + 1), $name);
+}
+sub as_seen {
+  my ($folder, $path) = @_;
+  if (ord $path == 47) {
+    # What it calls itself there is not this process.
+    if (index($path, '/proc/') == 0) { $path =~ s{\A/proc/(?:thread-)?self(?=/|\z)}{/proc/$asker} }
+    elsif (index($path, '/dev/fd') == 0) { $path =~ s{\A/dev/fd(?=/|\z)}{/proc/$asker/fd} }
+    return "/proc/$asker/root$path";
+  }
   $folder = unpack 'l', pack('L', $folder & 0xffffffff);
-  my $above = ord $path == 47 ? "/proc/$asker/root" : $folder == -100 ? "/proc/$asker/cwd" : "/proc/$asker/fd/$folder";
-  $above .= '/' . substr $path, 0, $cut if $cut >= 0;
-  return ($above, $name);
+  return $folder == -100 ? "/proc/$asker/cwd/$path" : "/proc/$asker/fd/$folder/$path";
 }
 sub place_in {
   my ($above, $name) = cut(@_) or return;
@@ -603,9 +615,37 @@ sub open_folders {
   return \%used;
 }
 
+# Landlock can only let a folder be listed together with all that lies in it. So a folder that holds something closed is
+# opened here, and also the ones above it: Bun wants to see all of them.
+sub open_folder {
+  my ($id, $folder, $at, $flags) = @_;
+  my $path = path_at($at);
+  return unless defined $path && $path ne '';
+  $path = as_seen($folder, $path);
+  my $instead = instead_of($path);
+  return unless defined $instead;
+  my $open = syscall($n{openat}, -100, $path, 0x280000 | $flags & $n{nofollow}, 0);
+  return if $open < 0;
+  push @opened, $open;
+  $instead = instead_of("/proc/self/fd/$open");
+  return unless defined $instead;
+  $path = $instead eq '' ? "/proc/self/fd/$open" : $instead;
+  $open = syscall($n{openat}, -100, $path, $flags & ~$n{nofollow} | 0x80000, 0);
+  return $! + 0 if $open < 0;
+  my $value = hand_over($id, $open, $flags);
+  return defined $value ? (0, $value) : ();
+}
+# For a folder that is opened here: which one takes its place, or '' for none.
+sub instead_of {
+  my @s = stat $_[0] or return;
+  my $which = "$s[0] $s[1]";
+  return $above{$which} // ($known{$which} && $known{$which}{unread} ? '' : undef);
+}
+
 sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
-  return if !($flags & (0103 | 020000000)) || $flags & 010000000;
+  return if $flags & 010000000;
+  if (!($flags & (0103 | 020000000))) { return $flags & $n{directory} ? open_folder($id, $folder, $at, $flags) : () }
   if ($flags & 020000000) {
     # A file without a name can't be made here. Told that the disk can't do that, programs make one with a name.
     my $path = path_at($at);
@@ -836,11 +876,12 @@ sub at_socket {
 
 /**
  * One line of the list. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
- * to list it. `set`: a variable for the command. `first`: a folder that comes first on `PATH`. `tmpdir`: where the command's
- * temporary files go.
+ * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
+ * shown in its place. `set`: a variable for the command. `first`: a folder that comes first on `PATH`. `tmpdir`: where the
+ * command's temporary files go.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
+  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir',
   value: string,
 ];
 

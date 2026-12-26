@@ -47,7 +47,7 @@ const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) 
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
 let [every, shared, names] = [(1 << 13) - 1];
-const [rules, held, pools] = [[], [], []];
+const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
 for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
@@ -59,6 +59,8 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "unread") held.at(-1).isUnread = true;
   else if (kind === "held") held.push({ path: value, never: new Map() });
   else if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
+  else if (kind === "above") outer.push([value, ""]);
+  else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") every |= (value >= 2 ? 1 << 13 : 0) | (value >= 3 ? 1 << 14 : 0);
@@ -316,7 +318,7 @@ call("rt_sigaction", 29, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
 
 let [listener, asker, request, writable] = [-1];
 let opened = [];
-const [known, untold] = [new Map(), new Map()];
+const [known, folders, untold] = [new Map(), new Map(), new Map()];
 const lookAfter = (open, f) => {
   const s = open < 0 ? null : stat("/proc/self/fd/" + open);
   if (!s) return;
@@ -330,9 +332,13 @@ const cutPath = (folder, whole) => {
   const cut = path.lastIndexOf("/");
   const name = path.slice(cut + 1);
   if (name === "" || name === "." || name === "..") return null;
+  return [asSeen(folder, path.slice(0, cut + 1)), name];
+};
+const asSeen = (folder, path) => {
+  // What it calls itself there is not this process.
+  if (path.startsWith("/")) return "/proc/" + asker + "/root" + path.replace(/^\/proc\/(?:thread-)?self(?=\/|$)/, "/proc/" + asker).replace(/^\/dev\/fd(?=\/|$)/, "/proc/" + asker + "/fd");
   const number = Number(BigInt.asIntN(32, folder));
-  const start = "/proc/" + asker + (path.startsWith("/") ? "/root" : number === -100 ? "/cwd" : "/fd/" + number);
-  return [cut < 0 ? start : start + "/" + path.slice(0, cut), name];
+  return "/proc/" + asker + (number === -100 ? "/cwd/" : "/fd/" + number + "/") + path;
 };
 const openFolder = (path) => {
   const open = call("openat", -100, path, 0x280000, 0);
@@ -511,8 +517,29 @@ const withUmask = (umask, make) => {
   return result;
 };
 
+// A folder that Landlock can't let be listed alone.
+const openTheFolder = (id, folder, at, flags) => {
+  const text = textAt(at);
+  if (!text) return;
+  const path = asSeen(folder, text);
+  if (insteadOf(path) === undefined) return;
+  const open = call("openat", -100, path, 0x280000 | flags & n.nofollow, 0);
+  if (open < 0) return;
+  opened.push(open);
+  const instead = insteadOf("/proc/self/fd/" + open);
+  if (instead === undefined) return;
+  const shown = call("openat", -100, instead || "/proc/self/fd/" + open, flags & ~n.nofollow | 0x80000, 0);
+  return shown < 0 ? error : handOver(id, shown, flags);
+};
+const insteadOf = (path) => {
+  const s = stat(path);
+  const which = s ? folderKey(s) : "";
+  return folders.get(which) ?? (known.get(which)?.isUnread ? "" : undefined);
+};
+
 const createFile = (id, folder, at, flags, mode) => {
-  if (!(flags & 0o20000103) || flags & 0o10000000) return;
+  if (flags & 0o10000000) return;
+  if (!(flags & 0o20000103)) return flags & n.directory ? openTheFolder(id, folder, at, flags) : undefined;
   if (flags & 0o20000000) {
     // A file without a name can't be made here. Told that the disk can't do that, programs make one with a name.
     const path = textAt(at);
@@ -731,6 +758,7 @@ const atSocket = (isBind, number, at, length) => {
     most[0] = most[1];
     call("prlimit64", 0, 7, most, 0);
     for (const f of held) lookAfter(openExactly(f.path), f);
+    for (const [path, instead] of outer) { const s = stat(path); if (s) folders.set(folderKey(s), instead); }
     call("write", said, "x", 1);
   }
   call("close", said);

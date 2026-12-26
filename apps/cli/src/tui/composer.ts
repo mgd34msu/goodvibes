@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { removeTreeSync, runInteractiveTtyCommand } from '@goodvibes/sandbox';
-import type { EarlierPrompt } from '../prompt-history.ts';
+import type { EarlierPrompt, LongPrompt } from '../prompt-history.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -65,6 +65,8 @@ export interface PasteBlock {
   readonly lineCount: number;
   /** A pasted image: its token stays in the text and the image is sent beside it. */
   readonly image?: AttachmentRecord | undefined;
+  /** A long prompt from before. Its text is read when somebody asks for `content`. */
+  readonly earlier?: LongPrompt | undefined;
 }
 
 export interface WrappedComposerView {
@@ -209,6 +211,12 @@ export interface ComposerDraft {
 
 const cleanText = (raw: string): string => stripAllAnsi(raw.replace(/\r\n?/g, '\n'));
 
+export function countLineBreaks(text: string): number {
+  let breaks = 0;
+  for (let at = text.indexOf('\n'); at !== -1; at = text.indexOf('\n', at + 1)) breaks += 1;
+  return breaks;
+}
+
 /**
  * A paste or an earlier prompt as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text.
  * A long earlier prompt is read when it is sent.
@@ -216,10 +224,10 @@ const cleanText = (raw: string): string => stripAllAnsi(raw.replace(/\r\n?/g, '\
 export function foldPaste(raw: EarlierPrompt, id: number): { readonly shown: string; readonly block?: PasteBlock } {
   if (typeof raw !== 'string') {
     const token = tokenFor(raw.lines, id);
-    return { shown: token, block: { token, lineCount: raw.lines, get content() { return cleanText(raw.read()); } } };
+    return { shown: token, block: { token, lineCount: raw.lines, earlier: raw, get content() { return cleanText(raw.read()); } } };
   }
   const content = cleanText(raw);
-  const lineCount = content.split('\n').length;
+  const lineCount = countLineBreaks(content) + 1;
   if (lineCount < 4 && content.length < 400) return { shown: content };
   const token = tokenFor(lineCount, id);
   return { shown: token, block: { token, content, lineCount } };
@@ -406,8 +414,8 @@ export class ComposerBuffer {
   }
 
   /** A paste as it is shown here, with a large one kept for its token. */
-  private fold(content: string): string {
-    const { shown, block } = foldPaste(content, this.nextPasteId);
+  private fold(text: EarlierPrompt): string {
+    const { shown, block } = foldPaste(text, this.nextPasteId);
     if (block) {
       this.nextPasteId += 1;
       this.pasteBlocks.set(block.token, block);
@@ -417,9 +425,13 @@ export class ComposerBuffer {
 
   /** An earlier text in place of what is there. One that is very long is shown as a paste is: the box is drawn anew with every key. */
   private take(earlier: EarlierPrompt): void {
-    const text = cleanText(typeof earlier === 'string' ? earlier : earlier.read());
-    const kept = [...this.pasteBlocks.values()].find((block) => block.content === text);
-    this.text = text.length <= MAX_SHOWN_CHARS ? text : kept?.token ?? this.fold(text);
+    const text = typeof earlier === 'string' || earlier.isLongerThan(MAX_SHOWN_CHARS) ? earlier : earlier.read();
+    if (typeof text === 'string' && text.length <= MAX_SHOWN_CHARS) {
+      this.text = cleanText(text);
+    } else {
+      const kept = [...this.pasteBlocks.values()].find((block) => block.earlier ? block.earlier === text : block.content === text);
+      this.text = kept?.token ?? this.fold(text);
+    }
     this.cursor = this.text.length;
   }
 

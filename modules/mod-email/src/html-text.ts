@@ -17,9 +17,9 @@ const SPACE = ' \\t\\r\\n\\f\\u00a0\\u2007';
 const SPACES = new RegExp(`[${SPACE}]+(?:[${UNSEEN}]+[${SPACE}]+)*`, 'g');
 const SEEN = new RegExp(`[^${UNSEEN}${SPACE}]`);
 
-/** Before the mark of a picture, where the mail shows one. */
-const FROM_HTML = '\ufffc';
-const PICTURES = /\ufffc\[cid:[^\]]*\]/g;
+/** Stands for a picture while a page is read. No text can hold it: Unicode keeps this code free for use inside a program. */
+const PICTURE = '\ufdd0';
+const SAID = new RegExp(`[^${UNSEEN}${SPACE}${PICTURE}]`);
 
 /** The value of `name="value"`, with or without quotes. */
 function attribute(tag: string, name: string): string | undefined {
@@ -68,9 +68,32 @@ function saysItself(text: string, address: string): boolean {
   return plain(text) === plain(address) || (/^tel:/i.test(address) && text.replace(/\D/g, '') === address.replace(/%20|\D/g, ''));
 }
 
+/** A text from which marks are taken out, without the empty line or the second space they would leave. */
+export class TextWithoutMarks {
+  private readonly pieces: string[] = [];
+  private last = '\n';
+  length = 0;
+
+  /** Add the text up to the next mark. Returns how much of its start was left out. */
+  add(text: string, isBehindMark: boolean): number {
+    const kept = !isBehindMark ? text
+      : this.last === '\n' ? text.trimStart()
+      : this.last === ' ' && text.startsWith(' ') ? text.slice(1)
+      : text;
+    if (kept) this.last = kept.at(-1)!;
+    this.pieces.push(kept);
+    this.length += kept.length;
+    return text.length - kept.length;
+  }
+
+  toString(): string {
+    return this.pieces.join('').trimEnd();
+  }
+}
+
 /** Writes text the way a page shows it. */
 class Page {
-  /** What was written since it was taken last. */
+  /** What was written since it was taken last, with a mark for each picture. */
   text = '';
   /** How many lines ended behind the last thing that can be seen. */
   private ends = 2;
@@ -79,7 +102,7 @@ class Page {
   private isEmptyLine = false;
 
   words(raw: string): void {
-    const words = raw.replace(SPACES, ' ');
+    const words = raw.replaceAll(PICTURE, '').replace(SPACES, ' ');
     if (!SEEN.test(words)) {
       if (this.ends > 0) this.isEmptyLine ||= raw.includes('\u00a0');
       else if (words.includes(' ')) this.space();
@@ -93,13 +116,20 @@ class Page {
 
   /** Text whose spaces and lines count. */
   asWritten(raw: string): void {
-    const text = raw.replaceAll('\u00a0', ' ');
+    const text = raw.replaceAll(PICTURE, '').replaceAll('\u00a0', ' ');
     const said = text.trimEnd().length;
     const ends = text.slice(said).split('\n').length - 1;
     this.text += text;
     this.ends = said > 0 ? ends : this.ends + ends;
     this.endsInSpace = said < text.length;
     this.isEmptyLine = false;
+  }
+
+  picture(): void {
+    this.text += this.endsInSpace ? `${PICTURE} ` : ` ${PICTURE} `;
+    this.ends = 0;
+    this.isEmptyLine = false;
+    this.endsInSpace = true;
   }
 
   space(): void {
@@ -125,7 +155,7 @@ class Page {
   behind(what: string): void {
     const said = this.text.trimEnd();
     if (said.length === this.text.length) this.endsInSpace = false;
-    this.text = `${said} ${what}${this.text.slice(said.length)}`;
+    this.text = `${said} ${what.replaceAll(PICTURE, '')}${this.text.slice(said.length)}`;
   }
 
   take(): string {
@@ -135,9 +165,28 @@ class Page {
   }
 }
 
-function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<string>): { readonly text: string; readonly again: ReadonlySet<string> } {
+/** A picture of the mail itself that its HTML shows. */
+export interface ShownPicture {
+  /** `image1@host`, as the HTML writes it. */
+  readonly id: string;
+  /** Before which character of the text it stands. */
+  readonly at: number;
+}
+
+export interface PageText {
+  readonly text: string;
+  /** In their order. */
+  readonly pictures: readonly ShownPicture[];
+}
+
+function read(
+  html: string,
+  options: HtmlTextOptions & { readonly showsPictures?: boolean },
+  repeated: ReadonlySet<string>,
+): PageText & { readonly again: ReadonlySet<string> } {
   const page = new Page();
   const parts: string[] = [];
+  const shown: string[] = [];
   /** `alts`: what the pictures in it say for themselves. */
   let link: { readonly address: string; readonly alts: string[] } | undefined;
   const withText = new Set<string>();
@@ -148,7 +197,7 @@ function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<stri
     const { address } = link;
     const alt = link.alts.filter(Boolean).join(' ');
     link = undefined;
-    const hasText = SEEN.test(page.text.replace(PICTURES, ''));
+    const hasText = SAID.test(page.text);
     if (!hasText && !alt) {
       withoutText.add(address);
       if (!repeated.has(address)) page.words(` <${address}> `);
@@ -156,7 +205,7 @@ function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<stri
     }
     if (!hasText) page.words(alt);
     withText.add(address);
-    if (!saysItself(page.text, address)) page.behind(`<${address}>`);
+    if (!saysItself(page.text.replaceAll(PICTURE, ''), address)) page.behind(`<${address}>`);
   };
 
   /** The element inside which spaces and lines count, and how many of its name are open. */
@@ -210,8 +259,12 @@ function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<stri
       page.line();
     } else if (name === 'img') {
       const picture = options.showsPictures ? /^cid:(.*)$/is.exec(attribute(tag, 'src') ?? '')?.[1] : undefined;
-      if (picture !== undefined) page.words(` ${FROM_HTML}[cid:${picture.replace(/[\]\s]/g, '')}] `);
-      else link?.alts.push(attribute(tag, 'alt')?.trim() ?? '');
+      if (picture !== undefined) {
+        page.picture();
+        shown.push(picture);
+      } else {
+        link?.alts.push(attribute(tag, 'alt')?.trim() ?? '');
+      }
     } else if (name === 'td' || name === 'th') {
       page.space();
     } else if (PARAGRAPH.test(name)) {
@@ -226,12 +279,20 @@ function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<stri
   write(html.length);
   endLink();
   parts.push(page.take());
+  // No spaces at the end of a line, and never more than one empty line
+  const marked = parts.join('').replace(/(?<![ \t])[ \t]*\n[ \t\n]*/g, (ends) => {
+    const last = ends.lastIndexOf('\n');
+    return `${ends.indexOf('\n') === last ? '\n' : '\n\n'}${ends.slice(last + 1)}`;
+  }).trim();
+  const text = new TextWithoutMarks();
+  const places = marked.split(PICTURE).map((piece, i) => {
+    text.add(piece, i > 0);
+    return text.length;
+  });
+  const said = text.toString();
   return {
-    // No spaces at the end of a line, and never more than one empty line
-    text: parts.join('').replace(/(?<![ \t])[ \t]*\n[ \t\n]*/g, (ends) => {
-      const last = ends.lastIndexOf('\n');
-      return `${ends.indexOf('\n') === last ? '\n' : '\n\n'}${ends.slice(last + 1)}`;
-    }).trim(),
+    text: said,
+    pictures: shown.map((id, i) => ({ id, at: Math.min(places[i]!, said.length) })),
     again: new Set([...withoutText].filter((address) => withText.has(address) && !repeated.has(address))),
   };
 }
@@ -239,8 +300,11 @@ function read(html: string, options: HtmlTextOptions, repeated: ReadonlySet<stri
 export interface HtmlTextOptions {
   /** Lines and spaces are shown as they are written, for a text that isn't only HTML. */
   readonly keepsLines?: boolean;
-  /** Pictures of the mail itself are marked in the text, as `[cid:image1@host]` behind U+FFFC. */
-  readonly showsPictures?: boolean;
+}
+
+function readPage(html: string, options: Parameters<typeof read>[1]): PageText {
+  const page = read(html, options, new Set());
+  return page.again.size > 0 ? read(html, options, page.again) : page;
 }
 
 /**
@@ -248,6 +312,10 @@ export interface HtmlTextOptions {
  * are the address already. A link that is only a picture is left out when another one goes to the same place.
  */
 export function stripHtmlToText(html: string, options: HtmlTextOptions = {}): string {
-  const { text, again } = read(html, options, new Set());
-  return again.size > 0 ? read(html, options, again).text : text;
+  return readPage(html, options).text;
+}
+
+/** The same for the HTML of a mail, with the places of the pictures that come with the mail. */
+export function readHtmlMail(html: string): PageText {
+  return readPage(html, { showsPictures: true });
 }

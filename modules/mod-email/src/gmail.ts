@@ -34,8 +34,7 @@ export interface GmailAddresses {
 
 function isToOneself(mail: GmailAddresses): boolean {
   const from = extractCanonicalEmailAddress(mail.from);
-  const to: readonly string[] = mail.to.toLowerCase().match(/[^\s<>(),;:"]+@[^\s<>(),;:"]+/g) ?? [];
-  return from !== '' && to.includes(from);
+  return from !== '' && mail.to.toLowerCase().split(/[\s<>(),;:"]+/).includes(from);
 }
 
 /**

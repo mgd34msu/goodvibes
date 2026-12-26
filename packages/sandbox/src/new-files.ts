@@ -23,6 +23,7 @@ import { basename, dirname, join } from 'node:path';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
+import { GitSteps, STEPS } from './git-steps.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveToFreeName } from './move-entry.ts';
 import { isStandInContentPath, listStandInRoots } from './paths.ts';
@@ -279,6 +280,7 @@ export class StandInFolders {
   private gitSettings: GitSettingsCopy[] = [];
   private gitFolders: GitFolderCopy[] = [];
   private gitReports: GitReports | undefined;
+  private gitSteps: GitSteps | undefined;
   private worktrees: WorktreeCheck | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
@@ -400,12 +402,15 @@ export class StandInFolders {
     });
     this.gitSettings = this.gitFolders.map(({ settings }) => settings);
     if (this.gitFolders.length === 0) return null;
-    const reports = new GitReports(this.dir, this.gitSettings, isAlone ? watchGits(this.gitFolders) : undefined);
-    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings);
+    const steps = isAlone ? new GitSteps(this.dir, repositories) : null;
+    const reports = new GitReports(this.dir, this.gitSettings, steps ? watchGits(this.gitFolders, steps) : undefined);
+    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings, steps);
     if (command) {
       this.gitReports = reports;
+      this.gitSteps = steps ?? undefined;
       return command;
     }
+    steps?.finish();
     reports.finish();
     for (const settings of this.gitSettings) settings.remove();
     [this.gitFolders, this.gitSettings] = [[], []];
@@ -677,7 +682,7 @@ export class StandInFolders {
     removeIfPossible(join(this.dir, USER_NAME));
     if (running.delete(this)) this.look();
     // The worktrees first: a command that has closed a Git folder has closed it to the others as well.
-    const git = [...(this.worktrees ? [this.worktrees] : []), ...(this.gitReports ? [this.gitReports] : []), ...this.gitFolders, ...this.gitSettings];
+    const git = [this.worktrees, this.gitReports, this.gitSteps, ...this.gitFolders, ...this.gitSettings].filter((each) => each !== undefined);
     const notes: string[] = git.flatMap((each) => {
       try {
         return each.finish();
@@ -685,7 +690,7 @@ export class StandInFolders {
         return [`Not all that this command has done with Git could be saved (${messageOf(err)}).`];
       }
     });
-    this.gitReports = undefined;
+    this.gitReports = this.gitSteps = undefined;
     // Something the command has left running can still write to the folder of a repository, so the next one gets another.
     let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     if (this.worktrees && !this.endWatch(this.worktrees)) isAsBefore = false;
@@ -831,7 +836,7 @@ export class StandInFolders {
   private remove(): void {
     const kept = new Set(this.gitFolders.flatMap((copy) => (copy.isSaved ? [] : [copy.settings])));
     for (const settings of this.gitSettings) if (!kept.has(settings)) settings.remove();
-    removeIfPossible(join(this.dir, GIT_COMMAND_FOLDER));
+    for (const name of [GIT_COMMAND_FOLDER, STEPS]) removeIfPossible(join(this.dir, name));
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {

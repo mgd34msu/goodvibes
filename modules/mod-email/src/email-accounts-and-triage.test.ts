@@ -2547,7 +2547,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 465,
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       expect(() => svc.accounts.registerAccount({
         id: 'imap_r26',
@@ -2558,7 +2558,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.evil.test',
         smtpPort: 465,
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Area 6 R27 P2-5: Changing imapPort or smtpPort without re-supplying credentials MUST also fail closed
       expect(() => svc.accounts.registerAccount({
@@ -2570,7 +2570,7 @@ describe('mod-email', () => {
         imapPort: 1993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 465,
-      })).toThrow(/imapPort.*requires explicitly re-supplying credentials/i);
+      })).toThrow(/imapPort.*enter its sign-in again/);
 
       expect(() => svc.accounts.registerAccount({
         id: 'imap_r26',
@@ -2581,7 +2581,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 2587,
-      })).toThrow(/smtpPort.*requires explicitly re-supplying credentials/i);
+      })).toThrow(/smtpPort.*enter its sign-in again/);
 
       expect(svc.accounts.getAccount('imap_r26')?.imapPort).toBe(993);
       expect(svc.accounts.getAccount('imap_r26')?.smtpPort).toBe(465);
@@ -2591,7 +2591,7 @@ describe('mod-email', () => {
         label: 'Work Mail',
         provider: 'gmail-oauth',
         emailAddress: 'ada@acme.test',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Original record and credentials remain untouched after refused updates
       expect(svc.accounts.getAccount('imap_r26')?.imapHost).toBe('imap.acme.test');
@@ -2644,7 +2644,7 @@ describe('mod-email', () => {
         emailAddress: 'ada@contoso.test',
         tenantId: 'tenant-original',
         tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(() => svc.accounts.registerAccount({
         id: 'ms_r26',
         label: 'MS Graph Mail',
@@ -2652,7 +2652,7 @@ describe('mod-email', () => {
         emailAddress: 'ada@contoso.test',
         tenantId: 'tenant-evil',
         tokenEndpoint: 'https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(svc.accounts.getAccount('ms_r26')?.tenantId).toBe('tenant-original');
       expect(svc.accounts.getAccount('ms_r26')?.tokenEndpoint).toBe('https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token');
     } finally {

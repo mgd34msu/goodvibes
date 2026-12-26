@@ -143,7 +143,7 @@ function askYesNo(keys: TypedAhead | TypedLines, question: string, out: (text: s
   };
   const stopReading = keys.read((typed, isAhead) => {
     pastes.hasMarks ||= typed.includes(PASTE_START);
-    if (lines && (coming || (hasLinesTogether(typed) && !(isAhead ? HAS_ANSWER : BEGINS_WITH_ANSWER).test(typed)))) {
+    if (lines && (coming || (hasLinesTogether(typed + lines.begun) && !(isAhead ? HAS_ANSWER : BEGINS_WITH_ANSWER).test(typed)))) {
       takeLinesTogether(lines, typed);
       return;
     }

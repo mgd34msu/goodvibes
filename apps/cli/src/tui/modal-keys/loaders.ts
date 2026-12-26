@@ -397,6 +397,7 @@ async function readResourceInspector(
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
+          problem?: string;
         }>;
       }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
@@ -423,6 +424,7 @@ async function readResourceInspector(
             detailLines: [
               s.description || 'It has no description.',
               '',
+              ...(s.problem ? [s.problem, ''] : []),
               `ID: ${s.id}`,
               `Status: ${reviewState}, ${enabled ? 'on' : 'off'}`,
               'Enter: read · Ctrl+T: turn on or off · Ctrl+A: approve · Ctrl+X: reject',

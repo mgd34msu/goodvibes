@@ -69,12 +69,6 @@
 :is(.gv-long-list, .gv-list-part) > .gv-nav-item { white-space: normal; }
 :is(.gv-long-list, .gv-list-part) > .gv-nav-item > .gv-pill { flex: none; }
 
-.gv-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-}
-
 .gv-kpi {
   background: var(--surface);
   border: 1px solid var(--line);

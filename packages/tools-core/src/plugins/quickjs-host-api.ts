@@ -8,7 +8,7 @@ import {
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
-import { FORBIDDEN_DUMP_KEYS, readQuickJsLength } from '../quickjs-values.ts';
+import { FORBIDDEN_DUMP_KEYS, NotPassedOnError, readQuickJsLength } from '../quickjs-values.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
 import {
   PluginTierRefusalError,
@@ -38,6 +38,7 @@ import {
   SANDBOX_HOST_CALL_WINDOW_MS,
   SANDBOX_UI_PROMPT_WINDOW_MS,
   isPluginEventEmissionAllowed,
+  tooLargeForPlugin,
   type LoadLimitedPluginOptions,
   type PluginHostExecOptions,
   type PluginHostFetchInit,
@@ -429,7 +430,8 @@ export function attachPluginHostApis(
                 h.dispose();
               }
             } catch (err) {
-              settleRejectArmed(err);
+              // A plugin that was stopped hears nothing any more
+              settleRejectArmed(err instanceof NotPassedOnError ? tooLargeForPlugin('The answer') : err);
             }
           });
         })

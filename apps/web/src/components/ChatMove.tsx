@@ -1,12 +1,14 @@
 /** Moving a chat to GoodVibes on another computer, and taking in one from there. */
-import { useEffect, useState } from 'react';
-import { ArrowRightLeft } from 'lucide-react';
-import { takeInChat, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
-import type { SessionRecord } from '@goodvibes/contracts';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRightLeft, Square } from 'lucide-react';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { takeInChat } from '@goodvibes/client-runtime/chat-handover';
+import { fileSizeText, type SessionRecord } from '@goodvibes/contracts';
+import { fileAtHand } from '../lib/file-at-hand.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
-import type { Notify } from '../lib/use-client-calls.ts';
+import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
@@ -17,10 +19,42 @@ interface LinkedComputer {
   readonly enabled: boolean;
 }
 
+/** How far a move is, as the service says it. */
+interface MoveNow {
+  readonly to: string;
+  /** The work in the chat has to be finished first. */
+  readonly isWaiting?: boolean;
+  readonly sentBytes?: number;
+  readonly totalBytes?: number;
+  /** All of it has gone, and the other computer is taking it in. */
+  readonly isTakenIn?: boolean;
+  readonly isLost?: boolean;
+}
+
+/** A file with a chat that is on its way to the service. */
+interface FileNow {
+  readonly name: string;
+  readonly sentBytes: number;
+  readonly totalBytes: number;
+  readonly stop: () => void;
+}
+
 /** Stands for a computer that is not linked. */
 const BY_ADDRESS = '';
+const READ_EVERY_MS = 2_000;
+const STAYS = 'The chat stays here.';
 
 const SMALL = { fontSize: 12 } as const;
+
+const share = (sentBytes: number, totalBytes: number): string =>
+  `${Math.floor((Math.min(sentBytes, totalBytes) / Math.max(1, totalBytes)) * 100)}% of ${fileSizeText(totalBytes)}`;
+
+function howFar({ to, isWaiting, isTakenIn, isLost, sentBytes, totalBytes }: MoveNow): string {
+  if (isWaiting) return `It moves to ${to} as soon as nothing runs in it.`;
+  if (isTakenIn) return `All of it has gone to ${to}, which is taking it in now.`;
+  const sent = sentBytes !== undefined && totalBytes !== undefined ? `: ${share(sentBytes, totalBytes)}` : '';
+  return `It is on its way to ${to}${sent}.${isLost ? ' There is no connection right now. It goes on by itself when there is one again.' : ''}`;
+}
 
 export function ChatMove({ client, call, isConnected, session, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -36,56 +70,87 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
   const [withFiles, setWithFiles] = useState(true);
-  const [movesTo, setMovesTo] = useState<string>();
+  const [moveNow, setMoveNow] = useState<MoveNow>();
+  const [fileNow, setFileNow] = useState<FileNow>();
+  const wasKept = useRef(false);
   const { readings, read } = useReadings(client);
+  const { run } = useClientCalls(client, onNotify);
   const { act, isBusy } = useAct(client, onNotify, () => {
     setLinks([]);
     setLinkId(undefined);
     setToken('');
-    setMovesTo(undefined);
+    setMoveNow(undefined);
   });
-  const isOff = isBusy || !isConnected;
+  const { act: actWithFile, isBusy: isTakingIn } = useAct(client, onNotify, () => setFileNow(undefined));
+  const isOnTheWay = moveNow !== undefined || isBusy;
 
   const loadLinks = (why?: WhyRead): Promise<void> => read<{ readonly links: readonly LinkedComputer[] }>(
     'links', 'peers.listLinks', {}, (answer) => setLinks(answer.links.filter(({ enabled }) => enabled)), why,
   );
-  const loadWaiting = (): Promise<void> => read<{ readonly value: Readonly<Record<string, { readonly to: string }>> | null }>(
-    'waiting', 'settings.get', { key: 'handoff.waiting' }, ({ value }) => setMovesTo(value?.[sessionId]?.to),
+  const loadMove = (): Promise<void> => read<{ readonly value: Readonly<Record<string, MoveNow>> | null }>(
+    'move', 'settings.get', { key: 'handoff.waiting' }, ({ value }) => setMoveNow(value?.[sessionId]),
   );
   useEffect(() => {
     if (isConnected) void loadLinks();
   }, [client, isConnected]);
   useEffect(() => {
-    if (isConnected) void loadWaiting();
-  }, [client, isConnected, sessionId, status]);
+    if (!isConnected) return undefined;
+    void loadMove();
+    if (!isOnTheWay) return undefined;
+    const timer = setInterval(() => void loadMove(), READ_EVERY_MS);
+    return () => clearInterval(timer);
+  }, [client, isConnected, sessionId, status, isOnTheWay]);
 
   // As long as nothing is chosen, the first linked computer is.
   const chosen = links.find(({ id }) => id === linkId) ?? (linkId === undefined ? links[0] : undefined);
   const isReady = chosen !== undefined || (address.trim() !== '' && token.trim() !== '');
   const move = async (): Promise<void> => {
     const emptied = emptiedSince();
+    wasKept.current = false;
     const isMoved = await act(async () => {
-      const { waiting, warnings = [] } = await call('session.handoff', {
-        sessionId,
-        ...(chosen ? { peerId: chosen.id } : { targetUrl: address.trim() }),
-        ...(token.trim() ? { targetBearerToken: token.trim() } : {}),
-        includeDiff: withFiles,
-        includeGit: withFiles,
-        version: 2,
-      }) as { readonly waiting?: boolean; readonly warnings?: readonly string[] };
-      return waiting ? 'The chat moves as soon as nothing runs in it.' : ['The chat moved.', ...warnings].join(' ');
+      try {
+        const { waiting, warnings = [] } = await call('session.handoff', {
+          sessionId,
+          ...(chosen ? { peerId: chosen.id } : { targetUrl: address.trim() }),
+          ...(token.trim() ? { targetBearerToken: token.trim() } : {}),
+          includeDiff: withFiles,
+          includeGit: withFiles,
+          version: 2,
+        }) as { readonly waiting?: boolean; readonly warnings?: readonly string[] };
+        return waiting ? 'The chat moves as soon as nothing runs in it.' : ['The chat moved.', ...warnings].join(' ');
+      } catch (err) {
+        if (wasKept.current) return STAYS;
+        throw err;
+      }
     });
-    void loadWaiting();
+    void loadMove();
     if (isMoved) setToken(emptied(token));
   };
-  const stay = (): Promise<boolean> => act(async () => {
-    const { ok } = await call('session.handoff', { sessionId, stay: true }) as { readonly ok: boolean };
-    void loadWaiting();
-    return ok ? 'The chat stays here.' : 'It is on its way already.';
-  });
-  const takeIn = (file: File): Promise<boolean> => act(async () => {
-    await takeInChat(call, await file.text());
-    return 'The chat is here now, in the list of your chats.';
+  const stay = async (): Promise<void> => {
+    wasKept.current = true;
+    await run(() => call('session.handoff', { sessionId, stay: true }), (answer) => {
+      const { ok } = answer as { readonly ok: boolean };
+      wasKept.current = ok;
+      if (!ok) onNotify('It is there already.', 'info');
+      else if (!isBusy) onNotify(STAYS, 'success');
+    });
+    void loadMove();
+  };
+  const takeIn = (picked: File): Promise<boolean> => actWithFile(async () => {
+    if (!client) throw new Error('There is no connection to GoodVibes.');
+    const file = fileAtHand(picked);
+    const stopper = new AbortController();
+    const show = (sentBytes: number): void => setFileNow({ name: file.name, sentBytes, totalBytes: file.sizeBytes, stop: () => stopper.abort() });
+    show(0);
+    try {
+      await takeInChat(client, call, { ...file, id: `${picked.lastModified}:${file.sizeBytes}:${file.name}`.slice(0, 256) }, { onBytes: show, signal: stopper.signal });
+      return 'The chat is here now, in the list of your chats.';
+    } catch (err) {
+      if (stopper.signal.aborted) return `"${file.name}" was not taken in.`;
+      throw err;
+    } finally {
+      setFileNow(undefined);
+    }
   });
 
   return (
@@ -118,14 +183,14 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
           With its branch and the changed files
         </label>
         <span>
-          <button type="button" className="gv-btn gv-btn-accent" disabled={isOff || !isReady || movesTo !== undefined || status === 'closed'} onClick={() => void move()}>
+          <button type="button" className="gv-btn gv-btn-accent" disabled={!isConnected || !isReady || isOnTheWay || status === 'closed'} onClick={() => void move()}>
             <ArrowRightLeft size={12} /> {isBusy ? 'Moving…' : 'Move it'}
           </button>
         </span>
-        {movesTo !== undefined && (
+        {moveNow !== undefined && (
           <div className="gv-row-wrap" role="status" style={SMALL}>
-            <span>It moves to {movesTo} as soon as nothing runs in it.</span>
-            <button type="button" className="gv-btn" disabled={isOff} onClick={() => void stay()}>Keep it here</button>
+            <span>{howFar(moveNow)}</span>
+            <button type="button" className="gv-btn" disabled={!isConnected} onClick={() => void stay()}>Keep it here</button>
           </div>
         )}
       </div>
@@ -136,13 +201,21 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
           type="file"
           accept="application/json,.json"
           aria-label="File with the chat"
-          disabled={isOff}
+          disabled={!isConnected || isTakingIn}
           onChange={(event) => {
             const input = event.target;
             const file = input.files?.[0];
             if (file) void takeIn(file).finally(() => { input.value = ''; });
           }}
         />
+        {fileNow && (
+          <div className="gv-row-wrap" role="status" style={SMALL}>
+            <span>Taking in {fileNow.name}: {share(fileNow.sentBytes, fileNow.totalBytes)}</span>
+            <button type="button" className="gv-icon-btn" aria-label={`Stop taking in ${fileNow.name}`} title="Stop" onClick={fileNow.stop}>
+              <Square size={11} />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

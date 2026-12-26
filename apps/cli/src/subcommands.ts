@@ -27,9 +27,11 @@ import {
   LAUNCHD_LABEL,
   lifeOfService,
   moveUnreadEntry,
+  onceEach,
   SYSTEMD_UNIT,
   systemdCommand,
   systemdVariable,
+  usualDataDir,
   watchEndOfService,
   type ServiceFile,
 } from '../../daemon/src/service-entry.ts';
@@ -379,7 +381,7 @@ export async function handleServiceSubcommand(
   const ownHome = process.env['GOODVIBES_HOME']?.trim();
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
   /** For what ends when the service has ended, and that has stored everything first. */
-  const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
+  const whileWaiting = async <T>(job: Promise<T>, dataDir: string): Promise<T> => {
     let isDone = false;
     const done = job.then(() => { isDone = true; }, () => { isDone = true; });
     const doneOrLater = async (): Promise<void> => {
@@ -388,9 +390,13 @@ export async function handleServiceSubcommand(
       clearTimeout(timer);
     };
     await doneOrLater();
-    if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    if (isDone) return job;
+    const { claimIn } = await import('@goodvibes/kernel/home-lock');
+    const sayOnce = onceEach((line) => errOut(`${sanitizeDisplayText(line)}\n`));
     const watch = watchEndOfService((line) => errOut(`${line}\n`));
     for (; !isDone; await doneOrLater()) {
+      const claim = claimIn(dataDir);
+      sayOnce(claim?.service === 'ending' && claim.why !== undefined ? claim.why : 'Waiting until GoodVibes has stored everything and ended…');
       if (kind === 'systemd') await watch();
     }
     return job;
@@ -477,10 +483,10 @@ export async function handleServiceSubcommand(
     });
     if (!confirmed) return 2;
     if (kind === 'systemd' && Bun.which('systemctl')) {
-      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT])).catch(() => {});
+      await whileWaiting(run(['systemctl', '--user', 'disable', '--now', SYSTEMD_UNIT]), home ?? usualDataDir()).catch(() => {});
     } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
       const { stopWithLaunchd } = await import('./launchd.ts');
-      await whileWaiting(stopWithLaunchd(unitPath)).catch((err: unknown) => {
+      await whileWaiting(stopWithLaunchd(unitPath), home ?? usualDataDir()).catch((err: unknown) => {
         errOut(`${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
       });
     }
@@ -1249,7 +1255,7 @@ export async function handleExtendedSubcommand(input: {
       );
     }
     const res = await ensureModuleRpc<{
-      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
     }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
@@ -1263,6 +1269,7 @@ export async function handleExtendedSubcommand(input: {
           const en = s.enabled === false ? 'disabled' : 'enabled';
           const where = s.project ? 'this project' : 'all projects';
           out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) out(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       }
     }

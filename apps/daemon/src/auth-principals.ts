@@ -70,6 +70,7 @@ import {
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeGitRpcOutputForPrincipal,
+  sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
@@ -116,6 +117,7 @@ export {
   sanitizeDriverStatusesForPrincipal,
   sanitizeEventEnvelopeForPrincipal,
   sanitizeGitRpcOutputForPrincipal,
+  sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   sanitizeSnapshotForPrincipal,
@@ -452,6 +454,8 @@ export interface WsData {
   compactWire?: boolean | undefined;
   /** The client asked for large files to be left out of messages (`files=later`). It loads them by itself. */
   loadsFilesLater?: boolean | undefined;
+  /** The client keeps what comes piece by piece and doesn't want it once more (`texts=once`). */
+  wantsTextsOnce?: boolean | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
@@ -506,9 +510,11 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'delegate.spawn',
   'contracts.run',
   'session.receiveHandoff',
+  'session.handoff.prepare',
+  'session.handoff.files',
+  'session.handoff.commit',
   'session.handoff.init',
   'session.handoff.chunk',
-  'session.handoff.commit',
 ]);
 
 export interface SessionScopeLookup {
@@ -652,6 +658,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'mcp.apps.updateModelContext',
   'session.detail',
   'session.file',
+  'session.reply',
   'session.update',
   'session.delete',
   'session.rewind',

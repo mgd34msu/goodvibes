@@ -63,6 +63,8 @@ html, body, #root {
 .gv-row { display: flex; align-items: center; gap: 8px; }
 .gv-row-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .gv-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+/* Beside a long text the buttons keep their width. On a phone the row wraps instead. */
+@media (min-width: 481px) { .gv-row-between > .gv-row > .gv-btn { white-space: nowrap; } }
 .gv-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gv-muted { color: var(--text-3); }
 .gv-mono { font-family: var(--font-mono); }

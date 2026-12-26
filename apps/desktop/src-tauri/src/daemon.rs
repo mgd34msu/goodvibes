@@ -619,13 +619,15 @@ pub fn terminate_live_local_daemon_in(
     if !ask_to_end(pid) && is_daemon_pid_alive(pid) {
         return Err(format!("The local daemon (process {pid}) could not be asked to end"));
     }
-    let ending = HomeHolder {
-        pid,
-        service: Some("ending".to_string()),
-        why: None,
-        way_out: None,
-    };
     while is_daemon_pid_alive(pid) {
+        let ending = home_holder(data_dir)
+            .filter(|holder| holder.pid == pid && holder.service.as_deref() == Some("ending"))
+            .unwrap_or_else(|| HomeHolder {
+                pid,
+                service: Some("ending".to_string()),
+                why: None,
+                way_out: None,
+            });
         on_wait(ending.describe());
         std::thread::sleep(Duration::from_millis(100));
     }

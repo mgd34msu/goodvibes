@@ -4,7 +4,6 @@ import {
   approvalKind,
   approvalNetworkText,
   begunMention,
-  completeMention,
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
@@ -44,7 +43,7 @@ import {
 } from '@goodvibes/contracts';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { launchDetachedCommand, shortenCrashFile } from '@goodvibes/sandbox';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
@@ -76,7 +75,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { completeAtFileCandidates, withMentionedFiles } from '../mentioned-files.ts';
+import { withMentionedFiles } from '../mentioned-files.ts';
 import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
 import { folderOfSessionHere } from '../session-folder.ts';
@@ -199,7 +198,6 @@ import {
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
   sessionFolder,
-  sessionFolderHere,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -214,6 +212,7 @@ import { loadContextUse } from './context-use.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
+import { lookForFiles } from './file-search.ts';
 import { openForgeScreen } from './forge-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openLinkedScreen } from './linked-screen.ts';
@@ -250,6 +249,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
     loadContextUse(tui, renderNow);
+    lookForFiles(tui, actions);
     openSearchedRow(tui, renderNow);
     loadConversationTotal(tui, renderNow);
     endLeftSearch(tui);
@@ -1587,7 +1587,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Bookmarks',
           description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: String(tui.bookmarks.list().length),
+          value: tui.bookmarks.problem() === undefined ? String(tui.bookmarks.list().length) : "Can't be read",
         },
         {
           id: 'open:mail',
@@ -2105,20 +2105,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const before = line.slice(0, cursor);
     const after = line.slice(cursor);
 
-    const partial = begunMention(before);
-    if (partial !== undefined) {
-      if (tui.deps.sshActive) {
-        setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
-        return;
-      }
-      const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
-      if (entries.length === 1) {
-        const nextBefore = completeMention(before, stripAllAnsi(entries[0]!));
-        tui.composer.setValue(`${nextBefore}${after}`, nextBefore.length);
-        renderNow();
-      } else if (entries.length > 1) {
-        setTransientStatus(`Matches: ${entries.slice(0, 5).map(sanitizeDisplayText).join(', ')}${entries.length > 5 ? '…' : ''}`);
-      }
+    // Here nothing in the project fits, or its files are on another computer.
+    if (begunMention(before) !== undefined) {
+      if (tui.deps.sshActive) setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
       return;
     }
 
@@ -3428,7 +3417,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
+    const problems = [tui.foldStore.problem(), ...tui.keybindings.problems()].flatMap((problem) => problem ? [sanitizeDisplayText(problem)] : []);
+    if (problems.length > 0) appendTextToTranscript(tui, problems.join('\n'), true);
     renderNow();
+    // The first picture doesn't wait for it. After a crash the terminal is free again only once the crash file is written.
+    setImmediate(shortenCrashFile);
     void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({

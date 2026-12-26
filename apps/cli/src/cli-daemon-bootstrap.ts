@@ -33,7 +33,7 @@ import {
   type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
+import { claimIn, EventSink, homeHolder, HomeLockBusyError, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import {
   loadManagedPolicy,
   parseManagedPolicyObject,
@@ -175,6 +175,9 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
     if (/[\x00-\x1f\x7f]/.test(parsed.token)) return null;
     if (typeof parsed.pid !== 'number' || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
     if (!isDaemonPidAliveAndOwned(parsed.pid)) return null;
+    // It still answers while another machine takes over its chats, and is gone a moment later.
+    const claim = claimIn(dataDir);
+    if (claim?.pid === parsed.pid && claim.service === 'ending') return null;
 
     const wsParsed = new URL(parsed.wsUrl);
     if (wsParsed.protocol !== 'ws:' && wsParsed.protocol !== 'wss:') return null;
@@ -264,7 +267,7 @@ export function waitingLines(say: SayWaiting = (line) => { process.stderr.write(
 }
 
 const isStarting = (pid: number | undefined): string => `GoodVibes is starting${pid ? ` (process ${pid})` : ''}…`;
-export const isEnding = (pid: number): string => `GoodVibes${pid > 0 ? ` (process ${pid})` : ''} is ending. Waiting until it has stored everything…`;
+export const isEnding = (pid: number, why = 'Waiting until it has stored everything…'): string => `GoodVibes${pid > 0 ? ` (process ${pid})` : ''} is ending. ${why}`;
 
 /**
  * Brings a service the key to the saved passwords when that waits for a keychain it can't reach, as one does that was started
@@ -299,7 +302,7 @@ export function whyWaiting(dataDir: string, holder: HomeOwnerClaim): string {
   if (service === 'waiting' && why !== undefined) return why;
   if (service === 'starting' || service === 'waiting') return isStarting(pid);
   if (service === 'copying') return KEEPS_COPY;
-  if (service === 'ending') return isEnding(pid);
+  if (service === 'ending') return isEnding(pid, why);
   if (service === 'running') return `GoodVibes${which} is running, but has not answered yet. Waiting for it…`;
   return `Another GoodVibes program${which} is at work on the data. Waiting until it is done…`;
 }
@@ -966,9 +969,12 @@ export async function handleDaemonOrWebCommand(input: {
           stopping = true;
           resolveRunWait = null;
           process.off('SIGINT', stop);
-          process.off('SIGTERM', stop);
-          process.off('SIGHUP', stop);
-          void activeRunning.stop().catch(() => {}).finally(resolveStop);
+          // A window that is closed sends its signal more than once, and that must not cut off what is still being stored.
+          void activeRunning.stop().catch(() => {}).finally(() => {
+            process.off('SIGTERM', stop);
+            process.off('SIGHUP', stop);
+            resolveStop();
+          });
         };
         resolveRunWait = finish;
         process.on('SIGINT', stop);

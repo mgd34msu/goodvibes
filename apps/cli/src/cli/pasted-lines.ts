@@ -1,10 +1,10 @@
-import { closeSync, constants, openSync, readSync } from 'node:fs';
 import type { Interface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import type { EarlierPrompt } from '../prompt-history.ts';
 import { foldPaste, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, unfoldPastes, type PasteBlock } from '../tui/composer.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE, type TypedKeys, type TypingStdin } from '../tui/typed-ahead.ts';
 import { hasLinesTogether, UnmarkedPastes } from '../tui/unmarked-pastes.ts';
+import { longLinesOf, readWaiting } from './long-lines.ts';
 
 interface TypedKey {
   readonly name?: string | undefined;
@@ -160,8 +160,8 @@ export class PastesInLine {
 }
 
 /**
- * Keeps lines that come together, in a terminal that shows and edits a line itself and hands it over when it is whole:
- * there a paste has no marks. They wait for the Enter that sends them, with what is typed after them.
+ * Keeps lines that come together, where a line is read once it is whole: there a paste has no marks. They wait for the
+ * Enter that sends them, with what is typed after them.
  */
 export class LinesTogether {
   private lines: string[] = [];
@@ -171,7 +171,8 @@ export class LinesTogether {
   private coming: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly stdin: NodeJS.EventEmitter, private readonly onAllThere: () => void) {
-    stdin.prependListener('data', this.onTyped);
+    stdin.prependListener('data', this.onLines);
+    stdin.on('typed', this.onTyped);
   }
 
   /** Keeps lines that were pasted before. */
@@ -182,7 +183,8 @@ export class LinesTogether {
 
   /** Nothing more is read here. */
   end(): void {
-    this.stdin.off('data', this.onTyped);
+    this.stdin.off('data', this.onLines);
+    this.stdin.off('typed', this.onTyped);
     this.drop();
   }
 
@@ -206,8 +208,11 @@ export class LinesTogether {
     return hadLines;
   }
 
-  private readonly onTyped = (chunk: Buffer | string): void => {
-    this.isTogether = this.coming !== undefined || hasLinesTogether(chunk.toString());
+  /** A long line can take longer than the wait for the next one. */
+  private readonly onTyped = (): void => void this.coming?.refresh();
+
+  private readonly onLines = (chunk: Buffer | string): void => {
+    this.isTogether = this.coming !== undefined || hasLinesTogether(`${chunk.toString()}${longLinesOf(this.stdin)?.begun ?? ''}`);
     if (!this.isTogether) return;
     clearTimeout(this.coming);
     this.coming = setTimeout(() => {
@@ -220,35 +225,23 @@ export class LinesTogether {
 type TerminalInput = NodeJS.ReadableStream & { readonly isTTY?: boolean; setRawMode?(isRaw: boolean): unknown };
 
 /**
- * Takes what stands in a line that the terminal edits itself, as when the last line of a paste has no line break. A terminal
- * hands that over only while keys are read one by one.
+ * Takes what stands in the line and was not entered yet, as when the last line of a paste has no line break. A terminal that
+ * edits the line itself hands that over only while keys are read one by one.
  */
 export function takeTerminalLine(stdin: TerminalInput): string {
+  const longLines = longLinesOf(stdin);
+  if (longLines) return longLines.takeLine();
   if (!stdin.isTTY || !stdin.setRawMode) return '';
-  let taken: Buffer = Buffer.alloc(0);
-  let terminal: number | undefined;
+  stdin.setRawMode(true);
   try {
-    // Reading here doesn't wait when nothing is there.
-    terminal = openSync('/dev/tty', constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY);
-    stdin.setRawMode(true);
-    const part = Buffer.alloc(4_096);
-    for (let bytes = readSync(terminal, part); bytes > 0; bytes = readSync(terminal, part)) {
-      taken = Buffer.concat([taken, part.subarray(0, bytes)]);
-    }
-  } catch {
-    // That was all, or there is no terminal of its own.
+    return readWaiting().toString();
   } finally {
-    if (terminal !== undefined) {
-      stdin.setRawMode(false);
-      closeSync(terminal);
-    }
+    stdin.setRawMode(false);
   }
-  return taken.toString();
 }
 
 /**
- * What is typed before the chat is open, in a terminal that shows and edits a line itself and hands it over when it is whole.
- * What is for the chat waits here for it.
+ * What is typed before the chat is open, where a line is read once it is whole. What is for the chat waits here for it.
  */
 export class TypedLines implements TypedKeys {
   /** Each was sent with Enter. */
@@ -266,12 +259,15 @@ export class TypedLines implements TypedKeys {
     let isAhead = true;
     const ahead = setTimeout(() => { isAhead = false; }, PASTE_FLOOD_WINDOW_MS);
     const onData = (chunk: Buffer | string): void => take(typeof chunk === 'string' ? chunk : decoder.write(chunk), isAhead);
+    const onTyped = (): void => take('', isAhead);
     stdin.on('data', onData);
+    stdin.on('typed', onTyped);
     for (const end of ends) stdin.once(end, onEnd);
     stdin.resume();
     return (rest) => {
       clearTimeout(ahead);
       stdin.off('data', onData);
+      stdin.off('typed', onTyped);
       for (const end of ends) stdin.off(end, onEnd);
       stdin.pause();
       if (rest) stdin.unshift(Buffer.from(rest));
@@ -280,7 +276,12 @@ export class TypedLines implements TypedKeys {
 
   echo(): void {}
 
-  /** What stands in the line and was not entered yet. */
+  /** What stands in the line and was not entered yet, where that can be told while it is typed. */
+  get begun(): string {
+    return longLinesOf(this.stdin)?.begun ?? '';
+  }
+
+  /** Takes it out of the line. */
   takeLine(): string {
     return takeTerminalLine(this.stdin);
   }

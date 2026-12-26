@@ -22,8 +22,6 @@ type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 /** The board comes with the work contracts. */
 const BOARD_MODULE = 'mod-contracts';
-/** A person takes a card under this name. */
-const TAKEN_BY = 'You';
 const ROW_CHARS = 200;
 
 const NO_CARD = { title: '', description: '', status: 'ready' as BoardColumn };
@@ -221,7 +219,7 @@ class BoardScreen extends PagesScreen<Page> {
           id: 'take',
           label: 'Take it',
           decides: true,
-          run: () => this.change('Taking it', async () => `${cardTakenLine(await takeBoardCard(this.callBoard, card, TAKEN_BY)) ?? 'Taken'}: "${title}"`),
+          run: () => this.change('Taking it', async () => `${cardTakenLine(await takeBoardCard(this.callBoard, card)) ?? 'Taken'}: "${title}"`),
         }] : []),
         ...(taken ? [{
           id: 'giveBack',

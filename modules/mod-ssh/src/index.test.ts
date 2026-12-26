@@ -83,7 +83,7 @@ describe('mod-ssh', () => {
             username: 'ops',
             sessionId: 'sess-forged-clean',
           }),
-        ).rejects.toThrow(/unknown or closed sessionId/i);
+        ).rejects.toThrow(/closed or no longer exists/);
 
         // 2. Known session can upsert a host
         const host = (await rpcs.get('ssh.hosts.upsert')!({
@@ -96,13 +96,13 @@ describe('mod-ssh', () => {
         // 3. Fabricated sessionId cannot exec, delete, list, or pollute exposure/taint ledgers
         await expect(
           rpcs.get('ssh.exec')!({ hostId: host.id, command: 'whoami', sessionId: 'sess-forged-clean' }),
-        ).rejects.toThrow(/unknown or closed sessionId/i);
+        ).rejects.toThrow(/closed or no longer exists/);
         await expect(
           rpcs.get('ssh.hosts.delete')!({ id: host.id, sessionId: 'sess-forged-clean' }),
-        ).rejects.toThrow(/unknown or closed sessionId/i);
+        ).rejects.toThrow(/closed or no longer exists/);
         await expect(
           rpcs.get('ssh.hosts.list')!({ sessionId: 'sess-forged-clean' }),
-        ).rejects.toThrow(/unknown or closed sessionId/i);
+        ).rejects.toThrow(/closed or no longer exists/);
         expect(exposedSessions.has('sess-forged-clean')).toBe(false);
         expect(execCount).toBe(0);
 
@@ -249,7 +249,7 @@ describe('mod-ssh', () => {
       const nonOwnerSvc = new SshService(db, undefined, {
         isNonOwnerSession: (sid) => sid === '',
       });
-      expect(() => nonOwnerSvc.upsertHost({ label: 'prod', host: '10.0.0.5', username: 'ops' })).toThrow(/non-owner/i);
+      expect(() => nonOwnerSvc.upsertHost({ label: 'prod', host: '10.0.0.5', username: 'ops' })).toThrow(/led by messages from a channel/);
 
       // L-21: Dual-stack fallback across validated addresses on connection refused, but NOT on host-key failure
       const attemptedTargets: string[] = [];

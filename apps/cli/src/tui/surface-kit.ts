@@ -916,6 +916,7 @@ export function buildComposerPopupLayer(opts: {
   readonly anchorY: number; // row directly above composer top cap
   readonly maxRows?: number | undefined;
   readonly title?: string | undefined;
+  readonly count: string;
   readonly hint?: string | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
   readonly isLight?: boolean | undefined;
@@ -946,8 +947,8 @@ export function buildComposerPopupLayer(opts: {
   if (showHeader && opts.title) {
     let hx = canvas.gradFg(3, 1, '✦', t.brand, t.brandEnd);
     hx = canvas.put(hx + 1, 1, opts.title, { fg: t.accent, bold: true });
-    canvas.put(hx + 2, 1, `${opts.rows.length}`, { fg: t.textFaint });
-    if (opts.hint) {
+    hx = canvas.put(hx + 2, 1, opts.count, { fg: t.textFaint });
+    if (opts.hint && hx + 2 + getDisplayWidth(opts.hint) <= w - 3) {
       canvas.right(w - 3, 1, opts.hint, { fg: t.textFaint });
     }
   }

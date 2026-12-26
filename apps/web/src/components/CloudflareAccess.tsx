@@ -19,7 +19,7 @@ const NO_APP = { name: '', domain: '' };
 
 export function CloudflareAccess(part: InAccount) {
   const { call, act, isOff, accountId } = part;
-  const list = useCloudflareRead<AccessApp>(part,'cloudflare.access.apps.list', { accountId }, ({ apps }: { readonly apps: readonly AccessApp[] }) => apps);
+  const list = useCloudflareRead<AccessApp>(part, 'cloudflare.access.apps.list', { accountId }, ({ apps }: { readonly apps: readonly AccessApp[] }) => apps);
   const [open, setOpen] = useState<string>();
   const [typed, setTyped] = useState<{ readonly appId?: string; readonly name: string; readonly domain: string }>(NO_APP);
   const [leaving, setLeaving] = useState<AccessApp>();
@@ -118,7 +118,7 @@ const split = (emails: string): readonly string[] => emails.split(/[,\s]+/).filt
 
 function Policies({ client, call, act, isOff, changes, accountId, app }: InAccount & { readonly app: AccessApp }) {
   const place = { accountId, appId: app.id };
-  const list = useCloudflareRead<AccessPolicy>({ client, changes },'cloudflare.access.policies.list', place, ({ policies }: { readonly policies: readonly AccessPolicy[] }) => policies);
+  const list = useCloudflareRead<AccessPolicy>({ client, changes }, 'cloudflare.access.policies.list', place, ({ policies }: { readonly policies: readonly AccessPolicy[] }) => policies);
   const [typed, setTyped] = useState(NO_POLICY);
   const [leaving, setLeaving] = useState<AccessPolicy>();
   const { policy: changed } = typed;

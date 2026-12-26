@@ -51,8 +51,9 @@ export const DURABLE_HOME_DIRS: readonly string[] = [
 /** What a version that was undone has left beside a database, with what the version now has no place for. */
 export const isKeptDatabase = (name: string): boolean => /^(?:goodvibes|decisions|usage)\.db\.from-[\w.-]+$/.test(name);
 
-/** What a repair has put aside: a damaged database as it was, with what could not be read of it. */
-const isDamagedDatabase = (name: string): boolean => /^(?:goodvibes|decisions|usage)\.db\.corrupt\.[\w.-]+$/.test(name);
+/** What was put aside because it could not be read: a damaged database as it was, or a small file of the terminal app. */
+const isDamaged = (name: string): boolean =>
+  /^(?:(?:goodvibes|decisions|usage)\.db|(?:bookmarks|cli-history|worktree-folds|hosts)\.json)\.corrupt\.[\w.-]+$/.test(name);
 
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
   'daemon.json', 'lifecycle.json', 'locks', 'cache', 'backups', ...HOME_REPLACEMENT_NAMES,
@@ -308,7 +309,7 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
   const content = new Content(home);
   for (const name of readdirSync(home).sort()) {
     const there = lstatSync(join(home, name), { throwIfNoEntry: false });
-    const isPutAside = isKeptDatabase(name) || isDamagedDatabase(name);
+    const isPutAside = isKeptDatabase(name) || isDamaged(name);
     if (!there || (isOfThisInstallation(name) && !isPutAside)) continue;
     const isWantedFolder = DURABLE_HOME_DIRS.includes(name) || (withCodeIndexes && name === CODE_INDEXES);
     const isDatabase = LIVE_DATABASES.some((database) => database === name);

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -67,61 +67,20 @@ export function createBrowserModule(
       generation += 1;
       const myGen = generation;
       const activeCtrl = getController();
+      const DISPOSED = 'Browser module has been disposed.';
+      const isActive = (): boolean => !disposed && myGen === generation && controller !== null;
       const assertActive = (): BrowserController => {
-        if (disposed || myGen !== generation || !controller) {
-          throw new Error('Browser module has been disposed.');
-        }
+        if (!isActive()) throw new Error(DISPOSED);
         return activeCtrl;
       };
       options?.onReady?.(activeCtrl);
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        assertActive();
-        if (sessionId !== undefined && sessionId.trim().length === 0) {
-          throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
-        }
-        const normalized = sessionId?.trim();
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(`Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${effectiveSessionId ? ` "${effectiveSessionId}"` : ''} cannot access private owner browser.`,
-          );
-        }
-        if (effectiveSessionId !== undefined && options?.isKnownSession && !options.isKnownSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf(options, 'the browser');
       const resolveToolSession = (
-        toolName: string,
-        nonOwnerMessage: string,
         toolCtx?: { readonly sessionId?: string | undefined },
-      ): { readonly ok: true; readonly ctrl: BrowserController; readonly sessionId?: string | undefined } | { readonly ok: false; readonly output: string } => {
-        if (disposed || myGen !== generation || !controller) {
-          return { ok: false, output: `Refused ${toolName}: browser module has been disposed.` };
-        }
-        const provided = toolCtx?.sessionId?.trim() || undefined;
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && provided !== undefined && provided !== callerSessionId) {
-          return {
-            ok: false,
-            output: `Refused ${toolName}: sessionId "${provided}" does not match caller session "${callerSessionId}".`,
-          };
-        }
-        const effectiveSessionId = provided ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          return { ok: false, output: nonOwnerMessage };
-        }
-        if (effectiveSessionId !== undefined && options?.isKnownSession && !options.isKnownSession(effectiveSessionId)) {
-          return {
-            ok: false,
-            output: `Refused ${toolName}: unknown or closed sessionId "${effectiveSessionId}".`,
-          };
-        }
-        return { ok: true, ctrl: activeCtrl, ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}) };
+      ): { readonly ok: true; readonly ctrl: BrowserController; readonly sessionId: string | undefined } | { readonly ok: false; readonly output: string } => {
+        if (!isActive()) return { ok: false, output: DISPOSED };
+        const chat = chats.ofTool(toolCtx?.sessionId);
+        return chat.refusal === undefined ? { ok: true, ctrl: activeCtrl, sessionId: chat.sessionId } : { ok: false, output: chat.refusal };
       };
       ctx.registerRpc({
         method: 'browser.launch',
@@ -135,7 +94,7 @@ export function createBrowserModule(
         }).strict().optional(),
         handler: async (p) => {
           const ctrl = assertActive();
-          assertOwnerSession('browser.launch', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return ctrl.launchManagedChromium({
             ...(p?.profileName !== undefined ? { profileName: p.profileName } : {}),
             ...(p?.headless !== undefined ? { headless: p.headless } : {}),
@@ -150,7 +109,7 @@ export function createBrowserModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const ctrl = assertActive();
-          assertOwnerSession('browser.status', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { managed: ctrl.getManagedChromiumStatus(), openPages: ctrl.list().length };
         },
       });
@@ -161,7 +120,7 @@ export function createBrowserModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const ctrl = assertActive();
-          assertOwnerSession('browser.shutdown', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           await ctrl.shutdownManagedChromium();
           return { stopped: true };
         },
@@ -173,7 +132,7 @@ export function createBrowserModule(
         inputSchema: z.object({ url: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.open', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return ctrl.open(p.url, sid);
         },
       });
@@ -184,7 +143,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.snapshot', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.snapshot(p.pageId, sid);
         },
@@ -201,7 +160,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.snapshotControls', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           const snap = await ctrl.snapshotControls(p.pageId, sid);
           if (ctrl.isSecretContained(p.pageId)) return { ...snap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' };
@@ -226,7 +185,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.actRef', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.actRef(p.pageId, p);
         },
@@ -243,7 +202,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.click', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.click(p.pageId, p.selector, { confirmed: p.confirmed });
         },
@@ -260,7 +219,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.type', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.type(p.pageId, p.selector, p.text);
         },
@@ -288,7 +247,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.secretFill', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.secretFill(p.pageId, p.selector, p.secretKey, { expectedSite: p.expectedSite });
         },
@@ -300,7 +259,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.screenshot', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.screenshot(p.pageId, sid);
         },
@@ -312,7 +271,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), expression: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.evaluate', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.evaluate(p.pageId, p.expression, sid);
         },
@@ -324,7 +283,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.cookies', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.cookies(p.pageId, sid);
         },
@@ -336,7 +295,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.assessSafety', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.assessPageSafety(p.pageId);
         },
@@ -348,7 +307,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), errorMessage: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.remediateFailure', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return ctrl.remediateFailure(p.pageId, p.errorMessage);
         },
@@ -360,7 +319,7 @@ export function createBrowserModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const ctrl = assertActive();
-          assertOwnerSession('browser.history.profiles', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { profiles: ctrl.discoverHistoryProfiles() };
         },
       });
@@ -377,7 +336,7 @@ export function createBrowserModule(
         }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.history.read', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           return ctrl.readHistory(p.profileId, { ...p, sessionId: sid });
         },
       });
@@ -388,7 +347,7 @@ export function createBrowserModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.list', p?.sessionId);
+          const sid = chats.ofCall(p?.sessionId);
           return { pages: ctrl.list(sid) };
         },
       });
@@ -399,7 +358,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
-          const sid = assertOwnerSession('browser.close', p.sessionId);
+          const sid = chats.ofCall(p.sessionId);
           if (sid !== undefined) ctrl.assertPageOwnedBySession(p.pageId, sid);
           return { closed: ctrl.close(p.pageId, sid) };
         },
@@ -412,11 +371,7 @@ export function createBrowserModule(
         inputSchema: z.object({ url: z.string().url() }),
         activityLabel: (input) => `Opening ${(input as { url?: string }).url ?? 'URL'}`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_open',
-            'Refused browser_open: non-owner / peer-exposed session cannot access private owner browser.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { url: string };
           const page = await resolved.ctrl.open(p.url, resolved.sessionId, toolCtx.signal);
@@ -445,11 +400,7 @@ export function createBrowserModule(
           return query ? `Looking for “${query}” on ${pageId ?? 'page'}` : `Snapshotting controls on ${pageId ?? 'page'}`;
         },
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_snapshot',
-            'Refused browser_snapshot: non-owner / peer-exposed session cannot read private owner data.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string } & PageView;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
@@ -485,11 +436,7 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => `Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_act',
-            'Refused browser_act: non-owner / peer-exposed session cannot control private owner browser.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string } & BrowserRefActionInput;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
@@ -508,11 +455,7 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => ((i as { accept?: boolean }).accept ? 'Answering a box on a page with OK' : 'Cancelling a box on a page'),
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_dialog',
-            'Refused browser_dialog: non-owner / peer-exposed session cannot control private owner browser.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; accept: boolean; text?: string | undefined };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
@@ -527,11 +470,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1) }),
         activityLabel: (input) => `Clicking ${(input as { selector?: string }).selector ?? ''}`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_click',
-            'Refused browser_click: non-owner / peer-exposed session cannot control private owner browser.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
@@ -546,11 +485,7 @@ export function createBrowserModule(
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string() }),
         activityLabel: (input) => `Typing into ${(input as { selector?: string }).selector ?? ''}`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_type',
-            'Refused browser_type: non-owner / peer-exposed session cannot control private owner browser.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string; text: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
@@ -569,11 +504,7 @@ export function createBrowserModule(
         }),
         activityLabel: (i) => `Reading browser history (${(i as { profileId?: string }).profileId ?? ''})`,
         execute: async (input, toolCtx) => {
-          const resolved = resolveToolSession(
-            'browser_history_read',
-            'Refused browser_history_read: non-owner / peer-exposed session cannot read private owner data.',
-            toolCtx,
-          );
+          const resolved = resolveToolSession(toolCtx);
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { profileId: string; limit?: number; domain?: string };
           const res = resolved.ctrl.readHistory(p.profileId, { limit: p.limit ?? 30, domain: p.domain, sessionId: resolved.sessionId });

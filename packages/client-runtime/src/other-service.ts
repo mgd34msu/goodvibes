@@ -26,6 +26,7 @@ export class RefusedThereError extends Error {
     readonly status: number | undefined,
     /** What it said about it itself. */
     readonly said?: string | undefined,
+    readonly code?: string | undefined,
   ) {
     super(why);
   }
@@ -33,7 +34,7 @@ export class RefusedThereError extends Error {
 
 function refusalOf(err: GoodVibesRpcError, isLarge: boolean): RefusedThereError {
   const { code, status, message } = err;
-  if (code !== undefined) return new RefusedThereError(message, status, message);
+  if (code !== undefined) return new RefusedThereError(message, status, message, code);
   if (status === 401) return new RefusedThereError('it does not know the token stored here', status);
   return new RefusedThereError(isLarge && (status === 404 || status === 405)
     ? `it runs an earlier version of GoodVibes, which takes at most ${MAX_RPC_BODY_BYTES / (1024 * 1024)} MB at once`

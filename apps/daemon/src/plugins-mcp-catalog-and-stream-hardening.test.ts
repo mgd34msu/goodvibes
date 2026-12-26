@@ -870,7 +870,7 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
         sessionId: 'nonexistent-forged-session',
       });
       expect(forgedBookmark.ok).toBe(false);
-      expect(rpcErrorMessage(forgedBookmark)).toMatch(/unknown or closed sessionId/i);
+      expect(rpcErrorMessage(forgedBookmark)).toMatch(/closed or no longer exists/);
 
       // 6. D4-H6: Non-admin paired device (`session:read`) blocked from restricted SSE & WS domains and filtered on replay
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true })).ok).toBe(true);

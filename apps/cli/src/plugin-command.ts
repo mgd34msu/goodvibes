@@ -414,14 +414,22 @@ export function reloadedPluginsLine({ count, failedCount, quarantinedCount, deta
   ].filter(Boolean).join(' ');
 }
 
+interface LoadedPlugin {
+  readonly isRunning: boolean;
+  /** It runs, and all of it works. */
+  readonly isWhole: boolean;
+  readonly text: string;
+}
+
 /** What became of the one plugin (`id` or `kind:id`) that `plugins.reload` was to load. */
-export function loadedPluginText(res: Record<string, unknown>, id: string, shownName = id): { readonly isRunning: boolean; readonly text: string } {
+export function loadedPluginText(res: Record<string, unknown>, id: string, shownName = id): LoadedPlugin {
   const plugins = Array.isArray(res['plugins']) ? (res['plugins'] as Array<Record<string, unknown>>) : [];
   const own = plugins.filter((p) => p['id'] === id || `${String(p['kind'] ?? 'plugin')}:${String(p['id'])}` === id);
-  if (own.length === 0) return { isRunning: false, text: `"${sanitizeDisplayText(shownName)}" is not installed.` };
-  const other = own.find((p) => p['state'] !== 'active');
-  const reason = typeof other?.['reason'] === 'string' ? other['reason'].trim() : '';
-  return { isRunning: !other, text: sanitizeDisplayText(pluginStateSentence(shownName, String((other ?? own[0]!)['state']), reason)) };
+  if (own.length === 0) return { isRunning: false, isWhole: false, text: `"${sanitizeDisplayText(shownName)}" is not installed.` };
+  const { state, reason } = own.find((p) => p['state'] !== 'active') ?? own.find((p) => p['reason']) ?? own[0]!;
+  const why = typeof reason === 'string' ? reason.trim() : '';
+  const isRunning = state === 'active';
+  return { isRunning, isWhole: isRunning && !why, text: sanitizeDisplayText(pluginStateSentence(shownName, String(state), why)) };
 }
 
 /** What `plugins.unload` ended: `id` alone, or all of them. */
@@ -548,11 +556,13 @@ export async function handlePluginSubcommand(input: {
     throw new Error(NEEDS_SERVICE);
   };
 
-  /** Tell what was changed with the installed plugins, once a running service goes by it. */
-  const emitPluginChange = async (id: string, value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
+  /** Tell what was changed with the installed plugins, once a running service goes by it. `isToRun`: also what of it doesn't work then. */
+  const emitPluginChange = async (id: string, value: Readonly<Record<string, unknown>>, text: string, isToRun = false): Promise<void> => {
     let warning = '';
     try {
-      await input.callRunningService?.('plugins.reload', { id });
+      const reloaded = await input.callRunningService?.<Record<string, unknown>>('plugins.reload', { id });
+      const now = isToRun && reloaded ? loadedPluginText(reloaded.result, id) : undefined;
+      if (now && !now.isWhole) warning = now.text;
     } catch (err) {
       warning = `The running service does not go by it yet (${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}). Run "goodvibes plugin reload".`;
     }
@@ -1701,6 +1711,7 @@ export async function handlePluginSubcommand(input: {
         id,
         { ok: true, record },
         `"${sanitizeDisplayText(id)}" is ${tier} now${record.contentDigest ? ', as long as its files stay as they are' : ''}.`,
+        tier !== 'untrusted',
       );
       return 0;
     } catch (err) {

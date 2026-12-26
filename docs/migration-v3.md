@@ -29,7 +29,7 @@ goodvibes import-v3 --archive-v3
 goodvibes import-v3 --source /path/to/old-goodvibes
 ```
 
-Or open **Settings → Migration** in the WebUI / Desktop app, optionally enable **Also organize loose legacy `~/.goodvibes/*` v3 files into `~/.goodvibes/v3/` after import**, and click **Run v3 Import**.
+Or open **Settings → Import and desktop app** in the WebUI / Desktop app, tick **Then move the files of version 3 into `~/.goodvibes/v3`** if you want that, and click **Import**.
 
 By default, `importFromV3` (`packages/import-v3`) is **strictly read-only** (`{ readonly: true }` for SQLite; zero writes or deletes on v3 data) and **idempotent** (`INSERT OR IGNORE`), so it is safe to re-run at any time. Passing `--archive-v3` (or `archiveV3: true` over RPC) moves loose legacy v3 files at the root of `~/.goodvibes/` into `~/.goodvibes/v3/` while leaving `v4/`, `next/`, and all other versioned directories untouched. Running `--archive-v3` when v3 files are already inside `~/.goodvibes/v3/` is a safe no-op.
 

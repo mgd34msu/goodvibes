@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   backgroundWorkLine,
   elsewhereLine,
+  endingLine,
   formatRunning,
   isOfService,
   isStopping,
@@ -86,6 +87,7 @@ import {
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import type { FileSearch } from './file-search.ts';
 import { failedReplyRows } from './failure-card.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
@@ -781,6 +783,7 @@ export interface TuiSessionState {
   search: CompositorSearchState;
   /** The search over all chats that the service may be at. */
   chatSearch: FoundInMessages | undefined;
+  readonly fileSearch: FileSearch;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
   /** As the service last said it; empty until then. */
@@ -1118,6 +1121,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     modalResolve: null,
     search: { active: false, query: '', matchIndex: 0 },
     chatSearch: undefined,
+    fileSearch: { isAskingForMore: false },
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
     decisionModel: {},
@@ -1273,6 +1277,8 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
 /** The line about what takes long, with the key that ends it: a command typed with `!`, or what GoodVibes works on. */
 export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
   const st = s.client.getState();
+  const ending = endingLine(st);
+  if (ending !== undefined) return { text: sanitizeDisplayText(ending) };
   const work = waitingWork(st.waitingCalls);
   const command = s.typedCommands.get(s.activeSessionId);
   if (command) return shownCommand(s, command, work.length);

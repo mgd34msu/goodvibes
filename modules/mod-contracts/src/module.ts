@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, ledSoOnly, sayMorePages, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { isTooLongToRead, type JudgmentPort, type JsonValue, type Selection } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
@@ -1456,10 +1456,7 @@ export function createContractsModule(
           const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
           const projectId = nonOwner && sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
           if (nonOwner && !projectId) {
-            return {
-              output: 'Non-owner session cannot list work contracts without a scoped project.',
-              isError: true,
-            };
+            return { output: ledSoOnly('see the work contracts of its project, and it has no project'), isError: true };
           }
           if (parsed.attemptId !== undefined) {
             const attempt = eng.getAttempt(parsed.attemptId);
@@ -1503,7 +1500,7 @@ export function createContractsModule(
           const withheld = whyNoContractChange(toolCtx?.sessionId?.trim() ?? '', input);
           if (withheld !== undefined) return { output: withheld, isError: true };
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return { output: 'Non-owner session cannot change work contracts.', isError: true };
+            return { output: ledSoOnly('see the work contracts of its project, not change them'), isError: true };
           }
           const change = input as Parameters<ContractEngine['amendContract']>[0];
           const known = new Set(eng.getContract(change.contractId)?.structuredCriteria.map(({ id }) => id));

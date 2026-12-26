@@ -248,7 +248,7 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
     }
   });
 
-  test('v1 session.handoff preserves dirty managed worktree instead of closing session for orphan GC', async () => {
+  test('session.handoff without its files preserves a dirty managed worktree instead of closing the session for orphan GC', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ws1-handoff-'));
     const repo = join(dir, 'repo');
     const wtPath = join(dir, 'wt-subagent-1');
@@ -262,13 +262,13 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
     // Leave uncommitted work in the managed worktree
     writeFileSync(join(wtPath, 'uncommitted.ts'), 'export const wip = true;\n', 'utf8');
 
-    // Minimal peer receiver server accepting session.receiveHandoff
+    // Stands for an older GoodVibes, which takes a chat in one request.
     const peerServer = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
-      async fetch() {
-        return Response.json({ ok: true, result: { sessionId: 'remote_1', importedMessages: 0 } });
-      },
+      fetch: (req) => (new URL(req.url).pathname === '/api/handoff/upload'
+        ? Response.json({ ok: true, sessionId: 'remote_1', importedMessages: 0 })
+        : Response.json({ ok: false, code: 'METHOD_NOT_FOUND', message: 'Unknown RPC method' }, { status: 404 })),
     });
     const daemon = await startDaemon({
       port: 0,
@@ -298,8 +298,9 @@ describe('Workstream 1: Data-Loss, Reliability & ACP Agent Selection', () => {
         {
           sessionId: sess.id,
           targetUrl: `http://127.0.0.1:${peerServer.port}`,
-          includeDiff: true,
-          version: 1,
+          targetBearerToken: 'token-of-the-other-computer',
+          // The files stay, so the worktree is the only place that has them.
+          includeDiff: false,
         },
       );
       expect(ho.ok).toBe(true);

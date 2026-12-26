@@ -1,6 +1,6 @@
 /** A workflow as pages of the terminal app, opened from their list: starting it, its steps, its runs with what they wait for, and the question before it is deleted. */
 import { stateWords } from '@goodvibes/client-runtime';
-import { aboutDeletingWorkflow, firstChars, WORKFLOW_NODE_PREFIX, type WorkflowUse } from '@goodvibes/contracts';
+import { aboutDeletingWorkflow, firstChars, type WorkflowUse } from '@goodvibes/contracts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { ListedWorkflow } from './modals/inspectors.ts';
@@ -59,7 +59,6 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
   private readonly runs: PagedRows<WorkflowRun & { readonly id: string }>;
   /** The run that is open, with what its steps wrote. */
   private opened: WorkflowRun | undefined;
-  private runsSeen = '';
 
   constructor(
     tui: TuiSessionState,
@@ -99,21 +98,13 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
     return this.follow((page) => page.at === 'workflow', at < ABOVE_RUNS ? at : ABOVE_RUNS + this.runs.selectedIndex);
   }
 
-  private runsNow(): string {
-    return this.client.getState().fleet.filter(({ id }) => id.startsWith(WORKFLOW_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join();
-  }
-
   begin(): void {
-    this.runsSeen = this.runsNow();
     this.show();
     void this.runs.reload();
   }
 
   override onChanges(kind?: ChangeKind): void {
-    if (kind !== undefined && kind !== 'agents') return;
-    const now = this.runsNow();
-    if (kind !== undefined && now === this.runsSeen) return;
-    this.runsSeen = now;
+    if (kind !== undefined && kind !== 'workflowRuns') return;
     // What stands there stays until the next change. The list of runs says itself when it can't be read.
     void this.loadRuns().catch(() => {});
   }
@@ -135,10 +126,9 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
     this.attempt(() => this.readRun(run.runId));
   }
 
-  /** What the list says of it last, with what its steps wrote once that is read. */
+  /** What the list says of it, or all of it once that is read. */
   private runOf(runId: string): WorkflowRun | undefined {
-    const listed = this.runs.rows?.find((run) => run.runId === runId);
-    return this.opened?.runId === runId ? { ...this.opened, waitsOn: listed?.waitsOn } : listed;
+    return this.opened?.runId === runId ? this.opened : this.runs.rows?.find((run) => run.runId === runId);
   }
 
   private start(): void {
@@ -265,7 +255,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
           id: `answer ${stepId}`, label: stepName, detail: firstChars(prompt, ROW_CHARS), run: () => this.open({ at: 'answer', runId, stepId }),
         }))),
         ...headed('Steps', results.map(({ stepId, status: state, output, error, where }): Row => {
-          const text = (state === 'failed' ? error : undefined) ?? output ?? '';
+          const text = error ?? output ?? '';
           return {
             id: stepId,
             label: this.stepName(stepId),
@@ -307,7 +297,7 @@ export class WorkflowScreen extends PagesScreen<WorkflowPage> {
       title: `${this.stepName(stepId)}: ${stateWords(status)}`,
       lines: where ? [{ text: where }] : [],
       rows: [],
-      written: { text: [status === 'failed' ? error : undefined, output].filter((part) => part?.trim()).join('\n\n') },
+      written: { text: [error, output].filter((part) => part?.trim()).join('\n\n') },
     };
   }
 }

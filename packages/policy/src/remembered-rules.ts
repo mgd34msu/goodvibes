@@ -4,7 +4,7 @@
 
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
 import {
   isCaseInsensitivePlatform,
@@ -216,6 +216,12 @@ export function canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; r
     // keep lexical path
   }
   return { lex, real };
+}
+
+/** A path in the workspace, whose own folder may be reached through a link. */
+function inRealWorkspace(path: string, workspaceRoot: string): string {
+  const { lex, real } = canonicalizeWorkspaceRoot(workspaceRoot);
+  return pathMatchesPrefix(path, lex) ? resolve(real, relative(lex, path)) : path;
 }
 
 export function workspaceRootsMatch(ruleWs: string | undefined, reqWs: string): boolean {
@@ -446,6 +452,8 @@ export function matchRulesFromList<
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
+    /** Set for an answer the user kept. */
+    readonly covers?: string | undefined;
     readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   },
 >(
@@ -690,6 +698,9 @@ export function matchRulesFromList<
         const validated = validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
         if (!validated.ok) continue;
         const { lexPrefix, realPrefix: normPrefix } = validated;
+        // An answer the user kept is for the file with that real path, by whatever name: not for the one a link in its place
+        // leads to by now.
+        if (rule.covers !== undefined && !isPathEqual(normPrefix, inRealWorkspace(rule.pathPrefix, rule.workspaceRoot ?? req.workspaceRoot), isCaseInsensitivePlatform())) continue;
         const rawExtracted = extractRawInputPaths(req.rawInput);
         const baseDirs = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
         const cmdScope = extractCommandPathsForWorkspaceScope(req, baseDirs[0] ?? req.workspaceRoot);

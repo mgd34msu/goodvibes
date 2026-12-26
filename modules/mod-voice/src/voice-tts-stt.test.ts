@@ -302,14 +302,20 @@ describe('mod-voice', () => {
   });
 
   test('Audit -5: PushToTalkSession terminates recorder subprocess at maxSamples & maxDurationMs timer, and VoiceService caps concurrent captures', async () => {
-    const makeFakeChild = () => {
+    const makeFakeChild = (sound?: Uint8Array, complaint?: string) => {
       let closeStdout!: () => void;
       let closeStderr!: () => void;
       const stdout = new ReadableStream<Uint8Array>({
-        start(ctrl) { closeStdout = () => { try { ctrl.close(); } catch { /* closed */ } }; },
+        start(ctrl) {
+          if (sound) ctrl.enqueue(sound);
+          closeStdout = () => { try { ctrl.close(); } catch { /* closed */ } };
+        },
       });
       const stderr = new ReadableStream<Uint8Array>({
-        start(ctrl) { closeStderr = () => { try { ctrl.close(); } catch { /* closed */ } }; },
+        start(ctrl) {
+          if (complaint) ctrl.enqueue(new TextEncoder().encode(complaint));
+          closeStderr = () => { try { ctrl.close(); } catch { /* closed */ } };
+        },
       });
       const handle = {
         pid: 4242,
@@ -419,8 +425,10 @@ describe('mod-voice', () => {
 
     // 3. VoiceService caps concurrent captureSessions at 4 & rolls back on failed start
     let failNextStart = false;
+    let complaint: string | undefined;
     const voiceSvc = new VoiceService(fetch, {}, undefined, (opts) => {
-      const ch = makeFakeChild();
+      const ch = complaint === undefined ? makeFakeChild(new Uint8Array(640)) : makeFakeChild(undefined, complaint);
+      if (complaint !== undefined) ch.closeStreams();
       return new PushToTalkSession({
         ...opts,
         enableNoiseSuppression: false,
@@ -435,6 +443,12 @@ describe('mod-voice', () => {
       failNextStart = true;
       await expect(voiceSvc.startCapture()).rejects.toThrow('No program that can record was found');
       failNextStart = false;
+
+      // A recorder that can't record has recorded nothing, so that the browser's microphone can take over
+      complaint = 'error: pw_context_connect() failed: Host is down\n';
+      await expect(voiceSvc.startCapture({ backend: 'arecord' })).rejects.toThrow('GoodVibes can\'t reach the sound system of this computer');
+      expect(voiceSvc.recordings.list()).toEqual([]);
+      complaint = undefined;
 
       const ids: string[] = [];
       for (let i = 0; i < 4; i += 1) {
@@ -562,8 +576,11 @@ describe('mod-voice', () => {
   test('(Finding 6): VoiceService.cancelCapture/dispose call ptt.cancel() instead of finish() & a cancelled PushToTalkSession takes no more sound', async () => {
     let cancelCalls = 0;
     let finishCalls = 0;
-    const svc = new VoiceService(undefined, {}, undefined, () => ({
-      start: async () => ({ backend: 'arecord' as const, command: ['arecord'], sampleRate: 16_000 }),
+    const svc = new VoiceService(undefined, {}, undefined, (opts) => ({
+      start: async () => {
+        opts?.onSound?.(new Float32Array(160));
+        return { backend: 'arecord' as const, command: ['arecord'], sampleRate: 16_000 };
+      },
       cancel: async () => { cancelCalls += 1; },
       finish: async () => {
         finishCalls += 1;
@@ -853,8 +870,11 @@ process.stdout.write(Buffer.alloc(640));
     let cancelSettled = false;
     let releaseCancel!: () => void;
     const cancelGate = new Promise<void>((r) => { releaseCancel = r; });
-    const svc = new VoiceService(async () => new Response('', { status: 200 }), {}, undefined, () => ({
-      start: async () => ({ backend: 'arecord' as const, command: ['arecord'], sampleRate: 16_000 }),
+    const svc = new VoiceService(async () => new Response('', { status: 200 }), {}, undefined, (opts) => ({
+      start: async () => {
+        opts?.onSound?.(new Float32Array(160));
+        return { backend: 'arecord' as const, command: ['arecord'], sampleRate: 16_000 };
+      },
       cancel: async () => {
         await cancelGate;
         cancelSettled = true;

@@ -114,6 +114,7 @@ describe('mod-voice', () => {
   test('voice.capture.status and voice.spoken.status report live state and enforce split read/write/admin risk classes', async () => {
     class StubCaptureSession extends PushToTalkSession {
       override async start() {
+        this.pushRawPcm16Bytes(new Uint8Array(640));
         return {
           backend: 'pw-record' as const,
           command: ['pw-record', '--raw', '-'],

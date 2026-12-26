@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { NOT_REACHED, type ConnectionState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { RECORDINGS_CHANGED, joinSpoken, type KeptRecording } from '@goodvibes/contracts/recordings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
@@ -23,6 +23,17 @@ interface Reading {
   readonly isCurrent: () => boolean;
   /** The same notice comes once. */
   readonly say: (notice: string, kind: 'info' | 'error') => void;
+}
+
+/** What dictates. Once it is there, a dictation can also begin while the service is away. */
+let dictation: Promise<typeof import('../lib/voice/dictation.ts')> | undefined;
+
+function loadDictation(): NonNullable<typeof dictation> {
+  dictation ??= loadPart(() => import('../lib/voice/dictation.ts')).catch((err: unknown) => {
+    dictation = undefined;
+    throw err;
+  });
+  return dictation;
 }
 
 const noVoiceNotice = (language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
@@ -62,8 +73,8 @@ export interface UseChatVoiceResult {
 
 export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const { client, connection, setComposer, onNotify } = params;
-  /** What the microphone is open for: a dictation, or a command after the wake phrase. */
-  const [recording, setRecording] = useState<'dictation' | 'command' | undefined>(undefined);
+  /** What the microphone is open for: a dictation, also one that waits for its first sound, or a command after the wake phrase. */
+  const [recording, setRecording] = useState<'waiting' | 'dictation' | 'command' | undefined>(undefined);
   const [recordings, setRecordings] = useState<readonly KeptRecording[]>([]);
   const [desktopRecordings, setDesktopRecordings] = useState<readonly KeptRecording[]>([]);
   const [speakingActive, setSpeakingActive] = useState(false);
@@ -101,21 +112,22 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (isDesktopShell()) void keptDesktopDictations().then(setDesktopRecordings);
   };
 
-  /** Something is recorded from now on, for the box that is open now. */
-  const beginRecording = (kind: 'dictation' | 'command'): Omit<DictationTask, 'client'> => {
+  /** Something is recorded from now on, for the box that is open now. `done` is to be called once its text is there or it was left. */
+  const beginRecording = (kind: 'dictation' | 'command'): Omit<DictationTask, 'client'> & { readonly done: () => void } => {
     const stopper = new AbortController();
     recordingRef.current = stopper;
+    if (kind === 'dictation') setRecording('waiting');
     const setText = setComposerRef.current;
-    let hasEnded = (): void => {};
-    const untilItEnds = new Promise<void>((resolve) => { hasEnded = resolve; });
+    let done = (): void => {};
+    const untilDone = new Promise<void>((resolve) => { done = resolve; });
     const onEnd = (): void => {
-      hasEnded();
       if (recordingRef.current !== stopper) return;
       recordingRef.current = null;
       setRecording(undefined);
     };
     stopper.signal.addEventListener('abort', onEnd, { once: true });
     return {
+      done,
       language: languageRef.current,
       stop: stopper.signal,
       onStart: () => { if (recordingRef.current === stopper) setRecording(kind); },
@@ -124,7 +136,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       onNotice: (notice, tone) => onNotifyRef.current(notice, tone),
       onKept: (id) => {
         setOwnRecordings((before) => [...before, id]);
-        holdRecording(id, untilItEnds);
+        holdRecording(id, untilDone);
       },
       onLeft: (id) => setOwnRecordings((before) => before.filter((own) => own !== id)),
     };
@@ -194,7 +206,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     // Nothing to show when voice is off, or the service doesn't keep any yet
     void client.call<{ readonly recordings: readonly KeptRecording[] }>('voice.recordings.list', {}).then((answer) => {
       if (isCurrent && !isTold) setRecordings(answer.recordings);
-      return endAbandonedRecordings(client, answer.recordings);
+      endAbandonedRecordings(client);
     }).catch(() => {});
     const unsubscribe = client.subscribeEvents((env) => {
       if (env.event.type === 'settings.updated') read();
@@ -202,6 +214,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       if (type !== RECORDINGS_CHANGED || !changed) return;
       isTold = true;
       setRecordings(changed);
+      endAbandonedRecordings(client);
     });
     return () => {
       isCurrent = false;
@@ -218,7 +231,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     return () => clearInterval(timer);
   }, [hasDesktopDictations]);
 
-  const isDictating = recording === 'dictation';
+  const isDictating = recording === 'waiting' || recording === 'dictation';
   useEffect(() => {
     // The dictation has the microphone
     if (!wakeEnabled || !client || connection !== 'connected' || isDictating) {
@@ -231,7 +244,8 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const phrases = wakePhrase.trim()
       ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
       : DEFAULT_WAKE_PHRASES;
-    void loadPart(() => import('../lib/voice/wake-runtime.ts')).then(({ WakeWordController }) => {
+    // A command follows its phrase at once, so what records it is there before the phrase is
+    void Promise.all([loadPart(() => import('../lib/voice/wake-runtime.ts')), loadDictation()]).then(([{ WakeWordController }, { dictateFrom }]) => {
       if (disposed) return;
       const ctrl = new WakeWordController({
         phrases,
@@ -247,18 +261,17 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           onNotify('What you said is in your message now', 'success');
         },
         takeCommand: async (stream, onRecorded) => {
-          const { dictateFrom } = await import('../lib/voice/dictation.ts');
           if (disposed || recordingRef.current) {
             for (const track of stream.getTracks()) track.stop();
             return;
           }
-          const task = beginRecording('command');
+          const { done, ...task } = beginRecording('command');
           task.onStart();
           const onEnd = (): void => {
             task.onEnd();
             onRecorded();
           };
-          await dictateFrom(stream, client, { ...task, client, onEnd }, true);
+          await dictateFrom(stream, client, { ...task, client, onEnd }, true).finally(done);
         },
         stopCommand: () => leaveRecording('the page no longer listens for the wake phrase'),
       });
@@ -312,13 +325,27 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       return;
     }
     if (speakingActive) void bargeInSpeech();
-    const task = beginRecording('dictation');
-    void import('../lib/voice/dictation.ts').then(async ({ dictate }) => {
+    const { done, ...task } = beginRecording('dictation');
+    let isLoaded = false;
+    let isAway = false;
+    // Nothing is recorded until then, and whoever speaks already has to know that
+    const sayAway = (): void => {
+      if (isLoaded || isAway || task.stop.aborted || client?.getState().connection === 'connected') return;
+      isAway = true;
+      task.onNotice(`${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
+    };
+    const waiting = [0, 1_000].map((ms) => setTimeout(sayAway, ms));
+    task.stop.addEventListener('abort', () => { if (isAway && !isLoaded) task.onNotice('The dictation was not begun', 'info'); }, { once: true });
+    void loadDictation().then(async ({ dictate }) => {
+      isLoaded = true;
       if (!task.stop.aborted) await dictate({ ...task, client });
       readDesktopDictations();
     }).catch((err: unknown) => {
       task.onEnd();
       task.onNotice(errMsg(err), 'error');
+    }).finally(() => {
+      for (const timer of waiting) clearTimeout(timer);
+      done();
     });
   };
 
@@ -434,7 +461,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   );
 
   return {
-    recording: recording !== undefined,
+    recording: recording === 'dictation' || recording === 'command',
     speakingActive,
     wakeEnabled,
     wakePhrase,

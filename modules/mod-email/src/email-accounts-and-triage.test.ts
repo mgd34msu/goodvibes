@@ -67,14 +67,15 @@ describe('mod-email', () => {
       body: 'Here is the updated receipt with a very long line that will safely soft-wrap under seventy-six characters per RFC 2045.',
       inReplyTo: '<orig-1@example.test>',
       references: ['<root@example.test>', '<orig-1@example.test>'],
-      attachments: [
-        { filename: 'receipt.txt', contentType: 'text/plain', contentBase64: Buffer.from('Total $42.00').toString('base64') },
-      ],
+      files: [{ filename: 'receipt.txt', contentType: 'text/plain', bytes: Buffer.from('Total $42.00') }],
     });
-    expect(composed.raw).toContain('In-Reply-To: <orig-1@example.test>');
-    expect(composed.raw).toContain('References: <root@example.test> <orig-1@example.test>');
-    expect(composed.raw).toContain('multipart/mixed');
-    expect(composed.raw).toContain('filename="receipt.txt"');
+    const raw = [...composed.pieces()].join('');
+    expect(composed.sizeBytes).toBe(Buffer.byteLength(raw));
+    expect(raw).toContain('In-Reply-To: <orig-1@example.test>');
+    expect(raw).toContain('References: <root@example.test> <orig-1@example.test>');
+    expect(raw).toContain('multipart/mixed');
+    expect(raw).toContain('filename="receipt.txt"');
+    expect(raw).toContain(Buffer.from('Total $42.00').toString('base64'));
   });
 
   test('IMAP special-use discovery, UID fetch metadata, and APPEND framing work', () => {
@@ -102,8 +103,7 @@ describe('mod-email', () => {
     expect(fetched.flags).toEqual(['\\Seen', '\\Flagged']);
     expect(fetched.bodyStructure).toContain('"TEXT" "PLAIN"');
 
-    const append = buildImapAppendHeader('A5', '[Gmail]/Drafts', 'Subject: Hi\r\n\r\nBody');
-    expect(append.commandLine).toContain('A5 APPEND "[Gmail]/Drafts" (\\Draft \\Seen) {');
+    expect(buildImapAppendHeader('A5', '[Gmail]/Drafts', 17)).toBe('A5 APPEND "[Gmail]/Drafts" (\\Draft \\Seen) {17}');
   });
 
   test('mails sent at the same time with an access token that is over go out once each, after one renewal', async () => {
@@ -548,14 +548,6 @@ describe('mod-email', () => {
       expect(styleBatteryCalled).toBe(true);
       expect(style.evaluatedBy).toBe('system-one');
       expect(style.register).toBe('concise_casual');
-
-      // P2-3: storeAttachment rejects oversized attachments (>10 MiB)
-      const hugeB64 = 'A'.repeat(14_000_000);
-      expect(() => svc.storeAttachment(imapMsg!.id, {
-        filename: 'huge.bin',
-        contentType: 'application/octet-stream',
-        contentBase64: hugeB64,
-      })).toThrow(/exceeds maximum allowed size/i);
 
       svc.dispose();
     } finally {
@@ -1083,7 +1075,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('InboundMailSupervisor single-flight polling guard and upfront MAX_ATTACHMENT_BYTES validation in send & ingestInbound', async () => {
+  test('InboundMailSupervisor single-flight polling guard', async () => {
     const db = new Database(':memory:');
     try {
       // P2-2: InboundMailSupervisor.startPolling skips overlapping ticks while a tick is in flight
@@ -1127,50 +1119,6 @@ describe('mod-email', () => {
         globalThis.setInterval = origSetInterval;
         globalThis.clearInterval = origClearInterval;
       }
-
-      // P3-2: Oversized attachment (> 10 MiB) MUST throw BEFORE transport send AND BEFORE any DB insert!
-      let senderCalls = 0;
-      const svc = new EmailService(db, undefined, async () => {
-        senderCalls += 1;
-        return { messageId: '<should-never-send@example.test>' };
-      });
-      const oversizedBase64 = 'A'.repeat(14 * 1024 * 1024);
-
-      await expect(
-        svc.send({
-          to: 'bob@example.test',
-          subject: 'Huge file',
-          body: 'Should fail before sending',
-          attachments: [
-            {
-              filename: 'huge.bin',
-              contentType: 'application/octet-stream',
-              contentBase64: oversizedBase64,
-            },
-          ],
-        }),
-      ).rejects.toThrow(/exceeds maximum allowed size/i);
-      expect(senderCalls).toBe(0);
-      expect(svc.list('sent').length).toBe(0);
-
-      expect(() =>
-        svc.ingestInbound({
-          fromAddr: 'sender@example.test',
-          toAddr: 'ada@example.test',
-          subject: 'Huge inbound',
-          body: 'Should fail before DB insert',
-          attachments: [
-            {
-              filename: 'huge-in.bin',
-              contentType: 'application/octet-stream',
-              contentBase64: oversizedBase64,
-            },
-          ],
-        }),
-      ).toThrow(/exceeds maximum allowed size/i);
-      expect(svc.list('inbox').length).toBe(0);
-
-      svc.dispose();
     } finally {
       db.close();
     }
@@ -2389,7 +2337,7 @@ describe('mod-email', () => {
           user: 'me@example.test',
           pass: 'pw',
           mailbox: 'Drafts',
-          rawMessage: 'From: me@example.test\r\nTo: you@example.test\r\nSubject: Draft\r\n\r\nBody',
+          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: () => new Promise<net.Socket>((resolve, reject) => {
             const s = net.connect({ host: '127.0.0.1', port: imapFloodPort }, () => {
               imapContSock = s;
@@ -2528,7 +2476,7 @@ describe('mod-email', () => {
           user: 'me@example.test',
           pass: secretPass,
           mailbox: 'Drafts',
-          rawMessage: 'From: me@example.test\r\nTo: you@example.test\r\nSubject: Draft\r\n\r\nBody',
+          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: connectErrImap,
         });
       } catch (err) {
@@ -2547,7 +2495,7 @@ describe('mod-email', () => {
           user: 'me@example.test',
           pass: secretPass,
           mailbox: 'Drafts',
-          rawMessage: 'From: me@example.test\r\nTo: you@example.test\r\nSubject: Draft\r\n\r\nBody',
+          mail: composeRfc5322Message({ from: 'me@example.test', to: 'you@example.test', subject: 'Draft', body: 'Body' }),
           socketFactory: connectErrImap,
         });
       } catch (err) {

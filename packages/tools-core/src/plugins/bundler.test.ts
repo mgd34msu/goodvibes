@@ -2,12 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  assertNoPluginImportMacros,
-  bundleLimitedPluginSource,
-  MAX_BUNDLED_NPM_BYTES,
-  MAX_BUNDLED_NPM_FILES,
-} from './bundler.ts';
+import { assertNoPluginImportMacros, bundleLimitedPluginSource } from './bundler.ts';
 import { capturePluginDirectorySnapshot } from './trust.ts';
 
 const ALL_SOURCE_EXTENSIONS = ['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx'] as const;
@@ -606,65 +601,26 @@ describe('bundleLimitedPluginSource opt-in bundleNpm confinement & security', ()
     }
   });
 
-  test('bundleNpm: true enforces MAX_BUNDLED_NPM_FILES (250) and MAX_BUNDLED_NPM_BYTES (4 MiB) fail-closed', async () => {
-    expect(MAX_BUNDLED_NPM_FILES).toBe(250);
-    expect(MAX_BUNDLED_NPM_BYTES).toBe(4 * 1024 * 1024);
-
-    // 1. Exceeds max file count (entry + 250 dep files = 251 files > 250)
-    const manyDir = mkdtempSync(join(tmpdir(), 'gv-bundler-npm-maxfiles-'));
+  test('bundleNpm: true bundles a library of many files and some megabytes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-bundler-npm-large-'));
     try {
-      const pkgDir = join(manyDir, 'node_modules', 'many-files');
+      const pkgDir = join(dir, 'node_modules', 'many-files');
       mkdirSync(pkgDir, { recursive: true });
-      const importLines: string[] = [];
-      const sumTerms: string[] = [];
-      for (let i = 0; i < MAX_BUNDLED_NPM_FILES; i += 1) {
-        writeFileSync(join(pkgDir, `m${i}.js`), `export const v${i} = ${i};\n`, 'utf8');
-        importLines.push(`import { v${i} } from "./m${i}.js";`);
-        sumTerms.push(`v${i}`);
-      }
+      const numbers = Array.from({ length: 300 }, (_, i) => i);
+      for (const i of numbers) writeFileSync(join(pkgDir, `m${i}.js`), `export const v${i} = ${i};\n`, 'utf8');
+      writeFileSync(join(pkgDir, 'text.js'), `export const text = "${'x'.repeat(5_000_000)}";\n`, 'utf8');
       writeFileSync(
         join(pkgDir, 'index.js'),
-        `${importLines.join('\n')}\nexport const total = ${sumTerms.join(' + ')};\n`,
+        `${numbers.map((i) => `import { v${i} } from "./m${i}.js";`).join('\n')}\nexport { text } from "./text.js";\nexport const all = [${numbers.map((i) => `v${i}`).join(', ')}];\n`,
         'utf8',
       );
-      writeFileSync(
-        join(manyDir, 'index.js'),
-        'import { total } from "many-files";\nexport const activate = () => total;\n',
-        'utf8',
-      );
+      writeFileSync(join(dir, 'index.js'), 'import { all, text } from "many-files";\nexport const activate = () => [all, text];\n', 'utf8');
 
-      await expect(bundleLimitedPluginSource(manyDir, 'index.js', { bundleNpm: true })).rejects.toThrow(
-        /maximum bundled file count|250/i,
-      );
+      const { code } = await bundleLimitedPluginSource(dir, 'index.js', { bundleNpm: true });
+      expect(code).toContain('v299 = 299');
+      expect(code.length).toBeGreaterThan(5_000_000);
     } finally {
-      rmSync(manyDir, { recursive: true, force: true });
-    }
-
-    // 2. Exceeds max bundled output bytes (3 x 1.5 MiB chunks = ~4.5 MiB > 4 MiB)
-    const bigDir = mkdtempSync(join(tmpdir(), 'gv-bundler-npm-maxbytes-'));
-    try {
-      const pkgDir = join(bigDir, 'node_modules', 'huge-pkg');
-      mkdirSync(pkgDir, { recursive: true });
-      const chunk = 'x'.repeat(1_500_000);
-      writeFileSync(join(pkgDir, 'c1.js'), `export const c1 = ${JSON.stringify(chunk)};\n`, 'utf8');
-      writeFileSync(join(pkgDir, 'c2.js'), `export const c2 = ${JSON.stringify(chunk)};\n`, 'utf8');
-      writeFileSync(join(pkgDir, 'c3.js'), `export const c3 = ${JSON.stringify(chunk)};\n`, 'utf8');
-      writeFileSync(
-        join(pkgDir, 'index.js'),
-        'import { c1 } from "./c1.js";\nimport { c2 } from "./c2.js";\nimport { c3 } from "./c3.js";\nexport const all = () => c1.length + c2.length + c3.length;\n',
-        'utf8',
-      );
-      writeFileSync(
-        join(bigDir, 'index.js'),
-        'import { all } from "huge-pkg";\nexport const activate = () => all();\n',
-        'utf8',
-      );
-
-      await expect(bundleLimitedPluginSource(bigDir, 'index.js', { bundleNpm: true })).rejects.toThrow(
-        /exceeds maximum size|4194304/i,
-      );
-    } finally {
-      rmSync(bigDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

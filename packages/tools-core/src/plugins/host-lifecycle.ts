@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
@@ -38,12 +37,9 @@ import {
   UNLOADED,
 } from './not-running.ts';
 import {
-  ALLOWED_PLUGIN_EXTENSIONS,
-  bundleLimitedPluginSource,
   clampPluginToolRiskClass,
   isPluginEventSubscriptionAllowed,
   loadLimitedPluginInWorker,
-  MAX_LIMITED_PLUGIN_FILE_BYTES,
   MAX_PLUGIN_HOST_FS_BYTES,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
   MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
@@ -468,25 +464,13 @@ export async function performPluginReload(
 
     // Single-pass O_NOFOLLOW directory snapshot (eliminates TOCTOU between manifest parsing,
     // content-bound trust verification, and QuickJS plugin source bundling).
-    // Capture only plugin manifests and source/JSON files in memory while still streaming and
-    // hashing ALL files (including large binary assets) into `aggregateDigest`.
-    const shouldCapturePluginFile = (relPosix: string, size: number): boolean => {
-      if (relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json') {
-        return size <= MAX_MANIFEST_BYTES;
-      }
-      const segs = relPosix.split('/');
-      if (segs.some((seg) => seg === 'node_modules' || seg.toLowerCase() === '.git')) {
-        return false;
-      }
-      const ext = posix.extname(relPosix).toLowerCase();
-      return ALLOWED_PLUGIN_EXTENSIONS.has(ext) && size <= MAX_LIMITED_PLUGIN_FILE_BYTES;
-    };
+    // All files are hashed into `aggregateDigest`, and only the manifests stay in memory. A script or sheet is
+    // read when the plugin's own one reaches it, and must match its digest then.
     let snapshot: CapturedPluginDirectorySnapshot;
     try {
       snapshot = capturePluginDirectorySnapshot(installDir, 'index.js', {
-        maxFileBytes: MAX_LIMITED_PLUGIN_FILE_BYTES,
-        maxTotalBytes: 8 * 1024 * 1024,
-        shouldCapture: shouldCapturePluginFile,
+        maxFileBytes: MAX_MANIFEST_BYTES,
+        shouldCapture: (relPosix) => relPosix === 'goodvibes-bundle.json' || relPosix === 'manifest.json',
       });
     } catch (err) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
@@ -661,14 +645,11 @@ export async function performPluginReload(
       };
 
       const manifestAllowedDomains = extractManifestAllowedDomains(manifestRead.raw);
-      const { code, css, leftOut } = await bundleLimitedPluginSource(installDir, entryFile, { snapshot });
-      for (const line of leftOutLines(leftOut)) ctx.callbacks.log?.(manifest.id, 'warn', line);
       newInstance = await loadLimitedPluginInWorker({
         pluginId: manifest.id,
         pluginDir: installDir,
         entry: entryFile,
         snapshot,
-        prebundledCode: code,
         trustTier: effectiveTier,
         declaredCapabilities: plan.activeCapabilities.runtime,
         getWorkspaceRoot: () => ctx.resolveRawWorkspaceRoot(),
@@ -1439,6 +1420,7 @@ export async function performPluginReload(
                 guard.enforce('runtime', 'register.panel');
                 const rendered = await panel.renderStructured(width, height);
                 const page = rendered.structured?.uiHtml;
+                const css = newInstance?.css;
                 if (css === undefined || page === undefined || page.trim().length === 0) return rendered;
                 return { ...rendered, structured: { ...rendered.structured, uiHtml: pageWithStyleSheet(page, css) } };
               },
@@ -1605,6 +1587,7 @@ export async function performPluginReload(
         if (ctx.isDisposed()) break;
         throw new Error(`Plugin "${manifest.id}" was quarantined or disposed during activation.`);
       }
+      for (const line of leftOutLines(newInstance.leftOut)) ctx.callbacks.log?.(manifest.id, 'warn', line);
 
       // Check cross-plugin ownership before replacing prior instance and re-verify
       // synchronously after awaiting prior teardown (zero awaits before commit).

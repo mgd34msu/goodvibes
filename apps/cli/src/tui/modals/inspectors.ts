@@ -102,8 +102,8 @@ export function buildContextInspectorModal(input: {
   const warnCompact = pct >= 80;
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Context Inspector',
-    sub: `${input.messages.length} messages`,
+    title: 'What the Model Reads',
+    sub: input.messages.length === 1 ? '1 message' : `${input.messages.length} messages`,
     cap: warnCompact ? 'warning' : 'brand',
     hints: CONTEXT_INSPECTOR_HINTS,
     height: fitModalPresetHeight(input.rows, 'tall'),
@@ -125,7 +125,7 @@ export function buildContextInspectorModal(input: {
     clipText(
       input.contextWindow === undefined
         ? 'Counting the tokens…'
-        : `Total: ${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last req ${input.lastRequestTokens.toLocaleString()}` : ''}`,
+        : `Total: ${totalTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens (${pct.toFixed(1)}%)${input.lastRequestTokens ? ` · last request ${input.lastRequestTokens.toLocaleString()}` : ''}`,
       Math.max(1, innerW - meterW - 2),
     ),
     { fg: tokens.text, bold: true },
@@ -136,10 +136,10 @@ export function buildContextInspectorModal(input: {
     y,
     clipText(
       input.usedTokens !== undefined
-        ? `Breakdown: tools ${input.toolSchemaTokens.toLocaleString()} · instructions, messages and tool output ${Math.max(0, input.usedTokens - input.toolSchemaTokens).toLocaleString()}`
+        ? `Of these: tools ${input.toolSchemaTokens.toLocaleString()} · instructions, messages and tool output ${Math.max(0, input.usedTokens - input.toolSchemaTokens).toLocaleString()}`
         : input.contextWindow === undefined
           ? ''
-          : `Breakdown: system ${input.systemTokens.toLocaleString()} · tools ${input.toolSchemaTokens.toLocaleString()} · messages ${totalMsgTokens.toLocaleString()}`,
+          : `Of these: instructions ${input.systemTokens.toLocaleString()} · tools ${input.toolSchemaTokens.toLocaleString()} · messages ${totalMsgTokens.toLocaleString()}`,
       innerW,
     ),
     { fg: tokens.textMuted },
@@ -149,7 +149,7 @@ export function buildContextInspectorModal(input: {
     frame.canvas.put(
       frame.l,
       y,
-      clipText('▲ Context >= 80% full — run /compact to reclaim window headroom.', innerW),
+      clipText('▲ More than 80% is used. /compact shortens the chat.', innerW),
       { fg: tokens.warning, bold: true },
     );
     y += 1;
@@ -175,7 +175,7 @@ export function buildContextInspectorModal(input: {
     });
   }
   if (listRows.length === 0) {
-    listRows.push({ label: 'No messages in this session yet.', muted: true });
+    listRows.push({ label: 'This chat has no messages yet.', muted: true });
   }
   drawList(frame.canvas, { rows: listRows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });
   frame.hintRight = scrollCountText(start, input.messages.length - end);
@@ -211,23 +211,23 @@ export function buildCompactionModal(input: {
   const clamped = input.entries.length > 0 ? Math.max(0, Math.min(input.entries.length - 1, input.selectedIndex)) : 0;
   const focused = input.entries[clamped];
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Compaction Preview & History',
-    sub: `${input.entries.length} snapshot${input.entries.length === 1 ? '' : 's'}`,
-    hints: [['↑↓', 'select'], ['⏎', 'restore snapshot'], ['esc', 'close']],
+    title: 'Shortened Before',
+    sub: input.entries.length === 1 ? 'once' : `${input.entries.length} times`,
+    hints: [['↑↓', 'select'], ['⏎', 'bring back what was shortened'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
   const rows: KitRow[] = input.entries.length === 0
-    ? [{ label: input.problem ? sanitizeModalInput(input.problem) : 'No compaction snapshots recorded in this session yet.', muted: true }]
+    ? [{ label: input.problem ? sanitizeModalInput(input.problem) : 'This chat has not been shortened yet.', muted: true }]
     : input.entries.map((e, idx) => {
         const savingsPct = e.beforeTokens > 0 ? Math.round(((e.beforeTokens - e.afterTokens) / e.beforeTokens) * 100) : 0;
         const gradeStr = e.qualityGrade ? `grade ${e.qualityGrade}` : '';
         return {
           mark: e.trigger === 'manual' ? '◆' : '●',
           markFg: e.trigger === 'manual' ? tokens.brand : tokens.accent,
-          label: `[${e.trigger}] ${e.snapshotId.slice(0, 12)} · ${e.beforeMessages}→${e.afterMessages} msgs`,
+          label: `${new Date(e.createdAt).toLocaleString()} · ${e.beforeMessages} → ${e.afterMessages} messages`,
           right: [`-${savingsPct}%`, gradeStr].filter(Boolean).join(' · '),
           rightFg: savingsPct >= 30 ? tokens.success : tokens.textMuted,
           selected: idx === clamped,
@@ -244,14 +244,14 @@ export function buildCompactionModal(input: {
     if (focused) {
       const savingsPct = focused.beforeTokens > 0 ? Math.max(0, (focused.beforeTokens - focused.afterTokens) / focused.beforeTokens) : 0;
       let y = p.top;
-      frame.canvas.put(p.l, y, clipText(`Snapshot ${focused.snapshotId.slice(0, 16)}`, p.r - p.l + 1), { fg: tokens.text, bold: true, bg: p.bg });
+      frame.canvas.put(p.l, y, clipText(new Date(focused.createdAt).toLocaleString(), p.r - p.l + 1), { fg: tokens.text, bold: true, bg: p.bg });
       y += 1;
-      frame.canvas.put(p.l, y, clipText(`${focused.trigger} · ${new Date(focused.createdAt).toLocaleString()}`, p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
+      frame.canvas.put(p.l, y, clipText(focused.trigger === 'manual' ? 'You shortened the chat' : 'Shortened by itself', p.r - p.l + 1), { fg: tokens.brand, bg: p.bg });
       y += 2;
       if (y <= p.bottom) {
         const mw = Math.min(20, Math.max(8, Math.floor((p.r - p.l + 1) * 0.45)));
         drawMeter(frame.canvas, p.l, y, mw, savingsPct, { gradient: true });
-        frame.canvas.put(p.l + mw + 2, y, `${Math.round(savingsPct * 100)}% reclaimed`, { fg: tokens.success, bold: true, bg: p.bg });
+        frame.canvas.put(p.l + mw + 2, y, `${Math.round(savingsPct * 100)}% shorter`, { fg: tokens.success, bold: true, bg: p.bg });
         y += 2;
       }
       if (y <= p.bottom) {
@@ -264,9 +264,9 @@ export function buildCompactionModal(input: {
     } else {
       insetLines(frame.canvas, p, p.l, p.top, [
         ...(input.problem ? [noticeLine(input.problem, tokens), { text: '' }] : []),
-        { text: 'Compaction Snapshots', style: { fg: tokens.text, bold: true } },
+        { text: 'Shortening a Chat', style: { fg: tokens.text, bold: true } },
         { text: '' },
-        { text: 'Run /compact when context fills up. Every compaction saves a snapshot you can inspect or restore here.', style: { fg: tokens.textMuted } },
+        { text: '/compact shortens what the model reads when a chat has become long. What was shortened can be brought back here.', style: { fg: tokens.textMuted } },
       ]);
     }
   } else {
@@ -373,7 +373,7 @@ export function buildShortcutsHelpModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     ...window,
-    title: 'GoodVibes Keyboard Shortcuts',
+    title: 'Keys',
     sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
     hints: firstRowOfEnd > 0 ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     tokens,

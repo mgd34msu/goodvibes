@@ -20,6 +20,12 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { NOT_LOADED, noticeLine } from './notice.ts';
 
+/** The models that GoodVibes can get at more than one provider. */
+const SEVERAL_PROVIDERS = 'Several Providers';
+
+const modelsText = (count: number): string => `${count.toLocaleString()} ${count === 1 ? 'model' : 'models'}`;
+const providersText = (count: number): string => `${count} ${count === 1 ? 'provider' : 'providers'}`;
+
 // ---------------------------------------------------------------------------
 // 6. Two-Column Model Workspace Modal
 // ---------------------------------------------------------------------------
@@ -171,7 +177,7 @@ export function buildModelWorkspaceProviderSummaries(
     const configuredCount = list.filter((m) => m.available).length;
     const tiers = [...new Set(list.map((m) => m.pricingTier).filter((t): t is NonNullable<typeof t> => Boolean(t) && t !== 'unknown'))];
     const displayName = isSyntheticPool
-      ? 'Multi-Provider Synthetic'
+      ? SEVERAL_PROVIDERS
       : (opts.providerNames?.[provId] ?? list[0]?.providerDisplayName ?? provId);
     summaries.push({
       id: provId,
@@ -196,7 +202,7 @@ export function buildModelWorkspaceProviderSummaries(
         entry: s,
       })),
   ).map((r) => r.entry);
-  return [...syntheticPools, ...regularPools];
+  return [...syntheticPools, ...regularPools].toSorted((a, b) => Number(b.available) - Number(a.available));
 }
 
 export interface ModelWorkspaceViewResult {
@@ -241,10 +247,10 @@ function rankCatalogModels(models: readonly ModelCatalogEntry[], query: string):
 /**
  * Compute the exact ordered list of interactive rows for Model Workspace (memoized by input
  * tuple so repeated render frames and Up/Down navigation never re-sort the full catalog):
- * - Level 1 (`selectedProvider === null`, empty query): Provider list first (`Multi-Provider Synthetic` + configured + rest).
+ * - Level 1 (`selectedProvider === null`, empty query): Provider list first, those that are ready before the rest.
  * - Level 1 (`selectedProvider === null`, non-empty query): Strictly separated sections:
  *     1. `providers` (matched ONLY by provider ID / displayName)
- *     2. `multi-provider synthetic` (matched ONLY by bare model name)
+ *     2. `several providers` (matched ONLY by bare model name)
  *     3. `models` (matched ONLY by bare model name — never provider or router vendor prefix!)
  * - Level 2 (`selectedProvider !== null`): Models inside that provider, filtered strictly by bare model name.
  */
@@ -510,18 +516,16 @@ export function buildModelWorkspaceModal(input: {
     const topSample = p.sampleModels[0];
     rows.push({
       mark: p.isSyntheticPool ? '★' : p.available ? '●' : '○',
-      markFg: p.isSyntheticPool ? tokens.brand : p.available ? tokens.success : tokens.textFaint,
-      label: p.displayName !== p.id ? `${p.id}` : p.id,
+      markFg: !p.available ? tokens.textFaint : p.isSyntheticPool ? tokens.brand : tokens.success,
+      label: p.isSyntheticPool ? p.displayName : p.id,
       desc: p.isSyntheticPool
-        ? 'auto-failover across providers'
+        ? 'one model, when one fails the next answers'
         : p.displayName !== p.id
           ? p.displayName
           : topSample,
-      right: p.isSyntheticPool
-        ? `${p.modelCount} ${p.modelCount === 1 ? 'pool' : 'pools'}`
-        : `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}`,
-      rightFg: p.isSyntheticPool ? tokens.brand : p.available ? tokens.success : tokens.textFaint,
-      muted: !p.available && !p.isSyntheticPool,
+      right: modelsText(p.modelCount),
+      rightFg: !p.available ? tokens.textFaint : p.isSyntheticPool ? tokens.brand : tokens.success,
+      muted: !p.available,
       selected: idx === clamped,
       hitId: `model:${idx}`,
     });
@@ -533,7 +537,7 @@ export function buildModelWorkspaceModal(input: {
     const tierTag = m.pricingTier && m.pricingTier !== 'unknown' ? m.pricingTier : '';
     const isSynth = Boolean(m.synthetic);
     const synthTag = m.synthetic
-      ? `${m.synthetic.configuredBackendCount}/${m.synthetic.backendCount} prov`
+      ? `${m.synthetic.configuredBackendCount} of ${m.synthetic.backendCount} ready`
       : '';
     const bare = getBareModelName(m);
     rows.push({
@@ -557,10 +561,10 @@ export function buildModelWorkspaceModal(input: {
       for (const m of sec.models) pushModelRow(m, !input.selectedProvider);
     }
   } else if (view.mode === 'providers') {
-    const readyProvs = view.providerMatches.filter((p) => p.isSyntheticPool || p.available);
-    const otherProvs = view.providerMatches.filter((p) => !p.isSyntheticPool && !p.available);
+    const readyProvs = view.providerMatches.filter((p) => p.available);
+    const otherProvs = view.providerMatches.filter((p) => !p.available);
     if (readyProvs.length > 0) {
-      rows.push({ header: 'configured & synthetic', headerRight: `${readyProvs.length}` });
+      rows.push({ header: 'ready', headerRight: `${readyProvs.length}` });
       for (const p of readyProvs) pushProviderRow(p);
     }
     if (otherProvs.length > 0) {
@@ -576,7 +580,7 @@ export function buildModelWorkspaceModal(input: {
       rows.push({ label: '────────────────────────────────────────', muted: true });
     }
     if (view.syntheticMatches.length > 0) {
-      rows.push({ header: 'multi-provider synthetic', headerRight: `${view.syntheticMatches.length}` });
+      rows.push({ header: SEVERAL_PROVIDERS.toLowerCase(), headerRight: `${view.syntheticMatches.length}` });
       for (const m of view.syntheticMatches) pushModelRow(m, true);
     }
     if (view.modelMatches.length > 0) {
@@ -585,7 +589,7 @@ export function buildModelWorkspaceModal(input: {
     }
   } else {
     const provLabel = input.selectedProvider === 'multi'
-      ? 'Multi-Provider Synthetic'
+      ? SEVERAL_PROVIDERS
       : (input.providerNames?.[input.selectedProvider ?? ''] ?? input.selectedProvider ?? 'Models');
     rows.push({ header: provLabel.toLowerCase(), headerRight: `${view.modelMatches.length}` });
     for (const m of view.modelMatches) pushModelRow(m, false);
@@ -594,31 +598,31 @@ export function buildModelWorkspaceModal(input: {
   if (rows.length === 0) {
     rows.push({
       label: input.refreshing
-        ? 'Refreshing live model catalog…'
+        ? 'Loading the models…'
         : input.query.trim()
-          ? `No providers or models matching "${input.query.trim()}".`
+          ? `No provider and no model has "${input.query.trim()}" in its name.`
           : input.models.length === 0
             ? NOT_LOADED
-          : 'No providers or models match the active filter.',
+          : 'No model here.',
       muted: true,
     });
   }
 
   const activeProviderDisplay = input.selectedProvider
     ? (input.selectedProvider === 'multi'
-        ? 'Multi-Provider Synthetic'
+        ? SEVERAL_PROVIDERS
         : (input.providerNames?.[input.selectedProvider] ?? input.selectedProvider))
     : undefined;
 
-  const title = activeProviderDisplay ? `Model Workspace › ${activeProviderDisplay}` : 'Model Workspace';
+  const title = activeProviderDisplay ? `Models › ${activeProviderDisplay}` : 'Models';
   const countBadge =
     view.mode === 'grouped'
-      ? `${view.groupedSections?.length ?? 0} groups · ${view.modelMatches.length} models`
+      ? `${view.groupedSections?.length ?? 0} ${view.groupedSections?.length === 1 ? 'group' : 'groups'} · ${modelsText(view.modelMatches.length)}`
       : view.mode === 'providers'
-        ? `${view.providerMatches.length} providers · ${input.models.length.toLocaleString()} models`
+        ? `${providersText(view.providerMatches.length)} · ${modelsText(input.models.length)}`
         : view.mode === 'search'
-          ? `${view.providerMatches.length} prov · ${view.syntheticMatches.length + view.modelMatches.length} models`
-          : `${view.modelMatches.length} models`;
+          ? `${providersText(view.providerMatches.length)} · ${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
+          : modelsText(view.modelMatches.length);
 
   const hints: KitHint[] = input.selectedProvider
     ? [['↑↓', 'move'], ['⏎', 'use'], ['esc', 'back'], ['ctrl+r', 'refresh'], ['ctrl+p', 'auth']]
@@ -628,7 +632,7 @@ export function buildModelWorkspaceModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title,
-    sub: `${input.refreshing ? 'refreshing live… · ' : ''}group: ${input.groupBy} · ${input.categoryFilter}${input.availableOnly ? ' · ready' : ''}`,
+    sub: `${input.refreshing ? 'loading… · ' : ''}group: ${input.groupBy} · ${input.categoryFilter}${input.availableOnly ? ' · ready' : ''}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -674,15 +678,15 @@ export function buildModelWorkspaceModal(input: {
       const prov = focused.provider;
       lines.push(
         { text: prov.displayName, style: { fg: tokens.text, bold: true } },
-        { text: prov.isSyntheticPool ? 'Automatic multi-provider failover' : prov.id, style: { fg: tokens.brand } },
+        { text: prov.isSyntheticPool ? 'The same model at more than one provider. When one fails, the next one answers.' : prov.id, style: { fg: tokens.brand } },
         { text: '' },
         {
           text: prov.isSyntheticPool
-            ? `Ready pools: ${prov.configuredCount} of ${prov.modelCount} (requires ≥2 configured backends)`
-            : `Status: ${prov.available ? '● ready' : '○ not configured'}`,
+            ? `${prov.available ? '●' : '○'} ${prov.configuredCount} of ${modelsText(prov.modelCount)} ready. A model needs two providers with a key or a sign-in.`
+            : prov.available ? '● Ready' : '○ No key and no sign-in yet',
           style: { fg: prov.available ? tokens.success : tokens.warning },
         },
-        { text: `Catalog: ${prov.modelCount} ${prov.isSyntheticPool ? (prov.modelCount === 1 ? 'synthetic pool' : 'synthetic pools') : (prov.modelCount === 1 ? 'model' : 'models')}${prov.tiers.length > 0 ? ` (${prov.tiers.join(', ')})` : ''}`, style: { fg: tokens.textMuted } },
+        ...(prov.isSyntheticPool ? [] : [{ text: `${modelsText(prov.modelCount)}${prov.tiers.length > 0 ? ` (${prov.tiers.join(', ')})` : ''}`, style: { fg: tokens.textMuted } }]),
       );
       if (prov.sampleModels.length > 0) {
         lines.push({ text: '' }, { text: 'Featured:', style: { fg: tokens.textMuted } });
@@ -693,11 +697,9 @@ export function buildModelWorkspaceModal(input: {
       lines.push(
         { text: '' },
         {
-          text: prov.isSyntheticPool
-            ? 'Press Enter to browse multi-provider synthetic failover models.'
-            : prov.available
-              ? `Press Enter to browse ${prov.displayName} models.`
-              : `Press Enter to browse models, or Ctrl+P to configure "${prov.id}".`,
+          text: prov.available || prov.isSyntheticPool
+            ? 'Press Enter to see the models.'
+            : 'Press Enter to see the models, or Ctrl+P to sign in or enter a key.',
           style: { fg: tokens.brand },
         },
       );
@@ -709,21 +711,21 @@ export function buildModelWorkspaceModal(input: {
         ? [
             fm.capabilities.toolCalling ? 'tools' : '',
             fm.capabilities.reasoning ? 'reasoning' : '',
-            fm.capabilities.multimodal ? 'vision' : '',
+            fm.capabilities.multimodal ? 'images' : '',
           ].filter(Boolean)
         : [];
       const ctxPct = fm.contextWindow
         ? Math.max(0.05, Math.min(1, Math.log10(Math.max(4_000, fm.contextWindow) / 4_000) / Math.log10(2_000_000 / 4_000)))
         : 0;
       const sourceLabel = fm.source === 'synthetic'
-        ? 'goodvibes multi-provider failover'
+        ? 'put together from the lists of the providers'
         : fm.source === 'live'
-          ? 'live provider /models'
+          ? 'the list of the provider'
           : fm.source === 'models.dev'
-            ? 'models.dev catalog'
+            ? 'the list of models.dev'
             : fm.source === 'cache'
-              ? 'cached provider list'
-              : 'built-in default';
+              ? 'the last list of the provider'
+              : 'comes with GoodVibes';
       const ageSuffix = formatModelAge(fm.listedAt ?? input.fetchedAt ?? undefined);
       lines.push(
         { text: fm.displayName && fm.displayName !== fm.id ? fm.displayName : fm.id, style: { fg: tokens.text, bold: true } },
@@ -731,18 +733,18 @@ export function buildModelWorkspaceModal(input: {
         { text: '' },
         {
           text: fm.synthetic
-            ? `Pool: ${fm.synthetic.configuredBackendCount}/${fm.synthetic.backendCount} providers ready (${fm.pricingTier ?? 'same-tier'} failover)`
-            : `Status: ${fm.available ? '● ready' : '○ not configured'}`,
+            ? `${fm.available ? '●' : '○'} ${fm.synthetic.configuredBackendCount} of ${providersText(fm.synthetic.backendCount)} ready`
+            : fm.available ? '● Ready' : '○ No key and no sign-in yet',
           style: { fg: fm.available ? tokens.success : tokens.warning },
         },
         ...(fm.contextWindow
-          ? [{ text: `Context: ${fm.contextWindow.toLocaleString()} tok${fm.maxOutputTokens ? ` · ${formatContextCompact(fm.maxOutputTokens)} out` : ''}`, style: { fg: tokens.textMuted } }]
+          ? [{ text: `Context: ${fm.contextWindow.toLocaleString()} tokens${fm.maxOutputTokens ? `, replies up to ${formatContextCompact(fm.maxOutputTokens)}` : ''}`, style: { fg: tokens.textMuted } }]
           : []),
         ...(costLine ? [{ text: `Cost: ${costLine}`, style: { fg: fm.pricingTier === 'free' ? tokens.success : tokens.textMuted } }] : []),
-        ...(capWords.length > 0 ? [{ text: `Caps: ${capWords.join(' · ')}`, style: { fg: tokens.textMuted } }] : []),
+        ...(capWords.length > 0 ? [{ text: `Can use: ${capWords.join(', ')}`, style: { fg: tokens.textMuted } }] : []),
         ...(fm.synthetic
           ? [{
-              text: `Backends: ${fm.synthetic.backends.slice(0, 5).map((b) => `${b.available ? '●' : '○'}${b.provider}`).join(' ')}${fm.synthetic.backends.length > 5 ? ` +${fm.synthetic.backends.length - 5}` : ''}`,
+              text: `In turn: ${fm.synthetic.backends.slice(0, 5).map((b) => `${b.available ? '●' : '○'}${b.provider}`).join(' ')}${fm.synthetic.backends.length > 5 ? ` +${fm.synthetic.backends.length - 5}` : ''}`,
               style: { fg: tokens.textMuted },
             }]
           : []),
@@ -750,7 +752,7 @@ export function buildModelWorkspaceModal(input: {
         ...(!fm.available && !fm.synthetic
           ? [
               { text: '' },
-              { text: `Press Ctrl+P to configure "${fm.provider}" in Providers & Auth.`, style: { fg: tokens.brand } },
+              { text: 'Press Ctrl+P to sign in or enter a key.', style: { fg: tokens.brand } },
             ]
           : []),
       );

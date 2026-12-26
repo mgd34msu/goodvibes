@@ -722,7 +722,7 @@ describe('queue grace and accessible ps', () => {
       stdin.end();
       const inlineCode = await inlinePromise;
       expect(inlineCode).toBe(0);
-      expect(inlineOut).toContain('Agent / Autonomy & Fleet Cockpit');
+      expect(inlineOut).toContain('No agent is at work.');
       expect(inlineOut).not.toMatch(/\x1b\[[0-9;:]*m/);
       expect(inlineOut.replaceAll('\x1b[?2026h', '').replaceAll('\x1b[?2026l', '')).not.toContain('\x1b');
 
@@ -742,7 +742,7 @@ describe('queue grace and accessible ps', () => {
       accInlineStdin.end();
       const accInlineCode = await accInlinePromise;
       expect(accInlineCode).toBe(0);
-      expect(accInlineOut).toContain('Agent / Autonomy & Fleet Cockpit');
+      expect(accInlineOut).toContain('No agent is at work.');
       expect(accInlineOut).not.toContain('\x1b');
 
       // (E) Verify `SlashCommandContext.getTheme` wired in `session-loop.ts` (`io.getTheme`) renders `/agent` & `/fleet` with zero `\x1b` under `NO_COLOR`

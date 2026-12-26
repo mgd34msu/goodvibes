@@ -135,7 +135,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn } from './setting-switches.ts';
+import { isModuleSwitchOn, MODE_MEANINGS, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -198,6 +198,9 @@ export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
 
 const AUTOMATIC_LANGUAGE = 'Automatic';
+
+/** The service of a host that doesn't know a call this app makes. */
+const OLDER_SERVICE = 'An older GoodVibes runs on this host. Update it to have this.';
 
 /** How often what a running command writes is drawn at most. */
 const COMMAND_REFRESH_MS = 100;
@@ -440,10 +443,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!choice) return;
     try {
       const notice = await setSessionModel(tui.client, session, choice.modelId);
-      const changed = choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`;
+      const changed = choice.modelId ? `"${choice.modelId}" answers from now on` : `${programTitle(program)} takes the model it chooses itself`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
-      setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -463,9 +466,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     try {
       await setSessionEffort(tui.client, session, picked.id);
-      setTransientStatus(`Reasoning effort set to "${picked.id}"`);
+      setTransientStatus(`Reasoning effort: ${picked.id}`);
     } catch (err) {
-      setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(`The reasoning effort stays as it was: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -490,7 +493,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
       setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
     } catch (err) {
-      setTransientStatus(`Language error: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(`The language stays as it was: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -507,7 +510,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     tui.modal = {
       kind: 'shortcuts',
-      title: 'GoodVibes Keyboard Shortcuts',
+      title: 'Keys',
       query: '',
       items: [],
       selectedIndex: 0,
@@ -719,7 +722,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const ticket = ++tui.modelCatalogLoadSeq;
     wm.loadTicket = ticket;
     wm.refreshing = true;
-    wm.statusNotice = force ? '⟳ Refreshing live models & models.dev…' : undefined;
+    wm.statusNotice = force ? '⟳ Asking the providers for their models…' : undefined;
     renderNow();
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', { force })
       .then(async (res) => {
@@ -730,9 +733,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           wm.fetchedAt = res.fetchedAt ?? Date.now();
           clampModelWorkspaceSelection(wm);
           if (force) {
-            const liveCount = res.refreshedProviders ?? 0;
-            const mdTag = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified' ? ' + models.dev' : '';
-            wm.statusNotice = doneNotice(`Refreshed ${wm.models.length.toLocaleString()} models (${liveCount} live provider${liveCount === 1 ? '' : 's'}${mdTag})`);
+            const asked = res.refreshedProviders ?? 0;
+            const isCatalogNew = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified';
+            const from = [asked > 0 ? `${asked} provider${asked === 1 ? '' : 's'}` : '', isCatalogNew ? 'models.dev' : ''].filter(Boolean);
+            wm.statusNotice = doneNotice(`${wm.models.length.toLocaleString()} models${from.length > 0 ? `, read again from ${from.join(' and ')}` : ''}`);
           }
           return;
         }
@@ -746,8 +750,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         if (force) {
           wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
-            : failedNotice('Restart daemon to enable full models.dev live catalog');
+            ? doneNotice(`${fallback.models.length} models`)
+            : failedNotice('No provider gave its models.');
         }
       })
       .catch(async (err) => {
@@ -762,8 +766,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
-            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
-            : failedNotice('Stale daemon: restart dev:daemon for live models.dev catalog');
+            ? doneNotice(`${fallback.models.length} models. ${OLDER_SERVICE}`)
+            : failedNotice(OLDER_SERVICE);
           return;
         }
         const isEmpty = wm.models.length === 0;
@@ -1035,9 +1039,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.toLowerCase().includes('unknown') || msg.toLowerCase().includes('not found')) {
-          wm.statusNotice = failedNotice('Restart dev:daemon to enable subscription OAuth login');
+          wm.statusNotice = failedNotice(OLDER_SERVICE);
         } else {
-          wm.statusNotice = failedNotice(`Sign-in error: ${msg}`);
+          wm.statusNotice = failedNotice(`The sign-in did not begin: ${msg}`);
         }
         renderNow();
       });
@@ -1133,7 +1137,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (tui.closed) return;
     tui.keybindings.cancelLeader();
     if (tui.deps.sshActive && SSH_DISABLED_WORKSPACE_MODALS.has(kind)) {
-      setTransientStatus(`"${kind}" is disabled while --ssh remote-only isolation is active`);
+      setTransientStatus('This is about the computer here, and with --ssh you work on the other one only');
       renderNow();
       return;
     }
@@ -1327,7 +1331,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const parsedMaxToolRounds = typeof rawMaxToolRounds === 'number'
         ? rawMaxToolRounds
         : (typeof rawMaxToolRounds === 'string' && /^\d+$/.test(rawMaxToolRounds.trim()) ? Number(rawMaxToolRounds.trim()) : Number.NaN);
-      const maxToolRoundsVal = Number.isInteger(parsedMaxToolRounds) && parsedMaxToolRounds >= 0 && parsedMaxToolRounds <= 1000
+      const maxToolRoundsVal = Number.isInteger(parsedMaxToolRounds) && parsedMaxToolRounds >= 0
         ? String(parsedMaxToolRounds)
         : '200';
       const baseMaxToolRoundsChoices = ['50', '100', '200', '500', '1000', '0'];
@@ -1346,7 +1350,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       setReplyDetails(tui, thinkingOn, usageOn);
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
-        : 'not configured';
+        : 'none';
       const spokenLanguage = speechLanguage(languageRes?.value);
       const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
       const curAutonomy = getCurrentAutonomyLevel(tui);
@@ -1357,7 +1361,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:autonomy',
           category: 'Autonomy',
           label: 'Autonomy Level',
-          description: 'Slide left/right across the 6 autonomy stops (off / low / medium / high / max / yolo) directly in place.',
+          description: 'How much GoodVibes does without asking you: off, low, medium, high, max or yolo.',
           kind: 'cycle',
           value: curAutonomy,
           choices: [...AUTONOMY_LEVELS],
@@ -1366,7 +1370,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
-          label: 'OS Contained Sandbox',
+          label: 'Sandbox for Commands',
           description: 'Run the commands of GoodVibes\' own agent in the OS sandbox. Off, they run like commands of your own. Plan sessions and read-only folders keep it.',
           kind: 'toggle',
           settingKey: 'safety.sandbox',
@@ -1376,16 +1380,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:model',
           category: 'Models',
-          label: 'Active Model Workspace',
-          description: 'Browse and switch models. A session on an outside program lists the models that program has for your account.',
+          label: 'Model of This Chat',
+          description: 'Look through the models and choose one. In a chat with another program they are the ones it has for your account.',
           kind: 'action',
           value: cur.model ?? 'default',
         },
         {
           id: 'cycle:driver',
           category: 'Models',
-          label: 'Session Harness / Driver',
-          description: 'Switch active coding harness (GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP, Antigravity).',
+          label: 'Program of This Chat',
+          description: 'Who answers here: GoodVibes\' own agent, Claude Code, Codex, OpenCode, Muse, Antigravity or an ACP agent.',
           kind: 'cycle',
           value: cur.driverId,
           choices: [...DRIVER_IDS],
@@ -1394,7 +1398,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:effort',
           category: 'Models',
           label: 'Reasoning Effort',
-          description: 'Default reasoning effort for thinking-capable models. A program keeps the level you pick for it with /effort.',
+          description: 'How much models that can think do so. A program keeps the level you pick for it with /effort.',
           kind: 'cycle',
           settingKey: 'model.reasoningEffort',
           value: effortVal,
@@ -1431,8 +1435,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'cycle:authProvider',
           category: 'Models',
-          label: 'Default Auth Provider',
-          description: 'The provider /login signs in to when you give it no name. With none, /login shows the list.',
+          label: 'Provider to Sign In To',
+          description: 'The one /login signs in to when you give it no name. With none, /login shows the list.',
           kind: 'cycle',
           settingKey: SIGN_IN_SETTING,
           value: signInProvider ?? NO_SIGN_IN_PROVIDER,
@@ -1442,8 +1446,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'cycle:theme',
           category: 'Appearance',
-          label: 'Terminal Theme',
-          description: 'Cycle themes live with instant preview right below (Auto, 14 bundled dark/light, and custom themes).',
+          label: 'Theme',
+          description: 'The colours of this app. "auto" takes those of your terminal. Your own themes are in the list too.',
           kind: 'cycle',
           settingKey: 'display.theme',
           value: tui.themeId,
@@ -1452,7 +1456,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:showThinking',
           category: 'Appearance',
-          label: 'Show Thinking / Reasoning',
+          label: 'Show Thinking',
           description: 'Show what the model thinks in each reply. When off, it takes one row that can be opened.',
           kind: 'toggle',
           settingKey: 'display.showThinking',
@@ -1461,8 +1465,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:showUsage',
           category: 'Appearance',
-          label: 'Show Turn Usage & Cost',
-          description: 'Append token counts and estimated cost beneath completed assistant turns.',
+          label: 'Show Tokens and Cost',
+          description: 'Show below each reply how many tokens it took and about what it cost.',
           kind: 'toggle',
           settingKey: 'display.showUsage',
           value: usageOn ? 'on' : 'off',
@@ -1471,8 +1475,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'cycle:compact',
           category: 'Context',
-          label: 'Auto-Compact Threshold (%)',
-          description: 'Context window fill percentage at which automatic compaction triggers.',
+          label: 'Shorten a Chat at (%)',
+          description: 'When a chat takes this much of what the model can read at once, it is shortened by itself.',
           kind: 'cycle',
           settingKey: 'context.autoCompactThreshold',
           value: compactVal,
@@ -1481,8 +1485,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'cycle:maxToolRounds',
           category: 'Context',
-          label: 'Max Tool Rounds (0 = unlimited)',
-          description: 'Maximum sequential tool-call rounds per turn for GoodVibes Native (default 200; 0 = unlimited; 1..1000).',
+          label: 'Tool Rounds in a Reply',
+          description: 'How often GoodVibes\' own agent may use tools one after another in one reply. 0 is as often as it needs.',
           kind: 'cycle',
           settingKey: 'agent.maxToolRounds',
           value: maxToolRoundsVal,
@@ -1491,8 +1495,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:memory',
           category: 'Context',
-          label: 'Persistent Session Memory',
-          description: 'Save and recall cross-session facts and project knowledge automatically.',
+          label: 'Memory',
+          description: 'Remember by itself what matters beyond a chat, about you and your projects.',
           kind: 'toggle',
           settingKey: 'memory.enabled',
           value: switchValue('memory.enabled'),
@@ -1500,43 +1504,43 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:context',
           category: 'Context',
-          label: 'Context Inspector',
-          description: 'Inspect live context window usage, system/tool/message token breakdown, and compaction headroom.',
+          label: 'What the Model Reads',
+          description: 'How much of the model\'s window this chat takes, and what takes it.',
           kind: 'action',
-          value: 'Inspect Context',
+          value: 'Open',
         },
         {
           id: 'open:compaction',
           category: 'Context',
-          label: 'Compaction History',
-          description: 'View pre-compaction snapshots, token savings, and restore points.',
+          label: 'Shortened Before',
+          description: 'When this chat was shortened, by how much, and how to take that back.',
           kind: 'action',
-          value: 'View Snapshots',
+          value: 'Open',
         },
         // 5. Workspace
         {
           id: 'open:changes',
           category: 'Workspace',
-          label: 'Changes & Diff Review',
-          description: 'Inspect uncommitted working-tree, staged, HEAD, and session changes before committing.',
+          label: 'Changes',
+          description: 'What was changed in the project since the last commit, and in this chat.',
           kind: 'action',
-          value: tui.gitDirty ? 'changes pending' : 'Review Diff',
+          value: tui.gitDirty ? 'not committed' : 'Open',
         },
         {
           id: 'open:sessions',
           category: 'Workspace',
-          label: 'Sessions & Paired Workspaces',
-          description: 'Switch active daemon session or start a new branch session.',
+          label: 'Chats',
+          description: 'Open another chat, or begin a new one.',
           kind: 'action',
-          value: `${tui.client.getState().sessions.length} session${tui.client.getState().sessions.length === 1 ? '' : 's'}`,
+          value: String(tui.client.getState().sessions.length),
         },
         {
           id: 'open:bookmarks',
           category: 'Workspace',
-          label: 'Bookmarks & Saved Blocks',
-          description: 'Search, copy, or remove bookmarked transcript replies and code blocks.',
+          label: 'Bookmarks',
+          description: 'The replies and pieces of code you saved: find, copy or remove them.',
           kind: 'action',
-          value: `${tui.bookmarks.list().length} saved`,
+          value: String(tui.bookmarks.list().length),
         },
         {
           id: 'open:mail',
@@ -1574,24 +1578,24 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:mcp',
           category: 'Extensions',
-          label: 'MCP Servers Workspace',
-          description: 'Add, edit, remove, and import (.mcp.json) out-of-process MCP servers gated by PolicyGate.',
+          label: 'MCP Servers',
+          description: 'Add, change and remove servers that bring tools along, or take over those in the project\'s .mcp.json.',
           kind: 'action',
-          value: mcpServerCount === undefined ? 'Open' : `${mcpServerCount} server${mcpServerCount === 1 ? '' : 's'}`,
+          value: mcpServerCount === undefined ? 'Open' : String(mcpServerCount),
         },
         {
           id: 'open:modules',
           category: 'Extensions',
-          label: 'Opt-In Modules',
-          description: 'Enable or disable lazy opt-in modules live (zero idle tables, timers, or RPCs while disabled).',
+          label: 'Modules',
+          description: 'Switch parts of GoodVibes on and off. One that is off takes no memory and no time.',
           kind: 'action',
-          value: optInMods ? `${enabledModCount}/${optInMods.length} enabled` : 'Open',
+          value: optInMods ? `${enabledModCount} of ${optInMods.length} on` : 'Open',
         },
         // 7. Automation
         {
           id: 'toggle:automation',
           category: 'Automation',
-          label: 'Background Schedules & Watchers',
+          label: 'Schedules and Watchers',
           description: SCHEDULES_AND_WATCHERS.description,
           kind: 'toggle',
           settingKey: SCHEDULES_AND_WATCHERS.key,
@@ -1600,7 +1604,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:telemetry',
           category: 'Automation',
-          label: 'Local Telemetry & Metrics',
+          label: 'Measurements',
           description: 'Keep on this computer how long replies, tools and decisions take. Tokens and costs are always in /usage.',
           kind: 'toggle',
           settingKey: 'telemetry.enabled',
@@ -1635,8 +1639,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'toggle:channels',
           category: 'Automation',
-          label: 'Chat App Bridges',
-          description: 'Allow paired Telegram, Discord, Slack, WhatsApp, ntfy, and Home Assistant channel bridges.',
+          label: 'Channels',
+          description: 'Write to GoodVibes from Telegram, Discord, Slack, WhatsApp, ntfy, Home Assistant and others, and get its answers there.',
           kind: 'toggle',
           settingKey: 'channels.enabled',
           value: switchValue('channels.enabled'),
@@ -1645,8 +1649,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'info:cloudflare',
           category: 'System',
-          label: 'Cloudflare Tunnel Hostname',
-          description: 'Lets GoodVibes be opened at this address of your Cloudflare Tunnel; goodvibes pair uses it too (edit in Onboarding & Setup Wizard under cloudflare).',
+          label: 'Cloudflare Tunnel',
+          description: 'The name of your own tunnel GoodVibes may be opened at. goodvibes pair uses it too. Enter changes it.',
           kind: 'info',
           settingKey: 'remote.cloudflareHostname',
           value: cloudflareHost,
@@ -1654,10 +1658,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         {
           id: 'open:setup',
           category: 'System',
-          label: 'Onboarding & Setup Wizard',
-          description: 'Configure providers, API keys, harness defaults, Cloudflare tunnel, and safety checks.',
+          label: 'Setup',
+          description: 'Go through what matters at first: model, sign-in, channels, autonomy and more.',
           kind: 'action',
-          value: 'Launch Setup',
+          value: 'Open',
         },
         ...versionEntries(),
       ];
@@ -1976,42 +1980,42 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     const fieldsByTopic: Record<OnboardingTopic, OnboardingField[]> = {
       model: [
-        { id: 'driver', label: 'Session Harness', kind: 'text', description: 'Active coding harness driver (Space/Enter to cycle)', value: cur.driverId },
-        { id: 'model', label: 'Default Model', kind: 'modelPicker', description: 'Primary model for turns (type or Space/Enter to cycle)', value: cur.model ?? 'auto' },
-        { id: 'theme', label: 'Terminal Theme', kind: 'text', description: 'TUI color theme or auto/system (Space/Enter to cycle)', value: tui.themeId },
+        { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: cur.driverId },
+        { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
+        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colours of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
       'sign-in': [
-        { id: SIGN_IN_SETTING, label: 'Default Auth Provider', kind: 'text', description: 'Provider /login signs in to when given no name (Space/Enter to cycle)', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },
+        { id: SIGN_IN_SETTING, label: 'Provider to Sign In To', kind: 'text', description: 'The one /login signs in to when you give it no name. Space or Enter goes on to the next one.', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },
       ],
       'chat-apps': [
-        { id: 'channels.enabled', label: 'Enable Chat App Bridges', kind: 'checklist', description: 'Allow Telegram/Discord/Slack/WhatsApp/ntfy/Home Assistant channel bridges', value: isOn('channels.enabled') },
+        { id: 'channels.enabled', label: 'Channels', kind: 'checklist', description: 'Write to GoodVibes from Telegram, Discord, Slack, WhatsApp and others, and get its answers there.', value: isOn('channels.enabled') },
       ],
       cloudflare: [
-        { id: 'remote.cloudflareHostname', label: 'Cloudflare Tunnel Host', kind: 'text', description: 'Lets GoodVibes be opened at this address of your Cloudflare Tunnel; goodvibes pair uses it too', value: cloudflareDomain },
+        { id: 'remote.cloudflareHostname', label: 'Cloudflare Tunnel', kind: 'text', description: 'The name of your own tunnel GoodVibes may be opened at, such as goodvibes.example.com. goodvibes pair uses it too.', value: cloudflareDomain },
       ],
       safety: [
-        { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'Autonomy slider setting (off..yolo, Space/Enter to cycle)', value: getCurrentAutonomyLevel(tui) },
-        { id: 'safety.sandbox', label: 'OS Contained Sandbox', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
+        { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'How much GoodVibes does without asking you, from off to yolo. Space or Enter goes on to the next one.', value: getCurrentAutonomyLevel(tui) },
+        { id: 'safety.sandbox', label: 'Sandbox for Commands', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
       ],
       memory: [
-        { id: 'memory.enabled', label: 'Persistent Session Memory', kind: 'checklist', description: 'Save and recall cross-session facts automatically', value: isOn('memory.enabled') },
+        { id: 'memory.enabled', label: 'Memory', kind: 'checklist', description: 'Remember by itself what matters beyond a chat, about you and your projects', value: isOn('memory.enabled') },
       ],
       telemetry: [
-        { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Keep on this computer how long replies, tools and decisions take', value: isOn('telemetry.enabled') },
+        { id: 'telemetry.enabled', label: 'Measurements', kind: 'checklist', description: 'Keep on this computer how long replies, tools and decisions take', value: isOn('telemetry.enabled') },
       ],
       automation: [
-        { id: SCHEDULES_AND_WATCHERS.key, label: 'Background Schedules & Watchers', kind: 'checklist', description: SCHEDULES_AND_WATCHERS.description, value: automationEnabled },
+        { id: SCHEDULES_AND_WATCHERS.key, label: 'Schedules and Watchers', kind: 'checklist', description: SCHEDULES_AND_WATCHERS.description, value: automationEnabled },
       ],
       'devices-voice': [
         { id: 'voice.enabled', label: 'Voice', kind: 'checklist', description: 'Speak to GoodVibes and have replies read aloud', value: isOn('voice.enabled') },
         { id: 'devices.enabled', label: 'Paired Devices', kind: 'checklist', description: 'Let the phones and other devices you paired connect', value: isOn('devices.enabled') },
       ],
       'provider-behaviour': [
-        { id: 'model.reasoningEffort', label: 'Reasoning Effort', kind: 'text', description: 'Default reasoning effort (low/medium/high)', value: reasoningEffort },
+        { id: 'model.reasoningEffort', label: 'Reasoning Effort', kind: 'text', description: 'How much models that can think do so. Space or Enter goes on to the next level.', value: reasoningEffort },
       ],
       advanced: [
-        { id: 'context.autoCompactThreshold', label: 'Auto-Compact Threshold (%)', kind: 'text', description: 'Context usage percentage before automatic compaction', value: advancedCompactPct },
-        { id: 'agent.maxToolRounds', label: 'Max Tool Rounds (0 = unlimited)', kind: 'text', description: 'Max sequential tool-call rounds per turn (0 = unlimited, 1..1000)', value: advancedMaxToolRounds },
+        { id: 'context.autoCompactThreshold', label: 'Shorten a Chat at (%)', kind: 'text', description: 'When a chat takes this much of what the model can read at once, it is shortened by itself.', value: advancedCompactPct },
+        { id: 'agent.maxToolRounds', label: 'Tool Rounds in a Reply', kind: 'text', description: 'How often GoodVibes\' own agent may use tools one after another in one reply. 0 is as often as it needs.', value: advancedMaxToolRounds },
       ],
     };
     for (const fields of Object.values(fieldsByTopic)) {
@@ -2042,7 +2046,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(before);
     if (atMatch) {
       if (tui.deps.sshActive) {
-        setTransientStatus('Local @file completion is disabled while --ssh is active');
+        setTransientStatus('With --ssh, names of files here can\'t be completed. Write the whole path on the other computer.');
         return;
       }
       const partial = atMatch[1] ?? '';
@@ -2174,8 +2178,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         refreshAutonomyFallback();
       }
       syncSpinner();
-      const clampedNote = appliedLvl !== nextLvl ? ` (clamped by policy from "${nextLvl}")` : '';
-      setTransientStatus(`Autonomy set to "${appliedLvl}" (${appliedMode})${clampedNote}`);
+      const clampedNote = appliedLvl !== nextLvl ? `. The rules of your organization don't allow ${nextLvl}` : '';
+      setTransientStatus(`Autonomy is ${appliedLvl} now${clampedNote}`);
     } catch (err) {
       if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === seq) {
         tui.explicitAutonomyOverride = prevAutonomy;
@@ -2433,41 +2437,41 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openBlockActionsModal = async (): Promise<void> => {
     const blocks = extractTranscriptActionBlocks(tui.transcriptBlocks);
     if (blocks.length === 0) {
-      setTransientStatus('No assistant prose or code blocks in transcript yet');
+      setTransientStatus('There is no reply in this chat yet');
       return;
     }
     const pickedBlock = await openModalPicker({
-      title: 'Transcript Block Actions (Copy / Save / Bookmark)',
+      title: 'Copy, Save or Bookmark',
       items: blocks.map((b) => ({
         id: b.id,
         label: b.label,
-        category: b.kind === 'code' ? 'Code' : 'Prose',
-        detail: `${b.content.length} chars`,
+        category: b.kind === 'code' ? 'Code' : 'Text',
+        detail: `${b.content.length.toLocaleString()} characters`,
       })),
-      placeholder: 'Select a prose or code block...',
+      placeholder: 'Search the replies and pieces of code…',
     });
     if (!pickedBlock) return;
     const target = blocks.find((b) => b.id === pickedBlock.id);
     if (!target) return;
     const action = await openModalPicker({
-      title: `Block Action — ${firstChars(target.label, 48)}`,
+      title: firstChars(target.label, 48),
       items: [
-        { id: 'copy', label: 'Copy block to clipboard', category: 'Action' },
-        { id: 'save', label: `Save block to file (.${target.ext})`, category: 'Action' },
-        { id: 'bookmark', label: 'Bookmark & save block', category: 'Action' },
+        { id: 'copy', label: 'Copy it', category: 'Action' },
+        { id: 'save', label: `Save it as a file (.${target.ext})`, category: 'Action' },
+        { id: 'bookmark', label: 'Bookmark it, or take the bookmark away', category: 'Action' },
       ],
     });
     if (!action) return;
     if (action.id === 'copy') {
       const outcome = await copyToClipboard(target.content, { writeTerminal: tui.writeStdout, cwd: tui.cwd });
-      setTransientStatus(formatCopyReceipt(outcome, `${target.kind} block (${target.content.length} chars)`));
+      setTransientStatus(formatCopyReceipt(outcome, target.content.length));
     } else if (action.id === 'save') {
       const outPath = tui.bookmarks.saveToFile(target.content, target.ext);
-      setTransientStatus(`Saved ${target.kind} block to ${outPath}`);
+      setTransientStatus(`Saved as ${outPath}`);
     } else if (action.id === 'bookmark') {
       const res = tui.bookmarks.toggle(target.id, target.label);
       if (res.bookmarked) tui.bookmarks.saveToFile(target.content, target.ext, target.id);
-      setTransientStatus(res.bookmarked ? `Bookmarked & saved "${target.id}"` : `Removed bookmark "${target.id}"`);
+      setTransientStatus(res.bookmarked ? 'It is among your bookmarks now' : 'It is no longer among your bookmarks');
     }
   };
 
@@ -2479,37 +2483,37 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'modules', 'setup', 'onboarding', 'usage', 'help', 'menu', 'palette',
     ]);
     const items: PickerItem[] = [
-      { id: '__modal:settings', label: 'Settings (/settings)', category: 'Modal', detail: 'Autonomy, model, driver, theme, compaction, telemetry, modules' },
-      { id: '__modal:autonomy', label: 'Autonomy Slider (/autonomy)', category: 'Modal', detail: AUTONOMY_LEVELS.join(' · ') },
-      { id: '__modal:model', label: 'Model Workspace (/model)', category: 'Modal', detail: 'Live models.dev & provider catalog with context windows and pricing' },
-      { id: '__modal:providers', label: 'Providers & Auth (/providers)', category: 'Modal', detail: 'Configure API keys, OAuth sign-in, and refresh live models across 50+ providers' },
-      { id: '__modal:driver', label: 'Drivers & Harnesses (/drivers)', category: 'Modal', detail: 'GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP' },
-      { id: '__modal:program-accounts', label: 'Accounts of Other Programs', category: 'Modal', detail: 'Claude Code, Codex and the other programs: their settings, variables and models' },
-      { id: '__modal:permissions', label: 'Permissions & Safety (/permissions)', category: 'Modal', detail: 'Remembered rules, hard-deny never-run patterns, and session exposure' },
-      { id: '__modal:mode', label: 'Switch Permission Mode (/mode)', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
-      { id: '__modal:effort', label: 'Set Reasoning Effort (/effort)', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
-      { id: '__modal:context', label: 'Context Inspector (/context)', category: 'Modal', detail: 'Inspect token budget, breakdown, and active messages' },
-      { id: '__modal:usage', label: 'Usage (/usage)', category: 'Modal', detail: 'Tokens and cost over time, by program, model, project and conversation' },
-      { id: '__modal:compaction', label: 'Compaction Preview & History', category: 'Modal', detail: 'Inspect context compaction eligibility and snapshots' },
-      { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
-      { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
-      { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
-      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read, answer and write mail, and open or save the files that came with it' },
-      { id: '__modal:calendar', label: 'Calendar', category: 'Modal', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
-      { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Modal', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
-      { id: '__modal:home', label: 'Home Assistant', category: 'Modal', detail: 'The devices in your home by their rooms, with switches' },
-      { id: '__modal:purchases', label: 'Purchases', category: 'Modal', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
-      { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
-      { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
-      { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
-      { id: '__modal:theme', label: 'Choose Terminal Theme (/theme)', category: 'Modal', detail: 'Auto, 14 bundled, and custom themes with live preview' },
-      { id: '__modal:modules', label: 'Toggle Opt-In Modules (/modules)', category: 'Modal', detail: 'Enable or disable live modules' },
-      { id: '__modal:plugins', label: 'Plugins Manager (/plugins)', category: 'Modal', detail: 'Inspect, reload, unload, and trust sandboxed plugins' },
-      { id: '__modal:panels', label: 'Plugin Panels (/panels)', category: 'Modal', detail: 'Render interactive declarative plugin UI panels' },
-      { id: '__modal:hosts', label: 'Hosts & Remote Daemons (/hosts)', category: 'Modal', detail: 'Switch, add, or manage local, LAN, Tailscale, and relay daemon hosts' },
-      { id: '__modal:fleet', label: 'Toggle Fleet & Autonomy Cockpit', category: 'Modal', detail: 'Active subagents, harnesses, approvals' },
-      { id: '__modal:setup', label: 'Onboarding Wizard (/setup)', category: 'Modal', detail: 'Configure providers, harness, autonomy, and theme' },
-      { id: '__modal:shortcuts', label: 'Keyboard Shortcuts (/help)', category: 'Help', detail: 'View navigation, Work Tree, and Emacs Kill Ring keys' },
+      { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: 'Autonomy, models, looks, memory, measurements and all the rest' },
+      { id: '__modal:autonomy', label: 'Autonomy Slider (/autonomy)', category: 'Screen', detail: AUTONOMY_LEVELS.join(' · ') },
+      { id: '__modal:model', label: 'Models (/model)', category: 'Screen', detail: 'Choose the model that answers, with prices and how much it can read at once' },
+      { id: '__modal:providers', label: 'Providers (/providers)', category: 'Screen', detail: 'Add keys and sign in to those whose models you use' },
+      { id: '__modal:driver', label: 'Programs (/drivers)', category: 'Screen', detail: 'Who answers in this chat: GoodVibes, Claude Code, Codex, OpenCode and others' },
+      { id: '__modal:program-accounts', label: 'Accounts of Other Programs', category: 'Screen', detail: 'Claude Code, Codex and the other programs: their settings, variables and models' },
+      { id: '__modal:permissions', label: 'Permissions (/permissions)', category: 'Screen', detail: 'What is allowed or refused without asking, and what never runs' },
+      { id: '__modal:mode', label: 'Permission Mode (/mode)', category: 'Screen', detail: PERMISSION_MODES.join(' · ') },
+      { id: '__modal:effort', label: 'Reasoning Effort (/effort)', category: 'Screen', detail: REASONING_EFFORTS.join(' · ') },
+      { id: '__modal:context', label: 'What the Model Reads (/context)', category: 'Screen', detail: 'How much of the model\'s window this chat takes, and what takes it' },
+      { id: '__modal:usage', label: 'Usage (/usage)', category: 'Screen', detail: 'Tokens and cost over time, by program, model, project and conversation' },
+      { id: '__modal:compaction', label: 'Shortened Before', category: 'Screen', detail: 'When this chat was shortened, by how much, and how to take that back' },
+      { id: '__modal:diff', label: 'Changes (/diff)', category: 'Screen', detail: 'What was changed in the project and in this chat, with your remarks' },
+      { id: '__modal:blocks', label: 'Copy, Save or Bookmark', category: 'Screen', detail: 'Any reply or piece of code of this chat' },
+      { id: '__modal:bookmarks', label: 'Bookmarks (/bookmarks)', category: 'Screen', detail: 'The replies and pieces of code you saved' },
+      { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, and open or save the files that came with it' },
+      { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
+      { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
+      { id: '__modal:home', label: 'Home Assistant', category: 'Screen', detail: 'The devices in your home by their rooms, with switches' },
+      { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
+      { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
+      { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
+      { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
+      { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colours of this app, seen while you choose' },
+      { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
+      { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'Add, trust, load again and remove plugins' },
+      { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
+      { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
+      { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
+      { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
+      { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
       ...tui.commands
         .filter((c) => !modalCoveredCommands.has(c.name))
         .map((c) => ({
@@ -2523,7 +2527,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picked = await openModalPicker({
       title: 'Command Palette',
       items,
-      placeholder: 'Search actions, modals, or /commands...',
+      placeholder: 'Search screens and /commands…',
     });
     if (!picked) return;
 
@@ -2562,12 +2566,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:mode') {
       const hostGen = tui.hostGen;
       const modePicked = await openModalPicker({
-        title: 'Switch Permission Mode',
+        title: 'Permission Mode',
         items: PERMISSION_MODES.map((m) => ({
           id: m,
           label: m,
           category: 'Mode',
-          detail: m === 'yolo' ? 'Skips confirmations (never-run still enforced)' : m === 'jev-decides' ? 'System One decision model' : m,
+          detail: MODE_MEANINGS[m],
         })),
       });
       if (tui.closed || tui.hostGen !== hostGen) return;
@@ -2575,15 +2579,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         const nextMode = modePicked.id as PermissionMode;
         if (nextMode === 'yolo') {
           const confirm = await openModalPicker({
-            title: 'Confirm YOLO Mode (never-run still enforced)',
+            title: YOLO_QUESTION,
             items: [
-              { id: 'cancel', label: 'Cancel — keep current mode', category: 'Safe' },
-              { id: 'confirm', label: 'Enable YOLO mode', category: 'Confirm' },
+              { id: 'cancel', label: 'Leave the mode as it is', category: 'Safe' },
+              { id: 'confirm', label: 'Switch YOLO! on', category: 'Confirm' },
             ],
           });
           if (tui.closed || tui.hostGen !== hostGen) return;
           if (!confirm || confirm.id !== 'confirm') {
-            setTransientStatus('Cancelled YOLO mode switch');
+            setTransientStatus('The permission mode stays as it was');
             return;
           }
         }
@@ -2614,11 +2618,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           }
           tui.explicitAutonomyOverride = mappedAutonomy;
           deps.onAutonomyLevelChanged?.(mappedAutonomy);
-          const clampedNote = appliedMode !== nextMode ? ` (clamped by policy from "${nextMode}")` : '';
-          setTransientStatus(`Permission mode set to "${appliedMode}"${clampedNote}`);
+          const clampedNote = appliedMode !== nextMode ? `. The rules of your organization don't allow ${nextMode}` : '';
+          setTransientStatus(`Permission mode: ${appliedMode}${clampedNote}`);
         } catch (err) {
           if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === modeSeq) {
-            setTransientStatus(`Permission mode error: ${err instanceof Error ? err.message : String(err)}`);
+            setTransientStatus(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
       }
@@ -2711,7 +2715,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     });
     if (edited.ok) {
       tui.composer.setEarlier(edited.text);
-      setTransientStatus('Loaded edited prompt from $EDITOR');
+      setTransientStatus('Your text is back from the editor');
     } else if (edited.error) {
       setTransientStatus(edited.error);
     }
@@ -2916,10 +2920,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!text) return false;
     void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
       .then((outcome) => {
-        setTransientStatus(formatCopyReceipt(outcome, `${text.length} chars`));
+        setTransientStatus(formatCopyReceipt(outcome, text.length));
       })
       .catch(() => {
-        setTransientStatus(`Clipboard copy failed for ${text.length} chars`);
+        setTransientStatus(formatCopyReceipt('failed', text.length));
       });
     return true;
   };

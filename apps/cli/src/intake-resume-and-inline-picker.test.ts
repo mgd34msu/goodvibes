@@ -536,7 +536,7 @@ describe('intake resume and inline picker', () => {
     expect(setupStage).toBe(2);
     expect(setupStdout).toContain('GoodVibes Quick Setup (1/2)');
     expect(setupStdout).toContain('GoodVibes Quick Setup (2/2)');
-    expect(setupStdout).toContain('Permission Mode:      ask');
+    expect(setupStdout).toMatch(/Permission mode: +ask/);
     expect(setupStdout).not.toContain('\x1b');
 
     // (D) `goodvibes setup --no-color` passes plain no-color theme to both pickers

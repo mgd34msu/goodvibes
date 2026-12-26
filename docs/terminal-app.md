@@ -45,22 +45,22 @@ Every management slash command opens a live, borderless two-column modal instead
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
 | `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles. **Decision Model** under Autonomy opens [the model that decides at `medium` and `high`](autonomy-and-permissions.md#system-one--jev-decision-engine-goodvibesjudgment--goodvibespolicy), with its key and fallbacks. **Background Schedules & Watchers** under Automation turns all schedules and file watchers off and on |
-| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence. With another agent program, the models that program lists for your account, and under **Model options…** what can be set for the one in use |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`), the sign-ins of other agent programs (`claude-code`, `antigravity`, `codex`, ACP agents), encrypted API key entry for all 54 built-in providers, connections to your own proxies and model servers, local runtime probes, and live refresh |
-| `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity; open the [accounts and settings](providers-and-models.md#accounts-and-settings-of-a-program) of a program (`a`), which are also under `/settings`; import a program's conversations (`o`) |
+| `/model` (`/models`) | **Models** | The providers, those that are ready first, and their models. Typing searches in all of them, `Ctrl+R` loads the lists again, and the model you choose stays the default. With another agent program, the models that program lists for your account, and under **Model options…** what can be set for the one in use |
+| `/providers`, `/login` | **Providers** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`), the sign-ins of other agent programs (`claude-code`, `antigravity`, `codex`, ACP agents), encrypted API key entry for all 54 built-in providers, connections to your own proxies and model servers, local runtime probes, and live refresh |
+| `/drivers`, `/driver` | **Programs** | Switch between GoodVibes itself and other agent programs (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity; open the [accounts and settings](providers-and-models.md#accounts-and-settings-of-a-program) of a program (`a`), which are also under `/settings`; import a program's conversations (`o`) |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
-| `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
-| `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
-| `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
+| `/permissions`, `/rules`, `/exposure` | **Permissions** | See and remove the rules GoodVibes keeps, add and remove commands that never run, and see what the chat has read from outside and empty that list |
+| `/diff`, `/changes` | **Changes** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
+| `/context`, `/compact` | **What the Model Reads** | How many tokens each part takes. `/compact` shortens a long chat for the model, and **Shortened Before** in the menu brings back what was shortened. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
-| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
-| `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
-| `/sessions` (`/ls`) | **Sessions** | Search by title, model, branch and what was written (each session shows how many of its messages match; `/search <words>` opens the list with these words), inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
-| `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
+| `/mcp` | **MCP Servers** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
+| `/modules` | **Modules** | Search all 37 modules and turn them on and off |
+| `/sessions` (`/ls`) | **Chats** | Search by title, model, branch and what was written (each session shows how many of its messages match; `/search <words>` opens the list with these words), inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
+| `/theme` (`/themes`) | **Themes** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
 | `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`). With another agent program, the levels its model has, kept for this conversation and as the last choice for that model |
-| `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
-| `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
-| `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
+| `/setup` (`/onboarding`) | **Setup** | Guided first-run provider, model, and workspace setup |
+| `/bookmarks` | **Bookmarks** | The parts of chats you kept: read, copy and remove them |
+| `/help` (`/?`) | **Keys** | All keys, and the slash commands |
 | `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`). `→` opens an item with its whole text, which scrolls. In `/memory` the text you type filters the list, and the row below it searches the memories for any of the words and for similar ones. In `/knowledge` an entry stands with its text, its other names, its links to other entries and when it was changed. In `/work`, `Enter` opens the contract. There you reword, drop and add criteria, which gives it new rounds, choose the candidates and run it, and see how far its attempts are. In `/channels`, `Enter` opens the channel, where you choose its project, add your account and send a message. In `/schedules`, `Enter` opens the schedule with its switch and the history of its runs, which says why one failed. The last row makes a new one that runs once at a date and time, every so many minutes, hours or days, or by a cron line. In `/hooks`, those that run right now stand at the top, where `Enter` stops one. On a hook, `Enter` shows when it is ended and changes that, and the last row makes a new one. In `/ssh`, `Enter` on a host runs a command there. Below the hosts stand the commands that run or have ended, each with its output as it comes, where you stop it or save all of its output. In `/worktrees`, `Ctrl+D` shows which files, commits and submodule work are only in a worktree, and a second `Ctrl+D` removes it |
 
 The menu also opens **Purchases**, which shows [what the agent buys](autonomy-and-permissions.md#purchases) and lets you confirm, decline or cancel it.
@@ -87,17 +87,17 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Esc` or `Ctrl+C` (while a reply runs) | Stop the reply; again ends another program at once |
 | `Esc` (after the reply) | Stop what another program still does in the background, or what GoodVibes works on for more than a few seconds, such as an MCP server that starts slowly. The line above the message box says what that is |
 | `Esc` or `Ctrl+C` (while a command typed with `!` runs) | Stop the command. While a reply runs too, `Esc` stops the command and `Ctrl+C` the reply |
-| `Shift+Tab` | Cycle Autonomy Slider / permission mode |
-| `Ctrl+R` | Reverse history search |
-| `Ctrl+F` | Search transcript |
-| `F2` or `Ctrl+O` | Toggle Agent / Fleet cockpit pane |
-| `Alt+Up` or click | Select a Work Tree row (`↑/↓` move, `Enter` or a second click opens, `←/→` fold and unfold, `n` next problem, `y` copy, `s` save, `b` bookmark, `Esc` back) |
+| `Shift+Tab` | Go to the next autonomy level |
+| `Ctrl+R` | Search what you wrote before |
+| `Ctrl+F` | Search in the chat |
+| `F2` or `Ctrl+O` | Show or hide the fleet |
+| `Alt+Up` or click | Go into the steps of the replies (`↑/↓` move, `Enter` or a second click opens, `←/→` fold and unfold, `n` next problem, `y` copy, `s` save, `b` bookmark, `Esc` back) |
 | `Alt+E` or `Ctrl+G E` | Open composer draft in `$VISUAL` / `$EDITOR` |
 | `Shift+Enter` or `Ctrl+J` | Insert newline in composer |
 | `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (of any size, with every program; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only). With `--inline` and `--accessible`, paste with your terminal too: several lines stay one message and go out with `Enter`. With `--accessible`, `Ctrl+C` throws them away |
 | `Ctrl+U` / `Ctrl+W` / `Alt+D` / `Alt+K` / `Ctrl+Y` / `Alt+Y` | Emacs Kill Ring editing (kill-to-start, kill-word, kill-line, yank, yank-pop) |
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
-| `?` (empty composer) | Open Keyboard Shortcuts modal |
+| `?` (empty composer) | Show the keys |
 | `y` / `a` / `w` / `A` / `n` (pending approval, empty composer) | Approve once / session / workspace / always / deny |
 | A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
 | `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
@@ -107,12 +107,12 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 
 | Chord | Opens |
 | --- | --- |
-| `Ctrl+G M` | Model Workspace |
-| `Ctrl+G D` | Changes & Diff Review |
-| `Ctrl+G C` | Context Inspector |
-| `Ctrl+G B` | Bookmarks & Saved Blocks |
-| `Ctrl+G P` | MCP Workspace |
-| `Ctrl+G S` | Onboarding & Setup Wizard |
+| `Ctrl+G M` | Models |
+| `Ctrl+G D` | Changes |
+| `Ctrl+G C` | What the Model Reads |
+| `Ctrl+G B` | Bookmarks |
+| `Ctrl+G P` | MCP Servers |
+| `Ctrl+G S` | Setup |
 | `Ctrl+G E` | External `$EDITOR` |
 
 ### Search-Bar Modal Shortcuts (Zero Bare-Letter Hijacks)
@@ -120,9 +120,9 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 Every modal with a live search box routes **all printable characters directly into the search bar** and avoids terminal control-byte collisions (`Ctrl+H` = Backspace, `Ctrl+I` = Tab, `Ctrl+M` = Enter):
 
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
-- **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
-- **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, reconnect it, or try again to start it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
+- **Models:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers
+- **Providers:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Models · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
+- **MCP Servers:** `Enter` sign in to the server, give it the key it needs, reconnect it, or try again to start it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---

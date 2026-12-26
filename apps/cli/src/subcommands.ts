@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
@@ -27,6 +27,7 @@ import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -654,12 +655,12 @@ export async function handleExtendedSubcommand(input: {
           .filter((d) => d.id === 'native' || d.installed)
           .map((d) => ({
             id: d.id,
-            label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
-            category: d.authenticated ? 'Ready' : 'Installed',
+            label: d.id === 'native' ? 'GoodVibes (recommended)' : nameOfProgram(d.id),
+            category: d.authenticated ? 'Signed in' : 'Installed',
             detail: d.id === snap.defaultDriver ? 'current' : undefined,
           }));
         const pickedDriver = await invokeSetupPicker({
-          title: 'GoodVibes Quick Setup (1/2) — Default Driver',
+          title: 'GoodVibes Quick Setup (1/2) — Who Answers in Your Chats',
           items: driverChoices,
           out,
           accessible: effectiveAccessible,
@@ -674,10 +675,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
-              { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Run everything but purchases without asking' },
-              { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,
@@ -715,17 +716,17 @@ export async function handleExtendedSubcommand(input: {
       configuredProviders,
       installedDrivers,
       nextSteps: configuredProviders.length === 0
-        ? ['Run `goodvibes auth set OPENAI_API_KEY --stdin` (or omit the value on a TTY for a hidden prompt) to configure GoodVibes Native.']
-        : ['GoodVibes is ready. Launch `goodvibes` for TUI or `goodvibes web` for the WebUI.'],
+        ? ['GoodVibes needs the key of a provider to answer itself, such as `goodvibes auth set OPENAI_API_KEY`. It asks for the key without showing it.']
+        : ['GoodVibes is ready. Open it with `goodvibes` here, or with `goodvibes web` in the browser.'],
     };
     if (output === 'json') printVal(summary);
     else {
       out([
         'GoodVibes v4 Setup Check:',
-        `  Default Driver:       ${sanitizeDisplayText(summary.defaultDriver)}`,
-        `  Permission Mode:      ${sanitizeDisplayText(summary.permissionMode)}`,
-        `  Installed Drivers:    ${installedDrivers.map(sanitizeDisplayText).join(', ') || 'native'}`,
-        `  Configured Providers: ${configuredProviders.map(sanitizeDisplayText).join(', ') || '(none yet)'}`,
+        `  Answers in your chats:   ${sanitizeDisplayText(nameOfProgram(summary.defaultDriver))}`,
+        `  Permission mode:         ${sanitizeDisplayText(summary.permissionMode)}`,
+        `  Programs installed:      ${installedDrivers.map((id) => sanitizeDisplayText(nameOfProgram(id))).join(', ') || nameOfProgram('native')}`,
+        `  Providers ready for use: ${configuredProviders.map(sanitizeDisplayText).join(', ') || 'none yet'}`,
         ...summary.nextSteps.map((s) => `  Next: ${s}`),
         '',
       ].join('\n'));

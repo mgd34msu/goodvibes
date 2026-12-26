@@ -822,17 +822,17 @@ describe('theme probe and ansi sanitize', () => {
       ctrl!.getLastFrame()!.grid.cells.map((row) => row.map((c) => c.char).join('')).join('\n');
 
     await ctrl!.openWorkspaceModal('model');
-    expect(gridText()).toContain('Model Workspace');
+    expect(gridText()).toContain('✦ Models');
     expect(gridText()).toContain('openai');
     expect(gridText()).toContain('anthropic');
 
     // Feed Ctrl+Space (\x00), FS (\x1c), and C1 (\x85) while Model Workspace modal is focused
     ctrl!.feedInput('\x00\x1c\x85');
     const afterFrame = gridText();
-    expect(afterFrame).toContain('Model Workspace');
+    expect(afterFrame).toContain('✦ Models');
     expect(afterFrame).toContain('openai');
     expect(afterFrame).toContain('anthropic');
-    expect(afterFrame).not.toContain('No providers or models match');
+    expect(afterFrame).not.toContain('No provider and no model has');
 
     ctrl!.exit();
     await loop;

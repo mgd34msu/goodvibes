@@ -191,18 +191,18 @@ export function buildSessionPickerModal(input: {
   const waitsForSecret = (s: SessionModalEntry): boolean => secretPromptIn(input.secretPrompts ?? [], s.id) !== undefined;
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Sessions',
-    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new session'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
+    title: 'Chats',
+    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new chat'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Search sessions by title, model or message', input.count);
+  searchRow(frame, frame.top, input.query, 'Search by title, model or message', input.count);
 
   const bodyTop = frame.top + 2;
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: input.isSearching ? 'Searching…' : 'No sessions found. Press Ctrl+N to start a new session.', muted: true }]
+    ? [{ label: input.isSearching ? 'Searching…' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
     : filtered.map((s, idx) => ({
         mark: s.id === input.activeSessionId ? '●' : undefined,
         markFg: tokens.success,
@@ -316,21 +316,21 @@ export function buildModulesModal(input: {
   const focused = filtered[clamped];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Opt-In Modules',
-    ...(input.isNotLoaded ? {} : { sub: `${enabledCount}/${input.modules.length} enabled` }),
-    hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'toggle live'], ['ctrl+u', 'clear'], ['esc', 'close']],
+    title: 'Modules',
+    ...(input.isNotLoaded ? {} : { sub: `${enabledCount} of ${input.modules.length} are on` }),
+    hints: [['↑↓', 'move'], [input.query.length > 0 ? '⏎' : 'space/⏎', 'turn on or off'], ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Search modules by id, category, or capability', `${filtered.length} modules`);
+  searchRow(frame, frame.top, input.query, 'Search the modules', `${filtered.length} module${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
   const searching = input.query.trim().length > 0;
   const rows: KitRow[] = [];
   if (filtered.length === 0) {
-    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No matching modules.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No module like that.', muted: true });
   } else {
     let lastCat: string | undefined;
     filtered.forEach((m, idx) => {
@@ -369,11 +369,11 @@ export function buildModulesModal(input: {
             { text: '' },
             ...(focused.bootError !== undefined
               ? [{ text: `Does not start: ${focused.bootError}`, style: { fg: tokens.error } }, { text: START_AGAIN }]
-              : [{ text: `Status: ${focused.enabled ? 'Enabled (active live)' : 'Disabled (zero tables, timers, or RPCs)'}`, style: { fg: focused.enabled ? tokens.success : tokens.textFaint } }]),
+              : [{ text: focused.enabled ? 'On' : 'Off. Nothing of it runs.', style: { fg: focused.enabled ? tokens.success : tokens.textFaint } }]),
             { text: '' },
             { text: focused.description, style: { fg: tokens.textMuted } },
           ]
-        : [{ text: 'All opt-in modules load lazily via defineModule(...) with zero overhead when off.', style: { fg: tokens.textFaint } }]),
+        : [{ text: 'A module adds something to GoodVibes. While it is off, nothing of it runs.', style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {

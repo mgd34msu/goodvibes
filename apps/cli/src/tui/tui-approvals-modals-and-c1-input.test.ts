@@ -140,7 +140,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       const yAction = wt.handleKey({ name: 'y' }, [b2]);
       expect(yAction.handled).toBe(true);
       expect(yAction.passThrough).toBeUndefined();
-      expect(yAction.statusNotice).toContain('evicted');
+      expect(yAction.statusNotice).toContain('no longer in the chat');
 
       // 2. Exiting Work Tree via pass-through key ('n', 'a', 'w', 'd') MUST NOT resolve an unobstructed approval
       const sess: SessionRecord = {
@@ -319,7 +319,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
 
       // Esc cancels ONLY the confirmation, NOT the modal!
       handleWorkspaceModalKey(tui, compActions.actions, { kind: 'key', name: 'escape' }, 'back');
-      expect(compActions.statuses.some((s) => s.includes('Cancelled confirmation'))).toBe(true);
+      expect(compActions.statuses.some((s) => s.includes('Nothing was done'))).toBe(true);
       expect(compActions.calls).not.toContain('closeModal');
 
       // Second Esc now closes the modal
@@ -587,7 +587,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       if (tui.activeWorkspaceModal?.kind === 'providers') {
         expect(tui.activeWorkspaceModal.mode).toBe('oauth-pending');
         expect(tui.activeWorkspaceModal.statusNotice).not.toContain('Signed in');
-        expect(tui.activeWorkspaceModal.statusNotice).toContain('waiting');
+        expect(tui.activeWorkspaceModal.statusNotice).toContain('Signing in');
       }
 
       // 2. status === 'error' (even without message): MUST NOT report sign-in success!
@@ -599,7 +599,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       expect(errStub.calls).toContain('cancelSubscriptionAuth');
       if (tui.activeWorkspaceModal?.kind === 'providers') {
         expect(tui.activeWorkspaceModal.mode).toBe('browse');
-        expect(tui.activeWorkspaceModal.statusNotice).toContain('Sign-in failed');
+        expect(tui.activeWorkspaceModal.statusNotice).toContain('You are not signed in');
         expect(tui.activeWorkspaceModal.statusNotice).not.toContain('Signed in');
       }
 

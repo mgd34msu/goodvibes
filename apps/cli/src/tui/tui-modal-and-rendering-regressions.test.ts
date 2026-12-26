@@ -749,7 +749,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
         state,
         '```mermaid\ngraph LR\n  A[Docs] --> B[End]\n  click A "https://example.com/docs"\n```',
       );
-      const linked = state.transcriptLines.flatMap((l) => (isRowGroup(l) ? [] : l.filter((c) => c.link === 'https://example.com/docs')));
+      const linked = state.transcriptLines.flatMap((l) => (typeof l === 'string' || isRowGroup(l) ? [] : l.filter((c) => c.link === 'https://example.com/docs')));
       expect(linked.map((c) => c.char).join('')).toContain('Docs');
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -597,16 +597,17 @@ export class PtyManager {
 
     // Always route through wrapContainedCommand; fails closed with ContainmentUnavailableError
     // whenever boundary === 'required' and no OS sandbox backend (bwrap/seatbelt/landlock/windows-appcontainer/windows-job) is available.
-    const wrapped = wrapContainedCommand(command, {
+    const wrap = (hasOwnTerminal: boolean) => wrapContainedCommand(command, {
       cwd,
       isCheckedCwd: true,
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
       sessionFolder: useBubblewrap && !isNonAdminCaller ? this.options?.commandFolder?.(boundSessionId) : undefined,
+      hasOwnTerminal,
       resourceLimits: this.options?.resourceLimits,
     });
-    const spawnArgv = wrapped.cmd;
+    let wrapped = wrap(!input.forcePipe);
 
     const terminalEnv = { TERM: 'xterm-256color', COLUMNS: String(cols), LINES: String(rows) };
     const env = program
@@ -630,7 +631,6 @@ export class PtyManager {
     let drainPromise: Promise<unknown> | undefined;
     let nativeDecoder: TextDecoder | undefined;
 
-    const { sandboxedWithBwrap, processesAbove } = wrapped;
     const ownershipFields = {
       ...(ownerPrincipalId !== undefined ? { ownerPrincipalId } : {}),
       ...(boundSessionId !== undefined ? { sessionId: boundSessionId } : {}),
@@ -638,10 +638,14 @@ export class PtyManager {
     };
 
     const spawnPipeFallback = (): void => {
+      if (!input.forcePipe) {
+        wrapped.release?.();
+        wrapped = wrap(false);
+      }
       // Wrap non-bwrap POSIX pipe-fallback shells in a new session (`setsid`, or `perl`/`python3`
       // `POSIX::setsid()` / `os.setsid()` fallback on macOS/BSD and minimal Linux hosts) so they own
       // a dedicated session/process group and background children can be safely reaped on exit/kill.
-      const wrappedPipe = wrapPipeFallbackWithSetsid(spawnArgv, wrapped.sandboxedWithBwrap);
+      const wrappedPipe = wrapPipeFallbackWithSetsid(wrapped.cmd, wrapped.sandboxedWithBwrap);
       const startPipe = () => {
         try {
           return startIn(cwd, () => Bun.spawn([...wrappedPipe.argv], { cwd, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
@@ -673,8 +677,8 @@ export class PtyManager {
           ...ownershipFields,
         },
         proc,
-        sandboxedWithBwrap,
-        processesAbove,
+        sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+        processesAbove: wrapped.processesAbove,
         stdinPipe: proc.stdin,
         buffer: '',
         totalChars: 0,
@@ -727,7 +731,7 @@ export class PtyManager {
         // Use Bun 1.3+ real kernel PTY (`/dev/pts/N`) with live resize & interactive signals
         const ptyDecoder = new TextDecoder();
         nativeDecoder = ptyDecoder;
-        const proc = Bun.spawn(spawnArgv, {
+        const proc = Bun.spawn(wrapped.cmd, {
           cwd,
           env,
           terminal: {
@@ -781,8 +785,8 @@ export class PtyManager {
               ...ownershipFields,
             },
             proc,
-            sandboxedWithBwrap,
-            processesAbove,
+            sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+            processesAbove: wrapped.processesAbove,
             terminal: term,
             buffer: '',
             totalChars: 0,

@@ -45,6 +45,17 @@ const pendingMeta = new WeakMap<
   }
 >();
 
+const SIGN_IN_WAITS_MS = 10 * 60_000;
+
+/** Ends the sign-ins whose page was opened too long ago, for instance before the computer slept. */
+export function endExpiredMcpSignIns(flows: Map<string, PendingMcpOAuthFlow>): void {
+  for (const [state, flow] of [...flows]) {
+    if (Date.now() - flow.createdAt <= SIGN_IN_WAITS_MS) continue;
+    flows.delete(state);
+    flow.onEnd?.('The sign-in took too long. Start it again.');
+  }
+}
+
 /** The sign-ins to these servers are kept with those to the programs, under this key. */
 export function mcpSignInKey(id: string): string {
   return JSON.stringify(['own-mcp-server', id]);
@@ -172,11 +183,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
     ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
     ...(p.allowHttp && approvedPrivateHosts ? { plainHttpHosts: approvedPrivateHosts } : {}),
   });
-  // Prune expired flows (>10 min) and bound map size
-  const now = Date.now();
-  for (const [state, entry] of [...pendingMcpOAuthFlows.entries()]) {
-    if (now - entry.createdAt > 10 * 60_000) pendingMcpOAuthFlows.delete(state);
-  }
+  endExpiredMcpSignIns(pendingMcpOAuthFlows);
   while (pendingMcpOAuthFlows.size >= 64) {
     const [oldest] = pendingMcpOAuthFlows;
     if (!oldest) break;
@@ -190,7 +197,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
     codeVerifier: auth.codeVerifier,
     asMetadata,
     registration,
-    createdAt: now,
+    createdAt: Date.now(),
     ...(onEnd ? { onEnd } : {}),
   };
   pendingMeta.set(flowRecord, {
@@ -241,11 +248,9 @@ interface McpOAuthEnd {
 async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
   const { pendingMcpOAuthFlows, mcpServerLocks, secrets } = daemon;
   assertRunning(daemon);
+  endExpiredMcpSignIns(pendingMcpOAuthFlows);
   const initialPending = pendingMcpOAuthFlows.get(p.state);
-  if (!initialPending || Date.now() - initialPending.createdAt > 10 * 60_000) {
-    pendingMcpOAuthFlows.delete(p.state);
-    throw new Error('Invalid or expired MCP OAuth state');
-  }
+  if (!initialPending) throw new Error('Invalid or expired MCP OAuth state');
   const exchange = async (pending: PendingMcpOAuthFlow) => {
     const meta = pendingMeta.get(pending);
     assertStillThatServer(daemon, pending);
@@ -292,9 +297,7 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertRunning(daemon);
     const pending = pendingMcpOAuthFlows.get(p.state);
     pendingMcpOAuthFlows.delete(p.state);
-    if (!pending || pending !== initialPending || Date.now() - pending.createdAt > 10 * 60_000) {
-      throw new Error('Invalid or expired MCP OAuth state');
-    }
+    if (pending !== initialPending) throw new Error('Invalid or expired MCP OAuth state');
     try {
       return await exchange(pending);
     } catch (err) {

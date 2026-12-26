@@ -33,7 +33,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
-import { refusalText } from './mcp-sign-ins.ts';
+import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
@@ -70,8 +70,6 @@ function constantTimeEqualUtf8(a: string, b: string): boolean {
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
 }
-
-const MCP_OAUTH_PENDING_TTL_MS = 10 * 60_000;
 
 function renderMcpOAuthCallbackHtml(input: {
   readonly status: number;
@@ -421,6 +419,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           return flow ? { key: matchedKey, flow } : null;
         };
 
+        endExpiredMcpSignIns(daemon.pendingMcpOAuthFlows);
         const rawError = url.searchParams.get('error')?.trim();
         const rawState = url.searchParams.get('state')?.trim() ?? '';
         if (rawError) {
@@ -452,8 +451,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         }
 
         const matched = findPendingByState(rawState);
-        if (!matched || Date.now() - matched.flow.createdAt > MCP_OAUTH_PENDING_TTL_MS) {
-          if (matched) daemon.pendingMcpOAuthFlows.delete(matched.key);
+        if (!matched) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
             heading: 'Invalid or expired MCP OAuth state',

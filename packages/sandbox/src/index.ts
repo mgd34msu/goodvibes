@@ -117,7 +117,6 @@ export {
   hasOsContainmentBackend,
   type ContainmentCapabilities,
   type ContainmentResourceLimits,
-  type DetectContainmentCapabilitiesOptions,
   type LandlockBackendInfo,
   type SandboxBackend,
 } from './backends.ts';
@@ -129,7 +128,6 @@ export {
 export {
   buildSystemdRunScopeArgv,
   detectLinuxCgroupAvailability,
-  detectLinuxCgroupStaticHint,
   formatSystemdCpuQuota,
   wrapWithLinuxCgroup,
   type DetectLinuxCgroupOptions,

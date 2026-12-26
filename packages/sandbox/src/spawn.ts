@@ -40,6 +40,7 @@ setBackendSyncProbeRunner((cmd, options) => {
   return {
     exitCode: res.exitCode,
     stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
+    ...(res.stderr instanceof Uint8Array ? { stderr: res.stderr } : {}),
   };
 });
 

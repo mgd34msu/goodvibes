@@ -837,6 +837,8 @@ interface HttpMcpSession {
   readonly isLegacy: boolean;
   protocolVersion: McpProtocolVersion;
   lastActiveAt: number;
+  /** Messages it is being answered right now. */
+  running: number;
   pinnedWorkspaceRoot?: string | undefined;
   pinnedProjectId?: string | undefined;
   readonly streams: Set<SseStreamHandle>;
@@ -974,12 +976,29 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     return `mcp-stateless:${ownerHash}`;
   };
 
+  /** A session with a running call or an open stream is in use, however quiet it is. */
+  const isExpired = (session: HttpMcpSession): boolean =>
+    session.running === 0 && session.streams.size === 0 && nowFn() - session.lastActiveAt > sessionTtlMs;
+
+  const answer = async (
+    session: HttpMcpSession | undefined,
+    message: unknown,
+    ctx: McpRequestContext,
+  ): Promise<JsonRpcResponse | undefined> => {
+    if (!session) return core.handleMessage(message, ctx);
+    session.running += 1;
+    try {
+      return await core.handleMessage(message, ctx);
+    } finally {
+      session.running -= 1;
+      session.lastActiveAt = nowFn();
+    }
+  };
+
   const evictExpiredSessions = (): void => {
-    const now = nowFn();
     for (const [id, session] of sessions.entries()) {
-      if (now - session.lastActiveAt > sessionTtlMs) {
+      if (isExpired(session)) {
         core.abortSession(id);
-        for (const s of [...session.streams]) s.close();
         sessions.delete(id);
       }
     }
@@ -993,9 +1012,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     if (!sid) return undefined;
     const session = sessions.get(sid);
     if (!session) return undefined;
-    if (nowFn() - session.lastActiveAt > sessionTtlMs) {
+    if (isExpired(session)) {
       core.abortSession(sid);
-      for (const s of [...session.streams]) s.close();
       sessions.delete(sid);
       return undefined;
     }
@@ -1014,6 +1032,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       isLegacy,
       protocolVersion,
       lastActiveAt: nowFn(),
+      running: 0,
       streams: new Set(),
       replayByPrefix: new Map(),
       nextEventSeq: 1,
@@ -1107,6 +1126,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         if (keepaliveTimer) clearInterval(keepaliveTimer);
         reqSignal?.removeEventListener('abort', onReqAbort);
         session.streams.delete(handle);
+        session.lastActiveAt = nowFn();
         allStreams.delete(handle);
         if (session.isLegacy) {
           core.abortSession(session.id);
@@ -1143,7 +1163,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           if (closed) return;
           keepaliveTimer = setInterval(() => {
             evictExpiredSessions();
-            if (closed || !sessions.has(session.id) || nowFn() - session.lastActiveAt > sessionTtlMs) {
+            if (closed || !sessions.has(session.id)) {
               handle.close();
               return;
             }
@@ -1296,7 +1316,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           },
           recheckAuth: recheckRequestAuthorization,
           resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-          handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+          handleMessage: (item, ctx) => answer(liveSession, item, ctx),
           sessionMissingResponse: () => new Response('Unknown session', { status: 404 }),
         });
         if (batchResult.status === 'response') return batchResult.response;
@@ -1310,7 +1330,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (wsOutcome.action === 'reject') {
         return buildWorkspaceRejectionResponse(extractJsonRpcId(parsed), wsOutcome.code, wsOutcome.message, wsOutcome.httpStatus);
       }
-      const reply = await core.handleMessage(
+      const reply = await answer(
+        liveSession,
         parsed,
         withResolvedWorkspaceContext({ sessionId: liveSession.id, signal: req.signal }, wsOutcome),
       );
@@ -1539,7 +1560,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         touchSession: () => { if (session) session.lastActiveAt = nowFn(); },
         recheckAuth: recheckRequestAuthorization,
         resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-        handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+        handleMessage: (item, ctx) => answer(session, item, ctx),
         sessionMissingResponse: () => new Response('Session Not Found', { status: 404 }),
         includeSessionIdOnReject: true,
       });
@@ -1571,7 +1592,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     }
 
     const effectiveSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
-    const reply = await core.handleMessage(
+    const reply = await answer(
+      session,
       parsed,
       withResolvedWorkspaceContext(
         {

@@ -2434,14 +2434,36 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
   test('MCP TTL/replay, QuickJS deadline & guards, REPL, McpHttpClient races, CodeIndex stale binary/size, tar parity, SafeRegex edit (#2, #3, #5-#7, #11-#12)', async () => {
     const ws = makeTmp('gv-r4-ws-');
 
-    // #2: UniversalHttpMcpHandler deterministic sessionTtlMs expiry across POST, GET, DELETE, and legacy /messages
+    // #2: a session ends once nothing runs or is open in it for sessionTtlMs, for POST, GET, DELETE and legacy /messages
     let fakeNow = 1_000_000;
+    const longTools = new ToolRegistry();
+    const longBegun = Promise.withResolvers<void>();
+    const longMayEnd = Promise.withResolvers<void>();
+    longTools.register({
+      name: 'long',
+      riskClass: 'read',
+      description: 'Works for a long time',
+      inputSchema: z.object({}),
+      describeActivity: () => ({ label: 'long' }),
+      execute: async (_inp, ctx) => {
+        longBegun.resolve();
+        await longMayEnd.promise;
+        return { ok: true, output: ctx.signal?.aborted ? 'aborted' : 'finished' };
+      },
+    });
     const ttlHandler = createUniversalHttpMcpHandler({
-      tools: new ToolRegistry(),
+      tools: longTools,
       workspaceRoot: ws,
       sessionTtlMs: 5_000,
       now: () => fakeNow,
     });
+    const ping = (sid: string): Promise<Response> => ttlHandler.handle(
+      new Request('http://127.0.0.1:4321/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} }),
+      }),
+    );
     try {
       const initStreamable = await ttlHandler.handle(
         new Request('http://127.0.0.1:4321/mcp', {
@@ -2453,7 +2475,21 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       const streamableSid = initStreamable.headers.get('mcp-session-id')!;
       expect(streamableSid).toBeTruthy();
 
-      // Open standalone SSE stream on Streamable session so we can prove expiry closes it
+      // A call that takes longer than an idle session may stay runs to its end
+      const longCall = ttlHandler.handle(
+        new Request('http://127.0.0.1:4321/mcp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': streamableSid },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'long', arguments: {} } }),
+        }),
+      );
+      await longBegun.promise;
+      fakeNow += 60_000;
+      expect(ttlHandler.getActiveSessionCount()).toBe(1);
+      longMayEnd.resolve();
+      expect(await (await longCall).text()).toContain('finished');
+
+      // So does a stream that is quiet for longer than that
       const liveSse = await ttlHandler.handle(
         new Request('http://127.0.0.1:4321/mcp', {
           method: 'GET',
@@ -2471,19 +2507,16 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       expect(legacySid).toBeTruthy();
       expect(ttlHandler.getActiveSessionCount()).toBe(2);
 
-      // Advance deterministic clock past sessionTtlMs
-      fakeNow += 5_001;
+      fakeNow += 60_000;
+      expect((await ping(streamableSid)).status).toBe(200);
+      expect(ttlHandler.getActiveSessionCount()).toBe(2);
 
-      const postExpired = await ttlHandler.handle(
-        new Request('http://127.0.0.1:4321/mcp', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': streamableSid },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: {} }),
-        }),
-      );
-      expect(postExpired.status).toBe(404);
-      // Stream on expired Streamable session was closed when evicted
-      expect(await liveSse.text()).toContain('id: standalone:0');
+      // Once both streams are closed nothing is open any more, and the time counts from there
+      await liveSse.body?.cancel();
+      await legacySse.body?.cancel();
+      expect((await ping(streamableSid)).status).toBe(200);
+      fakeNow += 5_001;
+      expect((await ping(streamableSid)).status).toBe(404);
 
       const getExpired = await ttlHandler.handle(
         new Request('http://127.0.0.1:4321/mcp', {
@@ -2509,7 +2542,6 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
         }),
       );
       expect(legacyMsgExpired.status).toBe(404);
-      expect(await legacySse.text()).toContain('event: endpoint');
       expect(ttlHandler.getActiveSessionCount()).toBe(0);
     } finally {
       ttlHandler.close();

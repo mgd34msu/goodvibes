@@ -20,6 +20,7 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
@@ -1295,10 +1296,7 @@ export function resolveDetachedDaemonCommand(
       return [resolvedExec, 'daemon', ...portArgs];
     }
     const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
-    if (exists(repoDaemonEntry)) {
-      // Bun would otherwise read the `.env` of the project the daemon happens to start in.
-      return [resolvedExec, '--no-env-file', repoDaemonEntry];
-    }
+    if (exists(repoDaemonEntry)) return [resolvedExec, ...startArgs([repoDaemonEntry])];
   }
 
   const pathDaemon = which('goodvibes-daemon');

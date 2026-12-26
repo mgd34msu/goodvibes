@@ -166,6 +166,7 @@ export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilte
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';

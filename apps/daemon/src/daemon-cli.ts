@@ -6,7 +6,7 @@ import { endProgram } from '@goodvibes/sandbox';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
-import { CHECK_START_ENV } from './whole-checkout.ts';
+import { CHECK_START_ENV, startArgs } from './whole-checkout.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -86,9 +86,10 @@ function runsFromSource(): boolean {
   return !import.meta.dir.startsWith('/$bunfs/') && !import.meta.dir.startsWith('B:/~BUN/');
 }
 
-/** The arguments that start this process again. Bun's own come first: without them it would read `.env` files. */
+/** The arguments that start this process again. */
 function ownArgs(): string[] {
-  return [...(runsFromSource() ? process.execArgv : []), ...resolveDaemonRelaunchArgs()];
+  const args = resolveDaemonRelaunchArgs();
+  return runsFromSource() ? startArgs([...process.execArgv, ...args]) : args;
 }
 
 /** The Git checkout this service runs from. Tests run from one too, and may not have it updated. */

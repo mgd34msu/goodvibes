@@ -330,11 +330,6 @@ export async function runContained(
     });
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
-    if (sandboxBackend === 'landlock') {
-      // Ensure compiled standalone Bun binaries act as `bun -e` for the Landlock FFI launcher
-      // (unset inside the launcher immediately before `execvp` so the target command never sees it).
-      env['BUN_BE_BUN'] = '1';
-    }
 
     let timedOut = false;
     let aborted = false;
@@ -616,9 +611,6 @@ export function spawnContainedProcess(
       } else {
         console.warn(`[goodvibes:sandbox] ${wrapped.containmentWarning}`);
       }
-    }
-    if (wrapped.sandboxBackend === 'landlock') {
-      cleanEnv['BUN_BE_BUN'] = '1';
     }
 
     const launcher = useSandbox ? undefined : options.launcher;

@@ -1,5 +1,6 @@
 import { BUN_ANSWERS, BUN_CALLS } from './mount-helper.ts';
 import { LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { KEEP_FOLDER } from './own-bun.ts';
 import { BUN_TREES } from './tree-answers.ts';
 
 /**
@@ -29,10 +30,11 @@ trap 'pass HUP' HUP
 trap 'pass TERM' TERM
 trap 'pass USR1' USR1
 trap 'pass USR2' USR2
+${KEEP_FOLDER}
 exec 3<&0
 BUN_BE_BUN=1 "$@" <&3 3<&- &
 p=$!
-exec 3<&-
+exec 3<&- 9<&-
 [ -z "$early" ] || pass "$early"
 while :; do
   wait "$p"
@@ -52,6 +54,8 @@ let [every, scope, hasRight, databases, shared, names, takenAt, tmux, startsIn] 
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
+// Back to the folder that the shell above has kept.
+if (!does("chdir", "/proc/self/fd/9") && !does("chdir", env.get("PWD") ?? "")) failed(env.get("PWD") ?? "cwd", true);
 for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   const cut = line.indexOf(" ");
   if (cut < 0) continue;
@@ -219,6 +223,7 @@ if (!does("socketpair", 1, 1, 0, pair)) failed("socketpair");
 const command = startOther(all.with(START + 1, numbers + ",say=" + pair[1] + ",above=" + process.pid));
 const said = pair[0];
 call("close", pair[1]);
+call("close", 9);
 call("prctl", 15, "to " + command, 0, 0, 0);
 
 // Makes what is missing in a store. Each thing in it has a name that is never used again.

@@ -8,7 +8,8 @@ import { attribute, isOn, relationId, type XmlHandler } from './xml.ts';
 export type DocxBlock =
   | { readonly kind: 'heading'; readonly level: number; readonly text: string }
   | { readonly kind: 'paragraph'; readonly text: string; readonly listLevel?: number | undefined }
-  | { readonly kind: 'table'; readonly rows: readonly (readonly string[])[] };
+  /** `goesOn`: more rows of the table before. */
+  | { readonly kind: 'table'; readonly rows: readonly (readonly string[])[]; readonly goesOn?: boolean | undefined };
 
 export function noteMark(kind: string, id: string): string {
   return `[^${kind === 'footnote' ? '' : `${kind}-`}${id}]`;
@@ -39,6 +40,8 @@ export interface BlockOptions {
   readonly shape?: ((blocks: readonly DocxBlock[], place: string | undefined) => readonly DocxBlock[]) | undefined;
   /** The names of the elements that hold a remark. */
   readonly remarks?: readonly string[] | undefined;
+  /** A long table is handed out in parts while it is read. */
+  readonly inParts?: boolean | undefined;
 }
 
 /** A link that is being read. */
@@ -72,6 +75,8 @@ interface Paragraph {
 interface Table {
   readonly kind: 'table';
   readonly rows: Array<readonly string[]>;
+  /** Some of its rows were handed out. */
+  goesOn: boolean;
 }
 
 interface Row {
@@ -131,6 +136,9 @@ const BLOCK_CHARS = 50;
 const CELL_CHARS = 20;
 /** Far deeper than text boxes and tables stand in each other in any real document. */
 const DEEPEST = 500;
+/** So many rows of a long table, or so much of it, are handed out at once. */
+const PART_ROWS = 1_000;
+const PART_CHARS = 4 * 1024 * 1024;
 /** Word allows no more. */
 const MOST_CELL_COLUMNS = 63;
 /** Far longer than any address. */
@@ -219,7 +227,7 @@ export class BlockReader implements XmlHandler {
       case 'r': case 'fld': this.font = ''; this.lettersLink = undefined; return;
       // The comments of Excel and PowerPoint stand in a `text`.
       case 'p': case 'text': return this.begin(name, { kind: 'paragraph', text: '', behind: [] });
-      case 'tbl': return this.begin(name, { kind: 'table', rows: [] });
+      case 'tbl': return this.begin(name, { kind: 'table', rows: [], goesOn: false });
       case 'tr': return this.begin(name, { kind: 'row', table: around?.kind === 'table' ? around : undefined, cells: [] });
       case 'tc': return this.begin(name, { kind: 'cell', row: around?.kind === 'row' ? around : undefined, lines: [], columns: 1 });
       case 'sp': return this.begin(name, { kind: 'shape', blocks: [] });
@@ -457,6 +465,16 @@ export class BlockReader implements XmlHandler {
     else holder.lines.push(blockText(block));
   }
 
+  /** Hands out the rows of a table that are over. */
+  private putRows(table: Table): void {
+    if (table.rows.length === 0) return;
+    const block = { kind: 'table', rows: table.rows.splice(0), ...(table.goesOn ? { goesOn: true } : {}) } as const;
+    table.goesOn = true;
+    // One that is still open has nothing around it.
+    if (this.frames.at(-1)?.it === table) this.blocks.push(block);
+    else this.put(block);
+  }
+
   private closeLast(): void {
     const last = this.frames.pop();
     if (!last) return;
@@ -472,10 +490,15 @@ export class BlockReader implements XmlHandler {
         for (const block of it.behind) this.put(block);
         break;
       }
-      case 'table': if (it.rows.length > 0) this.put({ kind: 'table', rows: it.rows }); break;
+      case 'table': this.putRows(it); break;
       case 'row':
         if (it.table && it.cells.length > 0) it.table.rows.push(it.cells);
         else if (it.cells.length > 0) this.put({ kind: 'table', rows: [it.cells] });
+        if (it.table && this.options.inParts && this.frames.length === 1 && (it.table.rows.length >= PART_ROWS || this.held > PART_CHARS)) {
+          this.putRows(it.table);
+          // Only the table itself is still open.
+          this.held = OPEN_CHARS;
+        }
         break;
       case 'cell': {
         const text = it.lines.filter(Boolean).join('\n').trim();

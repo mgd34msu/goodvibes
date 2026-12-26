@@ -115,7 +115,7 @@ export class WordFile {
     private readonly relations: ReadonlyMap<string, Relation>,
     drawn: Map<string, readonly DocxBlock[]>,
   ) {
-    this.reader = new BlockReader({ drawn, links: linksOf(relations) });
+    this.reader = new BlockReader({ drawn, links: linksOf(relations), inParts: true });
   }
 
   static async open(archive: Archive, keeps?: Keeps): Promise<WordFile> {
@@ -127,7 +127,7 @@ export class WordFile {
     return new WordFile(archive, main, relations, drawn);
   }
 
-  /** The headings, paragraphs and tables, in their order. */
+  /** The headings, paragraphs and tables, in their order. A long table comes in parts. */
   blocks(): AsyncGenerator<DocxBlock> {
     return readOf(this.archive, this.main, this.reader, () => this.reader.blocks.splice(0));
   }
@@ -167,7 +167,21 @@ export function noteText({ kind, id, author, text }: DocxNote): string {
 export async function parseDocxDocument(bytes: Uint8Array, options: OfficeOptions = {}): Promise<ParsedDocxDocument> {
   const { keeps } = options;
   const file = await WordFile.open(await Archive.open(partsOf(bytes), options), keeps);
-  return { kind: 'docx', blocks: await allOf(file.blocks(), keeps), notes: await allOf(file.notes(), keeps) };
+  const blocks: DocxBlock[] = [];
+  /** Those of the last table. */
+  let rows: Array<readonly string[]> = [];
+  for await (const block of file.blocks()) {
+    keeps?.(charsIn(block));
+    if (block.kind === 'table') {
+      if (block.goesOn) {
+        for (const row of block.rows) rows.push(row);
+        continue;
+      }
+      rows = [...block.rows];
+    }
+    blocks.push(block.kind === 'table' ? { kind: 'table', rows } : block);
+  }
+  return { kind: 'docx', blocks, notes: await allOf(file.notes(), keeps) };
 }
 
 // --- Excel -----------------------------------------------------------------------------------------

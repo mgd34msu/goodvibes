@@ -1119,7 +1119,7 @@ export class SessionEngine {
     const session = this.sink.getSession(sessionId);
     if (!turn || !session || session.activeTurnId === turn.turnId) return false;
     const { turnId } = turn;
-    const reply = this.sink.listMessages(sessionId).findLast((m) => m.turnId === turnId && m.role === 'assistant');
+    const reply = this.sink.lastMessage(sessionId, (m) => m.turnId === turnId && m.role === 'assistant');
     if (!reply) return false;
     this.sink.commit([{
       event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId: reply.id, partialContent: reply.content },
@@ -1189,7 +1189,7 @@ export class SessionEngine {
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
     const parentMessage = after !== undefined
       ? (after === null ? undefined : this.sink.getMessage(after))
-      : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
+      : (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.lastMessage(session.id);
     const activeBranchId = parentMessage?.branchId;
     const userMessage: MessageRecord = {
       id: userMessageId, sessionId: session.id, turnId,

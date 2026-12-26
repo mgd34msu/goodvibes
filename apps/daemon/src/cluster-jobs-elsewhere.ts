@@ -53,7 +53,7 @@ const isResultToCome = (written: string): boolean => written.endsWith(MAY_GO_ON)
 
 /** Keeps that an agent here was told that the one it waits for was lost. False when that one is over. */
 export function tellMayStillFinish({ sink, engine }: Pick<ClusterBridgeDaemonPort, 'sink' | 'engine'>, parentSessionId: string, sessionId: string): boolean {
-  const written = sink.listMessages(sessionId).findLast((message) => message.id.startsWith(FROM_AGENT))?.content ?? '';
+  const written = sink.lastMessage(sessionId, (message) => message.id.startsWith(FROM_AGENT))?.content ?? '';
   if (!isResultToCome(written) && !written.includes(LINK_IS_OFF)) return false;
   engine.addNote({
     sessionId,
@@ -229,7 +229,7 @@ export class JobsElsewhere {
     const session = this.daemon.sink.getSession(lease.sessionId);
     if (!session || session.status === 'closed') return false;
     // One that was stopped here is over.
-    const written = this.daemon.sink.listMessages(session.id).findLast((message) => message.id.startsWith(FROM_AGENT));
+    const written = this.daemon.sink.lastMessage(session.id, (message) => message.id.startsWith(FROM_AGENT));
     if (written?.deliveryState !== 'failed') return false;
     this.lost.delete(lease.jobId);
     this.takeUp(session, lease);
@@ -757,7 +757,7 @@ export class JobsElsewhere {
   private tellUpdateBringsIt(lease: JobLeaseRecord): void {
     this.lost.delete(lease.jobId);
     const { sink } = this.daemon;
-    const written = sink.listMessages(lease.sessionId).findLast((message) => message.id.startsWith(FROM_AGENT));
+    const written = sink.lastMessage(lease.sessionId, (message) => message.id.startsWith(FROM_AGENT));
     if (!sink.getSession(lease.sessionId) || !written?.content.endsWith(MAY_GO_ON)) return;
     const reason = this.updateReason(lease.workerNodeId, false);
     const content = [withoutNotice(written.content), `[${reason}]`].filter(Boolean).join('\n\n');

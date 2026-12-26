@@ -14,7 +14,7 @@ export function leftOff(
   session: SessionRecord,
 ): { readonly stillToCome: boolean; readonly lastReply?: MessageRecord | undefined } {
   if (session.activeTurnId || session.status === 'suspended' || engine.isCutOffByPause(session.id)) return { stillToCome: true };
-  return { stillToCome: false, lastReply: engine.sink.listMessages(session.id).findLast((m) => m.role === 'assistant') };
+  return { stillToCome: false, lastReply: engine.sink.lastMessage(session.id, (m) => m.role === 'assistant') };
 }
 
 /** The text of a session's last reply, with what was written of it before the user paused it. */

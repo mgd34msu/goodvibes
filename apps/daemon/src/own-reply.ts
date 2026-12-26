@@ -68,7 +68,7 @@ export class OwnReply {
     if (turnId !== undefined) this.usedByTurn.set(turnId, undefined);
     if (turnId !== undefined && deps.engine.isCutOffByPause(sessionId, turnId)) {
       this.pausedTurnId = turnId;
-      this.beforePause = deps.sink.listMessages(sessionId).findLast((m) => m.turnId === turnId && m.role === 'assistant')?.content ?? '';
+      this.beforePause = deps.sink.lastMessage(sessionId, (m) => m.turnId === turnId && m.role === 'assistant')?.content ?? '';
       this.written = this.beforePause;
     } else if (turnId !== undefined) {
       this.turnId = turnId;

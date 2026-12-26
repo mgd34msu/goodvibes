@@ -101,7 +101,7 @@ function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content
 
 /** Gives the calls of the last reply that `isCutOff` names this text as their result, for the user and for the model. */
 export function answerCutOffCalls(sink: EventSink, sessionId: string, isCutOff: (call: ToolActivitySummary) => boolean, text: string): void {
-  const { turnId, tools = [] } = sink.listMessages(sessionId).findLast(({ role }) => role === 'assistant') ?? {};
+  const { turnId, tools = [] } = sink.lastMessage(sessionId, ({ role }) => role === 'assistant') ?? {};
   if (turnId === undefined) return;
   for (const { callId } of tools.filter(isCutOff)) {
     sink.commit([{

@@ -105,7 +105,7 @@ export class CutOffWork {
   goOnWithJob(session: SessionRecord, otherwise: string): string | undefined {
     const turn = this.cutOff?.get(session.id);
     const cutOff = turn && this.cutOffReply(turn);
-    if (!cutOff || session.status !== 'idle' || this.sink.listMessages(session.id).at(-1)?.id !== cutOff.reply.id) return otherwise;
+    if (!cutOff || session.status !== 'idle' || this.sink.lastMessage(session.id)?.id !== cutOff.reply.id) return otherwise;
     const restarted = 'GoodVibes was restarted there while the agent worked on this';
     if (!this.isSwitchedOn()) return `${restarted}, and "${CONTINUE_AFTER_RESTART.label}" is turned off there.`;
     if (turn.asked !== undefined) {
@@ -132,10 +132,9 @@ export class CutOffWork {
   continueBackgroundWork(sessionId: string, lastMessageId: string): void {
     const session = this.sessionToContinue(sessionId);
     if (!session) return;
-    const messages = this.sink.listMessages(sessionId);
-    const last = messages.findIndex((message) => message.id === lastMessageId);
+    const [last, ...since] = this.sink.newestMessages(sessionId, (message) => message.id === lastMessageId);
     // A reply the user stopped, or one that failed, is not taken up by itself.
-    if (messages[last]?.deliveryState !== 'sent' || messages.slice(last + 1).some((message) => message.role === 'user')) return;
+    if (last?.id !== lastMessageId || last.deliveryState !== 'sent' || since.some((message) => message.role === 'user')) return;
     const conversation = this.conversationOf(session, lastMessageId);
     if (conversation?.isWorkStopped || !conversation?.resume.backgroundWork?.some(bringsResult)) return;
     const now = Date.now();

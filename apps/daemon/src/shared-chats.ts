@@ -330,7 +330,7 @@ export class SharedChats implements ChatSharer {
     if (!chat) return;
     const { sink } = this.port;
     const cutOff = goesOnFrom === undefined ? undefined
-      : sink.listMessages(sessionId).findLast(({ turnId, role }) => turnId === goesOnFrom && role === 'assistant');
+      : sink.lastMessage(sessionId, ({ turnId, role }) => turnId === goesOnFrom && role === 'assistant');
     if (cutOff) this.keep(chat, sessionId, { id: cutOff.id, kind: 'reply', text: cutOff.content, at: cutOff.createdAt });
     const message = sink.getMessage(userMessageId);
     if (!message || message.ownTurn) return;
